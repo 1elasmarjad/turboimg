@@ -126,12 +126,13 @@ method("effect_spread", "RGB", 20)
 method("effect_spread", "L", 20)
 
 
-@case("stats", "linear_gradient L", lambda P, size: None)
+# turboimg draws a gradient once per process and then hands out copies, so these two time the copy.
+@case("stats", "linear_gradient L, repeated", lambda P, size: None)
 def _(P, _none):
     return P.Image.linear_gradient("L")
 
 
-@case("stats", "radial_gradient L", lambda P, size: None)
+@case("stats", "radial_gradient L, repeated", lambda P, size: None)
 def _(P, _none):
     return P.Image.radial_gradient("L")
 
