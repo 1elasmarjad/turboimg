@@ -1,16 +1,18 @@
 /// Affine maps, arbitrary rotation and enlarging, all by looking back into the source picture.
 ///
 /// Positions step along a row in doubles and the kernels use the same fixed-point tables as
-/// libvips, so results follow it closely. `vsqbs`, `lbb` and `nohalo` are not written yet; they
-/// use the nearest thing here (bicubic) instead.
+/// libvips, so results follow it closely. `vsqbs`, `lbb` and `nohalo` are in smooth.blood.
 namespace turboimg.sharp
 
 @derive(Copy, Eq)
-pub enum Interp { Nearest, Bilinear, Bicubic }
+pub enum Interp { Nearest, Bilinear, Bicubic, Vsqbs, Lbb, Nohalo }
 
 pub fn Interp.parse(name: str) -> Interp {
     if name == "nearest" { return .Nearest }
     if name == "bilinear" { return .Bilinear }
+    if name == "vsqbs" { return .Vsqbs }
+    if name == "lbb" { return .Lbb }
+    if name == "nohalo" { return .Nohalo }
     .Bicubic
 }
 
@@ -68,7 +70,8 @@ pub fn affine(move im: Img, m: Affine, ink: [f32], premultiplied: bool) -> Img n
     let (win, off) = match m.interp {
         .Nearest => (1u64, 0u64),
         .Bilinear => (2u64, 0u64),
-        .Bicubic => (4u64, 1u64),
+        .Bicubic | .Vsqbs | .Lbb => (4u64, 1u64),
+        .Nohalo => (6u64, 2u64),
     }
     let fmt = im.fmt
     let edge = off + 1
@@ -89,7 +92,7 @@ pub fn affine(move im: Img, m: Affine, ink: [f32], premultiplied: bool) -> Img n
         w: src_w,
         h: src_h,
     }
-    let out = sample(padded, back, m.interp, off.to_i64(), w.to_u64(), h.to_u64(), ink)
+    let out = sample(move padded, back, m.interp, off.to_i64(), w.to_u64(), h.to_u64(), ink)
     if undo { return cast(unpremultiply(move out), fmt) }
     out
 }
@@ -107,7 +110,7 @@ priv fn extent(v: [f64; 4]) -> (f64, f64) {
 /// Round halves away from zero, like libvips' VIPS_ROUND_INT.
 pub fn round_away(x: f64) -> f64 { if x > 0.0 { (x + 0.5).trunc() } else { (x - 0.5).trunc() } }
 
-priv fn sample(im: Img, b: Back, how: Interp, off: i64, w: u64, h: u64, ink: [f32]) -> Img needs { std.tasks.Tasks } {
+priv fn sample(move im: Img, b: Back, how: Interp, off: i64, w: u64, h: u64, ink: [f32]) -> Img needs { std.tasks.Tasks } {
     let bands = im.bands
     let row = w * bands
     let sw = im.w
@@ -116,6 +119,9 @@ priv fn sample(im: Img, b: Back, how: Interp, off: i64, w: u64, h: u64, ink: [f3
     let cut: Vec<i32> = []
     for v in table { cut.push((v * 4096.0).trunc().to_i32()) }
     let fixed = cut.view_of()
+    let slow = how == .Vsqbs || how == .Lbb || how == .Nohalo
+    let fmt = im.fmt
+    if slow { im = cast(move im, .F32) }
     if im.is8() {
         let src = im.b.view_of()
         let fill: Vec<u8> = []
@@ -131,8 +137,8 @@ priv fn sample(im: Img, b: Back, how: Interp, off: i64, w: u64, h: u64, ink: [f3
         return Img.of_u8(w, h, bands, im.space, move out)
     }
     let src = im.f.view_of()
-    let whole = im.fmt.is_int()
-    let (lo, hi) = im.fmt.range()
+    let whole = fmt.is_int()
+    let (lo, hi) = fmt.range()
     let out: Vec<f32> = Vec.filled(row * h, 0.0)
     let step = turboimg.par.chunk_bytes(row, h, 32, std.tasks.Tasks.width())
     std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
@@ -143,7 +149,7 @@ priv fn sample(im: Img, b: Back, how: Interp, off: i64, w: u64, h: u64, ink: [f3
             for k in 0..band.len() { band[k] = std.num.clamp((band[k] + 0.5).floor(), lo, hi) }
         }
     }
-    Img.of_f32(w, h, bands, im.fmt, im.space, move out)
+    from_floats(w, h, bands, fmt, im.space, move out)
 }
 
 @overflow(wrap)
@@ -200,6 +206,8 @@ priv fn map_row_u8(src: [u8], sw: u64, bands: u64, b: Back, how: Interp, off: i6
                     out[o + k] = std.num.clamp((s + 2048) >> 12, 0, 255).to_u8()
                 }
             },
+            // These go through floats: see `sample`.
+            _ => {},
         }
         x += b.ia
         yy += b.ic
@@ -253,6 +261,7 @@ priv fn map_row_f32(src: [f32], sw: u64, bands: u64, b: Back, how: Interp, off: 
                     out[o + k] = s.to_f32()
                 }
             },
+            _ => { for k in 0..bands { out[o + k] = smooth_at(src, row, bands, how, x, yy, k).to_f32() } },
         }
         x += b.ia
         yy += b.ic
