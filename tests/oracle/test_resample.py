@@ -3,7 +3,7 @@ import numpy as np
 import PIL.Image
 import pytest
 import turboimg.Image
-from parity import both, same
+from parity import both, same, words
 from turboimg._core import geometry
 
 FILTERS = [f for f in PIL.Image.Resampling if f != PIL.Image.Resampling.NEAREST]
@@ -105,5 +105,5 @@ def test_errors(mode, args):
         try:
             results.append(im.resize(*args).size)
         except Exception as e:  # noqa: BLE001
-            results.append((type(e), str(e)))
+            results.append((type(e), words(e)))
     assert results[0] == results[1]

@@ -63,3 +63,18 @@ pub fn same_bytes(src: [u8], a: u64, b: u64, max: u64) -> u64 {
     while n < max && src[a + n] == src[b + n] { n += 1 }
     n
 }
+
+/// Whether two rows are equal.
+@overflow(wrap)
+pub fn same_bytes_of(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i + 32 <= a.len() {
+        if (std.simd.u8x32.load(a, i) == std.simd.u8x32.load(b, i)).bitmask() != 0xffff_ffff { return false }
+        i += 32
+    }
+    while i < a.len() && a[i] == b[i] { i += 1 }
+    i == a.len()
+}
+
+pub fn all_zero(a: [u8]) -> bool { a.len() == 0 || (a[0] == 0 && same_bytes_of(a[1..a.len()], a[0..a.len() - 1])) }

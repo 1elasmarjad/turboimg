@@ -5,7 +5,7 @@ import numpy as np
 import PIL.Image
 import pytest
 import turboimg.Image
-from parity import MODES, both, same
+from parity import both, MODES, same, words
 
 T = PIL.Image.Transform
 FILTERS = (0, 2, 3)
@@ -126,6 +126,6 @@ def test_errors(args):
         try:
             results.append(im.im.copy().transform(args[0], other.im, *args[1:]))
         except Exception as e:  # noqa: BLE001
-            results.append((type(e), str(e)))
+            results.append((type(e), words(e)))
     assert results[0] == results[1]
     assert results[2] == results[3]

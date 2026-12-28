@@ -3,7 +3,7 @@ import numpy as np
 import PIL.Image
 import pytest
 import turboimg.Image
-from parity import both, same
+from parity import both, same, words
 
 MODES = ["L", "I", "F", "LA", "La", "RGB", "RGBA", "RGBX", "RGBa", "CMYK", "YCbCr", "LAB", "HSV"]
 RNG = np.random.default_rng(6)
@@ -63,5 +63,5 @@ def test_errors(mode, args):
         try:
             results.append(im.reduce(*args).size)
         except Exception as e:  # noqa: BLE001
-            results.append((type(e), str(e)))
+            results.append((type(e), words(e)))
     assert results[0] == results[1]

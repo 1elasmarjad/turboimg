@@ -2,7 +2,7 @@
 import random
 
 import pytest
-from parity import OurImage, RealImage
+from parity import OurImage, RealImage, words
 
 import PIL.ImageChops
 import PIL.ImageEnhance
@@ -78,7 +78,7 @@ def test_plain_colours(mode):
                     im = Image.new(mode, SIZE, colour).convert(to)
                     got.append((im.mode, im.tobytes(), im.getpalette()))
                 except Exception as e:  # noqa: BLE001
-                    got.append((type(e), str(e)))
+                    got.append((type(e), words(e)))
             assert got[0] == got[1], (mode, colour, to)
 
 

@@ -10,6 +10,7 @@ import io
 import os
 import random
 import struct
+import sys
 import warnings
 import zlib
 
@@ -22,6 +23,7 @@ import turboimg.Image as OurImage
 import turboimg.ImageFile as OurFile
 import turboimg.ImagePalette as OurPalette
 import turboimg.PngImagePlugin as OurPng
+import turboimg._core.raw as OurRaw
 from parity import raster
 
 ROOTS = [os.environ.get("PILLOW_SRC", os.path.expanduser("~/ti/pillow-src")),
@@ -49,6 +51,7 @@ def ours(real):
     im.im, im._mode, im._size = core, real.mode, real.size
     if real.mode == "P":
         im.palette = OurPalette.ImagePalette("RGB", real.palette.palette)
+        core.putpalette("RGB", "RGB", bytes(real.palette.palette))
     return im
 
 
@@ -213,6 +216,59 @@ def test_broken_files_fail_the_same(seed):
     agree(file, how)
 
 
+def big_file(writer: str, kind: str, level: int) -> bytes:
+    """Large enough that several threads share its data."""
+    rng = np.random.default_rng(4)
+    w, h = 1600, 1200
+    y, x = np.mgrid[0:h, 0:w]
+    if kind in ("LA", "RGBA", "I;16"):  # a drawing, inflated on one thread while others unfilter
+        a = rng.integers(0, 256, (60, 80, 4))[y // 40, x // 33]
+        a[300:320, :, 1] = rng.integers(0, 256, (20, w))
+        a[y % 97 == 0] = (1, 2, 3, 4)
+        n = {"LA": 2, "RGBA": 4, "I;16": 2}[kind]
+        size, a = (w, h * 4 // n), np.concatenate([a] * (4 // n))[:, :, :n].astype(np.uint8)
+        image, out = OurImage if writer == "ours" else RealImage, io.BytesIO()
+        image.frombytes(kind, size, a.tobytes()).save(out, "PNG", compress_level=level)
+        return out.getvalue()
+    if kind == "smooth":
+        a = np.stack([x // 9 + y // 5, x // 4, (x * y) >> 13], 2) + rng.integers(0, 6, (h, w, 3))
+    else:
+        a = rng.integers(0, 256, (40, 40, 3))[(y // 7) % 40, (x // 3 + y // 50) % 40]
+    image = OurImage if writer == "ours" else RealImage
+    out = io.BytesIO()
+    image.frombytes("RGB", (w, h), a.astype(np.uint8).tobytes()).save(out, "PNG", compress_level=level)
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("level", [1, 6])
+@pytest.mark.parametrize("kind", ["smooth", "tiles", "LA", "RGBA", "I;16"])
+@pytest.mark.parametrize("writer", ["ours", "pillow"])
+def test_large_files_and_broken_ones(writer, kind, level):
+    data = big_file(writer, kind, level)
+    agree(data)
+    rng = np.random.default_rng(level)
+    parts, at = [], 8
+    while at < len(data):
+        n = int.from_bytes(data[at:at + 4], "big")
+        if data[at + 4:at + 8] == b"IDAT":
+            parts.append(data[at + 8:at + 8 + n])
+        at += n + 12
+    stream = b"".join(parts)
+    head = data[:data.index(b"IDAT") - 4]
+
+    def wrap(s: bytes) -> bytes:
+        return head + chunk(b"IDAT", s) + chunk(b"IEND", b"")
+
+    agree(wrap(stream))
+    agree(data[:len(data) * 2 // 3], "cut short")
+    agree(wrap(stream[:len(stream) // 2]), "stream cut short")
+    agree(wrap(stream[:-2]), "checksum cut")
+    agree(wrap(stream[:-1] + bytes([stream[-1] ^ 1])), "checksum")
+    for _ in range(12):  # one flipped bit, with a chunk checksum that says all is well
+        k = int(rng.integers(2, len(stream) - 4))
+        agree(wrap(stream[:k] + bytes([stream[k] ^ (1 << int(rng.integers(8)))]) + stream[k + 1:]), f"bit in byte {k}")
+
+
 @pytest.mark.parametrize("seed", range(60))
 def test_decoder_in_pieces(seed):
     """The bare decoder, fed as `ImageFile.load` might: same answers, same pixels."""
@@ -272,7 +328,8 @@ def test_pillow_reads_what_we_write(mode, level):
         assert (back.mode, back.info) == (want.mode, want.info)
         assert packed(back) == packed(want), size
         # Noise can't shrink and flat areas shrink to nothing; either way ours may not be bigger by much.
-        assert b.tell() <= a.tell() * 1.05 + 64, (size, a.tell(), b.tell())
+        # Pillow's own files differ between systems (ours don't), and are up to 2% smaller on Windows.
+        assert b.tell() <= a.tell() * (1.08 if sys.platform == "win32" else 1.05) + 64, (size, a.tell(), b.tell())
         agree(b.getvalue(), size)
 
 
@@ -353,6 +410,160 @@ def test_files_and_streams(tmp_path):
             return self.b.tell()
 
     assert packed(OurImage.open(Source(s.data))) == packed(real)
+
+
+@pytest.mark.parametrize("mode", ["L", "LA", "RGB", "RGBA"])
+def test_box_of_differences(mode):
+    from PIL import ImageChops
+
+    r = random.Random(mode)
+    for size in ((1, 1), (5, 3), (31, 40), (33, 2), (300, 200), (1200, 900)):
+        a = source(mode, size, 0)
+        for n in (0, 1, 1, 2, 5):
+            b = a.copy()
+            for _ in range(n):
+                x, y, k = r.randrange(size[0]), r.randrange(size[1]), r.randrange(len(a.getbands()))
+                v = a.getpixel((x, y))
+                v = list(v) if isinstance(v, tuple) else [v]
+                v[k] ^= 1 << r.randrange(8)
+                b.putpixel((x, y), tuple(v) if len(v) > 1 else v[0])
+            want = ImageChops.subtract_modulo(a.convert("RGBA"), b.convert("RGBA")).getbbox(alpha_only=False)
+            assert OurImage.core.zip_differing(ours(a).im, ours(b).im) == want, (size, n)
+
+
+@pytest.mark.parametrize("mode", ["L", "LA", "RGB", "RGBA", "P", "1", "I;16"])
+@pytest.mark.parametrize("disposal,blend", [(0, 0), (1, 0), (2, 1), ([0, 1, 2, 0, 1], [1, 0, 1, 0, 0])])
+def test_animations_are_written_alike(mode, disposal, blend):
+    if mode in ("P", "1", "I;16") and not hasattr(OurImage.core.ImagingCore, "convert"):
+        pytest.skip("needs convert")
+    rng = np.random.default_rng(4)
+    frames = [source(mode, (120, 90), 2)]
+    for k in range(4):
+        im = frames[-1].copy()
+        if k != 2:  # one frame that changes nothing
+            x, y = int(rng.integers(0, 100)), int(rng.integers(0, 70))
+            im.paste(source(mode, (20, 15), k), (x, y))
+        frames.append(im)
+    files = []
+    for change in (lambda im: im, ours):
+        out = io.BytesIO()
+        first, *rest = map(change, frames)
+        try:
+            first.save(out, "PNG", save_all=True, append_images=rest, duration=[10, 20, 30, 40, 50],
+                       disposal=disposal, blend=blend)
+        except ValueError as e:  # Pillow can't clear a frame that is not RGBA
+            files.append(str(e))
+        else:
+            files.append(out.getvalue())
+    if isinstance(files[0], str):
+        assert files[0] == files[1]
+        return
+    controls = [[c for c in chunks(f) if c[0] in (b"acTL", b"IHDR", b"PLTE", b"tRNS")] for f in files]
+    assert controls[0] == controls[1]
+    # Pillow numbers each 64 KB chunk; ours are whole. Apart from that number the frame headers agree.
+    headers = [[c[1][4:] for c in chunks(f) if c[0] == b"fcTL"] for f in files]
+    assert headers[0] == headers[1]
+    a, b = (RealImage.open(io.BytesIO(f)) for f in files)
+    for i in range(getattr(a, "n_frames", 1)):
+        a.seek(i)
+        b.seek(i)
+        assert packed(a) == packed(b), i
+
+
+RAW_IN = [(m, r) for m, table in OurRaw.UNPACKERS.items() for r in table]
+RAW_OUT = [(m, r) for m, table in OurRaw.PACKERS.items() for r in table]
+
+
+def raster_of(core, im) -> bytes:
+    e = core.raw_encoder(im.mode, {"1": "L"}.get(im.mode, im.mode))
+    e.setimage(im, None)
+    return e.encode(1 << 20)[2]
+
+
+@pytest.mark.parametrize("interlaced", [0, 1])
+@pytest.mark.parametrize("mode,rawmode", RAW_IN)
+def test_reads_every_rawmode(mode, rawmode, interlaced):
+    """PNG uses a few of these; `frombytes(.., "zip", rawmode)` takes them all."""
+    rng = np.random.default_rng(1)
+    bits = OurRaw.UNPACKERS[mode][rawmode][1]
+    if interlaced and (rawmode in ("P;2L", "P;4L", "I;12") or (bits < 8 and rawmode.endswith("R"))):
+        pytest.skip("Pillow unpacks bits of neighbouring pixels, or memory outside of its buffer")
+    for w, h in ((13, 9), (40, 31)):
+        data = zlib.compress(scanlines(rng, w, h, bits, interlaced))
+        results = []
+        for core in (RealImage.core, OurImage.core):
+            im = core.new(mode, (w, h))
+            d = core.zip_decoder(mode, rawmode, interlaced)
+            d.setimage(im, None)
+            results.append((d.decode(data), raster_of(core, im)))
+        assert results[0] == results[1]
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_every_call_answers_alike(seed):
+    """Drawings, whose matches span many rows: what Pillow does then depends on when zlib reads the last byte."""
+    r = random.Random(seed)
+    for _ in range(200):
+        w, h, interlaced = r.randrange(1, 30), r.randrange(1, 30), int(r.random() < 0.3)
+        raw = bytearray(scanlines(np.random.default_rng(r.randrange(9**9)), w, h, 24, interlaced, r.choice((1, 5))))
+        n = r.choice((1, 3, 3 * w + 1, 50))
+        for i in range(n, len(raw)):
+            if r.random() < 0.995:
+                raw[i] = raw[i - n] if r.random() < 0.999 else raw[i]
+        data = bytearray(zlib.compress(raw[:r.choice((len(raw), len(raw) // 2))], r.choice((0, 1, 6, 9))))
+        if r.random() < 0.7:
+            data[r.randrange(2, len(data))] ^= 1 << r.randrange(8)
+        if r.random() < 0.5:
+            del data[r.randrange(2, len(data)):]
+        cuts = [0, *sorted(r.randrange(len(data) + 1) for _ in range(r.randrange(5))), len(data)]
+        results = []
+        for core in (RealImage.core, OurImage.core):
+            im = core.new("RGB", (w, h))
+            d = core.zip_decoder("RGB", "RGB", interlaced)
+            d.setimage(im, None)
+            calls = []
+            for a, b in zip(cuts, cuts[1:]):
+                calls.append(d.decode(bytes(data[a:b])))
+                if calls[-1][0] < 0:
+                    break
+            d.cleanup()
+            results.append((calls, raster_of(core, im)))
+        assert results[0] == results[1], (w, h, interlaced, cuts, data.hex())
+
+
+@pytest.mark.parametrize("mode,rawmode", RAW_OUT)
+def test_writes_every_rawmode(mode, rawmode):
+    w, h = 40, 31
+    data = np.random.default_rng(1).integers(0, 256, w * h * 4, np.uint8).tobytes()
+    streams = []
+    for image in (RealImage, OurImage):
+        core = image.core.new(mode, (w, h))
+        op = {"1": "1;8"}.get(mode, mode)
+        d = image.core.raw_decoder(mode, op, 0, 1)
+        d.setimage(core, None)
+        d.decode(data)
+        e = image.core.zip_encoder(mode, rawmode)
+        e.setimage(core, None)
+        code = e.encode(1 << 20)
+        assert code[1] == 1
+        streams.append(zlib.decompress(code[2]))
+    bpp = max(1, len(streams[0]) // h // w)
+    assert unfiltered(streams[0], h, bpp) == unfiltered(streams[1], h, bpp)
+
+
+def unfiltered(raw: bytes, h: int, bpp: int) -> list[bytes]:
+    n = len(raw) // h
+    rows, up = [], bytes(n - 1)
+    for y in range(h):
+        kind, row = raw[y * n], bytearray(raw[y * n + 1:(y + 1) * n])
+        for i in range(n - 1):
+            a, b, c = (row[i - bpp], up[i], up[i - bpp]) if i >= bpp else (0, up[i], 0)
+            p = a + b - c
+            near = min((abs(p - a), 0, a), (abs(p - b), 1, b), (abs(p - c), 2, c))[2]
+            row[i] = (row[i] + (0, a, b, (a + b) // 2, near)[kind]) & 255
+        rows.append(bytes(row))
+        up = row
+    return rows
 
 
 def test_arguments():

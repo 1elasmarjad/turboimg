@@ -87,6 +87,38 @@ pub fn count_bytes(src: [u8], mut lit: [u32; 288]) {
     for k in 0..256u64 { lit[k] += t[k] + t[256 | k] + t[512 | k] + t[768 | k] }
 }
 
+/// Adds the bytes of `src` to `fresh` or, where a word repeats the one before it, to `again`. In
+/// flat areas nearly everything ends up in matches, so counting it all would make literals look cheap.
+@overflow(wrap)
+pub fn count_fresh(src: [u8], mut fresh: [u32; 288], mut again: [u32; 288]) {
+    let t = [0u32; 1024]
+    let i: u64 = 0
+    let before: u64 = 0x0102_0408_1020_4080
+    while i + 8 <= src.len() {
+        let x = std.bytes.load_u64_le(src, i)
+        i += 8
+        if x != before {
+            t[x & 255] += 1
+            t[256 | ((x >> 8) & 255)] += 1
+            t[512 | ((x >> 16) & 255)] += 1
+            t[768 | ((x >> 24) & 255)] += 1
+            t[(x >> 32) & 255] += 1
+            t[256 | ((x >> 40) & 255)] += 1
+            t[512 | ((x >> 48) & 255)] += 1
+            t[768 | (x >> 56)] += 1
+            before = x
+            continue
+        }
+        let from = i - 8
+        let run = std.simd.u64x4.splat(x)
+        while i + 32 <= src.len() && (std.simd.u64x4.load(src, i) == run).bitmask() == 15 { i += 32 }
+        while i + 8 <= src.len() && std.bytes.load_u64_le(src, i) == x { i += 8 }
+        for k in 0..8u64 { again[(x >> (k * 8)) & 255] += ((i - from) / 8).to_u32() }
+    }
+    for k in i..src.len() { t[src[k].to_u64()] += 1 }
+    for k in 0..256u64 { fresh[k] += t[k] + t[256 | k] + t[512 | k] + t[768 | k] }
+}
+
 /// Counts the symbols of `steps`, which start at `src[at]`. Returns where they end.
 @overflow(wrap)
 pub fn count_steps(src: [u8], at: u64, steps: [u64], mut c: Counts) -> u64 {

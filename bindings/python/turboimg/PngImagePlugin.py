@@ -1007,10 +1007,21 @@ class PngImageFile(ImageFile.ImageFile):
             self.decoderconfig = self.decoderconfig + (1,)
 
         self.__idat = self.__prepare_idat  # used by load_read()
+        self.__blank = self._im is None and hasattr(Image.core, "zip_blank")
+        if self.__blank:
+            # turboimg: no use clearing memory that load_at_once() will write anyway
+            self.im = Image.core.zip_blank(self.mode, self.size)
         ImageFile.ImageFile.load_prepare(self)
 
     def load_at_once(self) -> bool:
         """internal: read and decode every chunk of this image's data together"""
+        if self.__load_whole():
+            return True
+        if self.__blank:
+            self.im.clear()
+        return False
+
+    def __load_whole(self) -> bool:
         load = getattr(Image.core, "zip_load", None)
         if load is None or self.png is None or self.fp is None or len(self.tile) != 1:
             return False
@@ -1018,6 +1029,8 @@ class PngImageFile(ImageFile.ImageFile):
             return False
         if self.png.queue:
             return False
+        if self.__blank and self.tile[0][1] != (0, 0, *self.size):
+            self.im.clear()
         done = load(
             self.im,
             self.fp,
@@ -1233,6 +1246,27 @@ def _apply_encoderinfo(im: Image.Image, encoderinfo: dict[str, Any]) -> None:
     )
 
 
+def _differing(
+    a: Image.Image, b: Image.Image
+) -> tuple[int, int, int, int] | None:
+    """turboimg: the box of the difference, without making RGBA copies where a pixel's value
+    decides its colour"""
+    direct = {"L", "LA", "RGB", "RGBA"}
+    if (
+        a.mode == b.mode
+        and a.mode in direct
+        and a.size == b.size
+        and "transparency" not in a.info
+        and "transparency" not in b.info
+        and hasattr(Image.core, "zip_differing")
+    ):
+        a.load()
+        b.load()
+        return Image.core.zip_differing(a.im, b.im)
+    delta = ImageChops.subtract_modulo(a.convert("RGBA"), b.convert("RGBA"))
+    return delta.getbbox(alpha_only=False)
+
+
 class _Frame(NamedTuple):
     im: Image.Image
     bbox: tuple[int, int, int, int] | None
@@ -1297,10 +1331,7 @@ def _write_multiple_frames(
                     base_im = im_frames[-2].im
                 else:
                     base_im = previous.im
-                delta = ImageChops.subtract_modulo(
-                    im_frame.convert("RGBA"), base_im.convert("RGBA")
-                )
-                bbox = delta.getbbox(alpha_only=False)
+                bbox = _differing(im_frame, base_im)
                 if (
                     not bbox
                     and prev_disposal == encoderinfo.get("disposal")
