@@ -1,6 +1,6 @@
 /// ICC colour profiles of the matrix kind: three primaries with a tone curve each, or one grey curve.
-/// That covers sRGB, Display P3, Adobe RGB, ProPhoto and most camera profiles. Table-based profiles
-/// (printers, mostly) are not read.
+/// That covers sRGB, Display P3, Adobe RGB, ProPhoto and most camera profiles. `icc_table.blood` has
+/// the rest.
 ///
 /// The numbers follow Little CMS, which libvips uses. For 8-bit RGB it works in 14-bit fixed point,
 /// and for everything else it samples the whole conversion on a coarse grid and interpolates. Both
@@ -16,7 +16,7 @@ pub struct Profile { pub m: [f64; 9], pub curves: Vec<Curve>, pub grey: bool }
 @derive(Copy, Eq)
 pub enum End { Device, Xyz, Lab }
 
-priv fn s15(d: [u8], at: u64) -> f64 {
+pub fn s15(d: [u8], at: u64) -> f64 {
     let v = be32(d, at).to_i64()
     (if v >= 2147483648 { v - 4294967296 } else { v }).to_f64() / 65536.0
 }
@@ -37,7 +37,7 @@ pub fn icc_tag(d: [u8], name: str) -> Option<[u8]> from { d } {
     .None
 }
 
-priv fn icc_curve(t: [u8]) -> Option<Curve> {
+pub fn icc_curve(t: [u8]) -> Option<Curve> {
     let c = Curve { kind: 1, p: [1.0f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], table: [] }
     if holds(t, 0, "curv") {
         let n = be32(t, 8)
@@ -67,7 +67,7 @@ priv fn power(base: f64, g: f64) -> f64 { if base > 0.0 { base.pow(g) } else { 0
 /// Between two entries of a 16-bit table, in the library's fixed point.
 @inline
 @overflow(wrap)
-priv fn between(table: [u16], v: u64) -> u64 {
+pub fn between(table: [u16], v: u64) -> u64 {
     let top = table.len() - 1
     if v >= 65535 { return table[top].to_u64() }
     let at = v * top
@@ -78,14 +78,14 @@ priv fn between(table: [u16], v: u64) -> u64 {
     (a + (((b - a) * (at & 65535).to_i64() + 0x8000) >> 16)).to_u64()
 }
 
-priv fn sat16(v: f64) -> u64 { std.num.clamp((v + 0.5).floor(), 0.0, 65535.0).to_u64() }
+pub fn sat16(v: f64) -> u64 { std.num.clamp((v + 0.5).floor(), 0.0, 65535.0).to_u64() }
 
 /// From encoded value to light.
 pub fn Curve.light(c: Curve, x: f64) -> f64 {
     let p = c.p
     match c.kind {
         0 => (between(c.table.view_of(), sat16(x * 65535.0)).to_f32() / 65535.0).to_f64(),
-        1 => power(x, p[0]),
+        1 => if p[0] == 1.0 { x } else { power(x, p[0]) },
         2 => if p[1] != 0.0 && x >= -p[2] / p[1] { power(p[1] * x + p[2], p[0]) } else { 0.0 },
         3 => if p[1] != 0.0 && x >= std.num.max(-p[2] / p[1], 0.0) { power(p[1] * x + p[2], p[0]) + p[3] } else { p[3] },
         4 => if x >= p[4] { power(p[1] * x + p[2], p[0]) } else { x * p[3] },
@@ -102,14 +102,14 @@ pub fn Curve.back(move c: Curve) -> Unlight {
         let t = c.table.view_of()
         let last = t.len() - 1
         let step = 65535.0 / last.to_f64()
+        let falls = t[0] > t[last]
         let a: f64 = 0.0
         let b: f64 = 0.0
         for i in 0..4096 {
             let y = i.to_f64() * 65535.0 / 4095.0
-            let k = last
-            // The last stretch that holds the value, as the library looks for it.
-            while k > 0 {
-                k -= 1
+            // The highest stretch that holds the value, as the library looks for it.
+            for i2 in 0..last {
+                let k = if falls { i2 } else { last - 1 - i2 }
                 let lo = std.num.min(t[k], t[k + 1]).to_f64()
                 let hi = std.num.max(t[k], t[k + 1]).to_f64()
                 if y >= lo && y <= hi {
@@ -117,7 +117,7 @@ pub fn Curve.back(move c: Curve) -> Unlight {
                     let x2 = t[k + 1].to_f64()
                     if x1 == x2 {
                         a = 0.0
-                        b = (k + 1).to_f64() * step
+                        b = (if falls { k } else { k + 1 }).to_f64() * step
                     } else {
                         a = step / (x2 - x1)
                         b = (k + 1).to_f64() * step - a * x2
@@ -143,8 +143,13 @@ pub fn Unlight.encoded(b: Unlight, y: f64) -> f64 {
     }
 }
 
+/// A profile this file can handle, or nothing for one with tables.
 pub fn icc_read(d: [u8]) -> Option<Profile> {
-    if icc_tag(d, "A2B0") is .Some(_) { return .None }
+    if needs_table(d) { return .None }
+    icc_read_matrix(d)
+}
+
+pub fn icc_read_matrix(d: [u8]) -> Option<Profile> {
     let p = Profile { m: [0.0; 9], curves: [], grey: holds(d, 16, "GRAY") }
     if p.grey {
         let .Some(t) = icc_tag(d, "kTRC") else { return .None }
@@ -175,7 +180,7 @@ pub fn icc_bands(d: [u8]) -> u64 {
     0
 }
 
-priv fn inverse(m: [f64; 9]) -> [f64; 9] {
+pub fn inverse(m: [f64; 9]) -> [f64; 9] {
     let a = m[4] * m[8] - m[5] * m[7]
     let b = m[5] * m[6] - m[3] * m[8]
     let c = m[3] * m[7] - m[4] * m[6]
@@ -206,7 +211,7 @@ priv fn Way.new(move from: Profile, to: End, move dest: Profile) -> Way {
     Way { from: move from, to, out, back: move back }
 }
 
-priv fn lab_bend(t: f64) -> f64 { if t <= 0.008856451679035631 { 7.787037037037037 * t + 16.0 / 116.0 } else { t.cbrt() } }
+pub fn lab_bend(t: f64) -> f64 { if t <= 0.008856451679035631 { 7.787037037037037 * t + 16.0 / 116.0 } else { t.cbrt() } }
 
 /// Values as the library stores them, 0 to 1 for 16 bits.
 priv fn Way.of(w: Way, r: f64, g: f64, b: f64) -> [f64; 3] {
@@ -352,9 +357,36 @@ priv fn Shaper.of(s: Shaper, t: [u16], r: u8, g: u8, b: u8) -> [u16; 3] {
     o
 }
 
+/// The library's 16-bit Lab or XYZ as the numbers pictures hold, under D65.
+@inline
+pub fn icc_meet(o: [u16; 4], lab: bool, mut out: [f32]) {
+    if lab {
+        out[0] = (o[0].to_f64() / 655.35).to_f32()
+        out[1] = (o[1].to_f64() / 257.0 - 128.0).to_f32()
+        out[2] = (o[2].to_f64() / 257.0 - 128.0).to_f32()
+        return
+    }
+    // D50 white to D65, by Bradford.
+    let x = o[0].to_f32() / 327.68
+    let y = o[1].to_f32() / 327.68
+    let z = o[2].to_f32() / 327.68
+    out[0] = 0.955513 * x - 0.023073 * y + 0.063309 * z
+    out[1] = -0.028325 * x + 1.009942 * y + 0.021055 * z
+    out[2] = 0.012329 * x - 0.020536 * y + 1.330714 * z
+}
+
+/// The way back for XYZ, scaled so that white is 1.
+@inline
+pub fn icc_d50(px: f32, py: f32, pz: f32) -> [f32; 3] {
+    let x = px / 100.0
+    let y = py / 100.0
+    let z = pz / 100.0
+    [1.047886 * x + 0.022919 * y - 0.050216 * z, 0.029582 * x + 0.990484 * y - 0.017079 * z, -0.009252 * x + 0.015073 * y + 0.751678 * z]
+}
+
 /// Convert a picture from one profile to another, or to XYZ or Lab as floats. The answer is 8 or 16
 /// bits deep. `im` must have the bands `from` describes, and perhaps alpha, which only changes scale.
-pub fn icc_map(move im: Img, move from: Profile, to: End, move dest: Profile, deep: bool) -> Img needs { std.tasks.Tasks } {
+pub fn icc_map(move im: Img, move from: Profile, to: End, move dest: Profile, deep: bool) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } {
     let nc: u64 = if from.grey { 1 } else { 3 }
     let n = im.bands
     let m = 3 + n - nc
@@ -417,20 +449,7 @@ pub fn icc_map(move im: Img, move from: Profile, to: End, move dest: Profile, de
                 .Device => {
                     for c in 0..3 { band[d + c] = (if deep { o[c].to_u64() } else { (o[c].to_u64() * 65281 + 8388608) >> 24 }).to_f32() }
                 },
-                .Lab => {
-                    band[d] = (o[0].to_f64() / 655.35).to_f32()
-                    band[d + 1] = (o[1].to_f64() / 257.0 - 128.0).to_f32()
-                    band[d + 2] = (o[2].to_f64() / 257.0 - 128.0).to_f32()
-                },
-                .Xyz => {
-                    // D50 white to D65, by Bradford.
-                    let x = o[0].to_f32() / 327.68
-                    let y = o[1].to_f32() / 327.68
-                    let z = o[2].to_f32() / 327.68
-                    band[d] = 0.955513 * x - 0.023073 * y + 0.063309 * z
-                    band[d + 1] = -0.028325 * x + 1.009942 * y + 0.021055 * z
-                    band[d + 2] = 0.012329 * x - 0.020536 * y + 1.330714 * z
-                },
+                _ => icc_meet([o[0], o[1], o[2], 0], to == .Lab, mut band[d..d + 3]),
             }
             for c in nc..n { band[d + 3 + c - nc] = (if small { bytes[p + c].to_f32() } else { wide[p + c] }) * alpha }
         }
@@ -467,14 +486,8 @@ pub fn icc_leave(move im: Img, move dest: Profile, deep: bool) -> Img needs { st
         let _ = i
         let p: u64 = 0
         while p + n <= band.len() {
-            let x = band[p] / 100.0
-            let y = band[p + 1] / 100.0
-            let z = band[p + 2] / 100.0
-            let o = way.show([
-                (1.047886 * x + 0.022919 * y - 0.050216 * z).to_f64(),
-                (0.029582 * x + 0.990484 * y - 0.017079 * z).to_f64(),
-                (-0.009252 * x + 0.015073 * y + 0.751678 * z).to_f64(),
-            ])
+            let x = icc_d50(band[p], band[p + 1], band[p + 2])
+            let o = way.show([x[0].to_f64(), x[1].to_f64(), x[2].to_f64()])
             for c in 0..3 { band[p + c] = (std.num.clamp(o[c], 0.0, 1.0) * top + 0.5).floor().to_f32() }
             for c in 3..n { band[p + c] = band[p + c] * alpha }
             p += n

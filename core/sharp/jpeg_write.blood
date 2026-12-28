@@ -114,7 +114,7 @@ pub fn write_jpeg(im: Img, how: JpegHow, keep: Keep) -> Vec<u8> needs { std.task
 }
 
 /// Bring a picture to what JPEG can hold: 8 bits, one or three bands, or CMYK.
-priv fn for_jpeg(move im: Img) -> Img needs { std.tasks.Tasks } {
+priv fn for_jpeg(move im: Img) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } {
     if im.space == .Cmyk {
         if im.bands > 4 { im = take_bands(im, 0, 4, .Cmyk) }
         return shift_to_8(move im)
@@ -149,7 +149,7 @@ pub fn shift_to_8(move im: Img) -> Img needs { std.tasks.Tasks } {
     cast(move im, .U8)
 }
 
-pub fn save_jpeg(move im: Img, o: Opts, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks } fails { Fault } {
+pub fn save_jpeg(move im: Img, o: Opts, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks, turboimg.sharp.Inks } fails { Fault } {
     let how = JpegHow {
         quality: o.int("jpegQuality", 80).to_u64(),
         progressive: o.on("jpegProgressive", false),

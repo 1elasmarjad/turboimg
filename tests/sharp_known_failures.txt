@@ -18,10 +18,6 @@ metadata.js: AVIF
 rotate.js: Shrink-on-load with autoOrient
 
 ## Only matrix ICC profiles are supported, not CMYK or table ones
-colourspace.js: CMYK profile to CMYK profile conversion using perceptual intent
-metadata.js: Apply CMYK output ICC profile
-metadata.js: Apply custom output ICC profile
-tint.js: tints cmyk image red
 
 ## SVG is not supported
 composite.js: cutout via dest-in

@@ -198,7 +198,7 @@ priv fn animated(im: Img, how: WebpHow, keep: Keep) -> (Vec<u8>, bool) needs { s
     (move out, alpha)
 }
 
-pub fn save_webp(move im: Img, o: Opts, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks } fails { Fault } {
+pub fn save_webp(move im: Img, o: Opts, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks, turboimg.sharp.Inks } fails { Fault } {
     let how = webp_how(o)
     let s = settle_for(move im, false, 4)
     let bands: u64 = if s.bands == 2 || s.bands == 4 { 4 } else { 3 }

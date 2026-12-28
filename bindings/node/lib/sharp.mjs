@@ -15,6 +15,9 @@ try {
   throw new Error(`Could not load the turboimg engine for ${process.platform}-${process.arch}: ${err.message}`);
 }
 
+// Pictures in CMYK that carry no profile are read with this one, the same as in libvips.
+addon.setInks(require.resolve('../lib/profiles/cmyk.icm'));
+
 const kinds = { pipeline: 0, metadata: 1, stats: 2, distance: 3 };
 
 // Put binary fields back where the JSON points at them.

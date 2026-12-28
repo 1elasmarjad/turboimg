@@ -57,7 +57,7 @@ priv fn spread(sum: f64, squares: f64, n: f64) -> f64 {
     ((squares - sum * sum / n).abs() / (n - 1.0)).sqrt()
 }
 
-pub fn stats(im: Img, mut out: Info) needs { std.tasks.Tasks } {
+pub fn stats(im: Img, mut out: Info) needs { std.tasks.Tasks, turboimg.sharp.Inks } {
     let n = (im.w * im.h).to_f64()
     let opaque = true
     let list = "["
@@ -156,7 +156,7 @@ priv fn compared(move im: Img) -> Img needs { std.tasks.Tasks } {
 }
 
 /// The largest CIEDE2000 difference between two pictures of the same shape.
-pub fn furthest(move a: Img, move b: Img) -> f64 needs { std.tasks.Tasks } {
+pub fn furthest(move a: Img, move b: Img) -> f64 needs { std.tasks.Tasks, turboimg.sharp.Inks } {
     let la = convert(compared(move a), .Lab)
     let lb = convert(compared(move b), .Lab)
     let most: f64 = 0.0

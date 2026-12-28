@@ -2,7 +2,7 @@
 namespace turboimg.sharp
 
 /// From the affine transform to sharpening. The picture may be premultiplied throughout.
-pub fn filters(move j: Job, o: Opts, soft: f64, kernel: Option<Opts>, sharp: f64) -> Job needs { std.tasks.Tasks } fails { Fault } {
+pub fn filters(move j: Job, o: Opts, soft: f64, kernel: Option<Opts>, sharp: f64) -> Job needs { std.tasks.Tasks, turboimg.sharp.Inks } fails { Fault } {
     let m = o.nums("affineMatrix")
     if m.len() == 4 {
         one_page(j.pages, "Affine")?
@@ -77,13 +77,13 @@ pub fn filters(move j: Job, o: Opts, soft: f64, kernel: Option<Opts>, sharp: f64
 }
 
 /// Convert only when the space changes: fractions and values out of range must reach the blend.
-priv fn settle_in(move im: Img, space: Space) -> Img needs { std.tasks.Tasks } {
+priv fn settle_in(move im: Img, space: Space) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } {
     if im.space == space { return im }
     convert(move im, space)
 }
 
 /// Composite the overlays on to the picture.
-pub fn lay(move im: Img, layers: Vec<Opts>, o: Opts, main: [u8], aux: [u8], table: [u64]) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
+pub fn lay(move im: Img, layers: Vec<Opts>, o: Opts, main: [u8], aux: [u8], table: [u64]) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks } fails { Fault } {
     let space = Space.parse(o.text("colourspacePipeline", "last")) ?? .Srgb
     let list: Vec<Layer> = []
     let w = im.w.to_i64()
@@ -131,7 +131,7 @@ pub fn lay(move im: Img, layers: Vec<Opts>, o: Opts, main: [u8], aux: [u8], tabl
 }
 
 /// Tone and band work after compositing, and the move to the output colour space.
-pub fn finish(move j: Job, o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
+pub fn finish(move j: Job, o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks } fails { Fault } {
     let lift = o.num("gammaOut", 0.0)
     if lift >= 1.0 && lift <= 3.0 { j.im = gamma(move j.im, lift) }
     let a = o.nums("linearA")
@@ -155,7 +155,7 @@ pub fn finish(move j: Job, o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job 
     j = leave_pcs(move j, want.view_of(), space.is16())
     if j.im.space.is16() { j.im = cast(move j.im, .U16) }
     if j.in_p3 && !space.is16() && o.text("withIccProfile", "").len() == 0 { j = from_p3(move j) }
-    if j.im.space != space { j.im = convert(move j.im, space) }
+    if j.im.space != space { j.im = convert_from(move j.im, space, j.icc_now.view_of()) }
     let pick = o.int("extractChannel", -1)
     if pick > -1 {
         let n = j.im.bands.to_i64()
@@ -169,7 +169,7 @@ pub fn finish(move j: Job, o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job 
         let grey: Space = if j.im.space.is16() { .Grey16 } else { .Bw }
         j.im = take_bands(j.im, pick.to_u64(), 1, grey)
     }
-    j = to_profile(move j, o, move want)
+    if !j.in_pcs { j = to_profile(move j, o, move want) }
     if o.on("negate", false) { j.im = negate(move j.im, o.on("negateAlpha", true)) }
     j
 }
@@ -180,7 +180,7 @@ priv fn slack(room: u64, side: str) -> u64 {
 }
 
 /// Lay several inputs out in a grid. Returns the sheet and how many pages it holds.
-pub fn join_inputs(list: Vec<Opts>, how: Opts, o: Opts, main: [u8], aux: [u8], table: [u64]) -> (Img, u64) needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
+pub fn join_inputs(list: Vec<Opts>, how: Opts, o: Opts, main: [u8], aux: [u8], table: [u64]) -> (Img, u64) needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks } fails { Fault } {
     let parts: Vec<Img> = []
     let clear = false
     for one in list {

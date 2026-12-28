@@ -21,12 +21,16 @@
 #endif
 
 typedef int32_t (*run_fn)(uint32_t kind, uint32_t crowd, const uint8_t *opts, size_t opts_len, const uint8_t *main, size_t main_len,
-                          const uint8_t *aux, size_t aux_len, const uint64_t *table, size_t table_len, uint64_t *out, size_t out_len);
+                          const uint8_t *aux, size_t aux_len, const uint64_t *table, size_t table_len, const uint8_t *inks, size_t inks_len, uint64_t *out, size_t out_len);
 typedef int32_t (*take_fn)(uint64_t handle, uint8_t *data, size_t data_len, uint8_t *json, size_t json_len, uint8_t *blobs, size_t blobs_len);
 
 static run_fn engine_run;
 static take_fn engine_take;
 static char load_error[512];
+
+/* The profile for CMYK pictures without one. A file, mapped once; pages nobody needs are never read. */
+static const uint8_t *inks;
+static size_t inks_len;
 
 /* Jobs waiting for a worker thread, and jobs on one. */
 static atomic_int waiting, working;
@@ -110,6 +114,14 @@ static int load_engine(void) {
   return 1;
 }
 
+static char *text_of(napi_env env, napi_value v) {
+  size_t n = 0;
+  if (napi_get_value_string_utf8(env, v, NULL, 0, &n) != napi_ok) return NULL;
+  char *s = malloc(n + 1);
+  if (s) napi_get_value_string_utf8(env, v, s, n + 1, &n);
+  return s;
+}
+
 static void read_input(input_t *in) {
   if (!in->path) return;
 #ifdef _WIN32
@@ -159,6 +171,21 @@ static void drop_input(input_t *in) {
   in->owned = NULL;
 }
 
+/* setInks(path): where the CMYK profile is. */
+static napi_value set_inks(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1], none;
+  static input_t file;
+  napi_get_undefined(env, &none);
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  if (inks) return none;
+  file.path = text_of(env, argv[0]);
+  read_input(&file);
+  inks_len = file.len;
+  inks = file.data;
+  return none;
+}
+
 static void write_file(job_t *job) {
 #ifdef _WIN32
   wchar_t wide[4096];
@@ -206,7 +233,7 @@ static void do_job(job_t *job) {
   }
   input_t *first = job->n_inputs ? &job->inputs[0] : NULL;
   int32_t status = engine_run(job->kind, crowd(), job->opts, job->opts_len, first && first->len ? first->data : nothing, first ? first->len : 0, aux, aux_len, table,
-                              job->n_inputs ? job->n_inputs * 3 : 3, out, 4);
+                              job->n_inputs ? job->n_inputs * 3 : 3, inks ? inks : nothing, inks_len, out, 4);
   if (status != 1) {
     snprintf(job->error, sizeof job->error, "The image could not be processed (engine status %d)", (int)status);
     goto done;
@@ -297,14 +324,6 @@ static void complete(napi_env env, napi_status status, void *arg) {
   napi_call_function(env, self, callback, 4, argv, NULL);
 }
 
-static char *text_of(napi_env env, napi_value v) {
-  size_t n = 0;
-  if (napi_get_value_string_utf8(env, v, NULL, 0, &n) != napi_ok) return NULL;
-  char *s = malloc(n + 1);
-  if (s) napi_get_value_string_utf8(env, v, s, n + 1, &n);
-  return s;
-}
-
 /* run(kind, options, inputs, outPath, callback). Without a callback it runs here and now and
    returns [error, json, blobs, data]. */
 static napi_value run(napi_env env, napi_callback_info info) {
@@ -388,6 +407,8 @@ NAPI_MODULE_INIT() {
   }
   napi_create_function(env, "run", NAPI_AUTO_LENGTH, run, NULL, &f);
   napi_set_named_property(env, exports, "run", f);
+  napi_create_function(env, "setInks", NAPI_AUTO_LENGTH, set_inks, NULL, &f);
+  napi_set_named_property(env, exports, "setInks", f);
   napi_create_function(env, "counters", NAPI_AUTO_LENGTH, counters, NULL, &f);
   napi_set_named_property(env, exports, "counters", f);
   return exports;

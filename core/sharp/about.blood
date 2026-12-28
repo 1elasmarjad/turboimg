@@ -78,7 +78,7 @@ pub fn about(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Info fails { Fault
 }
 
 /// The largest colour difference between two files, for sharp's own test suite.
-pub fn distance(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Info needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
+pub fn distance(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Info needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks } fails { Fault } {
     let both = o.children("pair")
     if both.len() != 2 { fail Fault { msg: "two files are needed" } }
     let pics: Vec<Img> = []

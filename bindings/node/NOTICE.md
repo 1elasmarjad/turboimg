@@ -10,4 +10,10 @@ What we changed:
 - `lib/utility.mjs` reports the versions of this package instead of those of libvips' libraries.
 - `scripts/build.mjs` is sharp's script that makes `dist/` from `lib/`.
 
+`lib/profiles/cmyk.icm` is by Graeme W. Gill, who released it into the public domain. It is the profile
+libvips assumes for CMYK pictures without one.
+
+The colour conversions follow the arithmetic of Little CMS by Marti Maria (MIT licence), so that the
+numbers come out the same.
+
 `src/addon.c` is ours. No code from libvips or from sharp's C++ addon is included.

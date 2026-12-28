@@ -307,7 +307,7 @@ priv fn tiff_coding(name: str) -> u64 fails { Fault } {
 }
 
 /// `vips_cast` to the bytes of a file, or fewer bits when the caller asks for them.
-pub fn save_tiff(move im: Img, o: Opts, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks } fails { Fault } {
+pub fn save_tiff(move im: Img, o: Opts, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks, turboimg.sharp.Inks } fails { Fault } {
     let coding = tiff_coding(o.text("tiffCompression", "jpeg"))?
     let predictor: u64 = match o.text("tiffPredictor", "horizontal") { "none" => 1, "float" => 3, _ => 2 }
     let q = o.int("tiffQuality", 80).to_u64()

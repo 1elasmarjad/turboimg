@@ -156,7 +156,7 @@ pub fn busiest(im: Img, tw: u64, th: u64) -> (u64, u64) {
 
 /// Crop around the spot most likely to draw the eye: edges, skin tones and strong colour, scored on
 /// a 32 by 32 copy. Returns the corner of the crop and the spot.
-pub fn attention(im: Img, tw: u64, th: u64, premultiplied: bool) -> (u64, u64, u64, u64) needs { std.tasks.Tasks } fails { Fault } {
+pub fn attention(im: Img, tw: u64, th: u64, premultiplied: bool) -> (u64, u64, u64, u64) needs { std.tasks.Tasks, turboimg.sharp.Inks } fails { Fault } {
     let hs = 32.0 / im.w.to_f64()
     let vs = 32.0 / im.h.to_f64()
     let across = tw.to_f64() * hs
