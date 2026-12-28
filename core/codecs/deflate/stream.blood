@@ -45,7 +45,7 @@ pub fn inflate_run(input: [u8], mut r: Resume, mut t: Tables, mut out: [u8], lim
                 break BAD
             }
         } else if r.phase == IN_CODES {
-            let got = run_codes(input, mut b, t, mut out, mut r.pos, limit)
+            let got = run_codes(input, mut b, t, mut out, mut r.pos, limit, r.rounds != 0)
             if got != ENDED { break got }
             t.ready = false
             r.phase = if r.last != 0 { AT_TRAILER } else { AT_BLOCK }
@@ -95,7 +95,7 @@ pub fn inflate_run(input: [u8], mut r: Resume, mut t: Tables, mut out: [u8], lim
 
 pub fn Resume.new() -> Resume {
     Resume {
-        acc: 0, used_bits: 0, pos: 0, stored_left: 0, phase: AT_HEADER, last: 0, adler: 1, n_lit: 0, n_dist: 0, spare: 0,
+        acc: 0, used_bits: 0, pos: 0, stored_left: 0, phase: AT_HEADER, last: 0, adler: 1, n_lit: 0, n_dist: 0, rounds: 0,
         lens: [0; 320],
     }
 }

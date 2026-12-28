@@ -292,8 +292,8 @@ def _decode(im, at, shape, ptr: int, size: int, first: int, walk: _Walk) -> bool
             return False
         ptr, size = whole.ptr, n + 32
     size_out = lib.ti_png_stream_size(*shape)
-    raw = Buffer(size_out + 16)
     more = lib.ti_zlib_scratch(n, size_out) if size >= n + 32 else 0
+    raw = Buffer(size_out + 16 if more else lib.ti_png_raw_size(*shape))
     scratch = Buffer(more)
     status = _write(im, at, shape, lambda out, m: lib.ti_png_decode(
         ptr, size, n, *shape, scratch.ptr, more, raw.ptr, raw.nbytes, out, m))

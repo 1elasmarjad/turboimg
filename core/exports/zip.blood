@@ -83,15 +83,28 @@ pub fn ti_png_unfilter(raw: [u8], avail: u64, kind: u32, scale: u32, bits: u64, 
     if good { turboimg.OK } else { turboimg.MALFORMED }
 }
 
+/// Bytes `ti_png_decode` wants in `raw` when it gets no `scratch`: 0 if it needs none.
+@export("ti_png_raw_size")
+pub fn ti_png_raw_size(kind: u32, scale: u32, bits: u64, px: u64, w: u64, h: u64, interlaced: u32) -> u64 {
+    let f = match format_of(kind, scale, bits, px, w, h, 0xffff_ffff_ffff) { .Some(f) => f, .None => return 0 }
+    if interlaced == 0 && turboimg.png.flows(f, w, h) { return 0 }
+    turboimg.png.stream_size(f, w, h, interlaced != 0) + 16
+}
+
 /// Inflates a whole image's data, `data[..n]`, into `raw` and writes its pixels. Anything out of the ordinary is
 /// `MALFORMED`: the caller then goes through the stream step by step to say exactly what is wrong.
 @export("ti_png_decode")
 pub fn ti_png_decode(data: [u8], n: u64, kind: u32, scale: u32, bits: u64, px: u64, w: u64, h: u64, interlaced: u32, mut scratch: [u8], mut raw: [u8], mut out: [u8]) -> i32 {
     let f = match format_of(kind, scale, bits, px, w, h, out.len()) { .Some(f) => f, .None => return turboimg.BAD_ARG }
     let size = turboimg.png.stream_size(f, w, h, interlaced != 0)
-    if raw.len() < size + 16 || n > data.len() { return turboimg.BAD_ARG }
+    if n > data.len() || (raw.len() < size + 16 && raw.len() != 0) { return turboimg.BAD_ARG }
     let good = provide { std.tasks.PoolTasks } {
-        turboimg.deflate.inflate_whole(data, n, mut scratch, mut raw, size) && turboimg.png.decode_image(raw, size, f, w, h, interlaced != 0, mut out)
+        if raw.len() == 0 {
+            turboimg.png.flow(data[0..n], f, w, h, mut out)
+        } else {
+            turboimg.deflate.inflate_whole(data, n, mut scratch, mut raw, size)
+                && turboimg.png.decode_image(raw, size, f, w, h, interlaced != 0, mut out)
+        }
     }
     if good { turboimg.OK } else { turboimg.MALFORMED }
 }

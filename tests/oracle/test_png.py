@@ -218,8 +218,17 @@ def test_broken_files_fail_the_same(seed):
 def big_file(writer: str, kind: str, level: int) -> bytes:
     """Large enough that several threads share its data."""
     rng = np.random.default_rng(4)
-    w, h = 1600, 1100
+    w, h = 1600, 1200
     y, x = np.mgrid[0:h, 0:w]
+    if kind in ("LA", "RGBA", "I;16"):  # a drawing, inflated on one thread while others unfilter
+        a = rng.integers(0, 256, (60, 80, 4))[y // 40, x // 33]
+        a[300:320, :, 1] = rng.integers(0, 256, (20, w))
+        a[y % 97 == 0] = (1, 2, 3, 4)
+        n = {"LA": 2, "RGBA": 4, "I;16": 2}[kind]
+        size, a = (w, h * 4 // n), np.concatenate([a] * (4 // n))[:, :, :n].astype(np.uint8)
+        image, out = OurImage if writer == "ours" else RealImage, io.BytesIO()
+        image.frombytes(kind, size, a.tobytes()).save(out, "PNG", compress_level=level)
+        return out.getvalue()
     if kind == "smooth":
         a = np.stack([x // 9 + y // 5, x // 4, (x * y) >> 13], 2) + rng.integers(0, 6, (h, w, 3))
     else:
@@ -231,7 +240,7 @@ def big_file(writer: str, kind: str, level: int) -> bytes:
 
 
 @pytest.mark.parametrize("level", [1, 6])
-@pytest.mark.parametrize("kind", ["smooth", "tiles"])
+@pytest.mark.parametrize("kind", ["smooth", "tiles", "LA", "RGBA", "I;16"])
 @pytest.mark.parametrize("writer", ["ours", "pillow"])
 def test_large_files_and_broken_ones(writer, kind, level):
     data = big_file(writer, kind, level)

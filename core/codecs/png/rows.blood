@@ -40,25 +40,30 @@ priv fn collect(words: [std.sync.Atomic<u64>], base: u64, mut row: [u8], from: u
 
 /// What every band needs to know. `raw[at..]` holds `h` scanlines of 1 + `row` bytes.
 @derive(Copy)
-priv struct Job { at: u64, f: Format, w: u64, row: u64, bpp: u64, px: u64 }
+priv struct Job { at: u64, f: Format, w: u64, row: u64, bpp: u64, px: u64, above: bool }
 
 /// Undoes the filters of the `h` scanlines at `raw[at..]`, each a filter byte and the samples of `w`
 /// pixels, and writes the pixels to `out` without gaps. `raw` needs 16 bytes after the last row.
 /// Answers false if a row names no known filter; `out` is then partly written.
-pub fn decode_rows(raw: [u8], at: u64, f: Format, w: u64, h: u64, mut out: [u8]) -> bool needs { std.tasks.Tasks } {
+///
+/// An image can come in parts. `edge` then carries the row between two of them, as the filters want to
+/// see it: it holds `edge_size` bytes, `above` tells if they are filled, and the last row replaces them.
+pub fn decode_rows(raw: [u8], at: u64, f: Format, w: u64, h: u64, above: bool, most: u64, mut edge: [u8], mut out: [u8]) -> bool needs { std.tasks.Tasks } {
     if w == 0 || h == 0 { return true }
     let row = (w * f.bits + 7) / 8
     let stride = w * f.px
     if raw.len() < at + (row + 1) * h + 16 || out.len() < stride * h { return false }
     // Filters work on whole bytes when a pixel is smaller than one.
     let bpp = (f.bits + 7) / 8
-    let job = Job { at, f, w, row, bpp, px: if f.direct() { f.px } else { bpp } }
+    let job = Job { at, f, w, row, bpp, px: if f.direct() { f.px } else { bpp }, above }
+    let parts = edge.len() != 0
+    if parts && edge.len() < edge_size(f, w) { return false }
 
-    let threads = std.tasks.Tasks.width()
+    let threads = std.num.min(most, std.tasks.Tasks.width())
     let work = (row + 1) * h
     // Waking a thread costs as much as 100 KB of rows do.
-    let most = if work < 262_144 || threads < 2 || f.bits == 12 { 1u64 } else { std.num.min(threads, std.num.min(work / 65_536 + 1, h)) }
-    let rows = (h + most - 1) / most
+    let bands_wanted = if work < 262_144 || threads < 2 || f.bits == 12 { 1u64 } else { std.num.min(threads, std.num.min(work / 65_536 + 1, h)) }
+    let rows = (h + bands_wanted - 1) / bands_wanted
     let bands = (h + rows - 1) / rows
     // Narrow tiles let the next band start sooner; too narrow, and restarting the rows costs more.
     // Tiles have whole words of samples at either end.
@@ -67,11 +72,11 @@ pub fn decode_rows(raw: [u8], at: u64, f: Format, w: u64, h: u64, mut out: [u8])
     let words = (row * 2 + 7) / 8 + 1
     let progress: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(bands * 8)
     let edges: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(bands * words)
-    if bands > 1 {
+    if bands > 1 || parts {
         for _ in 0..bands * 8 { progress.push(std.sync.Atomic.new(0u64)) }
         for _ in 0..bands * words { edges.push(std.sync.Atomic.new(0u64)) }
     }
-    let wave = Wave { progress: progress.view_of(), edges: edges.view_of(), words, tile, bands }
+    let wave = Wave { progress: progress.view_of(), edges: edges.view_of(), words, tile, tellers: if parts { bands } else { bands - 1 } }
     let bad = std.sync.Atomic.new(0u32)
     std.tasks.par_for_chunks_mut(mut out[0..stride * h], rows * stride) { band, mut part =>
         let y0 = band * rows
@@ -81,6 +86,7 @@ pub fn decode_rows(raw: [u8], at: u64, f: Format, w: u64, h: u64, mut out: [u8])
         let line = job.w * job.px + if f.direct() { 0 } else { 16 }
         let own: Vec<u8> = Vec.filled(line * (if f.direct() { 2 } else { y1 - y0 + 1 }) + 16, 0)
         let side = own.view_of_mut()
+        if band == 0 && above { let _ = std.slice.copy_bytes(mut side, edge) }
         // From the first row that does not look up, a band can start at once, and it lets the next
         // band go early. The rows before that one come last.
         let k = y0
@@ -95,12 +101,16 @@ pub fn decode_rows(raw: [u8], at: u64, f: Format, w: u64, h: u64, mut out: [u8])
         if skip > 0 && !run_band(raw, job, y0, k, wave, band, true, false, line, mut side, mut part[0..skip * stride]) { good = false }
         if !good { bad.store(1, .Relaxed) }
     }
+    if parts { collect(wave.edges, (bands - 1) * words, mut edge, 0, if f.direct() { stride } else { row }) }
     bad.load(.Relaxed) == 0
 }
 
+/// Bytes that carry one row from one part of an image to the next.
+pub fn edge_size(f: Format, w: u64) -> u64 { std.num.max((w * f.bits + 7) / 8, w * f.px) }
+
 /// How far each band is, and its last row once done, for the band below.
 @derive(Copy)
-priv struct Wave { progress: [std.sync.Atomic<u64>], edges: [std.sync.Atomic<u64>], words: u64, tile: u64, bands: u64 }
+priv struct Wave { progress: [std.sync.Atomic<u64>], edges: [std.sync.Atomic<u64>], words: u64, tile: u64, tellers: u64 }
 
 /// Rows `y0..y1` of a band, tile by tile. With `wait`, each tile waits for the one above it; with
 /// `tell`, the band below learns of each.
@@ -131,7 +141,7 @@ priv fn run_band(raw: [u8], j: Job, y0: u64, y1: u64, wave: Wave, band: u64, wai
             tile_unpacked(raw, j, y0, y1, x, n, line, mut side, mut part)
         }
         if !fine { good = false }
-        if tell && band + 1 < wave.bands {
+        if tell && band < wave.tellers {
             if f.direct() {
                 publish(part[part.len() - stride..part.len()], from, to, wave.edges, band * wave.words)
             } else {
@@ -151,7 +161,7 @@ priv fn tile_direct(raw: [u8], j: Job, y0: u64, y1: u64, x: u64, n: u64, mut top
     let stride = j.w * j.px
     let line = j.at + y0 * (j.row + 1)
     let from = x * j.px
-    let a = Span { s: line + 1 + x * j.bpp, d: stride + from, up: from, n, has_up: y0 > 0, first: x == 0 }
+    let a = Span { s: line + 1 + x * j.bpp, d: stride + from, up: from, n, has_up: y0 > 0 || j.above, first: x == 0 }
     let good = unfilter(raw, mut top, a, j.bpp, j.px, raw[line])
     let _ = std.slice.copy_bytes(mut part[from..from + n * j.px], top[a.d..a.d + n * j.px])
     for y in y0 + 1..y1 {
@@ -172,7 +182,7 @@ priv fn tile_unpacked(raw: [u8], j: Job, y0: u64, y1: u64, x: u64, n: u64, line:
     for y in y0..y1 {
         let at = j.at + y * (j.row + 1)
         let d = (y - y0 + 1) * line + from
-        let a = Span { s: at + 1 + from, d, up: d - line, n: (bytes + j.bpp - 1) / j.bpp, has_up: y > 0, first: x == 0 }
+        let a = Span { s: at + 1 + from, d, up: d - line, n: (bytes + j.bpp - 1) / j.bpp, has_up: y > 0 || j.above, first: x == 0 }
         if !unfilter(raw, mut flat, a, j.bpp, j.bpp, raw[at]) { good = false }
         let to = ((y - y0) * j.w + x) * j.f.px
         unpack(j.f, flat[d..d + bytes], mut part[to..to + n * j.f.px], n)
@@ -233,7 +243,8 @@ pub fn unknown_filter(raw: [u8], from: u64, to: u64, f: Format, w: u64, h: u64, 
 /// Writes every row that is whole within `raw[..avail]` to `out`, and nothing else.
 pub fn decode_image(raw: [u8], avail: u64, f: Format, w: u64, h: u64, interlaced: bool, mut out: [u8]) -> bool needs { std.tasks.Tasks } {
     let all = passes(f, w, h, interlaced)
-    if !interlaced { return decode_rows(raw, 0, f, w, std.num.min(h, avail / (all[0].row + 1)), mut out) }
+    let none: Vec<u8> = []
+    if !interlaced { return decode_rows(raw, 0, f, w, std.num.min(h, avail / (all[0].row + 1)), false, 64, mut none, mut out) }
     let done = [0u64; 7]
     let at = [0u64; 7]
     let room: u64 = 0
@@ -250,7 +261,7 @@ pub fn decode_image(raw: [u8], avail: u64, f: Format, w: u64, h: u64, interlaced
     let good = true
     for p in 0..7u64 {
         let a = all[p]
-        if done[p] > 0 && !decode_rows(raw, a.at, f, a.w, done[p], mut parts[at[p]..at[p] + a.w * a.h * f.px]) { good = false }
+        if done[p] > 0 && !decode_rows(raw, a.at, f, a.w, done[p], false, 64, mut none, mut parts[at[p]..at[p] + a.w * a.h * f.px]) { good = false }
     }
     let from: [u8] = small.view_of()
     let stride = w * f.px

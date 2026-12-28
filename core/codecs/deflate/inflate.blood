@@ -40,7 +40,9 @@ pub struct Resume {
     pub adler: u32
     pub n_lit: u32
     pub n_dist: u32
-    pub spare: u32
+    /// Not 0 for output that comes in rounds: stop with `NEAR` a little before `limit`, between two
+    /// symbols, so that the next round can go on.
+    pub rounds: u32
     pub lens: [u8; 320]
 }
 
@@ -272,9 +274,9 @@ pub const TRIP: u64 = 9 + 258 + 32 + 4
 
 /// Decodes symbols of the open block. Stops with `WANT_INPUT`, `FULL`, `BAD`, or `ENDED` after the
 /// end-of-block code. `out` may be longer than `limit`; the spare room is scratch.
-priv fn run_codes(input: [u8], mut b: Bits, t: Tables, mut out: [u8], mut pos: u64, limit: u64) -> i32 {
+priv fn run_codes(input: [u8], mut b: Bits, t: Tables, mut out: [u8], mut pos: u64, limit: u64, rounds: bool) -> i32 {
     let code = run_fast(input, mut b, t, mut out, mut pos, limit)
-    if code != NEAR { return code }
+    if code != NEAR || (rounds && pos + TRIP > limit) { return code }
     run_codes_carefully(input, mut b, t, mut out, mut pos, limit)
 }
 

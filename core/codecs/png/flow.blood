@@ -1,0 +1,126 @@
+/// Inflating and unfiltering at the same time.
+///
+/// Drawings and screenshots compress so well that a single thread inflates them faster than many
+/// could (`speculate.blood`). It writes its output in rounds to two blocks in turn; while it fills one, other
+/// threads turn the rows of the other into pixels. Both blocks stay in the cache, and the whole
+/// image's scanlines never exist at once.
+namespace turboimg.png
+
+/// How far back DEFLATE looks.
+priv const WINDOW: u64 = 32_768
+/// Every round wakes threads. Below this many bytes that costs more than it gains (2 MB images got a
+/// third slower).
+priv const LEAST: u64 = 5_000_000
+/// A round of inflating may stop this far from the end of its block. The first 16 bytes are for loads
+/// that pass the last row.
+priv const SLACK: u64 = 400
+
+/// What must fit before new output: the window, or the start of a row that is not complete.
+priv fn head_size(row: u64) -> u64 { std.num.max(WINDOW, row + 1) }
+
+/// Bytes in each of the two blocks for rows of `row` bytes, `size` in total with their filters. 0 if
+/// the image is better decoded in one piece.
+priv fn block_size(row: u64, size: u64) -> u64 {
+    if size < LEAST { return 0 }
+    let part = std.num.max(std.num.clamp(size / 6, 160_000, 1_000_000), 3 * (row + 1))
+    if part * 2 > size { return 0 }
+    head_size(row) + part + SLACK
+}
+
+/// Whether `flow` takes this image.
+pub fn flows(f: Format, w: u64, h: u64) -> bool { block_size((w * f.bits + 7) / 8, stream_size(f, w, h, false)) != 0 }
+
+/// The thread that inflates. What it writes next goes to `block`.
+priv struct Reader {
+    state: turboimg.deflate.Resume
+    tables: turboimg.deflate.Tables
+    block: Vec<u8>
+    /// Bytes of the stream used and of scanlines made.
+    read: u64
+    made: u64
+    /// `block[at..end]` are scanlines that nobody has seen, the first one from its start.
+    at: u64
+    end: u64
+    ended: bool
+    good: bool
+}
+
+/// One round. `before[at..end]` is what the last one made, for rows of `row` bytes and `size` bytes in all.
+@overflow(wrap)
+priv fn Reader.fill(mut r: Reader, data: [u8], before: [u8], at: u64, end: u64, row: u64, size: u64) {
+    // Whole rows are on their way to becoming pixels. The rest of them moves along with the window.
+    let left = (end - at) % (row + 1)
+    let keep = std.num.min(end, std.num.max(WINDOW, left))
+    let out = r.block.view_of_mut()
+    r.good = false
+    if keep > out.len() || end > before.len() || r.read > data.len() || r.made > size { return }
+    let _ = std.slice.copy_bytes(mut out[0..keep], before[end - keep..end])
+    let room = out.len() - 16
+    let last = keep + (size - r.made) <= room
+    let limit = if last { keep + (size - r.made) } else { room }
+    r.state.pos = keep
+    r.state.rounds = if last { 0 } else { 1 }
+    let used: u64 = 0
+    let code = turboimg.deflate.inflate_run(data[r.read..data.len()], mut r.state, mut r.tables, mut out, limit, mut used)
+    r.read += used
+    r.made += r.state.pos - keep
+    r.at = keep - left
+    r.end = r.state.pos
+    r.ended = code == turboimg.deflate.ENDED
+    let paused = code == turboimg.deflate.NEAR || (code == turboimg.deflate.FULL && r.state.phase == turboimg.deflate.IN_STORED)
+    r.good = if last { r.ended && r.made == size && r.read == data.len() } else { paused && r.end > keep }
+}
+
+priv fn block_of(n: u64) -> Vec<u8> {
+    let block: Vec<u8> = Vec.with_capacity_u8(n)
+    let _ = block.write_zeroed_u8(n) { mut b => b.len() }
+    block
+}
+
+/// Decodes the zlib stream `data` of an image that is not interlaced. Answers false for everything
+/// out of the ordinary; `out` is then partly written.
+pub fn flow(data: [u8], f: Format, w: u64, h: u64, mut out: [u8]) -> bool needs { std.tasks.Tasks } {
+    let row = (w * f.bits + 7) / 8
+    let size = (row + 1) * h
+    let block = block_size(row, size)
+    let stride = w * f.px
+    if block == 0 || out.len() < stride * h { return false }
+    let first = Reader {
+        state: turboimg.deflate.Resume.new(), tables: turboimg.deflate.Tables.sized(data.len()), block: block_of(block),
+        read: 0, made: 0, at: 0, end: 0, ended: false, good: false,
+    }
+    let ready = block_of(block)
+    first.fill(data, ready, 0, 0, row, size)
+    let reader = std.sync.Mutex.new(move first)
+    let edge: Vec<u8> = Vec.filled(edge_size(f, w), 0)
+    let y: u64 = 0
+    let good = true
+    loop {
+        let at: u64 = 0
+        let end: u64 = 0
+        let ended = false
+        reader.with { mut r =>
+            std.mem.swap(mut r.block, mut ready)
+            at = r.at
+            end = r.end
+            ended = r.ended
+            good = r.good
+        }
+        if !good { break }
+        let rows = (end - at) / (row + 1)
+        let (from, to) = (y * stride, (y + rows) * stride)
+        if ended {
+            good = decode_rows(ready, at, f, w, rows, y > 0, 4, mut edge.view_of_mut(), mut out[from..to])
+            break
+        }
+        scope {
+            let next = fork { reader.with { mut r => r.fill(data, ready, at, end, row, size) } }
+            good = decode_rows(ready, at, f, w, rows, y > 0, 4, mut edge.view_of_mut(), mut out[from..to])
+            std.tasks.Task.join_ok(move next)
+        }
+        if !good { break }
+        y += rows
+    }
+    let _ = std.sync.Mutex.into_inner(move reader)
+    good
+}
