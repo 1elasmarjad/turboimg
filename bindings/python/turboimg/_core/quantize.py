@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 
+from .buffers import Buffer
 from .image import ImagingCore, Palette
 from .native import check, lib
 
@@ -23,7 +24,6 @@ def target_image(im: ImagingCore, mode: str, out: ImagingCore | None) -> Imaging
     return out
 
 
-
 def _web_palette() -> Palette:
     """`ImagingPaletteNewBrowser`: a 6x6x6 cube after ten black entries."""
     pal = Palette("RGB")
@@ -40,6 +40,7 @@ def _gray_palette() -> Palette:
 
 
 _WEB = _GRAY = None
+_CHUNK, _CHUNK_WORDS = 16384, 16904  # CHUNK_PX and CHUNK_WORDS in core/ops/quantize_colors.blood
 # Nearest-entry tables of the last few palettes. Pillow keeps the same table on the palette object.
 _cells: dict[bytes, ctypes.Array] = {}
 
@@ -84,5 +85,35 @@ def to_palette(im: ImagingCore, mode: str, palette: Palette | None, dither: int,
     return out
 
 
+def quantize(self: ImagingCore, colors: int = 256, method: int = 0, kmeans: int = 0, /) -> ImagingCore:
+    out = self.like("P")
+    n = self.xsize * self.ysize
+    if n == 0:
+        return out
+    if not 1 <= colors <= 256:
+        raise ValueError("bad number of colors")
+    if self.mode not in ("L", "P", "RGB", "RGBA") or (self.mode == "RGBA" and method not in (2, 3)):
+        raise ValueError("image has wrong mode")
+    if method == 3:
+        raise ValueError("dependency required by this method was not enabled at compile time")
+    if method not in (0, 1, 2):
+        raise ValueError("quantization error")
+    kind = {"RGB": 0, "RGBA": 1}.get(self.mode, 2)
+    colours = None
+    if kind == 2:
+        colours = self.palette if self.mode == "P" else _gray_palette()
+    parts = table = None
+    if kind == 0 and method != 2:
+        parts = Buffer((n + _CHUNK - 1) // _CHUNK * _CHUNK_WORDS * 4)
+        table = Buffer(1 << 24) if n > _CHUNK else None
+    found = check(lib.ti_quantize(self.rptr, self.nbytes, n, kind, colours and colours.ptr, 1024 if colours else 0, method, colors,
+                                  max(kmeans, 0), out.wptr(), out.nbytes, out.palette.ptr, 1024,
+                                  parts and parts.ptr, parts.nbytes // 4 if parts else 0, table and table.ptr, table.nbytes if table else 0))
+    out.palette.size = found - 1
+    if kind == 1:
+        out.palette.mode = "RGBA"
+    return out
+
+
 def install(cls) -> None:
-    pass
+    cls.quantize = quantize

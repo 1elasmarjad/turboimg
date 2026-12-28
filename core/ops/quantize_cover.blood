@@ -1,0 +1,151 @@
+/// Maximum coverage: every new palette entry is the colour farthest from the ones chosen so far.
+///
+/// Pillow measures every colour against every new entry. Colours here come in blocks of 8x8x8, and a
+/// block whose colours are all nearer to an old entry than the new one is to the block can be
+/// skipped, which soon holds for nearly all of them.
+namespace turboimg.ops
+
+/// A group's colours with their distance to the nearest entry. `far[b]` is the largest distance in
+/// block `b`, which starts at `start[b]`.
+priv struct Spread { dist: Vec<u32>, start: Vec<u32>, corner: Vec<u32>, far: Vec<u32>, top: u32 }
+
+priv fn spread_of(rgb: [u32]) -> Spread {
+    let s = Spread { dist: std.Vec.filled<u32>(rgb.len(), 0xffff_ffff), start: [], corner: [], far: [], top: 0 }
+    let block: u32 = 0xffff_ffff
+    for i in 0..rgb.len() {
+        if rgb[i] & 0xf8_f8f8 != block {
+            block = rgb[i] & 0xf8_f8f8
+            s.start.push(i.to_u32())
+            s.corner.push(block)
+            s.far.push(0xffff_ffff)
+        }
+    }
+    s.start.push(rgb.len().to_u32())
+    s
+}
+
+/// Squared distance from `c` to the block at `corner`.
+@inline(always)
+@overflow(wrap)
+priv fn gap(corner: u32, c: u32) -> u32 {
+    let sum: i32 = 0
+    for k in 0..3u32 {
+        let lo = ((corner >> (k * 8)) & 255).to_i32()
+        let v = ((c >> (k * 8)) & 255).to_i32()
+        let d = std.num.max(0, std.num.max(lo - v, v - lo - 7))
+        sum += d * d
+    }
+    sum.to_u32()
+}
+
+/// Lowers distances for the new entry `c`; `anew` forgets the old ones first.
+@overflow(wrap)
+priv fn cover(mut s: Spread, rgb: [u32], c: u32, anew: bool) {
+    s.top = 0
+    let r = std.simd.i32x8.splat((c & 255).to_i32())
+    let g = std.simd.i32x8.splat(((c >> 8) & 255).to_i32())
+    let b = std.simd.i32x8.splat(((c >> 16) & 255).to_i32())
+    for k in 0..s.corner.len() {
+        if anew || gap(s.corner[k], c) < s.far[k] {
+            let i = s.start[k].to_u64()
+            let to = s.start[k + 1].to_u64()
+            let top = cs_u32x8(0)
+            while i + 8 <= to {
+                let p = std.simd.u32x8.load_slice(rgb, i)
+                let dr = cs_i32_of_u32(p & cs_u32x8(255)) - r
+                let dg = cs_i32_of_u32((p >> cs_u32x8(8)) & cs_u32x8(255)) - g
+                let db = cs_i32_of_u32((p >> cs_u32x8(16)) & cs_u32x8(255)) - b
+                let d = cs_u32_of_i32(dr * dr + dg * dg + db * db)
+                if !anew { d = d.min(std.simd.u32x8.load_slice(s.dist, i)) }
+                d.store_slice(mut s.dist, i)
+                top = top.max(d)
+                i += 8
+            }
+            let a = top.to_array()
+            let far: u32 = 0
+            for q in 0..8u64 { far = std.num.max(far, a[q]) }
+            while i < to {
+                let d = distance(rgb[i], c)
+                if !anew { d = std.num.min(d, s.dist[i]) }
+                s.dist[i] = d
+                far = std.num.max(far, d)
+                i += 1
+            }
+            s.far[k] = far
+        }
+        s.top = std.num.max(s.top, s.far[k])
+    }
+}
+
+/// Buckets in Pillow's hash table after it took `colours` entries: it grows to the next number whose
+/// last hex digit could end a prime.
+priv fn table_length(colours: u64) -> u32 {
+    let length: u64 = 11
+    while length * 3 < colours {
+        length = length * 2 + 1
+        while (0x2a8au64 >> (length & 15)) & 1 == 0 { length += 1 }
+    }
+    length.to_u32()
+}
+
+/// Where Pillow's walk over the table meets a colour.
+@inline(always)
+@overflow(wrap)
+priv fn turn_of(c: u32, length: u32) -> u64 {
+    let r = c & 255
+    let g = (c >> 8) & 255
+    let b = (c >> 16) & 255
+    let hash = (r * 463) ^ ((g << 8) * 10069) ^ ((b << 16) * 64997)
+    ((hash % length).to_u64() << 24) | (r << 16 | g << 8 | b).to_u64()
+}
+
+/// Below this many colours a round costs less than waking the pool.
+const FEW: u64 = 4096
+
+/// Chooses `entries` colours. `first` is the first pixel, used once every colour is taken.
+@overflow(wrap)
+pub fn max_coverage(groups: [Group], pixels: u32, first: u32, entries: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let sum = [0u32; 3]
+    let colours: u64 = 0
+    for g in groups {
+        colours += g.rgb.len()
+        for i in 0..g.rgb.len() {
+            for k in 0..3u64 { sum[k] += ((g.rgb[i] >> (k * 8).to_u32()) & 255) * g.count[i] }
+        }
+    }
+    let length = table_length(colours)
+    let c: u32 = 0
+    for k in 0..3u64 {
+        c |= ((0.5 + sum[k].to_f64() / pixels.to_f64()).to_u32() & 255) << (k * 8).to_u32()
+    }
+    let at = std.Vec.from_fn<u64>(groups.len(), { i => i })
+    let state = std.tasks.par_map_dynamic(at, 1, { i => spread_of(groups[i].rgb) })
+    let out: Vec<u32> = []
+    while out.len() < entries {
+        let anew = out.len() < 2
+        if colours < FEW {
+            for i in 0..state.len() { cover(mut state[i], groups[i].rgb, c, anew) }
+        } else {
+            std.tasks.par_for_chunks_mut(mut state, 1) { i, mut s => cover(mut s[0], groups[i].rgb, c, anew) }
+        }
+        let top: u32 = 0
+        for s in state { top = std.num.max(top, s.top) }
+        c = first
+        if top > 0 {
+            let soonest = std.u64.MAX
+            for i in 0..state.len() {
+                if state[i].top != top { continue }
+                for k in 0..state[i].corner.len() {
+                    if state[i].far[k] != top { continue }
+                    for j in state[i].start[k].to_u64()..state[i].start[k + 1].to_u64() {
+                        if state[i].dist[j] == top { soonest = std.num.min(soonest, turn_of(groups[i].rgb[j], length)) }
+                    }
+                }
+            }
+            let v = (soonest & 0xff_ffff).to_u32()
+            c = ((v >> 16) & 255) | (v & 0xff00) | ((v & 255) << 16)
+        }
+        out.push(c)
+    }
+    out
+}

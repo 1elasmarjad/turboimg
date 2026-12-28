@@ -1,0 +1,199 @@
+/// k-means refinement: move every palette entry to the average of its pixels, give every colour its
+/// nearest entry again, and repeat until few enough pixels change.
+///
+/// The first round is an exact nearest search. For later rounds Pillow re-sorts each entry's list of
+/// neighbours with an insertion sort that moves an entry at most one place, so the lists drift out
+/// of order and the search can stop early. Results depend on that, so the lists are kept here too.
+namespace turboimg.ops
+
+/// Pixel count and band sums of each of the 256 entries, as `r, g, b, n`. They wrap at 32 bits.
+pub const SUMS: u64 = 1024
+
+@overflow(wrap)
+pub fn sums_of(g: Group, tag: [u8]) -> Vec<u32> {
+    let sums = std.Vec.filled<u32>(SUMS, 0)
+    for i in 0..std.num.min(tag.len(), g.rgb.len()) {
+        let at = tag[i].to_u64() * 4
+        let n = g.count[i]
+        let c = g.rgb[i]
+        sums[at] += (c & 255) * n
+        sums[at + 1] += ((c >> 8) & 255) * n
+        sums[at + 2] += ((c >> 16) & 255) * n
+        sums[at + 3] += n
+    }
+    sums
+}
+
+@overflow(wrap)
+priv fn add_all(mut into: Vec<u32>, parts: [Vec<u32>]) {
+    for p in parts {
+        for i in 0..SUMS { into[i] += p[i] }
+    }
+}
+
+/// C's `(int)(.5 + sum / count)` cut to a byte. An entry without pixels gives 0.
+priv fn mean(sum: u32, n: u32) -> u32 { if n == 0 { 0 } else { (0.5 + sum.to_f64() / n.to_f64()).to_u32() & 255 } }
+
+pub fn averages(sums: [u32], entries: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..entries {
+        let n = sums[i * 4 + 3]
+        out.push(mean(sums[i * 4], n) | (mean(sums[i * 4 + 1], n) << 8) | (mean(sums[i * 4 + 2], n) << 16))
+    }
+    out
+}
+
+pub fn total_sums(groups: [Group], tags: [Vec<u8>]) -> Vec<u32> needs { std.tasks.Tasks } {
+    let at = std.Vec.from_fn<u64>(groups.len(), { i => i })
+    let parts = std.tasks.par_map_dynamic(at, 1, { i => sums_of(groups[i], tags[i]) })
+    let all = std.Vec.filled<u32>(SUMS, 0)
+    add_all(mut all, parts)
+    all
+}
+
+/// One entry's neighbours in the order Pillow tries them.
+priv struct Row { id: [u8; 256], far: [u32; 256], rgb: [u32; 256] }
+
+priv fn row_fill(mut row: Row, palette: [u32], from: u32) {
+    for k in 0..palette.len() {
+        row.rgb[k] = palette[row.id[k].to_u64()]
+        row.far[k] = distance(from, row.rgb[k])
+    }
+}
+
+priv fn row_new(palette: [u32], i: u64) -> Row {
+    let keys: Vec<u32> = []
+    for k in 0..palette.len() { keys.push((distance(palette[i], palette[k]) << 8) | k.to_u32()) }
+    std.slice.sort_u32(mut keys)
+    let row = Row { id: [0u8; 256], far: [0xffff_ffffu32; 256], rgb: [0u32; 256] }
+    for k in 0..palette.len() { row.id[k] = (keys[k] & 255).to_u8() }
+    row
+}
+
+/// Pillow's re-sort. After one swap its loop compares two entries that are both in order already.
+priv fn row_sort(mut row: Row, n: u64) {
+    for j in 1..n {
+        let id = row.id[j]
+        let far = row.far[j]
+        let rgb = row.rgb[j]
+        let k = j
+        while k > 0 && row.far[k - 1] > row.far[k] {
+            row.id[k] = row.id[k - 1]
+            row.far[k] = row.far[k - 1]
+            row.rgb[k] = row.rgb[k - 1]
+            k -= 1
+        }
+        if k != j {
+            row.id[k] = id
+            row.far[k] = far
+            row.rgb[k] = rgb
+        }
+    }
+}
+
+/// Walks the row of `start` for colour `c`: the first of the nearest entries before the row leaves
+/// four times the start's own squared distance.
+@inline(always)
+@overflow(wrap)
+priv fn walk(row: Row, n: u64, c: u32, start: u8, d0: u32) -> u8 {
+    let r = cs_i32_of_u32(cs_u32x8(c & 255))
+    let g = cs_i32_of_u32(cs_u32x8((c >> 8) & 255))
+    let b = cs_i32_of_u32(cs_u32x8((c >> 16) & 255))
+    let limit = cs_u32x8(d0 * 4)
+    let best = cs_u32x8(d0 << 8)
+    let place = std.simd.u32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+    let at: u64 = 0
+    while at < n {
+        let p = std.simd.u32x8.load_slice(row.rgb, at)
+        let dr = r - cs_i32_of_u32(p & cs_u32x8(255))
+        let dg = g - cs_i32_of_u32((p >> cs_u32x8(8)) & cs_u32x8(255))
+        let db = b - cs_i32_of_u32((p >> cs_u32x8(16)) & cs_u32x8(255))
+        let key = (cs_u32_of_i32(dr * dr + dg * dg + db * db) << cs_u32x8(8)) | (place + cs_u32x8(at.to_u32()))
+        let over = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(row.far, at) > limit)
+        if over != 0 {
+            let inside = place < cs_u32x8(over.trailing_zeros())
+            best = std.simd.u32x8.select(inside, best.min(key), best)
+            break
+        }
+        best = best.min(key)
+        at += 8
+    }
+    let a = best.to_array()
+    let m = a[0]
+    for k in 1..8u64 { m = std.num.min(m, a[k]) }
+    if m >> 8 == d0 { start } else { row.id[(m & 255).to_u64()] }
+}
+
+/// One group's entries, and what the last round did to them: how many pixels moved, and the change
+/// in every sum.
+priv struct Turn { tag: Vec<u8>, pixels: u64, sums: Vec<u32> }
+
+@overflow(wrap)
+priv fn round(g: Group, palette: [u32], rows: [Row], mut t: Turn) {
+    let n = g.rgb.len()
+    t.pixels = 0
+    for i in 0..SUMS { t.sums[i] = 0 }
+    let first = std.Vec.filled<u8>(if rows.len() == 0 { n } else { 0 }, 0)
+    if rows.len() == 0 { nearest(palette, g.rgb, t.tag, mut first) }
+    for i in 0..n {
+        let from = t.tag[i]
+        let c = g.rgb[i]
+        let to = from
+        if rows.len() == 0 {
+            to = first[i]
+        } else {
+            let d0 = distance(palette[from.to_u64()], c)
+            if d0 != 0 { to = walk(rows[from.to_u64()], palette.len(), c, from, d0) }
+        }
+        if to == from { continue }
+        t.tag[i] = to
+        let many = g.count[i]
+        t.pixels += many.to_u64()
+        let a = to.to_u64() * 4
+        let b = from.to_u64() * 4
+        for k in 0..3u64 {
+            let v = ((c >> (k * 8).to_u32()) & 255) * many
+            t.sums[a + k] += v
+            t.sums[b + k] -= v
+        }
+        t.sums[a + 3] += many
+        t.sums[b + 3] -= many
+    }
+}
+
+/// Refines `tags` until at most `enough` pixels change in a round. Returns the final palette.
+pub fn k_means(groups: [Group], mut tags: Vec<Vec<u8>>, entries: u64, enough: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let sums = total_sums(groups, tags)
+    let palette = averages(sums, entries)
+    let state: Vec<Turn> = []
+    for t in tags { state.push(Turn { tag: t.clone(), pixels: 0, sums: std.Vec.filled<u32>(SUMS, 0) }) }
+    let rows: Vec<Row> = []
+    let older: Vec<u32> = []
+    let turn: u64 = 0
+    while true {
+        if turn == 1 {
+            let ids = std.Vec.from_fn<u64>(entries, { i => i })
+            rows = std.tasks.par_map_dynamic(ids, 16, { i => row_new(older, i) })
+        }
+        if turn > 0 {
+            std.tasks.par_for_chunks_mut(mut rows, 32) { c, mut part =>
+                for k in 0..part.len() {
+                    row_fill(mut part[k], palette, palette[c * 32 + k])
+                    row_sort(mut part[k], entries)
+                }
+            }
+        }
+        std.tasks.par_for_chunks_mut(mut state, 1) { i, mut part => round(groups[i], palette, rows, mut part[0]) }
+        let pixels: u64 = 0
+        for t in state {
+            pixels += t.pixels
+            for i in 0..SUMS { sums[i] = sums[i].wrapping_add(t.sums[i]) }
+        }
+        if pixels <= enough { break }
+        older = palette
+        palette = averages(sums, entries)
+        turn += 1
+    }
+    for i in 0..state.len() { tags[i] = state[i].tag.clone() }
+    palette
+}

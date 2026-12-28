@@ -1,0 +1,302 @@
+/// Every colour of an image with its pixel count, and the way back from pixels to those colours.
+///
+/// A colour's key is its 24 bits reordered so that near colours have near keys: the top 3 bits of
+/// red, green and blue, then the middle 2 of each, then the low 3. Pixels are first sorted by the top
+/// 9 bits into 512 buckets, one chunk at a time. Each bucket then fits a dense count array, and
+/// buckets never share a colour, so they are counted in parallel.
+namespace turboimg.ops
+
+pub const CHUNK_PX: u64 = 16384
+/// Starts of the 512 buckets and their end, rounded up.
+const HEAD: u64 = 520
+/// `u32`s of scratch for one chunk of pixels.
+pub const CHUNK_WORDS: u64 = HEAD + CHUNK_PX
+const BUCKETS: u64 = 512
+const BUCKET_COLOURS: u64 = 32768
+/// Bytes in the table from colour key to palette index.
+pub const KEYS: u64 = 16_777_216
+
+/// The colours of a range of buckets, in key order. `start[b]` is where bucket `first + b` begins.
+pub struct Group {
+    first: u64,
+    rgb: Vec<u32>,
+    count: Vec<u32>,
+    start: Vec<u32>,
+    /// Which colour each pixel has. Only filled when the image is one chunk.
+    order: Vec<u32>,
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn colour_key(p: simd<u32, 8>) -> simd<u32, 8> {
+    let top = ((p & cs_u32x8(0xe0)) << cs_u32x8(16)) | ((p & cs_u32x8(0xe000)) << cs_u32x8(5)) | ((p & cs_u32x8(0xe0_0000)) >> cs_u32x8(6))
+    let mid = ((p & cs_u32x8(0x18)) << cs_u32x8(10)) | (p & cs_u32x8(0x1800)) | ((p & cs_u32x8(0x18_0000)) >> cs_u32x8(10))
+    let low = ((p & cs_u32x8(7)) << cs_u32x8(6)) | ((p & cs_u32x8(0x700)) >> cs_u32x8(5)) | ((p & cs_u32x8(0x7_0000)) >> cs_u32x8(16))
+    top | mid | low
+}
+
+/// The colour with key `k`, as `r | g << 8 | b << 16`.
+@inline(always)
+priv fn colour_of(k: u32) -> u32 {
+    ((k >> 16) & 0xe0) | ((k >> 5) & 0xe000) | ((k << 6) & 0xe0_0000) | ((k >> 10) & 0x18) | (k & 0x1800) | ((k << 10) & 0x18_0000)
+        | ((k >> 6) & 7) | ((k << 5) & 0x700) | ((k << 16) & 0x7_0000)
+}
+
+/// Sorts one chunk of pixels into buckets. An entry is the low 15 bits of the key and, above them, a
+/// run length, or with `places` the pixel's position. Runs keep flat images from costing the most.
+@overflow(wrap)
+priv fn partition(px: [u8], mut out: [u32], places: bool) {
+    let n = std.num.min(px.len() / 4, CHUNK_PX)
+    let keys = [0u32; 16384]
+    let extra = [0u32; 16384]
+    let fill = [0u32; 512]
+    let runs: u64 = 0
+    let last: u32 = 0xffff_ffff
+    let at: u64 = 0
+    while at < n {
+        let v = if at + 8 <= n {
+            colour_key(std.simd.u32x8.load(px, at * 4)).to_array()
+        } else {
+            let tail = [0u32; 8]
+            for k in 0..n - at { tail[k] = std.bytes.load_u32_le(px, (at + k) * 4) }
+            colour_key(std.simd.u32x8.from_array(tail)).to_array()
+        }
+        for k in 0..std.num.min(8, n - at) {
+            if v[k] == last && !places {
+                extra[(runs - 1) & 16383] += 1
+            } else {
+                last = v[k]
+                keys[runs & 16383] = last
+                extra[runs & 16383] = if places { (at + k).to_u32() } else { 1 }
+                fill[(last >> 15) & 511] += 1
+                runs += 1
+            }
+        }
+        at += 8
+    }
+    let sum: u32 = 0
+    for b in 0..BUCKETS {
+        let size = fill[b]
+        out[b] = sum
+        fill[b] = sum
+        sum += size
+    }
+    out[BUCKETS] = sum
+    for i in 0..runs {
+        let k = keys[i & 16383]
+        let b = (k >> 15) & 511
+        out[HEAD + (fill[b] & 16383).to_u64()] = (k & 32767) | (extra[i & 16383] << 15)
+        fill[b] += 1
+    }
+}
+
+/// Counts buckets `lo..hi` over all chunks. `room` bounds how many colours they hold.
+@overflow(wrap)
+priv fn count_buckets(parts: [u32], chunks: u64, lo: u64, hi: u64, room: u64, places: bool) -> Group {
+    let dense = [0u32; 32768]
+    let rgb = std.Vec.filled<u32>(room + 8, 0)
+    let count = std.Vec.filled<u32>(room + 8, 0)
+    let order = std.Vec.filled<u32>(if places { CHUNK_PX } else { 0 }, 0)
+    let start = std.Vec.with_capacity<u32>(hi - lo + 1)
+    let n: u64 = 0
+    for b in lo..hi {
+        start.push(n.to_u32())
+        let used: u64 = 0
+        for c in 0..chunks {
+            let part = parts[c * CHUNK_WORDS..(c + 1) * CHUNK_WORDS]
+            for e in part[HEAD + part[b].to_u64()..HEAD + part[b + 1].to_u64()] {
+                let k = e & 32767
+                dense[k] += if places { 1 } else { e >> 15 }
+                used |= 1u64 << (k >> 9).to_u64()
+            }
+        }
+        let left = used
+        while left != 0 {
+            let block = left.trailing_zeros()
+            left &= left - 1
+            let base = block * 512
+            for row in 0..64u64 {
+                let v = std.simd.u32x8.load_slice(dense, base + row * 8)
+                let hit = std.simd.boolx8.bitmask(v > cs_u32x8(0))
+                if hit == 0 { continue }
+                let a = v.to_array()
+                let from = colour_of(((b << 15) + base + row * 8).to_u32())
+                while hit != 0 {
+                    let k = hit.trailing_zeros().to_u64() & 7
+                    hit &= hit - 1
+                    rgb[n] = from | (k << 16).to_u32()
+                    count[n] = a[k]
+                    if places { dense[base + row * 8 + k] = n.to_u32() }
+                    n += 1
+                }
+            }
+        }
+        if places {
+            for e in parts[HEAD + parts[b].to_u64()..HEAD + parts[b + 1].to_u64()] {
+                order[(e >> 15).to_u64()] = dense[(e & 32767).to_u64()]
+            }
+        }
+        while used != 0 {
+            let base = used.trailing_zeros() * 512
+            used &= used - 1
+            for row in 0..64u64 { cs_u32x8(0).store_slice(mut dense, base + row * 8) }
+        }
+    }
+    start.push(n.to_u32())
+    rgb.truncate(n)
+    count.truncate(n)
+    Group { first: lo, rgb: rgb, count: count, start: start, order: order }
+}
+
+pub fn chunks_of(pixels: u64) -> u64 { (pixels + CHUNK_PX - 1) / CHUNK_PX }
+
+/// Counts the colours of `RGBx` pixels. `parts` is scratch, `CHUNK_WORDS` for each chunk.
+pub fn count_colours(px: [u8], mut parts: [u32]) -> Vec<Group> needs { std.tasks.Tasks } {
+    let chunks = chunks_of(px.len() / 4)
+    let places = chunks == 1
+    std.tasks.par_for_chunks_mut(mut parts[0..chunks * CHUNK_WORDS], CHUNK_WORDS) { c, mut part =>
+        partition(px[c * CHUNK_PX * 4..std.num.min((c + 1) * CHUNK_PX * 4, px.len())], mut part, places)
+    }
+    if places {
+        let all: Vec<Group> = []
+        all.push(count_buckets(parts, 1, 0, BUCKETS, px.len() / 4, true))
+        return all
+    }
+    // Neighbouring buckets share a task until it has its fair part of the entries.
+    let size = [0u64; 512]
+    let total: u64 = 0
+    for c in 0..chunks {
+        let head = parts[c * CHUNK_WORDS..c * CHUNK_WORDS + HEAD]
+        for b in 0..BUCKETS { size[b] += (head[b + 1] - head[b]).to_u64() }
+    }
+    for b in 0..BUCKETS { total += size[b] }
+    let fair = total / (std.tasks.Tasks.width() * 3) + 1
+    let jobs: Vec<(u64, u64, u64)> = []
+    let lo: u64 = 0
+    let sum: u64 = 0
+    for b in 0..BUCKETS {
+        if sum > 0 && sum + size[b] > fair {
+            jobs.push((lo, b, sum))
+            lo = b
+            sum = 0
+        }
+        sum += size[b]
+    }
+    jobs.push((lo, BUCKETS, sum))
+    std.tasks.par_map_dynamic(jobs, 1, { job => count_buckets(parts, chunks, job.0, job.1, std.num.min(job.2, (job.1 - job.0) * BUCKET_COLOURS), false) })
+}
+
+/// The colours of a one-byte image from how often each byte occurs and the colour it stands for.
+/// `order` then has one entry for each of the 256 bytes.
+pub fn count_bytes(uses: [u64], colour: [u32]) -> Group {
+    let sorted: Vec<u64> = []
+    for v in 0..256u64 {
+        if uses[v] != 0 {
+            let k = colour_key(cs_u32x8(colour[v] & 0xff_ffff)).to_array()
+            sorted.push((k[0].to_u64() << 8) | v)
+        }
+    }
+    std.slice.sort_u64(mut sorted)
+    let g = Group { first: 0, rgb: [], count: [], start: [], order: std.Vec.filled<u32>(256, 0) }
+    let last = std.u64.MAX
+    for e in sorted {
+        if e >> 8 != last {
+            last = e >> 8
+            g.rgb.push(colour_of(last.to_u32()))
+            g.count.push(0)
+        }
+        let at = g.rgb.len() - 1
+        g.count[at] = g.count[at].wrapping_add((uses[e & 255] & 0xffff_ffff).to_u32())
+        g.order[e & 255] = at.to_u32()
+    }
+    g
+}
+
+/// A group's colours with `drop` low bits cut from every band, merged. `up[i]` is where colour `i`
+/// went.
+pub struct Coarse { rgb: Vec<u32>, count: Vec<u32>, up: Vec<u32> }
+
+@overflow(wrap)
+pub fn coarser(g: Group, drop: u32) -> Coarse {
+    let n = g.rgb.len()
+    let out = Coarse { rgb: [], count: [], up: std.Vec.filled<u32>(n, 0) }
+    let mask = ((0xff >> drop) * 0x01_0101) & 0xff_ffff
+    // Colours that merge share their top 5 bits, and those are neighbours in key order.
+    let seen = [0u32; 512]
+    let block: u32 = 0xffff_ffff
+    for i in 0..n {
+        let c = g.rgb[i]
+        if c & 0xf8_f8f8 != block {
+            block = c & 0xf8_f8f8
+            seen = [0u32; 512]
+        }
+        let v = (c >> drop) & mask
+        let low = v & ((7 >> drop) * 0x01_0101)
+        let slot = ((low | (low >> 5) | (low >> 10)) & 511).to_u64()
+        if seen[slot] == 0 {
+            out.rgb.push(v)
+            out.count.push(0)
+            seen[slot] = out.rgb.len().to_u32()
+        }
+        let at = (seen[slot] - 1).to_u64()
+        out.count[at] += g.count[i]
+        out.up[i] = at.to_u32()
+    }
+    out
+}
+
+/// Where each bucket's colours are: group, then range within it.
+@derive(Copy)
+priv struct Place { group: u32, from: u32, to: u32 }
+
+/// Writes the palette index of every pixel, given one for every colour. `table` is `KEYS` bytes of
+/// scratch; only the entries of colours in the image are written and read.
+pub fn paint_colours(groups: [Group], tags: [Vec<u8>], px: [u8], mut dst: [u8], mut table: [u8]) needs { std.tasks.Tasks } {
+    if groups.len() == 1 && groups[0].order.len() == CHUNK_PX {
+        let order = groups[0].order
+        let tag = tags[0]
+        for i in 0..std.num.min(dst.len(), order.len()) { dst[i] = tag[order[i].to_u64()] }
+        return
+    }
+    let places = [Place { group: 0, from: 0, to: 0 }; 512]
+    for g in 0..groups.len() {
+        let start = groups[g].start
+        for b in 0..start.len() - 1 {
+            places[groups[g].first + b] = Place { group: g.to_u32(), from: start[b], to: start[b + 1] }
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut table[0..KEYS], BUCKET_COLOURS) { b, mut part =>
+        let p = places[b]
+        let rgb = groups[p.group.to_u64()].rgb
+        let tag = tags[p.group.to_u64()]
+        let at = p.from.to_u64()
+        let to = p.to.to_u64()
+        while at < to {
+            let n = std.num.min(8, to - at)
+            let c = [0u32; 8]
+            for k in 0..n { c[k] = rgb[at + k] }
+            let key = colour_key(std.simd.u32x8.from_array(c)).to_array()
+            for k in 0..n { part[(key[k] & 32767).to_u64()] = tag[at + k] }
+            at += 8
+        }
+    }
+    let step = turboimg.par.chunk_bytes(BLOCK, (dst.len() + BLOCK - 1) / BLOCK, 8, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst, step) { i, mut band =>
+        paint(table[0..KEYS], px[i * step * 4..(i * step + band.len()) * 4], mut band)
+    }
+}
+
+priv fn paint(table: [u8], s: [u8], mut d: [u8]) {
+    let n = std.num.min(s.len() / 4, d.len())
+    let at: u64 = 0
+    while at + 8 <= n {
+        let k = colour_key(std.simd.u32x8.load(s, at * 4)).to_array()
+        for j in 0..8u64 { d[at + j] = table[(k[j] & 0xff_ffff).to_u64()] }
+        at += 8
+    }
+    while at < n {
+        let k = colour_key(cs_u32x8(std.bytes.load_u32_le(s, at * 4))).to_array()
+        d[at] = table[(k[0] & 0xff_ffff).to_u64()]
+        at += 1
+    }
+}

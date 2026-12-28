@@ -1,0 +1,136 @@
+/// Reduces an image to at most 256 colours and maps its pixels to them.
+namespace turboimg.ops
+
+pub const MEDIAN_CUT: u32 = 0
+pub const MAX_COVERAGE: u32 = 1
+pub const FAST_OCTREE: u32 = 2
+/// Median cut works on at most this many colours. Above it, bands lose low bits until few enough remain.
+const MOST_COLOURS: u64 = 65536
+
+/// A palette, and the entry of every colour of every group.
+priv struct Choice { palette: Vec<u32>, tags: Vec<Vec<u8>> }
+
+priv fn indices(n: u64) -> Vec<u64> { std.Vec.from_fn<u64>(n, { i => i }) }
+
+/// Median cut's boxes, as a number for every colour of every group, and how many there are.
+@overflow(wrap)
+priv fn boxes_of(groups: [Group], pixels: u32, entries: u64) -> (Vec<Vec<u8>>, u64) needs { std.tasks.Tasks } {
+    let at = indices(groups.len())
+    let colours: u64 = 0
+    for g in groups { colours += g.rgb.len() }
+    let items: Vec<u64> = []
+    if colours <= MOST_COLOURS {
+        for g in groups {
+            for i in 0..g.rgb.len() { items.push((g.count[i].to_u64() << 32) | g.rgb[i].to_u64()) }
+        }
+        let (tag, boxes) = median_cut(mut items, pixels, entries)
+        let from: u64 = 0
+        let out: Vec<Vec<u8>> = []
+        for g in groups {
+            out.push(tag[from..from + g.rgb.len()].to_vec())
+            from += g.rgb.len()
+        }
+        return (out, boxes)
+    }
+    let drop: u32 = 0
+    let merged: Vec<Coarse> = []
+    while colours > MOST_COLOURS {
+        drop += 1
+        let less = drop
+        merged = std.tasks.par_map_dynamic(at, 1, { i => coarser(groups[i], less) })
+        colours = 0
+        for m in merged { colours += m.rgb.len() }
+    }
+    let from: Vec<u64> = []
+    for m in merged {
+        from.push(items.len())
+        for i in 0..m.rgb.len() { items.push((m.count[i].to_u64() << 32) | m.rgb[i].to_u64()) }
+    }
+    let (tag, boxes) = median_cut(mut items, pixels, entries)
+    let out = std.tasks.par_map_dynamic(at, 1, { i =>
+        std.Vec.from_fn<u8>(merged[i].up.len(), { k => tag[from[i] + merged[i].up[k].to_u64()] })
+    })
+    (out, boxes)
+}
+
+priv fn nearest_tags(palette: [u32], g: Group, start: [u8]) -> Vec<u8> {
+    let out = std.Vec.filled<u8>(g.rgb.len(), 0)
+    nearest(palette, g.rgb, start, mut out)
+    out
+}
+
+/// Median cut or maximum coverage on counted colours. `first` is the colour of the first pixel, and
+/// `rounds` turns on k-means when above 0.
+priv fn choose_palette(groups: [Group], method: u32, pixels: u32, first: u32, entries: u64, rounds: u64) -> Choice needs { std.tasks.Tasks } {
+    let at = indices(groups.len())
+    let c = if method == MEDIAN_CUT {
+        let (boxes, count) = boxes_of(groups, pixels, entries)
+        let palette = averages(total_sums(groups, boxes), count)
+        let tags = std.tasks.par_map_dynamic(at, 1, { i => nearest_tags(palette, groups[i], boxes[i]) })
+        Choice { palette: palette, tags: tags }
+    } else {
+        let palette = max_coverage(groups, pixels, first, entries)
+        let none: Vec<u8> = []
+        let tags = std.tasks.par_map_dynamic(at, 1, { i => nearest_tags(palette, groups[i], none) })
+        Choice { palette: palette, tags: tags }
+    }
+    if rounds > 0 { c.palette = k_means(groups, mut c.tags, c.palette.len(), rounds - 1) }
+    c
+}
+
+/// `u32`s of scratch and bytes of table `quantize` needs for `RGBx` input.
+pub fn quantize_scratch(pixels: u64) -> (u64, u64) {
+    (chunks_of(pixels) * CHUNK_WORDS, if pixels <= CHUNK_PX { 0 } else { KEYS })
+}
+
+/// Quantizes `RGBx` pixels, or `RGBA` with `alpha` (octree only). Returns the palette.
+pub fn quantize(px: [u8], method: u32, alpha: bool, entries: u64, rounds: u64, mut dst: [u8], mut parts: [u32], mut table: [u8]) -> Vec<u32>
+    needs { std.tasks.Tasks } {
+    if method == FAST_OCTREE { return octree(px, alpha, entries, mut dst) }
+    let groups = count_colours(px, mut parts)
+    let first = std.bytes.load_u32_le(px, 0) & 0xff_ffff
+    let c = choose_palette(groups, method, (dst.len() & 0xffff_ffff).to_u32(), first, entries, rounds)
+    paint_colours(groups, c.tags, px, mut dst, mut table)
+    c.palette
+}
+
+@overflow(wrap)
+priv fn uses_of(s: [u8]) -> Vec<u64> {
+    // Four counters per byte keep runs of one value from waiting on themselves.
+    let n = [0u64; 1024]
+    let at: u64 = 0
+    while at + 4 <= s.len() {
+        n[s[at].to_u64()] += 1
+        n[256 + s[at + 1].to_u64()] += 1
+        n[512 + s[at + 2].to_u64()] += 1
+        n[768 + s[at + 3].to_u64()] += 1
+        at += 4
+    }
+    while at < s.len() {
+        n[s[at].to_u64()] += 1
+        at += 1
+    }
+    std.Vec.from_fn<u64>(256, { v => n[v] + n[v + 256] + n[v + 512] + n[v + 768] })
+}
+
+/// Quantizes a one-byte image whose bytes stand for the `RGBx` entries of `colours`.
+pub fn quantize_bytes(s: [u8], colours: [u8], method: u32, entries: u64, rounds: u64, mut dst: [u8]) -> Vec<u32> needs { std.tasks.Tasks } {
+    let colour = std.Vec.from_fn<u32>(256, { v => std.bytes.load_u32_le(colours, v * 4) & 0xff_ffff })
+    let step = turboimg.par.chunk_bytes(BLOCK, (s.len() + BLOCK - 1) / BLOCK, 4, std.tasks.Tasks.width())
+    let at = std.Vec.from_fn<u64>((s.len() + step - 1) / step, { i => i * step })
+    let parts = std.tasks.par_map_dynamic(at, 1, { i => uses_of(s[i..std.num.min(i + step, s.len())]) })
+    let uses = std.Vec.filled<u64>(256, 0)
+    for p in parts {
+        for v in 0..256u64 { uses[v] += p[v] }
+    }
+    let (palette, index) = if method == FAST_OCTREE {
+        octree_bytes(uses, colour, entries)
+    } else {
+        let groups: Vec<Group> = []
+        groups.push(count_bytes(uses, colour))
+        let c = choose_palette(groups, method, (s.len() & 0xffff_ffff).to_u32(), colour[s[0].to_u64()], entries, rounds)
+        (c.palette, std.Vec.from_fn<u8>(256, { v => c.tags[0][groups[0].order[v].to_u64()] }))
+    }
+    lut_apply(Lut.Bytes, index, s, mut dst)
+    palette
+}

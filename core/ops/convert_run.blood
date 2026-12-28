@@ -216,11 +216,3 @@ pub fn convert_matrix(s: [u8], mut d: [u8], m: [f32], to_l: bool) needs { std.ta
         }
     }
 }
-pub fn convert_step(op: u32, s: [u8], mut d: [u8], step: u64) -> bool needs { std.tasks.Tasks } {
-    let (spx, dpx) = convert_sizes(op)
-    std.tasks.par_for_chunks_mut(mut d, step * dpx) { i, mut band =>
-        let from = i * step * spx
-        let _ = convert_run(op, s[from..from + band.len() / dpx * spx], mut band)
-    }
-    true
-}
