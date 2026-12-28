@@ -15,15 +15,16 @@ pub struct Prices {
 }
 
 /// Prices from how often each symbol turned up in an earlier parse of the same bytes. Symbols that
-/// never did are priced as if they had once.
+/// never did are priced as if they had once, or, after a look at only a `part`, as fairly common.
 @overflow(wrap)
-pub fn Prices.from_counts(c: Counts) -> Prices {
+pub fn Prices.from_counts(c: Counts, part: bool) -> Prices {
+    let rare: u64 = if part { 8 } else { 14 }
     let p = Prices { lit: [0; 256], len: [0; 256], dist: [0; 32], usual: 0 }
     let sum: u64 = 0
     for i in 0..286u64 { sum += c.lit[i].to_u64() }
     let whole = log2_256(sum + 1)
     let each = [0u16; 288]
-    for i in 0..288u64 { each[i] = price_of(whole, c.lit[i], 14) }
+    for i in 0..288u64 { each[i] = price_of(whole, c.lit[i], if i < 256 { 14 } else { rare }) }
     let lens = [0u8; 288]
     let freq = c.lit
     freq[256] = 1
@@ -38,14 +39,14 @@ pub fn Prices.from_counts(c: Counts) -> Prices {
     let dsum: u64 = 0
     for i in 0..30u64 { dsum += c.dist[i].to_u64() }
     let dwhole = log2_256(dsum + 1)
-    for i in 0..30u64 { p.dist[i] = price_of(dwhole, c.dist[i], 12) + DIST_EXTRA[i].to_u16() * 16 }
+    for i in 0..30u64 { p.dist[i] = price_of(dwhole, c.dist[i], if part { 6 } else { 12 }) + DIST_EXTRA[i].to_u16() * 16 }
     p
 }
 
 /// Prices before any parse: literals by how common each byte is, matches by a typical block.
 @overflow(wrap)
 pub fn Prices.from_bytes(c: Counts) -> Prices {
-    let p = Prices.from_counts(c)
+    let p = Prices.from_counts(c, false)
     for l in 0..256u64 { p.len[l] = 96 + LEN_EXTRA[LEN_SYMBOL[l].to_u64()].to_u16() * 16 }
     for i in 0..30u64 { p.dist[i] = 72 + DIST_EXTRA[i].to_u16() * 16 }
     p
@@ -229,7 +230,7 @@ pub fn parse_lazy(src: [u8], from: u64, to: u64, p: Prices, e: Effort, mut steps
         let m = best_match(src, pos, to, base, cells, short, places, p, e)
         insert(mut cells, mut short, std.bytes.load_u32_le(src, pos), (pos - base).to_u32() + 1, places, 8)
         if m.gain + m.len.to_i32() * p.usual <= 0 {
-            pos += 1 + ((pos - anchor) >> 5)
+            pos += 1 + ((pos - anchor) >> 7)
             continue
         }
         let ahead = e.lazy

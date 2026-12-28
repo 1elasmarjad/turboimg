@@ -161,7 +161,8 @@ priv fn parse(src: [u8], from: u64, to: u64, level: i32, stride: u64, mut steps:
     let counts = Counts.new()
     // The search proper needs only a fair idea of the prices, so a quarter of a big part will do.
     let n = to - from
-    let looks: u64 = if src.len() > 100_000 && n > 40_000 { 2 } else { 1 }
+    let small = src.len() <= 100_000
+    let looks: u64 = if n > (if small && level > 1 { 8_000u64 } else { 40_000 }) { 2 } else { 1 }
     let look = if looks == 1 { n } else if level == 1 { n / 16 } else { n / 8 }
     let seen = Counts.new()
     for k in 0..looks {
@@ -174,13 +175,13 @@ priv fn parse(src: [u8], from: u64, to: u64, level: i32, stride: u64, mut steps:
     let before = symbol_bits(if looks > 1 { seen } else { plain })
     let size = symbol_bits(counts) + extra_bits(counts)
     // Chance repeats alone save a little on paper.
-    let useless = size + before / 256 >= before
+    let useless = size + before / 256 >= before && (!small || looks == 1)
     if level == 1 && looks > 1 {
         if useless {
-            size = alone
+            size = std.u64.MAX
         } else {
             steps.clear()
-            parse_fast(src, from, to, Prices.from_counts(counts), stride, mut steps)
+            parse_fast(src, from, to, Prices.from_counts(counts, true), stride, mut steps)
             size = 0
         }
     } else if level > 1 {
@@ -189,9 +190,9 @@ priv fn parse(src: [u8], from: u64, to: u64, level: i32, stride: u64, mut steps:
         let rounds: u64 = if useless { 0 } else if hard { 2 } else { 1 }
         let e = effort_of(level, stride)
         let bytes = look * looks
-        size = if rounds == 0 { alone } else { size }
+        if rounds == 0 { size = std.u64.MAX }
         for _ in 0..rounds {
-            let p = Prices.from_counts(counts)
+            let p = Prices.from_counts(counts, bytes < n)
             p.usual = ((before - std.num.min(before, size)) * 16 / bytes).to_i32() * 3 / 4
             steps.clear()
             if e.optimal || hard { parse_optimal(src, from, to, p, e, mut steps) } else { parse_lazy(src, from, to, p, e, mut steps) }
@@ -202,9 +203,15 @@ priv fn parse(src: [u8], from: u64, to: u64, level: i32, stride: u64, mut steps:
             bytes = n
         }
     }
-    if alone <= size {
+    if alone + alone / 128 <= size {
         steps.clear()
-        steps.push(step_of(n, 0, 1))
+        // In pieces, so that `put_parse` can still give each stretch codes of its own.
+        let k: u64 = 0
+        while k < n {
+            let run = std.num.min(ATOM - 1, n - k)
+            steps.push(step_of(run, 0, 1))
+            k += run
+        }
     }
 }
 
