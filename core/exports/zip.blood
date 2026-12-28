@@ -125,7 +125,7 @@ pub fn ti_png_walk(file: [u8], first: u64, sequence: i64, whole: u32, mut w: tur
 /// Joins the data of the chunks `ti_png_walk` counted.
 @export("ti_png_join")
 pub fn ti_png_join(file: [u8], first: u64, chunks: u64, mut out: [u8]) -> i32 {
-    if turboimg.png.join(file, first, chunks, mut out) { turboimg.OK } else { turboimg.BAD_ARG }
+    if provide { std.tasks.PoolTasks } { turboimg.png.join(file, first, chunks, mut out) } { turboimg.OK } else { turboimg.BAD_ARG }
 }
 
 /// Bytes of filtered scanlines an image takes.

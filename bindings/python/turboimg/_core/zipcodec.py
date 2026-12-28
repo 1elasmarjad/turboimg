@@ -182,17 +182,15 @@ def load(im, fp, tile, first: int, sequence: int | None, interlaced: bool):
     walk = _Walk()
     seq = -1 if sequence is None else sequence
     if type(fp) is io.BytesIO:
-        keep = fp.getbuffer()
-        try:
-            ptr, size = _address(keep)
-            if offset >= size:
-                return None
-            ptr, size = ptr + offset, size - offset
-            lib.ti_png_walk(ptr, size, first, seq, 1, byref(walk))
-            if walk.status != 1 or not _decode(im, at, shape, ptr, size, first, walk):
-                return None
-        finally:
-            keep = None
+        # `getbuffer` would copy it all when someone else has the same bytes.
+        whole = fp.getvalue()
+        ptr, size = _address(whole)
+        if offset >= size:
+            return None
+        ptr, size = ptr + offset, size - offset
+        lib.ti_png_walk(ptr, size, first, seq, 1, byref(walk))
+        if walk.status != 1 or not _decode(im, at, shape, ptr, size, first, walk):
+            return None
     else:
         fp.seek(offset)
         got = _read(fp, first, seq, walk)
