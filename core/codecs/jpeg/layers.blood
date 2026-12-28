@@ -129,21 +129,6 @@ fn read_first(src: [u8], h: Header, j: ScanJob, mut out: [u32]) -> bool {
     true
 }
 
-/// Codes up to `PEEK` bits by the next bits: symbol << 8 | length, or zero.
-@overflow(wrap)
-fn short_codes(t: Canonical) -> [u16; 1024] {
-    let out = [0u16; 1024]
-    let w: u32 = 0
-    while w < 1024 {
-        let (sym, l) = slow_symbol(t, w << (16 - PEEK))
-        // Every window that starts with a code means that code.
-        let n = if l == 0 || l > PEEK { 1 } else { 1u32 << (PEEK - l) }
-        if l != 0 && l <= PEEK { for i in 0..n { out[(w + i) & 1023] = ((sym << 8) | l).to_u16() } }
-        w += n
-    }
-    out
-}
-
 /// Everything about one component's details after its announcements, scan after scan.
 @overflow(wrap)
 fn read_added(src: [u8], h: Header, jobs: [ScanJob], c: u32, firsts: [FirstScan], first: [u32], mut out: [u64]) -> bool needs { turboimg.asm.Kernels } {
@@ -190,7 +175,7 @@ fn read_averages(src: [u8], h: Header, jobs: [ScanJob], mut out: [u64]) -> bool 
             for i in 0..j.n {
                 let (ok, t) = canonical(j.dc[i], true)
                 if !ok { return false }
-                tables[i] = build_dc(t)
+                build_dc(t, mut tables[i])
             }
         }
         // Blocks of an MCU: component's place in the scan, first block, step per MCU and per MCU row.

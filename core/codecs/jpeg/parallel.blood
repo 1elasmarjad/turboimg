@@ -163,11 +163,14 @@ fn decode_guessing(src: [u8], from: u64, end: u64, n: u64, t: FastTables, lay: L
         let m = words[x + 1].to_u64()
         if words[x] == RUN_FULL { return false }
         if piece.first + (m - piece.rec) >= mcus {
-            // The last MCU must have ended inside the data. Whatever follows it is ignored, as libjpeg does.
-            piece.count = mcus - piece.first
-            let last = words[x + REGION_HEAD + (piece.rec + piece.count) * RECORD + 1]
-            pieces.push(piece)
-            return last <= words[x + 3]
+            // The last MCU must have ended inside the data; otherwise its end belongs to the next part.
+            // Whatever follows it is ignored, as libjpeg does.
+            let count = mcus - piece.first
+            if words[x + REGION_HEAD + (piece.rec + count) * RECORD + 1] <= words[x + 3] {
+                piece.count = count
+                pieces.push(piece)
+                return true
+            }
         }
         if i + 1 == parts { return false }
         let (found, a, b) = meet(words, r, i)
