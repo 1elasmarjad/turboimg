@@ -1,0 +1,86 @@
+/// TIFF entry points. Python reads and writes the directories; these do the strips and tiles.
+namespace turboimg.exports
+
+priv const PLAN_WORDS: u64 = 26
+
+priv fn small(v: [u64]) -> bool {
+    for x in v { if x > 1 << 31 { return false } }
+    true
+}
+
+/// Whether `n` rows of `w` pixels unpack from rows of `row` bytes with this op.
+priv fn op_fits(op: u64, w: u64, row: u64) -> bool {
+    op < 256 && turboimg.ops.unpack_row_bytes(op.to_u32(), w) <= row
+}
+
+/// Decodes all strips or tiles. `spots` holds the offset and size of each. The words of `plan` are the
+/// fields of `turboimg.tiff.Plan` in the order read below. `levels` is the YCbCr coefficients and
+/// reference black and white, when the data is YCbCr. `MALFORMED` when a chunk is damaged.
+@export("ti_tiff_decode")
+pub fn ti_tiff_decode(file: [u8], spots: [u64], plan: [u64], levels: [f32], mut im: [u8], stride: u64) -> i32 {
+    if plan.len() != PLAN_WORDS || !small(plan) { return turboimg.BAD_ARG }
+    let s = turboimg.tiff.Samples { bits: plan[9], step: plan[10], predictor: plan[11].to_u32(), swap: plan[12] != 0 }
+    let p = turboimg.tiff.Plan {
+        w: plan[0], h: plan[1], cw: plan[2], ch: plan[3], tiled: plan[4] != 0, planes: plan[5], across: plan[6], down: plan[7],
+        compression: plan[8].to_u32(), samples: s, reversed: plan[13] != 0, row: plan[14], fax_options: plan[16].to_u32(), px: plan[17],
+        ops: [plan[18].to_u32(), plan[19].to_u32(), plan[20].to_u32(), plan[21].to_u32()], unmultiply: plan[22] != 0, hs: plan[23], vs: plan[24],
+    }
+    if p.w == 0 || p.h == 0 || p.cw == 0 || p.ch == 0 || p.row == 0 || s.bits == 0 || s.bits > 128 || s.step == 0 || s.step > 65_535 { return turboimg.BAD_ARG }
+    if p.planes == 0 || p.planes > 4 || p.across != (p.w + p.cw - 1) / p.cw || p.down != (p.h + p.ch - 1) / p.ch || p.ch > 1 << 28 { return turboimg.BAD_ARG }
+    if spots.len() / 2 / p.planes / p.across < p.down || p.px == 0 || p.px > 4 || p.w * p.px > stride || stride > 1 << 34 { return turboimg.BAD_ARG }
+    if im.len() / stride < p.h || p.row.saturating_mul(p.ch) > 1 << 31 { return turboimg.BAD_ARG }
+    if p.hs == 0 {
+        for i in 0..p.planes { if !op_fits(p.ops[i].to_u64(), std.num.min(p.cw, p.w), p.row) { return turboimg.BAD_ARG } }
+    } else {
+        if p.hs > 4 || p.vs == 0 || p.vs > 4 || levels.len() < 9 || p.px != 4 || s.bits != 8 || !op_fits(p.ops[0].to_u64(), p.w, p.w * 4) { return turboimg.BAD_ARG }
+        // A chunk of blocks is one and a half to three times its lumas, so `row` bounds it.
+        if p.planes == 1 && p.row > p.cw * 3 || p.planes != 1 && (p.planes != 3 || p.row < std.num.min(p.cw, p.w)) { return turboimg.BAD_ARG }
+    }
+    if p.unmultiply && p.px != 4 { return turboimg.BAD_ARG }
+    let fax = p.compression == turboimg.tiff.C_RLE || p.compression == turboimg.tiff.C_G3 || p.compression == turboimg.tiff.C_G4 || p.compression == turboimg.tiff.C_RLEW
+    if fax && p.row < (p.cw + 7) / 8 { return turboimg.BAD_ARG }
+    if !turboimg.tiff.predictor_fits(s, p.row, plan[15] != 0) { return turboimg.MALFORMED }
+    let ycc = if p.hs == 0 { turboimg.tiff.no_ycc() } else {
+        turboimg.tiff.ycc_tables([levels[0], levels[1], levels[2]], [levels[3], levels[4], levels[5], levels[6], levels[7], levels[8]])
+    }
+    let shared = turboimg.tiff.Shared { fax: turboimg.tiff.fax_tables(), ycc }
+    let ok = false
+    provide { std.tasks.PoolTasks } { ok = turboimg.tiff.decode(file, spots, p, shared, mut im, stride) }
+    if ok { turboimg.OK } else { turboimg.MALFORMED }
+}
+
+priv const STRIP_WORDS: u64 = 13
+
+priv fn strips_of(v: [u64], stride: u64) -> turboimg.tiff.Strips {
+    turboimg.tiff.Strips {
+        row: v[0], stride, h: v[1], per: v[2], width: v[3], compression: v[4].to_u32(), level: v[5].to_i32() - 1,
+        samples: turboimg.tiff.Samples { bits: v[6], step: v[7], predictor: v[8].to_u32(), swap: false },
+        reversed: v[9] != 0, fax_options: v[10].to_u32(), k: v[11],
+    }
+}
+
+priv fn strips_ok(v: [u64]) -> bool {
+    if v.len() != STRIP_WORDS || !small(v) || v[0] == 0 || v[1] == 0 || v[2] == 0 || v[2] > v[1] || v[5] > 10 || v[6] == 0 || v[7] == 0 { return false }
+    let known = v[4] <= 5 || v[4] == 8 || v[4] == 32_771 || v[4] == 32_773
+    known && v[4] != 0 && (v[4] < 2 || v[4] == 5 || v[4] == 8 || v[4] == 32_773 || v[0] >= (v[3] + 7) / 8 && v[3] > 0) && v[0].saturating_mul(v[2]) < 1 << 32
+}
+
+/// Bytes `ti_tiff_encode` needs in `out`, or 0 for a bad description.
+@export("ti_tiff_encode_size")
+pub fn ti_tiff_encode_size(strips: [u64]) -> u64 {
+    if !strips_ok(strips) { return 0 }
+    let s = strips_of(strips, strips[0])
+    turboimg.tiff.strip_slot(s).saturating_mul((s.h + s.per - 1) / s.per)
+}
+
+/// Compresses rows of `strips[0]` bytes, `stride` apart, into strips that follow each other in `out`.
+/// The words of `strips` are in the order `strips_of` reads them; the level is one more than zlib's.
+@export("ti_tiff_encode")
+pub fn ti_tiff_encode(src: [u8], stride: u64, strips: [u64], mut sizes: [u64], mut out: [u8]) -> i32 {
+    if !strips_ok(strips) || stride < strips[0] || stride > 1 << 34 { return turboimg.BAD_ARG }
+    let s = strips_of(strips, stride)
+    if !turboimg.tiff.predictor_fits(s.samples, s.row, strips[12] != 0) { return turboimg.UNSUPPORTED }
+    if src.len() < stride * (s.h - 1) + s.row || sizes.len() < (s.h + s.per - 1) / s.per || out.len() < ti_tiff_encode_size(strips) { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.tiff.encode(src, s, mut sizes, mut out) }
+    turboimg.OK
+}
