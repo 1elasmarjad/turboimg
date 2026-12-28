@@ -1,0 +1,255 @@
+/// The compressor. A big input is cut into parts that are compressed side by side: each part may
+/// refer back to the 32 KiB before it, and ends on a byte boundary, so the parts simply follow
+/// one another in a single DEFLATE stream (the way pigz does it).
+namespace turboimg.deflate
+
+pub const STRATEGY_DEFAULT: i32 = 0
+pub const STRATEGY_FILTERED: i32 = 1
+pub const STRATEGY_HUFFMAN: i32 = 2
+pub const STRATEGY_RLE: i32 = 3
+pub const STRATEGY_FIXED: i32 = 4
+
+pub fn effort_of(level: i32) -> Effort {
+    match level {
+        1 => Effort { depth: 1, nice: 32, lazy: 0, optimal: false },
+        2 => Effort { depth: 4, nice: 32, lazy: 0, optimal: false },
+        3 => Effort { depth: 6, nice: 32, lazy: 1, optimal: false },
+        4 => Effort { depth: 8, nice: 32, lazy: 1, optimal: false },
+        5 => Effort { depth: 12, nice: 64, lazy: 1, optimal: false },
+        6 => Effort { depth: 16, nice: 128, lazy: 1, optimal: false },
+        7 => Effort { depth: 32, nice: 128, lazy: 2, optimal: false },
+        8 => Effort { depth: 64, nice: 258, lazy: 2, optimal: false },
+        _ => Effort { depth: 128, nice: 258, lazy: 2, optimal: true },
+    }
+}
+
+/// log2 of `x` (at least 1) in 1/256ths, within about 1/100.
+@inline
+@overflow(wrap)
+pub fn log2_256(x: u64) -> u64 {
+    let v = x | 1
+    let top = 63 - v.leading_zeros()
+    let m = if top >= 8 { (v >> (top - 8)) & 255 } else { (v << (8 - top)) & 255 }
+    // log2(1 + t) is close to t + 0.344 t (1 - t).
+    top * 256 + m + (m * (256 - m) * 88 >> 16)
+}
+
+/// The bits a block with these counts would take, to about 1%, without extra bits. No code is
+/// shorter than one bit, which matters when one symbol is most of the block.
+@overflow(wrap)
+priv fn estimate(c: Counts) -> u64 {
+    let sum: u64 = 0
+    for i in 0..286u64 { sum += c.lit[i].to_u64() }
+    let whole = log2_256(sum + 1)
+    let bits: u64 = 0
+    let head: u64 = 80
+    for i in 0..286u64 {
+        let f = c.lit[i].to_u64()
+        if f != 0 {
+            bits += f * std.num.max(256, whole.saturating_sub(log2_256(f)))
+            head += 6
+        }
+    }
+    sum = 0
+    for i in 0..30u64 { sum += c.dist[i].to_u64() }
+    whole = log2_256(sum + 1)
+    for i in 0..30u64 {
+        let f = c.dist[i].to_u64()
+        if f != 0 {
+            bits += f * std.num.max(256, whole.saturating_sub(log2_256(f)))
+            head += 6
+        }
+    }
+    bits / 256 + head
+}
+
+/// The bits that follow the length and distance codes.
+@overflow(wrap)
+priv fn extra_bits(c: Counts) -> u64 {
+    let n: u64 = 0
+    for i in 0..29u64 { n += c.lit[257 + i].to_u64() * LEN_EXTRA[i].to_u64() }
+    for i in 0..30u64 { n += c.dist[i].to_u64() * DIST_EXTRA[i].to_u64() }
+    n
+}
+
+@overflow(wrap)
+priv fn Counts.plus(a: Counts, b: Counts) -> Counts {
+    let c = a
+    for i in 0..288u64 { c.lit[i] += b.lit[i] }
+    for i in 0..32u64 { c.dist[i] += b.dist[i] }
+    c
+}
+
+/// Symbols in the smallest stretch that can get codes of its own.
+priv const ATOM: u64 = 4096
+
+/// Cuts a parse into blocks where the statistics change and writes them.
+@overflow(wrap)
+priv fn put_parse(src: [u8], from: u64, steps: [u64], last: bool, fixed_only: bool, mut out: [u8], mut w: BitWriter) {
+    let start = from
+    let first: u64 = 0
+    let pos = from
+    let at: u64 = 0
+    let block = Counts.new()
+    let price: u64 = 0
+    while at < steps.len() {
+        let n: u64 = 0
+        let stop = at
+        while stop < steps.len() && n < ATOM {
+            n += step_literals(steps[stop]) + 1
+            stop += 1
+        }
+        let atom = Counts.new()
+        let end = count_steps(src, pos, steps[at..stop], mut atom)
+        if first == at {
+            block = atom
+            price = estimate(atom)
+        } else {
+            let both = block.plus(atom)
+            let together = estimate(both)
+            if fixed_only || together <= price + estimate(atom) {
+                block = both
+                price = together
+            } else {
+                put_block(src, start, pos, steps[first..at], block, false, fixed_only, mut out, mut w)
+                start = pos
+                first = at
+                block = atom
+                price = estimate(atom)
+            }
+        }
+        pos = end
+        at = stop
+    }
+    put_block(src, start, pos, steps[first..steps.len()], block, last, fixed_only, mut out, mut w)
+}
+
+/// Finds repeats as hard as `level` asks. Noise has none worth having: a quick look decides that, and
+/// then the bytes go out as literals alone.
+@overflow(wrap)
+priv fn parse(src: [u8], from: u64, to: u64, level: i32, mut steps: Vec<u64>) {
+    let plain = Counts.new()
+    count_bytes(src[from..to], mut plain.lit)
+    let alone = estimate(plain)
+    parse_fast(src, from, to, Prices.from_bytes(plain), mut steps)
+    let counts = Counts.new()
+    let _ = count_steps(src, from, steps, mut counts)
+    let size = estimate(counts) + extra_bits(counts)
+    if level > 1 && size + size / 512 < alone {
+        for _ in 0..(if level == 9 { 2u64 } else { 1 }) {
+            let p = Prices.from_counts(counts)
+            steps.clear()
+            parse_lazy(src, from, to, p, effort_of(level), mut steps)
+            counts = Counts.new()
+            let _ = count_steps(src, from, steps, mut counts)
+        }
+        size = estimate(counts) + extra_bits(counts)
+    }
+    if alone <= size {
+        steps.clear()
+        steps.push(step_of(to - from, 0, 1))
+    }
+}
+
+/// Compresses `src[from..to]`, which may refer back into `src[..from]`. Returns the bytes written.
+pub fn deflate_part(src: [u8], from: u64, to: u64, level: i32, strategy: i32, last: bool, mut out: [u8]) -> u64 {
+    let w = BitWriter { pos: 0, acc: 0, used: 0 }
+    if level == 0 || from == to {
+        put_stored(src[from..to], last, mut out, mut w)
+        return w.pos
+    }
+    let steps: Vec<u64> = Vec.with_capacity(std.num.max(64, (to - from) / 16))
+    if strategy == STRATEGY_HUFFMAN {
+        steps.push(step_of(to - from, 0, 1))
+    } else if strategy == STRATEGY_RLE {
+        parse_runs(src, from, to, mut steps)
+    } else {
+        parse(src, from, to, level, mut steps)
+    }
+    put_parse(src, from, steps, last, strategy == STRATEGY_FIXED, mut out, mut w)
+    if last { w.align(mut out) } else { w.sync(mut out) }
+    w.pos
+}
+
+/// One part's result.
+pub struct Part {
+    pub bytes: Vec<u8>
+    pub adler: u32
+    pub crc: u32
+}
+
+/// How many bytes to give each part.
+priv fn part_size(n: u64, width: u64) -> u64 {
+    std.num.clamp(n / (width * 2) + 1, 131_072, 524_288)
+}
+
+/// Compresses `src[dict..]` with `src[..dict]` as the preset dictionary.
+pub fn deflate_parts(src: [u8], dict: u64, level: i32, strategy: i32) -> Vec<Part> needs { std.tasks.Tasks } {
+    let n = src.len() - dict
+    let size = part_size(n, std.tasks.Tasks.width())
+    let count = std.num.max(1, (n + size / 2) / size)
+    let parts: Vec<Part> = Vec.with_capacity(count)
+    for _ in 0..count { parts.push(Part { bytes: [], adler: 1, crc: 0 }) }
+    let slots = parts.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut slots, 1) { i, mut slot =>
+        let from = dict + i * size
+        let to = if i + 1 == count { src.len() } else { from + size }
+        let bytes: Vec<u8> = Vec.with_capacity_u8(bound(to - from))
+        let _ = bytes.write_zeroed_u8(bound(to - from)) { mut out =>
+            deflate_part(src, from, to, level, strategy, i + 1 == count, mut out)
+        }
+        slot[0].adler = std.compress.deflate.adler32(src[from..to])
+        slot[0].crc = std.hash.crc32(bytes)
+        slot[0].bytes = move bytes
+    }
+    parts
+}
+
+/// Writes a zlib stream (RFC 1950). With `prefix`, it becomes a PNG chunk: length, prefix, the
+/// stream, CRC-32 of prefix and stream. Returns the bytes written, or 0 when `out` is too small.
+pub fn write_zlib(src: [u8], dict: u64, level: i32, strategy: i32, prefix: [u8], mut out: [u8]) -> u64 needs { std.tasks.Tasks } {
+    let parts = deflate_parts(src, dict, level, strategy)
+    let total: u64 = 0
+    for p in parts { total += p.bytes.len() }
+    let head = [0u8; 6]
+    let flevel: u32 = if level < 2 { 0 } else if level < 6 { 1 } else if level == 6 { 2 } else { 3 }
+    let cmf_flg: u32 = 0x7800 | (flevel << 6) | (if dict > 0 { 32 } else { 0 })
+    cmf_flg += 31 - cmf_flg % 31
+    head[0] = (cmf_flg >> 8).to_u8()
+    head[1] = cmf_flg.to_u8()
+    let n_head: u64 = if dict > 0 { 6 } else { 2 }
+    let id = if dict > 0 { std.compress.deflate.adler32(src[0..dict]) } else { 0 }
+    std.bytes.store_u32_le_slice(mut head, 2, id.swap_bytes())
+    let framed = prefix.len() > 0
+    let size = prefix.len() + n_head + total + 4 + (if framed { 8 } else { 0 })
+    if out.len() < size { return 0 }
+    let at: u64 = 0
+    if framed {
+        std.bytes.store_u32_le_slice(mut out, 0, (size - 12).to_u32().swap_bytes())
+        at = 4
+        let _ = std.slice.copy_bytes(mut out[4..4 + prefix.len()], prefix)
+        at += prefix.len()
+    }
+    let _ = std.slice.copy_bytes(mut out[at..at + n_head], head[0..n_head])
+    at += n_head
+    let crc = if framed { std.hash.crc32(out[4..at]) } else { 0 }
+    let adler: u32 = 1
+    let left = src.len() - dict
+    let part = part_size(left, std.tasks.Tasks.width())
+    for i in 0..parts.len() {
+        let len = parts[i].bytes.len()
+        let raw = if i + 1 == parts.len() { left - i * part } else { part }
+        adler = adler_join(adler, parts[i].adler, raw)
+        crc = crc_join(crc, parts[i].crc, len)
+        let _ = std.slice.copy_bytes(mut out[at..at + len], parts[i].bytes)
+        at += len
+    }
+    std.bytes.store_u32_le_slice(mut out, at, adler.swap_bytes())
+    at += 4
+    if framed {
+        crc = std.hash.crc32_from(crc, out[at - 4..at])
+        std.bytes.store_u32_le_slice(mut out, at, crc.swap_bytes())
+        at += 4
+    }
+    at
+}

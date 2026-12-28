@@ -1,0 +1,309 @@
+/// Undoing PNG row filters. Each kernel reads filtered bytes from the stream and writes pixels
+/// straight into rows of the output, where the row above is already finished. RGB widens to
+/// R,G,B,255 on the way, so 8-bit images need no second pass.
+namespace turboimg.png
+
+/// One stretch of one row. Offsets are in bytes; `s` is in the stream, the others in the output.
+@derive(Copy)
+pub struct Span {
+    pub s: u64
+    pub d: u64
+    /// The same place one row up; only read when `has_up`.
+    pub up: u64
+    /// Pixels to write.
+    pub n: u64
+    pub has_up: bool
+    /// Whether this starts the row, so that nothing is to the left.
+    pub first: bool
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn size_of(v: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.max(v, std.simd.i16x8.splat(0) - v) }
+
+/// Pixel `i` (4 bytes) of `v` in the low 4 lanes.
+@inline(always)
+@overflow(wrap)
+priv fn wide4(a: [u8; 16], i: u64) -> simd<i16, 8> {
+    std.simd.i16x8.from_array([
+        a[i * 4].to_i16(), a[i * 4 + 1].to_i16(), a[i * 4 + 2].to_i16(), a[i * 4 + 3].to_i16(), 0, 0, 0, 0,
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wide8(v: simd<u8, 16>) -> simd<i16, 8> {
+    let a = v.to_array()
+    std.simd.i16x8.from_array([
+        a[0].to_i16(), a[1].to_i16(), a[2].to_i16(), a[3].to_i16(), a[4].to_i16(), a[5].to_i16(), a[6].to_i16(), a[7].to_i16(),
+    ])
+}
+
+/// `x + paeth(left, up, diag)`. Everything that does not need `left` is worked out beside the
+/// chain from pixel to pixel, which leaves five steps on it.
+@inline(always)
+@overflow(wrap)
+priv fn paeth_step(left: simd<i16, 8>, up: simd<i16, 8>, diag: simd<i16, 8>, x: simd<i16, 8>) -> simd<i16, 8> {
+    let low = std.simd.i16x8.splat(255)
+    let across = up - diag
+    let pa = size_of(across)
+    let pb = size_of(left - diag)
+    let pc = size_of(left + (across - diag))
+    let other = std.simd.i16x8.select(pb <= pc, (up + x) & low, (diag + x) & low)
+    std.simd.i16x8.select(pa <= std.simd.i16x8.min(pb, pc), (left + x) & low, other)
+}
+
+/// `x + (left + up) / 2`, as `(left + (up + 2x)) / 2` to keep the chain at three steps.
+@inline(always)
+@overflow(wrap)
+priv fn average_step(left: simd<i16, 8>, up: simd<i16, 8>, x: simd<i16, 8>) -> simd<i16, 8> {
+    ((left + (up + x + x)) >> std.simd.i16x8.splat(1)) & std.simd.i16x8.splat(255)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn narrow4(p: simd<i16, 8>, q: simd<i16, 8>, r: simd<i16, 8>, s: simd<i16, 8>) -> simd<u8, 16> {
+    let a = p.to_array(); let b = q.to_array(); let c = r.to_array(); let d = s.to_array()
+    std.simd.u8x16.from_array([
+        a[0].to_u8(), a[1].to_u8(), a[2].to_u8(), a[3].to_u8(), b[0].to_u8(), b[1].to_u8(), b[2].to_u8(), b[3].to_u8(),
+        c[0].to_u8(), c[1].to_u8(), c[2].to_u8(), c[3].to_u8(), d[0].to_u8(), d[1].to_u8(), d[2].to_u8(), d[3].to_u8(),
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn narrow8(v: simd<i16, 8>) -> simd<u8, 16> {
+    let a = v.to_array()
+    std.simd.u8x16.from_array([
+        a[0].to_u8(), a[1].to_u8(), a[2].to_u8(), a[3].to_u8(), a[4].to_u8(), a[5].to_u8(), a[6].to_u8(), a[7].to_u8(),
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ])
+}
+
+/// Three bytes a pixel to four, the fourth 0.
+@inline(always)
+priv fn spread(v: simd<u8, 16>) -> simd<u8, 16> {
+    v.swizzle(std.simd.u8x16.from_array([0, 1, 2, 255, 3, 4, 5, 255, 6, 7, 8, 255, 9, 10, 11, 255]))
+}
+
+@inline(always)
+priv fn last_pixel(v: simd<u8, 16>) -> simd<u8, 16> {
+    v.swizzle(std.simd.u8x16.from_array([12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15]))
+}
+
+/// The last 4 bytes before `at`, in every pixel.
+@inline(always)
+priv fn pixel_before(b: [u8], at: u64) -> simd<u8, 16> {
+    let p = [b[at - 4], b[at - 3], b[at - 2], b[at - 1]]
+    std.simd.u8x16.from_array([
+        p[0], p[1], p[2], p[3], p[0], p[1], p[2], p[3], p[0], p[1], p[2], p[3], p[0], p[1], p[2], p[3],
+    ])
+}
+
+/// Rows of 4-byte pixels from 3 (`bpp`) or 4 bytes each. The missing alpha runs through the filters
+/// as a channel of 255s above, to the left, and zero differences, which every filter keeps at 255.
+@inline(always)
+@overflow(wrap)
+priv fn span4(raw: [u8], mut dst: [u8], a: Span, bpp: u64, filter: u8, has_up: bool) {
+    let step = bpp * 4
+    if a.s + a.n * bpp + 16 > raw.len() || a.d + a.n * 4 > dst.len() { return }
+    if has_up && a.up + a.n * 4 > a.d { return }
+    if !a.first && (a.d < 4 || (has_up && a.up < 4)) { return }
+    let opaque: u8 = if bpp == 3 { 255 } else { 0 }
+    let edge = std.simd.u8x16.from_array([0, 0, 0, opaque, 0, 0, 0, opaque, 0, 0, 0, opaque, 0, 0, 0, opaque])
+    let left = if a.first { edge } else { pixel_before(dst, a.d) }
+    let diag = if a.first || !has_up { edge } else { pixel_before(dst, a.up) }
+    let left_w = wide4(left.to_array(), 0)
+    let diag_w = wide4(diag.to_array(), 0)
+    let i: u64 = 0
+    let s = a.s
+    let d = a.d
+    let u = a.up
+    while i < a.n {
+        let whole = a.n - i >= 4
+        let x = std.simd.u8x16.load(raw, s)
+        if bpp == 3 { x = spread(x) }
+        let up = edge
+        if has_up {
+            if whole {
+                up = std.simd.u8x16.load(dst, u)
+            } else {
+                let few = [0u8; 16]
+                for k in 0..(a.n - i) * 4 { few[k & 15] = dst[u + k] }
+                up = std.simd.u8x16.from_array(few)
+            }
+        }
+        let out = x
+        if filter == 0 {
+            out = x | edge
+        } else if filter == 1 {
+            let zero = std.simd.u8x16.splat(0)
+            let two = x + std.simd.u8x16.alignr(zero, x, 12)
+            out = two + std.simd.u8x16.alignr(zero, two, 8) + left
+            left = last_pixel(out)
+        } else if filter == 2 {
+            out = x + up
+        } else {
+            let xs = x.to_array()
+            let us = up.to_array()
+            let x0 = wide4(xs, 0); let x1 = wide4(xs, 1); let x2 = wide4(xs, 2); let x3 = wide4(xs, 3)
+            let u0 = wide4(us, 0); let u1 = wide4(us, 1); let u2 = wide4(us, 2); let u3 = wide4(us, 3)
+            if filter == 3 {
+                let p0 = average_step(left_w, u0, x0)
+                let p1 = average_step(p0, u1, x1)
+                let p2 = average_step(p1, u2, x2)
+                left_w = average_step(p2, u3, x3)
+                out = narrow4(p0, p1, p2, left_w)
+            } else {
+                let p0 = paeth_step(left_w, u0, diag_w, x0)
+                let p1 = paeth_step(p0, u1, u0, x1)
+                let p2 = paeth_step(p1, u2, u1, x2)
+                left_w = paeth_step(p2, u3, u2, x3)
+                diag_w = u3
+                out = narrow4(p0, p1, p2, left_w)
+            }
+        }
+        if !whole {
+            let few = out.to_array()
+            for k in 0..(a.n - i) * 4 { dst[d + k] = few[k & 15] }
+            return
+        }
+        out.store(mut dst, d)
+        i += 4
+        s += step
+        d += 16
+        u += 16
+    }
+}
+
+/// None and Up for any pixel that keeps its width; `n` counts bytes.
+@inline(always)
+@overflow(wrap)
+priv fn flat_span(raw: [u8], mut dst: [u8], s: u64, d: u64, u: u64, n: u64, has_up: bool) {
+    if s + n > raw.len() || d + n > dst.len() || (has_up && u + n > d) { return }
+    let i: u64 = 0
+    while i + 32 <= n {
+        let x = std.simd.u8x32.load(raw, s + i)
+        if has_up { x = x + std.simd.u8x32.load(dst, u + i) }
+        x.store(mut dst, d + i)
+        i += 32
+    }
+    while i < n {
+        dst[d + i] = if has_up { raw[s + i] + dst[u + i] } else { raw[s + i] }
+        i += 1
+    }
+}
+
+/// Sub, Average and Paeth on 1-byte pixels.
+@inline(always)
+@overflow(wrap)
+priv fn span1(raw: [u8], mut dst: [u8], a: Span, filter: u8, has_up: bool) {
+    if a.s + a.n > raw.len() || a.d + a.n > dst.len() || (has_up && a.up + a.n > a.d) { return }
+    if !a.first && (a.d < 1 || (has_up && a.up < 1)) { return }
+    let left: i32 = if a.first { 0 } else { dst[a.d - 1].to_i32() }
+    let diag: i32 = if a.first || !has_up { 0 } else { dst[a.up - 1].to_i32() }
+    let i: u64 = 0
+    if filter == 1 {
+        let zero = std.simd.u8x16.splat(0)
+        let before = std.simd.u8x16.splat(left.to_u8())
+        while i + 16 <= a.n {
+            let x = std.simd.u8x16.load(raw, a.s + i)
+            x = x + std.simd.u8x16.alignr(zero, x, 15)
+            x = x + std.simd.u8x16.alignr(zero, x, 14)
+            x = x + std.simd.u8x16.alignr(zero, x, 12)
+            x = x + std.simd.u8x16.alignr(zero, x, 8) + before
+            before = x.swizzle(std.simd.u8x16.splat(15))
+            x.store(mut dst, a.d + i)
+            i += 16
+        }
+        left = std.simd.u8x16.lane(before, 0).to_i32()
+        while i < a.n {
+            left = (left + raw[a.s + i].to_i32()) & 255
+            dst[a.d + i] = left.to_u8()
+            i += 1
+        }
+        return
+    }
+    while i < a.n {
+        let x = raw[a.s + i].to_i32()
+        let up: i32 = if has_up { dst[a.up + i].to_i32() } else { 0 }
+        if filter == 3 {
+            left = ((left + up + x + x) >> 1) & 255
+        } else {
+            let across = up - diag
+            let pa = across.abs()
+            let pb = (left - diag).abs()
+            let pc = (left + across - diag).abs()
+            let other = if pb <= pc { up } else { diag }
+            left = ((if pa <= std.num.min(pb, pc) { left } else { other }) + x) & 255
+            diag = up
+        }
+        dst[a.d + i] = left.to_u8()
+        i += 1
+    }
+}
+
+/// Sub, Average and Paeth on pixels of 2, 6 or 8 bytes. Writes up to 16 bytes past the end, so rows
+/// of `dst` need that much between them.
+@inline(always)
+@overflow(wrap)
+priv fn span_wide(raw: [u8], mut dst: [u8], a: Span, bpp: u64, filter: u8, has_up: bool) {
+    if a.s + a.n * bpp + 16 > raw.len() || a.d + a.n * bpp + 16 > dst.len() || (has_up && a.up + a.n * bpp + 16 > a.d) { return }
+    if !a.first && (a.d < bpp || (has_up && a.up < bpp)) { return }
+    let left = std.simd.i16x8.splat(0)
+    let diag = left
+    if !a.first {
+        left = wide8(std.simd.u8x16.load(dst, a.d - bpp))
+        if has_up { diag = wide8(std.simd.u8x16.load(dst, a.up - bpp)) }
+    }
+    for i in 0..a.n {
+        let x = wide8(std.simd.u8x16.load(raw, a.s + i * bpp))
+        let up = if has_up { wide8(std.simd.u8x16.load(dst, a.up + i * bpp)) } else { std.simd.i16x8.splat(0) }
+        if filter == 1 {
+            left = (left + x) & std.simd.i16x8.splat(255)
+        } else if filter == 3 {
+            left = average_step(left, up, x)
+        } else {
+            left = paeth_step(left, up, diag, x)
+            diag = up
+        }
+        narrow8(left).store(mut dst, a.d + i * bpp)
+    }
+}
+
+/// Undoes `filter` over one stretch. `bpp` bytes a pixel in the stream become `px` in `dst`: 3 to 4,
+/// or the same. Answers false for a filter that does not exist.
+pub fn unfilter(raw: [u8], mut dst: [u8], a: Span, bpp: u64, px: u64, filter: u8) -> bool {
+    if filter > 4 { return false }
+    // With nothing above, Up is None and Paeth is Sub.
+    let f = if a.has_up { filter } else if filter == 2 { 0u8 } else if filter == 4 { 1u8 } else { filter }
+    if bpp == 3 && px == 4 {
+        match f {
+            0 => span4(raw, mut dst, a, 3, 0, false),
+            1 => span4(raw, mut dst, a, 3, 1, false),
+            2 => span4(raw, mut dst, a, 3, 2, true),
+            3 => if a.has_up { span4(raw, mut dst, a, 3, 3, true) } else { span4(raw, mut dst, a, 3, 3, false) },
+            _ => span4(raw, mut dst, a, 3, 4, true),
+        }
+        return true
+    }
+    if f == 0 { flat_span(raw, mut dst, a.s, a.d, 0, a.n * bpp, false); return true }
+    if f == 2 { flat_span(raw, mut dst, a.s, a.d, a.up, a.n * bpp, true); return true }
+    if bpp == 4 {
+        match f {
+            1 => span4(raw, mut dst, a, 4, 1, false),
+            3 => if a.has_up { span4(raw, mut dst, a, 4, 3, true) } else { span4(raw, mut dst, a, 4, 3, false) },
+            _ => span4(raw, mut dst, a, 4, 4, true),
+        }
+    } else if bpp == 1 {
+        match f {
+            1 => span1(raw, mut dst, a, 1, false),
+            3 => span1(raw, mut dst, a, 3, a.has_up),
+            _ => span1(raw, mut dst, a, 4, true),
+        }
+    } else {
+        // 16-bit samples: rare enough for one loop that takes any width.
+        span_wide(raw, mut dst, a, bpp, f, a.has_up)
+    }
+    true
+}

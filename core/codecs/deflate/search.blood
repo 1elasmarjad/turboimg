@@ -1,0 +1,177 @@
+/// The slower parses: hash chains, with every match weighed against the literals it replaces.
+namespace turboimg.deflate
+
+/// Prices in 1/16 bit.
+@derive(Copy)
+pub struct Prices {
+    pub lit: [u16; 256]
+    /// By match length minus 3, extra bits included.
+    pub len: [u16; 256]
+    /// By distance symbol, extra bits included.
+    pub dist: [u16; 32]
+}
+
+/// Prices from how often each symbol turned up in an earlier parse of the same bytes. Symbols that
+/// never did are priced as if they had once.
+@overflow(wrap)
+pub fn Prices.from_counts(c: Counts) -> Prices {
+    let p = Prices { lit: [0; 256], len: [0; 256], dist: [0; 32] }
+    let sum: u64 = 0
+    for i in 0..286u64 { sum += c.lit[i].to_u64() }
+    let whole = log2_256(sum + 1)
+    for i in 0..256u64 { p.lit[i] = price_of(whole, c.lit[i], 14) }
+    for l in 0..256u64 {
+        let s = LEN_SYMBOL[l].to_u64()
+        p.len[l] = price_of(whole, c.lit[(257 + s) & 287], 14) + LEN_EXTRA[s].to_u16() * 16
+    }
+    let dsum: u64 = 0
+    for i in 0..30u64 { dsum += c.dist[i].to_u64() }
+    let dwhole = log2_256(dsum + 1)
+    for i in 0..30u64 { p.dist[i] = price_of(dwhole, c.dist[i], 12) + DIST_EXTRA[i].to_u16() * 16 }
+    p
+}
+
+/// Prices before any parse: literals by how common each byte is, matches by a typical block.
+@overflow(wrap)
+pub fn Prices.from_bytes(c: Counts) -> Prices {
+    let p = Prices.from_counts(c)
+    for l in 0..256u64 { p.len[l] = 96 + LEN_EXTRA[LEN_SYMBOL[l].to_u64()].to_u16() * 16 }
+    for i in 0..30u64 { p.dist[i] = 72 + DIST_EXTRA[i].to_u16() * 16 }
+    p
+}
+
+@inline
+@overflow(wrap)
+priv fn price_of(whole: u64, n: u32, most: u64) -> u16 {
+    let bits = whole.saturating_sub(log2_256(std.num.max(n, 1).to_u64())) / 16
+    std.num.clamp(bits, 16, most * 16).to_u16()
+}
+
+/// The best match at a position. `gain` is what it saves over literals, in 1/16 bit.
+@derive(Copy)
+priv struct Found { len: u64, dist: u64, gain: i32 }
+
+/// Every position of the window, linked to the one before it with the same first four bytes.
+priv struct Chains {
+    head: Vec<u32>
+    prev: Vec<u32>
+    /// The latest position with the same three bytes, for short near matches.
+    head3: Vec<u32>
+    base: u64
+}
+
+priv const CHAIN_BITS: u32 = 15
+priv const SHORT_BITS: u32 = 12
+
+@overflow(wrap)
+priv fn Chains.new(base: u64) -> Chains {
+    Chains { head: Vec.filled(1 << 15, 0), prev: Vec.filled(1 << 15, 0), head3: Vec.filled(1 << 12, 0), base }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn insert(mut head: [u32], mut prev: [u32], mut head3: [u32], v: u32, at: u32) {
+    let h = hash4(v, CHAIN_BITS)
+    if prev.len() < 32768 { return }
+    prev[(at & 32767).to_u64()] = head[h]
+    head[h] = at
+    head3[hash4(v << 8, SHORT_BITS)] = at
+}
+
+/// Looks through at most `depth` earlier positions. `at` counts from `base`, starting at 1.
+@inline(always)
+@overflow(wrap)
+priv fn best_match(src: [u8], pos: u64, to: u64, base: u64, head: [u32], prev: [u32], head3: [u32], p: Prices, e: Effort) -> Found {
+    let best = Found { len: 3, dist: 0, gain: 0 }
+    if prev.len() < 32768 { return best }
+    let v = std.bytes.load_u32_le(src, pos)
+    let at = (pos - base).to_u32() + 1
+    let max = std.num.min(MAX_MATCH, to - pos)
+    let near = head3[hash4(v << 8, SHORT_BITS)]
+    let c = head[hash4(v, CHAIN_BITS)]
+    if near != 0 && near != c && at - near <= 4096 {
+        let q = base + near.to_u64() - 1
+        if (std.bytes.load_u32_le(src, q) ^ v) & 0xff_ffff == 0 {
+            let save = p.lit[(v & 255).to_u64()].to_i32() + p.lit[((v >> 8) & 255).to_u64()].to_i32() + p.lit[((v >> 16) & 255).to_u64()].to_i32()
+            let cost = p.len[0].to_i32() + p.dist[(dist_symbol(at - near) & 31).to_u64()].to_i32()
+            if save > cost { best = Found { len: 3, dist: (at - near).to_u64(), gain: save - cost } }
+        }
+    }
+    // Literal price of the first `summed` bytes here.
+    let saved: i32 = 0
+    let summed: u64 = 0
+    let left = e.depth
+    while c != 0 && left > 0 && at - c <= 32768 {
+        let q = base + c.to_u64() - 1
+        if std.bytes.load_u32_le(src, q) == v && (best.len >= max || src[q + best.len] == src[pos + best.len]) {
+            let len = 4 + same_bytes(src, q + 4, pos + 4, max - 4)
+            if len > best.len {
+                while summed < len {
+                    saved += p.lit[src[pos + summed].to_u64()].to_i32()
+                    summed += 1
+                }
+                let cost = p.len[(len - 3) & 255].to_i32() + p.dist[(dist_symbol(at - c) & 31).to_u64()].to_i32()
+                if saved - cost > best.gain {
+                    best = Found { len, dist: (at - c).to_u64(), gain: saved - cost }
+                    if len >= e.nice || len == max { break }
+                }
+            }
+        }
+        c = prev[(c & 32767).to_u64()]
+        left -= 1
+    }
+    best
+}
+
+/// Takes the best match at each position unless the next one or two offer something better.
+@overflow(wrap)
+pub fn parse_lazy(src: [u8], from: u64, to: u64, p: Prices, e: Effort, mut steps: Vec<u64>) {
+    let base = from.saturating_sub(WINDOW)
+    let chains = Chains.new(base)
+    let head = chains.head.view_of_mut()
+    let prev = chains.prev.view_of_mut()
+    let head3 = chains.head3.view_of_mut()
+    let q = base
+    while q < from && q + 4 <= to {
+        insert(mut head, mut prev, mut head3, std.bytes.load_u32_le(src, q), (q - base).to_u32() + 1)
+        q += 1
+    }
+    let anchor = from
+    let pos = from
+    while pos + 8 <= to {
+        let m = best_match(src, pos, to, base, head, prev, head3, p, e)
+        insert(mut head, mut prev, mut head3, std.bytes.load_u32_le(src, pos), (pos - base).to_u32() + 1)
+        if m.gain <= 0 {
+            pos += 1
+            continue
+        }
+        let ahead = e.lazy
+        while ahead > 0 && m.len < e.nice && pos + 9 <= to {
+            let n = best_match(src, pos + 1, to, base, head, prev, head3, p, e)
+            if n.gain <= m.gain { break }
+            pos += 1
+            insert(mut head, mut prev, mut head3, std.bytes.load_u32_le(src, pos), (pos - base).to_u32() + 1)
+            m = n
+        }
+        steps.push(step_of(pos - anchor, m.len, m.dist))
+        let end = pos + m.len
+        pos += 1
+        // The inside of a run looks like its end. A far match must go in whole: its source will
+        // leave the window first.
+        if m.len > 64 && m.dist <= 8 { pos = end - 32 }
+        while pos < end {
+            if pos + 4 <= to { insert(mut head, mut prev, mut head3, std.bytes.load_u32_le(src, pos), (pos - base).to_u32() + 1) }
+            pos += 1
+        }
+        anchor = end
+        let len = m.len
+        while len == MAX_MATCH && m.dist <= 8 && pos + 8 <= to {
+            len = same_bytes(src, pos - m.dist, pos, std.num.min(MAX_MATCH, to - pos))
+            if len < 4 { break }
+            steps.push(step_of(0, len, m.dist))
+            pos += len
+            anchor = pos
+        }
+    }
+    if anchor < to { steps.push(step_of(to - anchor, 0, 1)) }
+}
