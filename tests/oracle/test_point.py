@@ -57,7 +57,7 @@ def test_odd_tables(lut, mode):
 def test_transform(mode):
     for seed, size in enumerate(SIZES):
         a, b = both(mode, size, seed)
-        for args in ((), (1.5,), (0.1, 3), (-2.7, 1e4), (1e9, 0), (1e300, 1e300), (float("nan"), 1), (0, float("inf")), ("a",)):
+        for args in ((), (1.5,), (0.5, 0.25), (1 / 3, 0.9999999), (30678.337, 0.5), (30678.338, -0.99), (0.1, 3), (-2.7, 1e4), (1e9, 0), (1e300, 1e300), (float("nan"), 1), (0, float("inf")), ("a",)):
             compare(a, b, lambda im: im.im.point_transform(*args), f"{mode} {args}")
 
 

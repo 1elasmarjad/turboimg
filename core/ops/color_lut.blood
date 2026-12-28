@@ -88,21 +88,21 @@ priv fn color_run(table: [u8], s: [u8], mut d: [u8], keep: u32, set: u32) {
 }
 
 @inline(always)
-priv fn dither_words(table: [u8]) -> [u32; 256] {
+priv fn lut_words(table: [u8]) -> [u32; 256] {
     let t = [0u32; 256]
     for i in 0..256u64 { t[i] = std.bytes.load_u32_le(table, i * 4) }
     t
 }
 
 priv fn wide_run(table: [u8], s: [u8], mut d: [u8]) {
-    let t = dither_words(table)
+    let t = lut_words(table)
     let n = std.num.min(s.len(), d.len() / 4)
     for i in 0..n { std.bytes.store_u32_le_slice(mut d, i * 4, t[s[i].to_u64()]) }
 }
 
 @inline(always)
 priv fn first_run(table: [u8], s: [u8], mut d: [u8], keep: u32) {
-    let t = dither_words(table)
+    let t = lut_words(table)
     let n = std.num.min(s.len(), d.len()) / 4
     for i in 0..n {
         let p = std.bytes.load_u32_le(s, i * 4)
@@ -117,6 +117,7 @@ priv fn first_byte_run(table: [u8], s: [u8], mut d: [u8]) {
     for i in 0..n { d[i] = t[(std.bytes.load_u32_le(s, i * 4) & 255).to_u64()] }
 }
 
+/// A table for each band. Four loads a pixel beat pulling the bands apart for shuffles.
 priv fn bands_run(table: [u8], s: [u8], mut d: [u8]) {
     let t0 = [0u32; 256]
     let t1 = [0u32; 256]
@@ -166,7 +167,7 @@ priv fn lut_fourth(table: [u8]) -> LutFourth {
 pub fn lut_apply(kind: Lut, table: [u8], s: [u8], mut d: [u8]) needs { std.tasks.Tasks } {
     let (spx, dpx, _) = lut_sizes(kind)
     if d.len() == 0 { return }
-    let step = px_chunk(d.len() / dpx, spx, dpx)
+    let step = px_chunk(d.len() / dpx, spx, dpx, match kind { .Bands => 2, _ => 1 })
     let rest = match kind { .Bands => lut_fourth(table), _ => LutFourth.Other }
     std.tasks.par_for_chunks_mut(mut d, step) { i, mut band =>
         let from = i * step / dpx * spx

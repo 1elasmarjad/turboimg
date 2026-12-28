@@ -172,18 +172,19 @@ priv fn replace_by(s: [u8], mut d: [u8], key: u32, with: u32) {
     }
 }
 
-/// Bytes per chunk: a multiple of the 32-pixel block, so only the last chunk has a tail.
+/// Bytes per chunk: a multiple of the 32-pixel block, so only the last chunk has a tail. `cost` is
+/// how much longer the work takes than a copy; most conversions are as fast as one.
 @inline
-pub fn px_chunk(n: u64, spx: u64, dpx: u64) -> u64 needs { std.tasks.Tasks } {
+pub fn px_chunk(n: u64, spx: u64, dpx: u64, cost: u64) -> u64 needs { std.tasks.Tasks } {
     let blocks = (n + 31) / 32
-    turboimg.par.chunk_bytes((spx + dpx) * 32, blocks, 1, std.tasks.Tasks.width()) / (spx + dpx) * dpx
+    turboimg.par.chunk_bytes((spx + dpx) * 32, blocks, cost, std.tasks.Tasks.width()) / (spx + dpx) * dpx
 }
 
 pub fn convert(op: u32, s: [u8], mut d: [u8]) -> bool needs { std.tasks.Tasks } {
     let (spx, dpx) = convert_sizes(op)
     if d.len() == 0 { return true }
     if !convert_run(op, s[0..0], mut d[0..0]) { return false }
-    let step = px_chunk(d.len() / dpx, spx, dpx)
+    let step = px_chunk(d.len() / dpx, spx, dpx, if op >= 10 && op <= 12 { 3 } else { 1 })
     std.tasks.par_for_chunks_mut(mut d, step) { i, mut band =>
         let from = i * step / dpx * spx
         let _ = convert_run(op, s[from..from + band.len() / dpx * spx], mut band)
@@ -195,7 +196,7 @@ pub fn convert_with_key(op: u32, s: [u8], mut d: [u8], key: u32, with: u32, on_s
     let (spx, dpx) = convert_sizes(op)
     if d.len() == 0 { return true }
     if !convert_run(op, s[0..0], mut d[0..0]) { return false }
-    let step = px_chunk(d.len() / dpx, spx, dpx)
+    let step = px_chunk(d.len() / dpx, spx, dpx, 1)
     std.tasks.par_for_chunks_mut(mut d, step) { i, mut band =>
         let from = i * step / dpx * spx
         let _ = convert_keyed(op, s[from..from + band.len() / dpx * spx], mut band, key, with, on_source)
@@ -207,7 +208,7 @@ pub fn convert_with_key(op: u32, s: [u8], mut d: [u8], key: u32, with: u32, on_s
 pub fn convert_matrix(s: [u8], mut d: [u8], m: [f32], to_l: bool) needs { std.tasks.Tasks } {
     let dpx: u64 = if to_l { 1 } else { 4 }
     if d.len() == 0 { return }
-    let step = px_chunk(d.len() / dpx, 4, dpx)
+    let step = px_chunk(d.len() / dpx, 4, dpx, 2)
     std.tasks.par_for_chunks_mut(mut d, step) { i, mut band =>
         let from = i * step / dpx * 4
         let part = s[from..from + band.len() / dpx * 4]
