@@ -18,8 +18,8 @@ pub fn effort_of(level: i32) -> Effort {
         5 => Effort { depth: 12, nice: 64, lazy: 1, optimal: false },
         6 => Effort { depth: 16, nice: 128, lazy: 1, optimal: false },
         7 => Effort { depth: 32, nice: 128, lazy: 2, optimal: false },
-        8 => Effort { depth: 64, nice: 258, lazy: 2, optimal: false },
-        _ => Effort { depth: 128, nice: 258, lazy: 2, optimal: true },
+        8 => Effort { depth: 32, nice: 128, lazy: 2, optimal: true },
+        _ => Effort { depth: 64, nice: 258, lazy: 2, optimal: true },
     }
 }
 
@@ -34,10 +34,28 @@ pub fn log2_256(x: u64) -> u64 {
     top * 256 + m + (m * (256 - m) * 88 >> 16)
 }
 
-/// The bits a block with these counts would take, to about 1%, without extra bits. No code is
-/// shorter than one bit, which matters when one symbol is most of the block.
+/// The real code lengths for a block of few different symbols, where whole bits are far from the
+/// logarithm. Answers false, having done nothing, if there are many. The block's end takes a code too.
+@overflow(wrap)
+pub fn few_lengths(freq: [u32], mut lens: [u8]) -> bool requires freq.len() <= 288 && lens.len() == freq.len() {
+    let used: u64 = 0
+    for f in freq { if f != 0 { used += 1 } }
+    if used > 24 { return false }
+    code_lengths(freq, 15, mut lens)
+    true
+}
+
+/// The bits a block with these counts would take, to about 1%, without extra bits.
 @overflow(wrap)
 priv fn estimate(c: Counts) -> u64 {
+    let lens = [0u8; 288]
+    let freq = c.lit
+    freq[256] = 1
+    if few_lengths(freq, mut lens) {
+        let bits: u64 = 0
+        for i in 0..286u64 { bits += freq[i].to_u64() * lens[i].to_u64() + (if freq[i] != 0 { 6u64 } else { 0 }) }
+        return bits + 80 + estimate_dist(c.dist)
+    }
     let sum: u64 = 0
     for i in 0..286u64 { sum += c.lit[i].to_u64() }
     let whole = log2_256(sum + 1)
@@ -50,11 +68,18 @@ priv fn estimate(c: Counts) -> u64 {
             head += 6
         }
     }
-    sum = 0
-    for i in 0..30u64 { sum += c.dist[i].to_u64() }
-    whole = log2_256(sum + 1)
+    bits / 256 + head + estimate_dist(c.dist)
+}
+
+@overflow(wrap)
+priv fn estimate_dist(dist: [u32; 32]) -> u64 {
+    let sum: u64 = 0
+    for i in 0..30u64 { sum += dist[i].to_u64() }
+    let whole = log2_256(sum + 1)
+    let bits: u64 = 0
+    let head: u64 = 0
     for i in 0..30u64 {
-        let f = c.dist[i].to_u64()
+        let f = dist[i].to_u64()
         if f != 0 {
             bits += f * std.num.max(256, whole.saturating_sub(log2_256(f)))
             head += 6
@@ -131,7 +156,9 @@ priv fn parse(src: [u8], from: u64, to: u64, level: i32, mut steps: Vec<u64>) {
     let plain = Counts.new()
     count_bytes(src[from..to], mut plain.lit)
     let alone = estimate(plain)
-    parse_fast(src, from, to, Prices.from_bytes(plain), mut steps)
+    let fresh = Counts.new()
+    count_fresh(src[from..to], mut fresh.lit)
+    parse_fast(src, from, to, Prices.from_bytes(fresh), mut steps)
     let counts = Counts.new()
     let _ = count_steps(src, from, steps, mut counts)
     let size = estimate(counts) + extra_bits(counts)
@@ -139,7 +166,7 @@ priv fn parse(src: [u8], from: u64, to: u64, level: i32, mut steps: Vec<u64>) {
         for _ in 0..(if level == 9 { 2u64 } else { 1 }) {
             let p = Prices.from_counts(counts)
             steps.clear()
-            parse_lazy(src, from, to, p, effort_of(level), mut steps)
+            if effort_of(level).optimal { parse_optimal(src, from, to, p, effort_of(level), mut steps) } else { parse_lazy(src, from, to, p, effort_of(level), mut steps) }
             counts = Counts.new()
             let _ = count_steps(src, from, steps, mut counts)
         }

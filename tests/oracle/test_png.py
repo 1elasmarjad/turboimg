@@ -49,6 +49,7 @@ def ours(real):
     im.im, im._mode, im._size = core, real.mode, real.size
     if real.mode == "P":
         im.palette = OurPalette.ImagePalette("RGB", real.palette.palette)
+        core.putpalette("RGB", "RGB", bytes(real.palette.palette))
     return im
 
 

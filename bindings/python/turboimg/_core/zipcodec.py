@@ -8,6 +8,7 @@ from __future__ import annotations
 import ctypes
 import io
 import os
+from operator import index
 from ctypes import byref
 
 from .buffers import Buffer
@@ -359,7 +360,12 @@ def _clear(im) -> None:
     ctypes.memset(im.wptr(), 0, im.nbytes)
 
 
+_STATUS = {-1: "buffer overrun", -2: "broken data stream", -3: "unrecognized data stream contents",
+           -8: "codec configuration error", -9: "out of memory"}
+
+
 def install(cls, module) -> None:
+    module.getcodecstatus = lambda status: _STATUS.get(index(status))
     cls.clear = _clear
     module.zip_blank = _blank
     module.zip_decoder = ZipDecoder
