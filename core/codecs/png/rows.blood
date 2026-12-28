@@ -56,7 +56,8 @@ pub fn decode_rows(raw: [u8], at: u64, f: Format, w: u64, h: u64, mut out: [u8])
 
     let threads = std.tasks.Tasks.width()
     let work = (row + 1) * h
-    let most = if work < 32_768 || threads < 2 { 1u64 } else { std.num.min(threads, std.num.min(work / 16_384 + 1, h)) }
+    // Waking a thread costs as much as 100 KB of rows do.
+    let most = if work < 262_144 || threads < 2 { 1u64 } else { std.num.min(threads, std.num.min(work / 65_536 + 1, h)) }
     let rows = (h + most - 1) / most
     let bands = (h + rows - 1) / rows
     // Narrow tiles let the next band start sooner; too narrow, and restarting the rows costs more.

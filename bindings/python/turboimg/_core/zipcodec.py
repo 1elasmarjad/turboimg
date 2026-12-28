@@ -14,6 +14,7 @@ from ctypes import byref
 from .buffers import Buffer
 from .native import MALFORMED, OK, check, lib
 
+_SMALL = 1 << 17  # pixels in bytes below which one engine call does everything
 END, BROKEN, UNKNOWN = 1, -2, -3  # ImagingCodec error codes
 
 # (mode, rawmode) -> kind, scale, bits a pixel, bytes a pixel; see `unpack.blood`
@@ -179,6 +180,16 @@ def load(im, fp, tile, first: int, sequence: int | None, interlaced: bool):
         return None
     shape = (*shape, x1 - x0, y1 - y0, 1 if interlaced else 0)
     at = (0, 0) if interlaced else (x0, y0)
+    if im.nbytes <= _SMALL and at == (0, 0) and im.xsize == x1 and im.ysize == y1 and type(fp) is io.BytesIO:
+        whole = fp.getvalue()
+        if first < 1 << 32 and offset < len(whole) < 1 << 40:
+            got = lib.ti_png_load(whole, len(whole), offset, first, -1 if sequence is None else sequence, *shape,
+                                  im.overwrite(), im.nbytes)
+            if got > 0:
+                frames = got >> 40
+                return offset + (got & (1 << 40) - 1) - 1, sequence if not frames else frames + (
+                    -1 if sequence is None else sequence)
+            check(got if got == 0 else OK)
     walk = _Walk()
     seq = -1 if sequence is None else sequence
     if type(fp) is io.BytesIO:

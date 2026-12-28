@@ -69,31 +69,43 @@ priv struct Table {
     cells: Vec<u8>
     /// The latest position with the same three bytes, for short near matches.
     short: Vec<u32>
+    /// Shifts that turn a hash into a place among the cells and in `short`.
+    at: Places
 }
 
-priv const SHORT_BITS: u32 = 12
-/// Buckets, times ways.
-priv const CELLS: u32 = 1 << 15
+@derive(Copy)
+priv struct Places { cell: u32, short: u32 }
+
 priv const POSITION: u32 = 0xf_ffff
 
-priv fn Table.new() -> Table { Table { cells: Vec.filled(CELLS.to_u64() * 4, 0), short: Vec.filled(1 << 12, 0) } }
+/// For `n` positions.
+@overflow(wrap)
+priv fn Table.new(n: u64) -> Table {
+    let bits = index_bits(n, 15)
+    let few = std.num.min(bits, 12)
+    Table { cells: Vec.filled(4u64 << bits.to_u64(), 0), short: Vec.filled(1u64 << few.to_u64(), 0), at: Places { cell: 32 - bits, short: 32 - few } }
+}
 
 @inline(always)
 @overflow(wrap)
-priv fn bucket_of(h: u32, ways: u32) -> u64 { (((h >> 17) & ~(ways - 1)) * 4).to_u64() }
+priv fn short_of(v: u32, at: Places) -> u64 { ((v << 8).wrapping_mul(0x9e37_79b1) >> (at.short & 31)).to_u64() }
 
 @inline(always)
 @overflow(wrap)
-priv fn insert(mut cells: [u8], mut short: [u32], v: u32, at: u32, ways: u32) {
+priv fn bucket_of(h: u32, at: Places, ways: u32) -> u64 { (((h >> (at.cell & 31)) & ~(ways - 1)) * 4).to_u64() }
+
+@inline(always)
+@overflow(wrap)
+priv fn insert(mut cells: [u8], mut short: [u32], v: u32, at: u32, places: Places, ways: u32) {
     let h = v.wrapping_mul(0x9e37_79b1)
-    let b = bucket_of(h, ways)
+    let b = bucket_of(h, places, ways)
     let cell = std.simd.u32x8.splat((h << 12 & ~POSITION) | at)
     let bytes = [0u8; 32]
     cell.store(mut bytes, 0)
     let a = std.simd.u8x32.load(cells, b)
     std.simd.u8x32.alignr(std.simd.u8x32.load(bytes, 0), a, 28).store(mut cells, b)
     if ways == 16 { std.simd.u8x32.alignr(a, std.simd.u8x32.load(cells, b + 32), 28).store(mut cells, b + 32) }
-    short[hash4(v << 8, SHORT_BITS)] = at
+    short[short_of(v, places)] = at
 }
 
 /// Which cells of a bucket agree with `h`, newest in the lowest bit.
@@ -111,13 +123,13 @@ priv fn agreeing(cells: [u8], h: u32, b: u64, ways: u32) -> u32 {
 /// `at` counts from `base`, starting at 1.
 @inline(always)
 @overflow(wrap)
-priv fn best_match(src: [u8], pos: u64, to: u64, base: u64, cells: [u8], short: [u32], p: Prices, e: Effort) -> Found {
+priv fn best_match(src: [u8], pos: u64, to: u64, base: u64, cells: [u8], short: [u32], places: Places, p: Prices, e: Effort) -> Found {
     let best = Found { len: 3, dist: 0, gain: -100_000 }
     let v = std.bytes.load_u32_le(src, pos)
     let at = (pos - base).to_u32() + 1
     let h = v.wrapping_mul(0x9e37_79b1)
-    let b = bucket_of(h, 8)
-    let near = short[hash4(v << 8, SHORT_BITS)]
+    let b = bucket_of(h, places, 8)
+    let near = short[short_of(v, places)]
     let m = agreeing(cells, h, b, 8)
     if near != 0 && at - near <= 4096 {
         let q = base + near.to_u64() - 1
@@ -194,10 +206,10 @@ priv fn best_match(src: [u8], pos: u64, to: u64, base: u64, cells: [u8], short: 
 
 /// Puts in everything a part may refer back to.
 @overflow(wrap)
-priv fn prime(src: [u8], base: u64, from: u64, to: u64, ways: u32, mut cells: [u8], mut short: [u32]) {
+priv fn prime(src: [u8], base: u64, from: u64, to: u64, places: Places, ways: u32, mut cells: [u8], mut short: [u32]) {
     let q = base
     while q < from && q + 4 <= to {
-        insert(mut cells, mut short, std.bytes.load_u32_le(src, q), (q - base).to_u32() + 1, ways)
+        insert(mut cells, mut short, std.bytes.load_u32_le(src, q), (q - base).to_u32() + 1, places, ways)
         q += 1
     }
 }
@@ -206,25 +218,26 @@ priv fn prime(src: [u8], base: u64, from: u64, to: u64, ways: u32, mut cells: [u
 @overflow(wrap)
 pub fn parse_lazy(src: [u8], from: u64, to: u64, p: Prices, e: Effort, mut steps: Vec<u64>) {
     let base = from.saturating_sub(WINDOW)
-    let table = Table.new()
+    let table = Table.new(to - base)
+    let places = table.at
     let cells = table.cells.view_of_mut()
     let short = table.short.view_of_mut()
-    prime(src, base, from, to, 8, mut cells, mut short)
+    prime(src, base, from, to, places, 8, mut cells, mut short)
     let anchor = from
     let pos = from
     while pos + 8 <= to {
-        let m = best_match(src, pos, to, base, cells, short, p, e)
-        insert(mut cells, mut short, std.bytes.load_u32_le(src, pos), (pos - base).to_u32() + 1, 8)
+        let m = best_match(src, pos, to, base, cells, short, places, p, e)
+        insert(mut cells, mut short, std.bytes.load_u32_le(src, pos), (pos - base).to_u32() + 1, places, 8)
         if m.gain + m.len.to_i32() * p.usual <= 0 {
             pos += 1 + ((pos - anchor) >> 5)
             continue
         }
         let ahead = e.lazy
         while ahead > 0 && m.len < e.nice && pos + 9 <= to {
-            let n = best_match(src, pos + 1, to, base, cells, short, p, e)
+            let n = best_match(src, pos + 1, to, base, cells, short, places, p, e)
             if n.gain - p.usual <= m.gain { break }
             pos += 1
-            insert(mut cells, mut short, std.bytes.load_u32_le(src, pos), (pos - base).to_u32() + 1, 8)
+            insert(mut cells, mut short, std.bytes.load_u32_le(src, pos), (pos - base).to_u32() + 1, places, 8)
             m = n
         }
         steps.push(step_of(pos - anchor, m.len, m.dist))
@@ -234,7 +247,7 @@ pub fn parse_lazy(src: [u8], from: u64, to: u64, p: Prices, e: Effort, mut steps
         // leave the window first.
         if m.len > 16 && m.dist <= 8 { pos = end - 3 }
         while pos < end {
-            if pos + 4 <= to { insert(mut cells, mut short, std.bytes.load_u32_le(src, pos), (pos - base).to_u32() + 1, 8) }
+            if pos + 4 <= to { insert(mut cells, mut short, std.bytes.load_u32_le(src, pos), (pos - base).to_u32() + 1, places, 8) }
             pos += 1
         }
         anchor = end
@@ -256,10 +269,11 @@ pub fn parse_lazy(src: [u8], from: u64, to: u64, p: Prices, e: Effort, mut steps
 @overflow(wrap)
 pub fn parse_optimal(src: [u8], from: u64, to: u64, p: Prices, e: Effort, mut steps: Vec<u64>) {
     let base = from.saturating_sub(WINDOW)
-    let table = Table.new()
+    let table = Table.new(to - base)
+    let places = table.at
     let cells = table.cells.view_of_mut()
     let short = table.short.view_of_mut()
-    prime(src, base, from, to, 16, mut cells, mut short)
+    prime(src, base, from, to, places, 16, mut cells, mut short)
     let n = to - from
     // Per position: the cost of getting there in the high half, and how the last step got there in
     // the low half, as length (0 for a literal) and distance minus 1.
@@ -286,7 +300,7 @@ pub fn parse_optimal(src: [u8], from: u64, to: u64, p: Prices, e: Effort, mut st
             above = 4 + same_bytes(src, pos - e.stride + 4, pos + 4, max - 4)
             offer(mut best, at, if above >= e.nice { above } else { 3 }, above, e.stride.to_u32(), cost, p)
         }
-        let near = short[hash4(v << 8, SHORT_BITS)]
+        let near = short[short_of(v, places)]
         if near != 0 && here - near <= 8192 {
             let c = base + near.to_u64() - 1
             if (std.bytes.load_u32_le(src, c) ^ v) & 0xff_ffff == 0 {
@@ -295,7 +309,7 @@ pub fn parse_optimal(src: [u8], from: u64, to: u64, p: Prices, e: Effort, mut st
             }
         }
         let h = v.wrapping_mul(0x9e37_79b1)
-        let b = bucket_of(h, 16)
+        let b = bucket_of(h, places, 16)
         let m = agreeing(cells, h, b, 16)
         while m != 0 {
             let c = std.bytes.load_u32_le(cells, b + m.trailing_zeros().to_u64() * 4) & POSITION
@@ -312,7 +326,7 @@ pub fn parse_optimal(src: [u8], from: u64, to: u64, p: Prices, e: Effort, mut st
                 }
             }
         }
-        insert(mut cells, mut short, v, here, 16)
+        insert(mut cells, mut short, v, here, places, 16)
         at += 1
         if above > known { known = above; far = true }
         if known >= e.nice {
@@ -322,7 +336,7 @@ pub fn parse_optimal(src: [u8], from: u64, to: u64, p: Prices, e: Effort, mut st
             let skip = std.num.min(end, n)
             while at < skip {
                 let k = from + at
-                if k + 4 <= to && (far || at + 4 > skip) { insert(mut cells, mut short, std.bytes.load_u32_le(src, k), (k - base).to_u32() + 1, 16) }
+                if k + 4 <= to && (far || at + 4 > skip) { insert(mut cells, mut short, std.bytes.load_u32_le(src, k), (k - base).to_u32() + 1, places, 16) }
                 at += 1
             }
         }

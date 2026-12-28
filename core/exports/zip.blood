@@ -20,7 +20,7 @@ pub fn ti_png_encode(im: [u8], kind: u32, px: u64, linesize: u64, origin: u64, w
     let end = dict + (row + 1) * h
     let n = provide { std.tasks.PoolTasks } {
         let stride = row + 1
-        let step = turboimg.par.chunk_bytes(stride, h, 4, std.tasks.Tasks.width())
+        let step = if stride * h < 200_000 { stride * h } else { turboimg.par.chunk_bytes(stride, h, 2, std.tasks.Tasks.width()) }
         std.tasks.par_for_chunks_mut(mut scratch[dict..end], step) { i, mut band =>
             turboimg.png.filter_rows(im, s, i * (step / stride), mut band)
         }
@@ -61,7 +61,7 @@ pub fn ti_zlib_state_size() -> u64 { std.mem.size_of<turboimg.deflate.Resume>() 
 @export("ti_zlib_resume")
 pub fn ti_zlib_resume(src: [u8], mut state: turboimg.deflate.Resume, limit: u64, mut out: [u8], mut consumed: u64, mut pos: u64) -> i32 {
     if out.len() < limit { return -100 }
-    let t = turboimg.deflate.Tables.new()
+    let t = turboimg.deflate.Tables.sized(src.len())
     let code = turboimg.deflate.inflate_run(src, mut state, mut t, mut out, limit, mut consumed)
     pos = state.pos
     code + 2
@@ -94,6 +94,41 @@ pub fn ti_png_decode(data: [u8], n: u64, kind: u32, scale: u32, bits: u64, px: u
         turboimg.deflate.inflate_whole(data, n, mut scratch, mut raw, size) && turboimg.png.decode_image(raw, size, f, w, h, interlaced != 0, mut out)
     }
     if good { turboimg.OK } else { turboimg.MALFORMED }
+}
+
+/// `ti_png_walk`, `ti_png_join` and `ti_png_decode` in one call for a small image, where calls cost
+/// more than pixels. `file[at..]` starts with the first chunk's data and nothing comes after `file`. Answers 1
+/// plus the distance from `at` to where the data ends, and the number of frame headers passed above 40 bits; or
+/// `MALFORMED` for anything out of the ordinary.
+@export("ti_png_load")
+pub fn ti_png_load(file: [u8], at: u64, first: u64, sequence: i64, kind: u32, scale: u32, bits: u64, px: u64, w: u64, h: u64, interlaced: u32, mut out: [u8]) -> i64 {
+    let f = match format_of(kind, scale, bits, px, w, h, out.len()) { .Some(f) => f, .None => return -1 }
+    if at > file.len() { return -1 }
+    let rest = file[at..file.len()]
+    let found = turboimg.png.walk(rest, first, sequence, true)
+    if found.status != 1 { return -3 }
+    let size = turboimg.png.stream_size(f, w, h, interlaced != 0)
+    let raw: Vec<u8> = Vec.with_capacity_u8(size + 16)
+    let _ = raw.write_zeroed_u8(size + 16) { mut b => b.len() }
+    let r = turboimg.deflate.Resume.new()
+    let t = turboimg.deflate.Tables.sized(found.data)
+    let used: u64 = 0
+    let code = provide { std.tasks.PoolTasks } {
+        if found.chunks == 1 {
+            turboimg.deflate.inflate_run(rest[0..first], mut r, mut t, mut raw.view_of_mut(), size, mut used)
+        } else {
+            let whole: Vec<u8> = Vec.with_capacity_u8(found.data)
+            let _ = whole.write_zeroed_u8(found.data) { mut b =>
+                let _ = turboimg.png.join(rest, first, found.chunks, mut b)
+                b.len()
+            }
+            turboimg.deflate.inflate_run(whole, mut r, mut t, mut raw.view_of_mut(), size, mut used)
+        }
+    }
+    if code != turboimg.deflate.ENDED || r.pos != size || used != found.data { return -3 }
+    if !(provide { std.tasks.PoolTasks } { turboimg.png.decode_image(raw, size, f, w, h, interlaced != 0, mut out) }) { return -3 }
+    let frames = if found.sequence > sequence { (found.sequence - sequence).to_u64() } else { 0 }
+    (found.end + 1 + (frames << 40)).to_i64()
 }
 
 /// Where the first row that ends in `raw[from..to]` and has an unknown filter starts, or `to`.

@@ -143,20 +143,22 @@ pub fn build_table(kind: Alphabet, lens: [u8], bits: u64, mut table: [u32]) -> b
 /// Joins entries whose bits hold two or three whole literals. Goes from the top down, so that the
 /// shorter indexes it reads are still single.
 @overflow(wrap)
-pub fn join_literals(mut table: [u32]) {
-    if table.len() < LIT_SIZE { return }
-    let i: u64 = LIT_SIZE
+pub fn join_literals(mut table: [u32], bits: u64) {
+    let i: u64 = 1u64 << bits
+    if table.len() < i { return }
+    let mask = i - 1
+    let most = bits.to_u32()
     while i > 0 {
         i -= 1
         let e = table[i]
         if e & 0xc0 == 0 { continue }
         let n = e & 63
-        let f = table[(i >> n.to_u64()) & 4095]
+        let f = table[(i >> n.to_u64()) & mask]
         let m = n + (f & 63)
-        if f & 0xc0 == 0 || m > 12 { continue }
-        let g = table[(i >> m.to_u64()) & 4095]
+        if f & 0xc0 == 0 || m > most { continue }
+        let g = table[(i >> m.to_u64()) & mask]
         let o = m + (g & 63)
-        if g & 0xc0 == 0 || o > 12 {
+        if g & 0xc0 == 0 || o > most {
             table[i] = ((e & 0xff00) | ((f & 0xff00) << 8)) | 128 | m
         } else {
             table[i] = ((e & 0xff00) | ((f & 0xff00) << 8)) | ((g & 0xff00) << 16) | 192 | o

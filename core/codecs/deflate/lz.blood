@@ -35,27 +35,31 @@ pub struct Effort {
 @overflow(wrap)
 priv fn hash4(v: u32, bits: u32) -> u64 { (v.wrapping_mul(0x9e37_79b1) >> (32 - bits)).to_u64() }
 
-priv const FAST_BITS: u32 = 14
+/// Bits of table index for `n` positions: a table much bigger than its contents only costs time to clear.
+@inline
+@overflow(wrap)
+pub fn index_bits(n: u64, most: u32) -> u32 { std.num.clamp(65 - (n | 1).leading_zeros().to_u32(), 8, most) }
 
 /// One probe per position, and longer strides the longer nothing turns up. Used on its own at
 /// level 1, and at higher levels to learn what symbols cost before the real search.
 @overflow(wrap)
 pub fn parse_fast(src: [u8], from: u64, to: u64, p: Prices, stride: u64, mut steps: Vec<u64>) {
     let above = if stride == 0 || stride > WINDOW { 0 } else { stride }
-    let seen: Vec<u32> = Vec.filled(1 << FAST_BITS.to_u64(), 0)
-    let table = seen.view_of_mut()
     let base = from.saturating_sub(WINDOW)
+    let bits = index_bits(to - base, 14)
+    let seen: Vec<u32> = Vec.filled(1 << bits.to_u64(), 0)
+    let table = seen.view_of_mut()
     // Prime with the tail of what came before; a sparse sample is enough here.
     let q = base
     while q + 4 <= from {
-        table[hash4(std.bytes.load_u32_le(src, q), FAST_BITS)] = (q - base).to_u32() + 1
+        table[hash4(std.bytes.load_u32_le(src, q), bits)] = (q - base).to_u32() + 1
         q += 3
     }
     let anchor = from
     let pos = from
     while pos + 8 <= to {
         let v = std.bytes.load_u32_le(src, pos)
-        let h = hash4(v, FAST_BITS)
+        let h = hash4(v, bits)
         let e = table[h].to_u64()
         table[h] = (pos - base).to_u32() + 1
         let cand = base + e - 1
@@ -85,7 +89,7 @@ pub fn parse_fast(src: [u8], from: u64, to: u64, p: Prices, stride: u64, mut ste
         steps.push(step_of(pos - anchor, len, dist))
         pos += len
         anchor = pos
-        if pos + 4 <= to { table[hash4(std.bytes.load_u32_le(src, pos - 2), FAST_BITS)] = (pos - 2 - base).to_u32() + 1 }
+        if pos + 4 <= to { table[hash4(std.bytes.load_u32_le(src, pos - 2), bits)] = (pos - 2 - base).to_u32() + 1 }
         // A run goes on in steps of 258 with nothing left to look up.
         while len == MAX_MATCH && dist <= 8 && pos + 8 <= to {
             len = same_bytes(src, pos - dist, pos, std.num.min(MAX_MATCH, to - pos))

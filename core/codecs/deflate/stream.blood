@@ -106,7 +106,7 @@ pub fn Resume.new() -> Resume {
 pub fn inflate_whole(input: [u8], size: u64, mut scratch: [u8], mut out: [u8], limit: u64) -> bool needs { std.tasks.Tasks } {
     if inflate_parallel(input, size, mut scratch, mut out, limit) { return true }
     let r = Resume.new()
-    let t = Tables.new()
+    let t = Tables.sized(size)
     let consumed: u64 = 0
     inflate_run(input[0..size], mut r, mut t, mut out, limit, mut consumed) == ENDED && r.pos == limit && consumed == size
 }
