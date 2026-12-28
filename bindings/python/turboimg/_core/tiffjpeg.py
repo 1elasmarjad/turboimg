@@ -28,13 +28,14 @@ def frame(data: bytes):
     """Width, height, bits and sampling factors from the frame header, or None."""
     at = 2
     while at + 9 < len(data):
-        if data[at] != 0xFF:
-            return None
+        if data[at] != 0xFF:  # libjpeg steps over stray bytes between segments
+            at += 1
+            continue
         mark = data[at + 1]
         if mark == 0xFF:
             at += 1
             continue
-        if mark == 0xD8 or 0xD0 <= mark <= 0xD7 or mark == 1:
+        if mark in (0, 1, 0xD8) or 0xD0 <= mark <= 0xD7:
             at += 2
             continue
         size = data[at + 2] << 8 | data[at + 3]
@@ -70,7 +71,9 @@ def decode_stream(src: bytes, space: int, out: int, w: int, rows: int, stride: i
             _scratch.give(m)
         if status != TOO_SMALL:
             break
-    if status not in (MALFORMED, TRUNCATED):
+    if status == MALFORMED:  # libjpeg gives up on the strip, and so does libtiff
+        raise Broken
+    if status != TRUNCATED:
         check(status)
 
 

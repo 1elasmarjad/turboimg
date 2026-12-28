@@ -69,8 +69,9 @@ class Directory:
             self.entries.setdefault(tag, (kind, count, value))
         self.header = n_head + n * n_entry + (24 if self.big else 12)
 
-    def values(self, tag: int, limit: int | None = None) -> tuple | None:
-        """The numbers of an entry; None when it is missing, `Broken` when it can't be read."""
+    def values(self, tag: int, limit: int | None = None, clip: bool = False) -> tuple | None:
+        """The numbers of an entry; None when it is missing, `Broken` when it can't be read. With `clip`,
+        only the first `limit` have to be inside the file."""
         found = self.entries.get(tag)
         if found is None:
             return None
@@ -82,7 +83,7 @@ class Directory:
             raise Broken
         if limit is not None:
             count = min(count, limit)
-        raw = self._bytes(kind, count, found[1], value)
+        raw = self._bytes(kind, count, count if clip else found[1], value)
         nums = struct.unpack(f"{self.order}{count * 2 if kind in (5, 10) else count}{code[-1]}", raw)
         if kind in (5, 10):
             return tuple(a / b if b else 0.0 for a, b in zip(nums[::2], nums[1::2]))
@@ -225,5 +226,5 @@ class Directory:
                 self.counts = tuple(min(space, max(file - at, 0)) for at in self.offsets)
 
     def _padded(self, tag, n):
-        got = self.values(tag, n)
+        got = self.values(tag, n, clip=True)
         return got if len(got) == n else got + (0,) * (n - len(got))
