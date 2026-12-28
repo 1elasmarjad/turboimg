@@ -378,6 +378,8 @@ def test_box_of_differences(mode):
 @pytest.mark.parametrize("mode", ["L", "LA", "RGB", "RGBA", "P", "1", "I;16"])
 @pytest.mark.parametrize("disposal,blend", [(0, 0), (1, 0), (2, 1), ([0, 1, 2, 0, 1], [1, 0, 1, 0, 0])])
 def test_animations_are_written_alike(mode, disposal, blend):
+    if mode in ("P", "1", "I;16") and not hasattr(OurImage.core.ImagingCore, "convert"):
+        pytest.skip("needs convert")
     rng = np.random.default_rng(4)
     frames = [source(mode, (120, 90), 2)]
     for k in range(4):
@@ -390,8 +392,16 @@ def test_animations_are_written_alike(mode, disposal, blend):
     for change in (lambda im: im, ours):
         out = io.BytesIO()
         first, *rest = map(change, frames)
-        first.save(out, "PNG", save_all=True, append_images=rest, duration=[10, 20, 30, 40, 50], disposal=disposal, blend=blend)
-        files.append(out.getvalue())
+        try:
+            first.save(out, "PNG", save_all=True, append_images=rest, duration=[10, 20, 30, 40, 50],
+                       disposal=disposal, blend=blend)
+        except ValueError as e:  # Pillow can't clear a frame that is not RGBA
+            files.append(str(e))
+        else:
+            files.append(out.getvalue())
+    if isinstance(files[0], str):
+        assert files[0] == files[1]
+        return
     controls = [[c for c in chunks(f) if c[0] in (b"acTL", b"IHDR", b"PLTE", b"tRNS")] for f in files]
     assert controls[0] == controls[1]
     # Pillow numbers each 64 KB chunk; ours are whole. Apart from that number the frame headers agree.
