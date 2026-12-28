@@ -1,0 +1,284 @@
+/// Baseline entropy decoding on every core.
+///
+/// Huffman data has no index, but it heals: start anywhere, decode garbage for a while, and sooner or
+/// later the reader falls in step with the real codes. So each task starts at its own offset and reads a
+/// little past where the next one began. If the two ever agree on where an MCU starts, everything after
+/// that point is right, and only the block averages need correcting, by one constant per component.
+/// Restart markers, when there are any, make all that unnecessary: every one is a clean start.
+namespace turboimg.jpeg
+
+/// A run of correct MCUs inside one task's output.
+@derive(Copy)
+pub struct Piece {
+    /// Word offset of the task's region, and its first correct record.
+    start: u64,
+    rec: u64,
+    /// Number in the image of the first MCU, and how many there are.
+    first: u64,
+    count: u64,
+    /// What to add to each component's averages.
+    base: [i32; 4],
+}
+
+/// Where the coefficient words of a region start; records come before them, a small header first.
+@derive(Copy)
+pub struct Regions {
+    len: u64,
+    recs: u64,
+}
+
+pub const REGION_HEAD: u64 = 16
+/// Compressed bytes a task reads past its own part, to meet the next task's output.
+const OVERLAP: u64 = 1536
+
+@inline(always)
+pub fn words_at(r: Regions) -> u64 { REGION_HEAD + r.recs * RECORD }
+
+/// Room for `bytes` of scan data. A block takes at least two bits and a coefficient realistically 11.
+fn region_for(bytes: u64, blocks: u64, mcus: u64) -> Regions {
+    let recs = std.num.min(mcus + 2, bytes * 4 / std.num.max(1, blocks) + 2)
+    Regions { recs, len: (REGION_HEAD + recs * RECORD + bytes * 3 + 1024 + 15) & ~15u64 }
+}
+
+fn part_size(n: u64, width: u64) -> u64 { std.num.max(8192, std.num.min(65_536, div_up(n, width * 3))) }
+
+/// MCUs in the image's single scan and the blocks of each.
+pub fn scan_layout(h: Header) -> (u64, Layout) {
+    let lay = Layout { n: 0, comp: [0; 10], dc: [0; 10], ac: [0; 10] }
+    let single = h.scan_n == 1
+    for i in 0..h.scan_n {
+        let ci = h.scan[i]
+        let c = h.comps[ci]
+        for _ in 0..(if single { 1u32 } else { c.h * c.v }) {
+            if lay.n >= 10 { return (0, lay) }
+            lay.comp[lay.n] = ci
+            lay.dc[lay.n] = c.dc
+            lay.ac[lay.n] = c.ac
+            lay.n += 1
+        }
+    }
+    (if single { h.comps[h.scan[0]].wb * h.comps[h.scan[0]].hb } else { h.mcu_w * h.mcu_h }, lay)
+}
+
+/// Words of scratch the parallel decoder wants for `n` bytes of file after the scan header.
+pub fn scratch_words(h: Header, n: u64, width: u64) -> u64 {
+    let (mcus, lay) = scan_layout(h)
+    let part = part_size(n, width)
+    let parts = div_up(n, part) + 1
+    let r = region_for(part + OVERLAP, lay.n.to_u64(), mcus)
+    if h.restart == 0 { return parts * r.len }
+    // Parts are cut at restart markers, so they vary in size by up to double.
+    n * 12 + std.num.min(parts * (mcus + 2), n * 16 / std.num.max(1, lay.n.to_u64()) + 2 * parts) * RECORD + parts * 1100
+}
+
+/// Decodes one part from `bit` of its own data. Unless `known`, the start is a guess, and a bad code
+/// means guessing again a little further on.
+@overflow(wrap)
+fn decode_part(src: [u8], a: u64, b: u64, e: u64, t: FastTables, lay: Layout, bit: u64, pred: [i32; 4], known: bool, r: Regions, mut out: [u32]) {
+    let bytes = Vec.filled<u8>(e - a + 64, 0u8)
+    let own = unstuff(src, a, b, mut bytes.slice_mut(0, bytes.len()), 0)
+    let end = unstuff(src, b, e, mut bytes.slice_mut(0, bytes.len()), own)
+    let at = bit
+    let status = RUN_BAD
+    let c = start_at(bytes.view_of(), at, pred, 0, 0)
+    loop {
+        status = decode_run(bytes[0..end + 32], end * 8, t, lay, 0xffff_ffff, mut c, mut out, REGION_HEAD, words_at(r))
+        if status != RUN_BAD || known { break }
+        let fail = out[REGION_HEAD + c.m * RECORD + 1].to_u64()
+        // Garbage at the very end is what follows the last MCU, or cut off by the end of the overlap.
+        if fail + 4096 > end * 8 { break }
+        at = std.num.max(at, fail) + 1
+        c = start_at(bytes.view_of(), at, [0; 4], 0, 0)
+    }
+    out[0] = status
+    out[1] = c.m.to_u32()
+    out[2] = (own * 8).to_u32()
+    out[3] = (end * 8).to_u32()
+}
+
+/// Predictors from a record.
+@inline(always)
+@overflow(wrap)
+fn preds_of(words: [u32], at: u64) -> [i32; 4] {
+    let a = words[at + 2]
+    let b = words[at + 3]
+    [(a << 16).to_i32() >> 16, a.to_i32() >> 16, (b << 16).to_i32() >> 16, b.to_i32() >> 16]
+}
+
+/// The first MCU start that part `i` and the next one agree on, as a record number in each. When they
+/// never agree, `found` is false and the first number is part `i`'s first record past its own data.
+@overflow(wrap)
+fn meet(words: [u32], r: Regions, i: u64) -> (bool, u64, u64) {
+    let x = i * r.len
+    let y = x + r.len
+    let own = words[x + 2]
+    let end = words[x + 3]
+    let na = words[x + 1].to_u64() + 1
+    let nb = words[y + 1].to_u64() + 1
+    // Records are in bit order: halve down to the first one past the part's own data.
+    let lo: u64 = 0
+    let hi = na
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if words[x + REGION_HEAD + mid * RECORD + 1] < own { lo = mid + 1 } else { hi = mid }
+    }
+    let a = lo
+    let b: u64 = 0
+    while a < na && b < nb {
+        let ba = words[x + REGION_HEAD + a * RECORD + 1]
+        let bb = words[y + REGION_HEAD + b * RECORD + 1] + own
+        if ba > end { break }
+        if ba == bb { return (true, a, b) }
+        if ba < bb { a += 1 } else { b += 1 }
+    }
+    (false, lo, 0)
+}
+
+/// Decodes the scan without restart markers in `src[from..end]`.
+fn decode_guessing(src: [u8], from: u64, end: u64, n: u64, t: FastTables, lay: Layout, mcus: u64, mut words: [u32], mut pieces: Vec<Piece>) -> bool needs { std.tasks.Tasks } {
+    let part = part_size(n, std.tasks.Tasks.width())
+    let parts = div_up(end - from, part)
+    let r = region_for(part + OVERLAP, lay.n.to_u64(), mcus)
+    if parts == 0 || parts * r.len > words.len() { return false }
+    let cuts = Vec.with_capacity<u64>(parts + 1)
+    // A cut may not separate 0xff from its stuffed zero.
+    for i in 0..parts { let at = from + i * part; cuts.push(if i > 0 && src[at - 1] == 0xff { at + 1 } else { at }) }
+    cuts.push(end)
+    let cut = cuts.view_of()
+    let ends = Vec.with_capacity<u64>(parts)
+    for i in 0..parts {
+        let e = std.num.min(cut[i + 1] + OVERLAP, end)
+        ends.push(if e < end && src[e - 1] == 0xff { e + 1 } else { e })
+    }
+    let stop = ends.view_of()
+    std.tasks.par_for_chunks_mut(mut words[0..parts * r.len], r.len) { i, mut out =>
+        decode_part(src, cut[i], cut[i + 1], stop[i], t, lay, 0, [0; 4], i == 0, r, mut out)
+    }
+    let piece = Piece { start: 0, rec: 0, first: 0, count: 0, base: [0; 4] }
+    for i in 0..parts {
+        let x = i * r.len
+        let m = words[x + 1].to_u64()
+        if words[x] == RUN_FULL { return false }
+        if piece.first + (m - piece.rec) >= mcus {
+            // The last MCU must have ended inside the data.
+            piece.count = mcus - piece.first
+            let last = words[x + REGION_HEAD + (piece.rec + piece.count) * RECORD + 1]
+            pieces.push(piece)
+            return i + 1 == parts && last <= words[x + 3]
+        }
+        if i + 1 == parts { return false }
+        let (found, a, b) = meet(words, r, i)
+        if a > m || a < piece.rec { return false }
+        let mine = preds_of(words, x + REGION_HEAD + a * RECORD)
+        piece.count = a - piece.rec
+        pieces.push(piece)
+        piece.first += piece.count
+        piece.start = x + r.len
+        if found {
+            let theirs = preds_of(words, piece.start + REGION_HEAD + b * RECORD)
+            for c in 0..4u32 { piece.base[c] += mine[c] - theirs[c] }
+            piece.rec = b
+        } else {
+            // The guess never came good: decode that part again, now that its start is known.
+            let bit = (words[x + REGION_HEAD + a * RECORD + 1] - words[x + 2]).to_u64()
+            decode_part(src, cut[i + 1], cut[i + 2], stop[i + 1], t, lay, bit, mine, true, r, mut words[x + r.len..x + 2 * r.len])
+            piece.rec = 0
+        }
+    }
+    false
+}
+
+/// Decodes segments `s0..s1` between restart markers. Region word 0 says whether all of it was clean.
+@overflow(wrap)
+fn decode_segments(src: [u8], from: u64, end: u64, marks: [u32], s0: u64, s1: u64, t: FastTables, lay: Layout, every: u64, mcus: u64, r: Regions, mut out: [u32]) {
+    let c = Cursor { p: 0, buf: 0, cnt: 0, pred: [0; 4], n: 0, m: 0 }
+    let longest: u64 = 0
+    for s in s0..s1 {
+        let a = if s == 0 { from } else { from + marks[s - 1].to_u64() + 2 }
+        let b = if s < marks.len() { from + marks[s].to_u64() } else { end }
+        longest = std.num.max(longest, b - a)
+    }
+    let bytes = Vec.filled<u8>(longest + 64, 0u8)
+    out[0] = RUN_BAD
+    for s in s0..s1 {
+        let a = if s == 0 { from } else { from + marks[s - 1].to_u64() + 2 }
+        let b = if s < marks.len() { from + marks[s].to_u64() } else { end }
+        let n = unstuff(src, a, b, mut bytes.slice_mut(0, bytes.len()), 0)
+        for i in 0..32u64 { bytes[n + i] = 0 }
+        c = start_at(bytes.view_of(), 0, [0; 4], c.n, c.m)
+        let want = std.num.min(every, mcus - s * every)
+        let status = decode_run(bytes[0..n + 32], 0xffff_ffff_ffff, t, lay, c.m + want, mut c, mut out, REGION_HEAD, words_at(r))
+        if status != RUN_DONE || c.p * 8 - c.cnt > n * 8 { return }
+    }
+    out[0] = RUN_DONE
+    out[1] = c.m.to_u32()
+}
+
+fn decode_restarts(src: [u8], from: u64, end: u64, n: u64, marks: [u32], every: u64, t: FastTables, lay: Layout, mcus: u64, mut words: [u32], mut out_s: Sparse) -> bool needs { std.tasks.Tasks } {
+    let segs = marks.len() + 1
+    if segs != div_up(mcus, every) { return false }
+    let longest: u64 = 0
+    for s in 0..segs {
+        let a = if s == 0 { 0u64 } else { marks[s - 1].to_u64() + 2 }
+        let b = if s + 1 < segs { marks[s].to_u64() } else { end - from }
+        if s + 1 < segs && src[from + b + 1].to_u64() != 0xd0 + (s & 7) { return false }
+        longest = std.num.max(longest, b - a)
+    }
+    let part = std.num.max(part_size(n, std.tasks.Tasks.width()), longest)
+    // Whole segments go to the part where they start.
+    let firsts = Vec.with_capacity<u64>(256)
+    firsts.push(0)
+    let limit = part
+    for s in 1..segs { if marks[s - 1].to_u64() + 2 >= limit { firsts.push(s); limit = marks[s - 1].to_u64() + 2 + part } }
+    let parts = firsts.len()
+    firsts.push(segs)
+    let r = region_for(part * 2, lay.n.to_u64(), mcus)
+    if parts * r.len > words.len() { return false }
+    out_s.r = r
+    let f = firsts.view_of()
+    std.tasks.par_for_chunks_mut(mut words[0..parts * r.len], r.len) { i, mut out =>
+        decode_segments(src, from, end, marks, f[i], f[i + 1], t, lay, every, mcus, r, mut out)
+    }
+    for i in 0..parts {
+        if words[i * r.len] != RUN_DONE { return false }
+        out_s.pieces.push(Piece { start: i * r.len, rec: 0, first: f[i] * every, count: words[i * r.len + 1].to_u64(), base: [0; 4] })
+    }
+    true
+}
+
+/// What the parallel decoder found: the regions' shape and the pieces in image order.
+pub struct Sparse {
+    r: Regions,
+    lay: Layout,
+    pieces: Vec<Piece>,
+}
+
+/// Entropy-decodes a single-scan baseline image. On success `h.pos` is at the marker after the scan.
+/// False means the careful decoder has to do it; nothing in `h` has changed then.
+pub fn fast_image(src: [u8], mut h: Header, mut words: [u32], mut s: Sparse) -> bool needs { std.tasks.Tasks } {
+    let (mcus, lay) = scan_layout(h)
+    if h.many || mcus == 0 || h.pos >= src.len() { return false }
+    fill_std_tables(mut h)
+    let t = new_tables()
+    if !build_tables(h, mut t) { return false }
+    let n = src.len() - h.pos
+    let marks = Vec.with_capacity<u32>(16)
+    let (ok, end) = split_scan(src, h.pos, mut words, mut marks)
+    if !ok || end <= h.pos { return false }
+    s.lay = lay
+    if h.restart == 0 {
+        if marks.len() != 0 { return false }
+        s.r = region_for(part_size(n, std.tasks.Tasks.width()) + OVERLAP, lay.n.to_u64(), mcus)
+        if !decode_guessing(src, h.pos, end, n, t, lay, mcus, mut words, mut s.pieces) { return false }
+    } else {
+        if !decode_restarts(src, h.pos, end, n, marks.view_of(), h.restart.to_u64(), t, lay, mcus, mut words, mut s) { return false }
+    }
+    h.pos = end
+    // A missing end marker is fine once the picture is complete; a second scan is for the careful decoder.
+    let st = read_markers(src, mut h)
+    st == AT_END || st == turboimg.TRUNCATED
+}
+
+pub fn new_sparse() -> Sparse {
+    Sparse { r: Regions { len: 0, recs: 0 }, lay: Layout { n: 0, comp: [0; 10], dc: [0; 10], ac: [0; 10] }, pieces: Vec.with_capacity<Piece>(80) }
+}

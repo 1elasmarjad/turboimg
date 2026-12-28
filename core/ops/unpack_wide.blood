@@ -1,0 +1,214 @@
+/// Unpackers that do arithmetic: single bands, premultiplied and packed colour, PhotoYCC, and the
+/// integer and float widenings behind modes `I` and `F`.
+namespace turboimg.ops
+
+/// Writes one band and keeps the other three.
+pub fn unpack_band(op: u32, mut d: [u8], s: [u8], n: u64) {
+    let band = ((op - UNPACK_BAND) % 4).to_u64()
+    let wide = op >= UNPACK_BAND16L
+    let step: u64 = if wide { 2 } else { 1 }
+    let skip: u64 = if wide && op < UNPACK_BAND16B { 1 } else { 0 }
+    let flip: u8 = if !wide && op >= UNPACK_BAND_I { 255 } else { 0 }
+    put_every4(mut d, band, s, step, skip, flip, n)
+}
+
+/// `d[i * 4 + band] = s[i * step + skip] ^ flip`.
+pub fn put_every4(mut d: [u8], band: u64, s: [u8], step: u64, skip: u64, flip: u8, n: u64) {
+    let i: u64 = 0
+    if step == 1 {
+        let t: [u8; 32] = [128; 32]
+        for p in 0..4 { t[p * 4 + band] = p.to_u8(); t[16 + p * 4 + band] = (4 + p).to_u8() }
+        let pick = std.simd.u8x32.from_array(t)
+        let keeps: [u8; 32] = [255; 32]
+        for p in 0..8 { keeps[p * 4 + band] = 0 }
+        let keep = std.simd.u8x32.from_array(keeps)
+        let ones = std.simd.u8x32.splat(flip) ^ (std.simd.u8x32.splat(flip) & keep)
+        while i + 16 <= n {
+            // The same 16 bytes in both halves, so each half can reach the ones it needs.
+            let v = std.simd.u8x16.load(s, i).to_array()
+            let both = std.simd.u8x32.from_array([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15],
+                v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]])
+            let new = std.simd.u8x32.swizzle(both, pick) ^ ones
+            ((std.simd.u8x32.load(d, i * 4) & keep) | new).store(mut d, i * 4)
+            i += 8
+        }
+    }
+    while i < n {
+        d[i * 4 + band] = s[i * step + skip] ^ flip
+        i += 1
+    }
+}
+
+/// `v * 255 / a`, cut to 255. Exact in f32: the numerator has 16 bits and the quotient is never
+/// closer than 1/255 below a whole number.
+@inline(always)
+priv fn divide_alpha(v: u32, a: u32) -> u32 {
+    std.num.min(255, v * 255 / a)
+}
+
+priv fn unpremultiply_row(mut d: [u8], s: [u8], n: u64, l: Layout) {
+    turboimg.ops.shuffle_to4(l, mut d[0..n * 4], s, n)
+    turboimg.ops.unpremultiply(mut d[0..n * 4])
+}
+
+/// Divides R, G and B by alpha in place. Transparent pixels become zero.
+pub fn unpremultiply(mut d: [u8]) {
+    let n = d.len() / 4
+    for i in 0..n {
+        let p = std.bytes.load_u32_le(d, i * 4)
+        let a = p >> 24
+        if a == 255 { continue }
+        let out: u32 = 0
+        if a != 0 {
+            out = divide_alpha(p & 255, a) | (divide_alpha((p >> 8) & 255, a) << 8) | (divide_alpha((p >> 16) & 255, a) << 16) | (a << 24)
+        }
+        std.bytes.store_u32_le_slice(mut d, i * 4, out)
+    }
+}
+
+/// 5-bit to 8-bit: `v * 255 / 31`.
+@inline(always)
+priv fn five(v: u32) -> u32 { ((v & 31) * 255) / 31 }
+
+@inline(always)
+priv fn six(v: u32) -> u32 { ((v & 63) * 255) / 63 }
+
+@inline(always)
+priv fn four(v: u32) -> u32 { (v & 15) * 17 }
+
+@inline(always)
+priv fn rgba_word(r: u32, g: u32, b: u32, a: u32) -> u32 { r | (g << 8) | (b << 16) | (a << 24) }
+
+@inline(always)
+priv fn packed16(op: u32, p: u32) -> u32 {
+    match op {
+        70 => rgba_word(five(p), five(p >> 5), five(p >> 10), 255)
+        71 => rgba_word(five(p >> 10), five(p >> 5), five(p), 255)
+        72 => rgba_word(five(p), five(p >> 5), five(p >> 10), (p >> 15) * 255)
+        73 => rgba_word(five(p >> 10), five(p >> 5), five(p), (p >> 15) * 255)
+        74 => rgba_word(five(p >> 10), five(p >> 5), five(p), 255 - (p >> 15) * 255)
+        75 => rgba_word(five(p), six(p >> 5), five(p >> 11), 255)
+        76 => rgba_word(five(p >> 11), six(p >> 5), five(p), 255)
+        77 => rgba_word(four(p), four(p >> 4), four(p >> 8), 255)
+        _ => rgba_word(four(p), four(p >> 4), four(p >> 8), four(p >> 12))
+    }
+}
+
+@inline(always)
+priv fn clip_u8(v: i32) -> u32 { std.num.max(0, std.num.min(255, v)).to_u32() }
+
+@inline(always)
+priv fn ycc_word(y: u32, cb: u32, cr: u32) -> u32 {
+    let l = YCC_L[y.to_u64()].to_i32()
+    let r = l + YCC_CR[cr.to_u64()].to_i32()
+    let g = l + YCC_GR[cr.to_u64()].to_i32() + YCC_GB[cb.to_u64()].to_i32()
+    let b = l + YCC_CB[cb.to_u64()].to_i32()
+    clip_u8(r) | (clip_u8(g) << 8) | (clip_u8(b) << 16)
+}
+
+@inline(always)
+pub fn muldiv255(a: u32, b: u32) -> u32 {
+    let t = a * b + 128
+    ((t >> 8) + t) >> 8
+}
+
+/// CMYK to RGB the simple way, as `cmyk2rgb` in Pillow's `Convert.c`. Returns R, G, B and 255.
+@inline(always)
+pub fn cmyk_word(p: u32) -> u32 {
+    let nk = 255 - (p >> 24)
+    let r = nk - muldiv255(p & 255, nk)
+    let g = nk - muldiv255((p >> 8) & 255, nk)
+    let b = nk - muldiv255((p >> 16) & 255, nk)
+    rgba_word(r, g, b, 255)
+}
+
+/// Runs the ops from `UNPACK_RGBa` to `UNPACK_CMYK2RGB`.
+pub fn unpack_colour(op: u32, mut d: [u8], s: [u8], n: u64) {
+    if op <= UNPACK_BGRa {
+        let l = match op {
+            64 => turboimg.ops.unpack_layout(UNPACK_CMYKI)
+            65 => turboimg.ops.unpack_layout(UNPACK_SKIP1)
+            66 => turboimg.ops.unpack_layout(UNPACK_SKIP2)
+            67 => turboimg.ops.unpack_layout(UNPACK_RGBA16L)
+            68 => turboimg.ops.unpack_layout(UNPACK_RGBA16B)
+            _ => turboimg.ops.unpack_layout(UNPACK_BGRA)
+        }
+        if op == UNPACK_RGBa { l.flip = 0 }
+        unpremultiply_row(mut d, s, n, l)
+        return
+    }
+    if op <= UNPACK_RGBA4B {
+        for i in 0..n {
+            let p = s[i * 2].to_u32() | (s[i * 2 + 1].to_u32() << 8)
+            std.bytes.store_u32_le_slice(mut d, i * 4, packed16(op, p))
+        }
+        return
+    }
+    if op == UNPACK_YCC {
+        for i in 0..n {
+            let w = ycc_word(s[i * 3].to_u32(), s[i * 3 + 1].to_u32(), s[i * 3 + 2].to_u32())
+            std.bytes.store_u32_le_slice(mut d, i * 4, w | 0xff000000)
+        }
+        return
+    }
+    if op == UNPACK_YCCA {
+        for i in 0..n {
+            let a = s[i * 4 + 3].to_u32()
+            let v: [u32; 3] = [0, 0, 0]
+            // Pillow keeps the quotient in a byte without clipping it.
+            if a != 0 { for k in 0..3 { v[k] = (s[i * 4 + k].to_u32() * 255 / a) & 255 } }
+            std.bytes.store_u32_le_slice(mut d, i * 4, ycc_word(v[0], v[1], v[2]) | (a << 24))
+        }
+        return
+    }
+    for i in 0..n { std.bytes.store_u32_le_slice(mut d, i * 4, cmyk_word(std.bytes.load_u32_le(s, i * 4))) }
+}
+
+@inline(always)
+priv fn sample16(s: [u8], i: u64, big: bool) -> u32 {
+    let a = s[i * 2].to_u32()
+    let b = s[i * 2 + 1].to_u32()
+    if big { (a << 8) | b } else { a | (b << 8) }
+}
+
+/// Runs the ops from `UNPACK_I8` up to the bands: anything to int32 or float32.
+pub fn unpack_number(op: u32, mut d: [u8], s: [u8], n: u64) {
+    if op >= UNPACK_F64F {
+        for i in 0..n {
+            let raw = std.bytes.load_u64_le(s, i * 8)
+            let v = std.f64.from_bits(if op == UNPACK_F64BF { raw.swap_bytes() } else { raw })
+            std.bytes.store_u32_le_slice(mut d, i * 4, v.to_f32().to_bits())
+        }
+        return
+    }
+    if op >= UNPACK_F32 {
+        let big = op >= UNPACK_F32B
+        let signed = op == UNPACK_F32S || op == UNPACK_F32BS
+        for i in 0..n {
+            let raw = std.bytes.load_u32_le(s, i * 4)
+            let v = if big { raw.swap_bytes() } else { raw }
+            let f = if signed { v.to_i32().to_f32() } else { v.to_f32() }
+            std.bytes.store_u32_le_slice(mut d, i * 4, f.to_bits())
+        }
+        return
+    }
+    let float = op >= UNPACK_F8
+    let k = if float { op - UNPACK_F8 } else { op - UNPACK_I8 }
+    // Subtracting the sign bit after flipping it extends the sign.
+    if k <= 1 {
+        let sign: i32 = if k == 1 { 128 } else { 0 }
+        if float {
+            for i in 0..n { std.bytes.store_u32_le_slice(mut d, i * 4, ((s[i].to_i32() ^ sign) - sign).to_f32().to_bits()) }
+        } else {
+            for i in 0..n { std.bytes.store_u32_le_slice(mut d, i * 4, ((s[i].to_i32() ^ sign) - sign).to_u32()) }
+        }
+        return
+    }
+    let big = k >= 4
+    let sign: i32 = if k % 2 == 1 { 32768 } else { 0 }
+    if float {
+        for i in 0..n { std.bytes.store_u32_le_slice(mut d, i * 4, ((sample16(s, i, big).to_i32() ^ sign) - sign).to_f32().to_bits()) }
+    } else {
+        for i in 0..n { std.bytes.store_u32_le_slice(mut d, i * 4, ((sample16(s, i, big).to_i32() ^ sign) - sign).to_u32()) }
+    }
+}

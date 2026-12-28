@@ -1,49 +1,65 @@
 /// C entry points of the JPEG codec.
 namespace turboimg
 
-/// Reads a JPEG header up to its first scan. `info` gets width, height, components, whether it needs a
-/// dense coefficient buffer, and how many bytes of scratch `ti_jpeg_decode` wants in fast and careful mode.
+/// Reads a JPEG header up to its first scan. `info` gets width, height, components, whether it needs full
+/// coefficient blocks from the start, 32-bit words of scratch for the parallel decoder, and 16-bit values
+/// of scratch for the careful one, and the offset of the first scan's data.
 @export("ti_jpeg_header")
 pub fn ti_jpeg_header(src: [u8], mut info: [u64]) -> i32 {
     if info.len() < 8 { return turboimg.BAD_ARG }
     let h = turboimg.jpeg.new_header()
-    let st = turboimg.jpeg.read_markers(src, mut h)
-    if st == turboimg.jpeg.AT_END { return turboimg.TRUNCATED }
-    if st != turboimg.jpeg.AT_SCAN { return st }
-    st = turboimg.jpeg.setup(mut h)
+    let st = turboimg.jpeg.open_image(src, mut h)
     if st != turboimg.OK { return st }
     info[0] = h.w
     info[1] = h.h
     info[2] = h.n.to_u64()
     info[3] = if h.many { 1 } else { 0 }
-    info[4] = h.blocks * 128
-    info[5] = h.blocks * 128
+    info[4] = provide { std.tasks.PoolTasks } { turboimg.jpeg.scratch_words(h, src.len() - h.pos, std.tasks.Tasks.width()) }
+    info[5] = h.blocks * 64
+    info[6] = h.pos
     turboimg.OK
 }
 
+/// Where the first end-of-image marker at or after `from` ends, or 0 if there is none.
+@export("ti_jpeg_end")
+pub fn ti_jpeg_end(src: [u8], from: u64) -> u64 { turboimg.jpeg.find_pair(src, from, 0xff, 0xd9) }
+
 /// Decodes `src` into `dst`, whose rows are `stride` bytes apart. `w` and `rows` say what the caller
-/// expects; a file that gives something else is refused as libjpeg's caller would. `coefs` is scratch.
+/// expects; a file that gives something else is refused as libjpeg's caller would. Scratch comes as either
+/// `words`, for the parallel decoder, or `coefs`, for the careful one. TOO_SMALL asks for the latter.
+/// With `clear` set, rows the file doesn't reach become zeros; otherwise they keep what they had.
 @export("ti_jpeg_decode")
-pub fn ti_jpeg_decode(src: [u8], space: u32, out: u32, scale: u32, fancy: u32, w: u64, rows: u64, stride: u64,
-    mut coefs: [i16], mut dst: [u8]) -> i32 {
-    if stride > 1 << 20 || rows > 1 << 17 || out < 1 || out > 7 || space > 6 || rows == 0 || dst.len() < stride * (rows - 1) + w {  return turboimg.BAD_ARG }
+pub fn ti_jpeg_decode(src: [u8], space: u32, out: u32, scale: u32, fancy: u32, clear: u32, w: u64, rows: u64, stride: u64,
+    mut words: [u32], mut coefs: [i16], mut dst: [u8]) -> i32 {
+    if stride > 1 << 20 || rows > 1 << 17 || out < 1 || out > 7 || space > 6 || rows == 0 || w > stride || dst.len() < stride * (rows - 1) + w { return turboimg.BAD_ARG }
+    let (st, done) = provide { std.tasks.PoolTasks, turboimg.asm.Kernels } {
+        turboimg.jpeg.decode_image(src, space, out, scale, fancy != 0, w, rows, stride, mut words, mut coefs, mut dst)
+    }
+    if clear != 0 && done < rows && st != turboimg.TOO_SMALL {
+        let end = dst.len()
+        std.slice.fill(mut dst[done * stride..end], 0u8)
+    }
+    st
+}
+
+// TEMPORARY: entropy stage alone.
+@export("ti_jpeg_dbg")
+pub fn ti_jpeg_dbg(src: [u8], mut words: [u32], mut info: [u64]) -> i32 {
     let h = turboimg.jpeg.new_header()
     let st = turboimg.jpeg.read_markers(src, mut h)
-    if st == turboimg.jpeg.AT_END { return turboimg.TRUNCATED }
-    if st != turboimg.jpeg.AT_SCAN { return st }
     st = turboimg.jpeg.setup(mut h)
-    if st != turboimg.OK { return st }
-    if coefs.len() < h.blocks * 64 { return turboimg.TOO_SMALL }
-    std.slice.fill(mut coefs[0..h.blocks * 64], 0i16)
-    st = turboimg.jpeg.careful_image(src, mut h, mut coefs[0..h.blocks * 64])
-    // A damaged single-scan file still shows the rows that came through, as it does in Pillow.
-    let partial = st != turboimg.OK && h.full > 0 && !h.many
-    if st != turboimg.OK && !partial { return st }
-    let (st2, p) = turboimg.jpeg.make_plan(h, space, out, scale, fancy != 0)
-    if st2 != turboimg.OK { return st2 }
-    if p.w > w || p.w * p.px > stride || p.h > rows { return turboimg.MALFORMED }
-    let ready = if partial && h.full < h.mcu_h { (h.full * p.rows).saturating_sub(if p.context { h.max_v.to_u64() } else { 0u64 }) } else { p.h }
-    if ready == 0 { return st }
-    provide { std.tasks.PoolTasks } { turboimg.jpeg.render_dense(coefs[0..h.blocks * 64], h, p, std.num.min(ready, p.h), stride, mut dst) }
-    if p.h < rows { turboimg.TRUNCATED } else { st }
+    st = turboimg.jpeg.start_scan(mut h)
+    provide { std.tasks.PoolTasks } {
+        let s = turboimg.jpeg.new_sparse()
+        let ok = turboimg.jpeg.fast_image(src, mut h, mut words, mut s)
+        info[0] = s.pieces.len()
+        info[1] = if ok { 1 } else { 0 }
+        let bad: u64 = 0
+        let rec: u64 = 0
+        for i in 1..s.pieces.len() { if s.pieces[i].rec == 0 { bad += 1 } else { rec += s.pieces[i].rec } }
+        info[2] = bad
+        info[3] = rec
+        info[4] = s.r.len
+    }
+    1
 }

@@ -5,5 +5,8 @@ Package {
     version: "0.1.0"
     caps: [.Scheduler, .Fs]
     deps: [Dep { name: "image", source: .Blood }]
-    ffi: Ffi { symbols: ["ti_*"] }
+    ffi: Ffi {
+        symbols: ["ti_*"]
+        common: Link { c_sources: ["asm/jpeg_idct.S", "asm/jpeg_color.S"], include_dirs: ["asm"] }
+    }
 }

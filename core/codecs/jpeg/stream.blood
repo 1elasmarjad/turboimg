@@ -1,0 +1,110 @@
+/// Finding where scan data ends and where its restart markers are, and taking out the stuffed zero bytes.
+namespace turboimg.jpeg
+
+/// Bytes of source each marker-search task covers.
+pub const SEARCH: u64 = 131_072
+
+/// Looks for markers whose first byte is in `from..to`. Writes to `out`: the position of the first marker
+/// that isn't a restart (or 0), how many restart markers come before it, then their positions relative to
+/// `base`. False if something needs the careful decoder.
+@overflow(wrap)
+fn find_markers(src: [u8], from: u64, to: u64, base: u64, mut out: [u32]) -> bool {
+    let found: u64 = 0
+    out[0] = 0
+    out[1] = 0
+    let ff = std.simd.u8x32.splat(0xff)
+    let p = from
+    while p < to {
+        let mask: u32 = 0
+        if p + 32 <= src.len() {
+            mask = (std.simd.u8x32.load_slice(src, p) == ff).bitmask()
+        } else {
+            for i in 0..32u32 { if p + i.to_u64() < src.len() && src[p + i.to_u64()] == 0xff { mask |= 1u32 << i } }
+        }
+        while mask != 0 {
+            let at = p + mask.trailing_zeros().to_u64()
+            mask &= mask - 1
+            if at >= to { break }
+            if at + 1 >= src.len() { return false }
+            let c = src[at + 1]
+            if c == 0 { continue }
+            if c >= 0xd0 && c <= 0xd7 {
+                if found + 2 >= out.len() { return false }
+                out[2 + found] = (at - base).to_u32()
+                found += 1
+                out[1] = found.to_u32()
+                continue
+            }
+            // Fill bytes before a marker are legal but rare.
+            if c == 0xff { return false }
+            out[0] = (at - base).to_u32()
+            return true
+        }
+        p += 32
+    }
+    true
+}
+
+/// Where the scan data that starts at `from` ends, with the positions of its restart markers relative to
+/// `from`. False when there is no end or the data is odd in a way the careful decoder must judge.
+pub fn split_scan(src: [u8], from: u64, mut scratch: [u32], mut marks: Vec<u32>) -> (bool, u64) needs { std.tasks.Tasks } {
+    let left = src.len() - from
+    let parts = div_up(left, SEARCH)
+    if parts == 0 || left > 400_000_000 { return (false, 0) }
+    let each = std.num.min(scratch.len() / parts, SEARCH)
+    if each < 64 { return (false, 0) }
+    std.tasks.par_for_chunks_mut(mut scratch[0..each * parts], each) { i, mut out =>
+        let a = from + i * SEARCH
+        if !find_markers(src, a, std.num.min(a + SEARCH, src.len()), from, mut out) { out[0] = 0xffff_ffff }
+    }
+    for i in 0..parts {
+        let at = i * each
+        if scratch[at] == 0xffff_ffff { return (false, 0) }
+        for j in 0..scratch[at + 1].to_u64() { marks.push(scratch[at + 2 + j]) }
+        if scratch[at] != 0 { return (true, from + scratch[at].to_u64()) }
+    }
+    (false, 0)
+}
+
+/// Copies `src[a..b]` to `out[at..]` without the zero byte after each 0xff. `out` needs 32 spare bytes.
+/// Returns the end of what it wrote.
+@overflow(wrap)
+pub fn unstuff(src: [u8], a: u64, b: u64, mut out: [u8], at: u64) -> u64 {
+    let ff = std.simd.u8x32.splat(0xff)
+    let p = a
+    let o = at
+    while p + 32 <= b && p + 32 <= src.len() && o + 32 <= out.len() {
+        let v = std.simd.u8x32.load_slice(src, p)
+        v.store_slice(mut out, o)
+        let mask = (v == ff).bitmask()
+        if mask == 0 { p += 32; o += 32; continue }
+        let n = mask.trailing_zeros().to_u64() + 1
+        p += n + 1
+        o += n
+    }
+    while p < b && p < src.len() && o < out.len() {
+        out[o] = src[p]
+        o += 1
+        p += if src[p] == 0xff { 2 } else { 1 }
+    }
+    o
+}
+
+/// The offset just past the first `a` directly followed by `b`, starting at `from`; 0 if there is none.
+@overflow(wrap)
+pub fn find_pair(src: [u8], from: u64, a: u8, b: u8) -> u64 {
+    if src.len() < 2 || from > src.len() - 2 { return 0 }
+    let va = std.simd.u8x32.splat(a)
+    let vb = std.simd.u8x32.splat(b)
+    let p = from
+    while p + 33 <= src.len() {
+        let hit = ((std.simd.u8x32.load_slice(src, p) == va) & (std.simd.u8x32.load_slice(src, p + 1) == vb)).bitmask()
+        if hit != 0 { return p + hit.trailing_zeros().to_u64() + 2 }
+        p += 32
+    }
+    while p + 2 <= src.len() {
+        if src[p] == a && src[p + 1] == b { return p + 2 }
+        p += 1
+    }
+    0
+}

@@ -10,8 +10,10 @@ to either image splits them.
 from __future__ import annotations
 
 import ctypes
+from operator import index
 
-from .buffers import Buffer
+from . import storage
+from .buffers import Buffer, copy
 
 UINT8, INT32, FLOAT32, I16 = 0, 1, 2, 3
 # mode -> (type, bands, bytes per pixel)
@@ -25,17 +27,20 @@ MODES = {
 }
 
 
+_BLACK = b"\0\0\0\xff" * 256
+
+
 class Palette:
     """256 RGBA entries, four bytes each."""
 
     __slots__ = ("mode", "size", "data")
 
     def __init__(self, mode: str = "RGB"):
-        if mode not in ("RGB", "RGBA"):
+        if mode not in ("RGB", "RGBA", "CMYK"):
             raise ValueError("unrecognized image mode")
         self.mode = mode
         self.size = 0
-        self.data = bytearray(b"".join(bytes((i, i, i, 255)) for i in range(256)))
+        self.data = bytearray(_BLACK)
 
     def copy(self) -> Palette:
         new = object.__new__(Palette)
@@ -49,7 +54,7 @@ class Palette:
 
 class ImagingCore:
     __slots__ = ("mode", "size", "xsize", "ysize", "type", "bands", "pixelsize", "linesize", "buf",
-                 "palette", "readonly", "__weakref__")
+                 "palette", "readonly", "cells", "layout", "__weakref__")
 
     def __init__(self, mode: str, size: tuple[int, int], zero: bool = True, buf: Buffer | None = None):
         try:
@@ -66,6 +71,8 @@ class ImagingCore:
         self.palette = Palette("RGB") if mode in ("P", "PA") else None
         self.readonly = 0
         self.buf = Buffer(x * px * y, zero) if buf is None else buf
+        self.cells = None  # views for single-pixel access, made on first use
+        self.layout = storage.describe(x * px, y) if storage.watching else None
 
     # -- memory ---------------------------------------------------------------
     @property
@@ -82,11 +89,31 @@ class ImagingCore:
         buf = self.buf
         if buf.shares > 1:
             new = Buffer(self.nbytes)
-            ctypes.memmove(new.ptr, buf.ptr, self.nbytes)
+            copy(new.ptr, buf.ptr, self.nbytes)
             buf.shares -= 1
-            self.buf = new
+            self._switch(new)
             return new.ptr
         return buf.ptr
+
+    def _switch(self, buf: Buffer) -> None:
+        """The only way to change `buf`: whoever holds views of the old one must let go."""
+        self.buf = buf
+        if self.cells is not None:
+            self.cells.grid = self.cells = None
+
+    def overwrite(self) -> int:
+        """`wptr` for a caller about to write every pixel: a shared buffer is dropped, not copied."""
+        buf = self.buf
+        if buf.shares > 1:
+            buf.shares -= 1
+            self._switch(Buffer(self.nbytes))
+        return self.buf.unread()
+
+    def adopt(self, buf: Buffer) -> None:
+        """Takes on another image's pixels, shared until either side writes."""
+        buf.shares += 1
+        self.buf.shares -= 1
+        self._switch(buf)
 
     def like(self, mode: str | None = None, size: tuple[int, int] | None = None) -> ImagingCore:
         """A new image to write a result into. Its pixels start undefined."""
@@ -104,9 +131,9 @@ class ImagingCore:
     # -- the few things every domain needs ------------------------------------
     def copy(self) -> ImagingCore:
         buf = self.buf
-        if buf.owner is not None:  # borrowed memory can change under us
+        if not buf.stable:  # someone else's memory can change under us
             new = self.like()
-            ctypes.memmove(new.buf.ptr, buf.ptr, self.nbytes)
+            copy(new.buf.ptr, buf.ptr, self.nbytes)
         else:
             buf.shares += 1
             new = ImagingCore(self.mode, self.size, buf=buf)
@@ -115,7 +142,7 @@ class ImagingCore:
         return new
 
     def isblock(self) -> bool:
-        return True
+        return self.layout is not None and self.layout.single
 
     @property
     def ptr(self):
@@ -126,10 +153,18 @@ class ImagingCore:
 
 
 def new(mode: str, size: tuple[int, int]) -> ImagingCore:
-    return ImagingCore(mode, size)
+    return ImagingCore(mode, (index(size[0]), index(size[1])))
+
+
+def new_block(mode: str, size: tuple[int, int]) -> ImagingCore:
+    im = ImagingCore(mode, size)
+    if im.nbytes >= 2**31:
+        raise MemoryError
+    im.layout = storage.Layout(True, True)
+    return im
 
 
 def install(cls, module) -> None:
     module.ImagingCore = cls
     module.new = new
-    module.new_block = new
+    module.new_block = new_block
