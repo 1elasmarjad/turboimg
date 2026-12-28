@@ -53,12 +53,35 @@ priv fn trunc_i(v: simd<f32, 8>) -> simd<i32, 8> {
     narrow_i(trunc4(low4_f(w)), trunc4(high4_f(w)))
 }
 
+/// Truncates floats in `0..2^23`. Adding 2^23 leaves the integer in the low mantissa bits.
+@inline(always)
+priv fn whole_i(v: simd<f32, 8>) -> simd<i32, 8> {
+    let a = v.to_array()
+    let t = std.simd.f32x8.from_array([
+        a[0].trunc(), a[1].trunc(), a[2].trunc(), a[3].trunc(), a[4].trunc(), a[5].trunc(), a[6].trunc(), a[7].trunc(),
+    ])
+    bits_i(t + f32s(8388608.0)) & i32s(0x7fffff)
+}
+
+/// F to L: clipped to 0..255 and truncated, NaN as 0.
+@inline(always)
+priv fn clip_f(v: simd<f32, 8>) -> simd<i32, 8> {
+    whole_i(pick_f(v > f32s(0.0), pick_f(v < f32s(255.0), v, f32s(255.0)), f32s(0.0)))
+}
+
 /// `y ? x / y : 0`. An i32 quotient is never within 2^-31 of the next integer without reaching it, so
 /// the f64 quotient truncates to the right one. `INT_MIN / -1`, which kills Pillow, wraps.
-@inline(always)
+///
+/// Below 2^23 the same holds for f32, which divides eight lanes in the time f64 takes for two.
+@inline(always) @overflow(wrap)
 priv fn div_i(x: simd<i32, 8>, y: simd<i32, 8>) -> simd<i32, 8> {
     let zero = y == i32s(0)
     let d = pick_i(zero, i32s(1), y)
+    if (((abs_i(x) | abs_i(d)) & i32s(-0x800000)) == i32s(0)).all() {
+        let sign = (x ^ d) >> i32s(31)
+        let m = whole_i(abs_i(x).to_f32() / abs_i(d).to_f32())
+        return pick_i(zero, i32s(0), (m ^ sign) - sign)
+    }
     pick_i(zero, i32s(0), narrow_i(trunc4(low4_i(x) / low4_i(d)), trunc4(high4_i(x) / high4_i(d))))
 }
 
