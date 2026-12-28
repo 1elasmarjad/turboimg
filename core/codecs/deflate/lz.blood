@@ -38,15 +38,15 @@ priv const FAST_BITS: u32 = 14
 /// One probe per position, and longer strides the longer nothing turns up. Used on its own at
 /// level 1, and at higher levels to learn what symbols cost before the real search.
 @overflow(wrap)
-pub fn parse_fast(src: [u8], from: u64, to: u64, mut steps: Vec<u64>) {
+pub fn parse_fast(src: [u8], from: u64, to: u64, p: Prices, mut steps: Vec<u64>) {
     let seen: Vec<u32> = Vec.filled(1 << FAST_BITS.to_u64(), 0)
     let table = seen.view_of_mut()
     let base = from.saturating_sub(WINDOW)
     // Prime with the tail of what came before; a sparse sample is enough here.
-    let p = base
-    while p + 4 <= from {
-        table[hash4(std.bytes.load_u32_le(src, p), FAST_BITS)] = (p - base).to_u32() + 1
-        p += 3
+    let q = base
+    while q + 4 <= from {
+        table[hash4(std.bytes.load_u32_le(src, q), FAST_BITS)] = (q - base).to_u32() + 1
+        q += 3
     }
     let anchor = from
     let pos = from
@@ -61,23 +61,28 @@ pub fn parse_fast(src: [u8], from: u64, to: u64, mut steps: Vec<u64>) {
             continue
         }
         let len = 4 + same_bytes(src, cand + 4, pos + 4, std.num.min(MAX_MATCH, to - pos) - 4)
+        let probe = pos
         while pos > anchor && cand > base && len < MAX_MATCH && src[pos - 1] == src[cand - 1] {
             pos -= 1
             cand -= 1
             len += 1
         }
         let dist = pos - cand
-        // Four literals of filtered pixels usually cost less than a far match of four.
-        if len < 5 && dist > 1024 {
-            pos += 1
-            continue
+        if len < 12 {
+            // A few literals of filtered pixels often cost less than a far match.
+            let save: u32 = 0
+            for k in pos..pos + len { save += p.lit[src[k].to_u64()].to_u32() }
+            if save < p.len[(len - 3) & 255].to_u32() + p.dist[(dist_symbol(dist.to_u32()) & 31).to_u64()].to_u32() {
+                pos = probe + 1
+                continue
+            }
         }
         steps.push(step_of(pos - anchor, len, dist))
         pos += len
         anchor = pos
         if pos + 4 <= to { table[hash4(std.bytes.load_u32_le(src, pos - 2), FAST_BITS)] = (pos - 2 - base).to_u32() + 1 }
         // A run goes on in steps of 258 with nothing left to look up.
-        while len == MAX_MATCH && pos + 8 <= to {
+        while len == MAX_MATCH && dist <= 8 && pos + 8 <= to {
             len = same_bytes(src, pos - dist, pos, std.num.min(MAX_MATCH, to - pos))
             if len < 4 { break }
             steps.push(step_of(0, len, dist))

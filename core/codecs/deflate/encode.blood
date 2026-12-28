@@ -26,7 +26,7 @@ pub fn effort_of(level: i32) -> Effort {
 /// log2 of `x` (at least 1) in 1/256ths, within about 1/100.
 @inline
 @overflow(wrap)
-priv fn log2_256(x: u64) -> u64 {
+pub fn log2_256(x: u64) -> u64 {
     let v = x | 1
     let top = 63 - v.leading_zeros()
     let m = if top >= 8 { (v >> (top - 8)) & 255 } else { (v << (8 - top)) & 255 }
@@ -34,32 +34,42 @@ priv fn log2_256(x: u64) -> u64 {
     top * 256 + m + (m * (256 - m) * 88 >> 16)
 }
 
-/// The bits a block with these counts would take, to about 1%.
+/// The bits a block with these counts would take, to about 1%, without extra bits. No code is
+/// shorter than one bit, which matters when one symbol is most of the block.
 @overflow(wrap)
 priv fn estimate(c: Counts) -> u64 {
-    let sum: u64 = 1
+    let sum: u64 = 0
+    for i in 0..286u64 { sum += c.lit[i].to_u64() }
+    let whole = log2_256(sum + 1)
     let bits: u64 = 0
-    let head: u64 = 0
+    let head: u64 = 80
     for i in 0..286u64 {
         let f = c.lit[i].to_u64()
         if f != 0 {
-            sum += f
-            bits -= f * log2_256(f)
-            head += 4
+            bits += f * std.num.max(256, whole.saturating_sub(log2_256(f)))
+            head += 6
         }
     }
-    bits += sum * log2_256(sum)
-    let dsum: u64 = 0
+    sum = 0
+    for i in 0..30u64 { sum += c.dist[i].to_u64() }
+    whole = log2_256(sum + 1)
     for i in 0..30u64 {
         let f = c.dist[i].to_u64()
         if f != 0 {
-            dsum += f
-            bits -= f * log2_256(f)
-            head += 4
+            bits += f * std.num.max(256, whole.saturating_sub(log2_256(f)))
+            head += 6
         }
     }
-    bits += dsum * log2_256(dsum)
-    bits / 256 + head + 80
+    bits / 256 + head
+}
+
+/// The bits that follow the length and distance codes.
+@overflow(wrap)
+priv fn extra_bits(c: Counts) -> u64 {
+    let n: u64 = 0
+    for i in 0..29u64 { n += c.lit[257 + i].to_u64() * LEN_EXTRA[i].to_u64() }
+    for i in 0..30u64 { n += c.dist[i].to_u64() * DIST_EXTRA[i].to_u64() }
+    n
 }
 
 @overflow(wrap)
@@ -114,6 +124,33 @@ priv fn put_parse(src: [u8], from: u64, steps: [u64], last: bool, fixed_only: bo
     put_block(src, start, pos, steps[first..steps.len()], block, last, fixed_only, mut out, mut w)
 }
 
+/// Finds repeats as hard as `level` asks. Noise has none worth having: a quick look decides that, and
+/// then the bytes go out as literals alone.
+@overflow(wrap)
+priv fn parse(src: [u8], from: u64, to: u64, level: i32, mut steps: Vec<u64>) {
+    let plain = Counts.new()
+    count_bytes(src[from..to], mut plain.lit)
+    let alone = estimate(plain)
+    parse_fast(src, from, to, Prices.from_bytes(plain), mut steps)
+    let counts = Counts.new()
+    let _ = count_steps(src, from, steps, mut counts)
+    let size = estimate(counts) + extra_bits(counts)
+    if level > 1 && size + size / 512 < alone {
+        for _ in 0..(if level == 9 { 2u64 } else { 1 }) {
+            let p = Prices.from_counts(counts)
+            steps.clear()
+            parse_lazy(src, from, to, p, effort_of(level), mut steps)
+            counts = Counts.new()
+            let _ = count_steps(src, from, steps, mut counts)
+        }
+        size = estimate(counts) + extra_bits(counts)
+    }
+    if alone <= size {
+        steps.clear()
+        steps.push(step_of(to - from, 0, 1))
+    }
+}
+
 /// Compresses `src[from..to]`, which may refer back into `src[..from]`. Returns the bytes written.
 pub fn deflate_part(src: [u8], from: u64, to: u64, level: i32, strategy: i32, last: bool, mut out: [u8]) -> u64 {
     let w = BitWriter { pos: 0, acc: 0, used: 0 }
@@ -127,7 +164,7 @@ pub fn deflate_part(src: [u8], from: u64, to: u64, level: i32, strategy: i32, la
     } else if strategy == STRATEGY_RLE {
         parse_runs(src, from, to, mut steps)
     } else {
-        parse_fast(src, from, to, mut steps)
+        parse(src, from, to, level, mut steps)
     }
     put_parse(src, from, steps, last, strategy == STRATEGY_FIXED, mut out, mut w)
     if last { w.align(mut out) } else { w.sync(mut out) }
