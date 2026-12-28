@@ -143,7 +143,7 @@ priv fn extrema_f32_run(s: [u8]) -> (u32, u32) {
     (l.to_bits(), h.to_bits())
 }
 
-priv fn wide_run(kind: u32, s: [u8]) -> (u32, u32) {
+priv fn extrema_run(kind: u32, s: [u8]) -> (u32, u32) {
     if kind == WIDE_U16 { extrema_u16_run(s) } else if kind == WIDE_I32 { extrema_i32_run(s) } else { extrema_f32_run(s) }
 }
 
@@ -162,7 +162,7 @@ pub fn extrema_wide(kind: u32, src: [u8]) -> (u32, u32) needs { std.tasks.Tasks 
     let step = turboimg.par.chunk_bytes(4096, (src.len() + 4095) / 4096, 2, std.tasks.Tasks.width())
     let found = Vec.filled<(u32, u32)>((src.len() + step - 1) / step, (0, 0))
     std.tasks.par_for_chunks_mut(mut found, 1) { i, mut out =>
-        out[0] = wide_run(kind, src[i * step..std.num.min(src.len(), (i + 1) * step)])
+        out[0] = extrema_run(kind, src[i * step..std.num.min(src.len(), (i + 1) * step)])
     }
     let (lo, hi) = found[0]
     for (a, b) in found {

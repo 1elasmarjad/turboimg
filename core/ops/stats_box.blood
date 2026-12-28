@@ -104,7 +104,7 @@ priv fn box_rows(g: Grid, src: [u8], y0: u64, y1: u64, seed: Box) -> Box {
     b
 }
 
-priv fn join(a: Box, b: Box) -> Box {
+priv fn join_boxes(a: Box, b: Box) -> Box {
     if a.y1 == 0 { return b }
     if b.y1 == 0 { return a }
     Box { x0: std.num.min(a.x0, b.x0), y0: std.num.min(a.y0, b.y0), x1: std.num.max(a.x1, b.x1), y1: std.num.max(a.y1, b.y1) }
@@ -118,7 +118,7 @@ pub fn bbox(g: Grid, src: [u8]) -> Box needs { std.tasks.Tasks } {
     let known = box_rows(g, src, 0, edge, empty)
     if edge == g.h { return known }
     let tail = std.num.max(edge, g.h - edge)
-    known = join(known, box_rows(g, src, tail, g.h, known))
+    known = join_boxes(known, box_rows(g, src, tail, g.h, known))
     if known.y0 < edge && known.y1 > tail && known.x0 == 0 && known.x1 == g.row { return known }
     let rows = turboimg.par.rows_per_chunk(g.row, tail - edge, 1, std.tasks.Tasks.width())
     if tail == edge { return known }
@@ -128,7 +128,7 @@ pub fn bbox(g: Grid, src: [u8]) -> Box needs { std.tasks.Tasks } {
         let from = edge + i * rows
         out[0] = box_rows(g, src, from, std.num.min(tail, from + rows), seed)
     }
-    for f in found { known = join(known, f) }
+    for f in found { known = join_boxes(known, f) }
     known
 }
 

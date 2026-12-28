@@ -6,13 +6,13 @@ namespace turboimg.ops
 /// `(UINT8)(a + alpha * (b - a))`, clipped. Pillow only clips when it extrapolates, but inside
 /// [0, 1] nothing leaves the byte range, so one loop serves both. NaN comes out as 0, as it does in C.
 @inline(always)
-priv fn mix(a: u8, b: u8, alpha: f32) -> u8 {
+priv fn mix_bytes(a: u8, b: u8, alpha: f32) -> u8 {
     trunc_byte(a.to_f32() + alpha * b.to_i32().wrapping_sub(a.to_i32()).to_f32())
 }
 
 @inline(never)
-priv fn blend_run(mut d: [u8], a: [u8], b: [u8], alpha: f32) {
-    zip_bytes(mut d, a, b, { x, y => mix(x, y, alpha) })
+priv fn mix_run(mut d: [u8], a: [u8], b: [u8], alpha: f32) {
+    zip_bytes(mut d, a, b, { x, y => mix_bytes(x, y, alpha) })
 }
 
 /// Half and half needs no floats: `(a + b) >> 1` is what the f32 sum truncates to.
@@ -27,7 +27,7 @@ pub fn blend_images(a: [u8], b: [u8], alpha: f32, stride: u64, h: u64, mut dst: 
         let from = i * step
         let x = a[from..from + band.len()]
         let y = b[from..from + band.len()]
-        if alpha == 0.5 { halve_run(mut band, x, y) } else { blend_run(mut band, x, y, alpha) }
+        if alpha == 0.5 { halve_run(mut band, x, y) } else { mix_run(mut band, x, y, alpha) }
     }
 }
 

@@ -32,7 +32,7 @@ priv fn three(row: [u8], x: u64) -> simd<u8, 32> {
 }
 
 @inline(always)
-priv fn twice(t: [u8; 64], k: u64) -> simd<u8, 32> {
+priv fn doubled_quarter(t: [u8; 64], k: u64) -> simd<u8, 32> {
     let b = std.simd.u8x16.load(t, k * 16).to_array()
     std.simd.u8x32.from_array([
         b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
@@ -48,7 +48,7 @@ priv fn morph_row(t: MorphTable, up: [u8], mid: [u8], down: [u8], mut out: [u8])
     if w == 0 || up.len() < w || mid.len() < w || down.len() < w { return 0 }
     out[0] = 0
     out[w - 1] = 0
-    let (t0, t1, t2, t3) = (twice(t.bits, 0), twice(t.bits, 1), twice(t.bits, 2), twice(t.bits, 3))
+    let (t0, t1, t2, t3) = (doubled_quarter(t.bits, 0), doubled_quarter(t.bits, 1), doubled_quarter(t.bits, 2), doubled_quarter(t.bits, 3))
     let pick = std.simd.u8x32.from_array([
         1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0,
     ])

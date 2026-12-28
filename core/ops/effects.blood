@@ -40,14 +40,14 @@ priv struct Orbit {
 }
 
 @inline(always)
-priv fn start(cr: simd<f64, 4>, ci: simd<f64, 4>, steps: f64) -> Orbit {
+priv fn escape_start(cr: simd<f64, 4>, ci: simd<f64, 4>, steps: f64) -> Orbit {
     let zero = f64s(0.0)
     let stuck = trapped(cr, ci)
     Orbit { cr, x: zero, y: zero, x2: zero, y2: zero, n: std.simd.f64x4.select(stuck, f64s(steps), zero), live: std.simd.f64x4.select(stuck, zero, f64s(1.0)) }
 }
 
 @inline(always)
-priv fn step(o: Orbit, ci: simd<f64, 4>) -> Orbit {
+priv fn escape_step(o: Orbit, ci: simd<f64, 4>) -> Orbit {
     let y = (o.x + o.x) * o.y + ci
     let x = o.x2 - o.y2 + o.cr
     let x2 = x * x
@@ -70,20 +70,20 @@ priv fn columns4(p: Plane, x: u64) -> simd<f64, 4> {
 priv fn escape16(p: Plane, x: u64, ci: f64, mut out: [u8; 16]) {
     let steps = p.quality.to_f64() + 1.0
     let im = f64s(ci)
-    let a = start(columns4(p, x + 0), im, steps)
-    let b = start(columns4(p, x + 4), im, steps)
-    let c = start(columns4(p, x + 8), im, steps)
-    let d = start(columns4(p, x + 12), im, steps)
+    let a = escape_start(columns4(p, x + 0), im, steps)
+    let b = escape_start(columns4(p, x + 4), im, steps)
+    let c = escape_start(columns4(p, x + 8), im, steps)
+    let d = escape_start(columns4(p, x + 12), im, steps)
     let left = p.quality.to_i64() + 1
     while left > 0 && ((a.live + b.live) + (c.live + d.live) > f64s(0.0)).any() {
-        a = step(a, im)
-        b = step(b, im)
-        c = step(c, im)
-        d = step(d, im)
+        a = escape_step(a, im)
+        b = escape_step(b, im)
+        c = escape_step(c, im)
+        d = escape_step(d, im)
         left -= 1
     }
     let q = f64s(p.quality.to_f64())
-    let v = [shade(a.n, q), shade(b.n, q), shade(c.n, q), shade(d.n, q)]
+    let v = [escape_value(a.n, q), escape_value(b.n, q), escape_value(c.n, q), escape_value(d.n, q)]
     for i in 0..16 { out[i] = v[i / 4][i % 4].to_u8() }
 }
 
@@ -92,7 +92,7 @@ priv fn escape16(p: Plane, x: u64, ci: f64, mut out: [u8; 16]) {
 /// that a floor (the quotient is never closer than `1 / quality` to the next integer). Past 255 it wraps,
 /// as it does in C.
 @inline(always)
-priv fn shade(n: simd<f64, 4>, q: simd<f64, 4>) -> [u64; 4] {
+priv fn escape_value(n: simd<f64, 4>, q: simd<f64, 4>) -> [u64; 4] {
     let k = n + f64s(1.0)
     let v = std.simd.f64x4.select(k > q + f64s(1.0), f64s(0.0), (k * f64s(255.0)).div(q) - f64s(0.4999999999))
     let a = (v + f64s(4503599627370496.0)).to_array()

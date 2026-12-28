@@ -47,7 +47,7 @@ priv fn mulhi(a: u16, b: u16) -> u16 { ((a.to_u32() * b.to_u32()) >> 16).to_u16(
 /// Exact `x / 255` for `x <= 65025`, the largest product of two bytes. Shifts and adds, because LLVM
 /// widens a 16-bit high multiply by a constant to 32 bits.
 @inline(always) @overflow(wrap)
-priv fn div255(x: u16) -> u16 { (x + 1 + (x >> 8)) >> 8 }
+priv fn chop_div255(x: u16) -> u16 { (x + 1 + (x >> 8)) >> 8 }
 
 /// Exact `x / 127` for `x <= 32640`, the largest product a light op makes.
 @inline(always) @overflow(wrap)
@@ -57,14 +57,14 @@ priv fn div127(x: u16) -> u16 {
 }
 
 @inline(always) @overflow(wrap)
-priv fn multiply(a: u16, b: u16) -> u8 { div255(a * b).to_u8() }
+priv fn multiply(a: u16, b: u16) -> u8 { chop_div255(a * b).to_u8() }
 
 @inline(always) @overflow(wrap)
-priv fn screen(a: u16, b: u16) -> u8 { (255 - div255((255 - a) * (255 - b))).to_u8() }
+priv fn screen(a: u16, b: u16) -> u8 { (255 - chop_div255((255 - a) * (255 - b))).to_u8() }
 
 @inline(always) @overflow(wrap)
 priv fn soft(a: u16, b: u16) -> u8 {
-    (mulhi(a * b, 255 - a) + div255(a * (255 - div255((255 - a) * (255 - b))))).to_u8()
+    (mulhi(a * b, 255 - a) + chop_div255(a * (255 - chop_div255((255 - a) * (255 - b))))).to_u8()
 }
 
 /// Hard light when `key` is the second image, overlay when it is the first.
@@ -126,16 +126,16 @@ priv fn subtract_scaled_run(mut d: [u8], a: [u8], b: [u8], scale: f32, offset: f
 /// `a + b + offset` or `a - b + offset`, clipped. `offset` is already limited to +-1024.
 @inline(never)
 priv fn add_run(mut d: [u8], a: [u8], b: [u8], offset: i16) {
-    zip_bytes(mut d, a, b, { x, y => clip16(x.to_i16().wrapping_add(y.to_i16()).wrapping_add(offset)) })
+    zip_bytes(mut d, a, b, { x, y => chop_clip(x.to_i16().wrapping_add(y.to_i16()).wrapping_add(offset)) })
 }
 
 @inline(never)
 priv fn subtract_run(mut d: [u8], a: [u8], b: [u8], offset: i16) {
-    zip_bytes(mut d, a, b, { x, y => clip16(x.to_i16().wrapping_sub(y.to_i16()).wrapping_add(offset)) })
+    zip_bytes(mut d, a, b, { x, y => chop_clip(x.to_i16().wrapping_sub(y.to_i16()).wrapping_add(offset)) })
 }
 
 @inline(always)
-priv fn clip16(v: i16) -> u8 { (if v < 0 { 0 } else if v > 255 { 255 } else { v }).to_u8() }
+priv fn chop_clip(v: i16) -> u8 { (if v < 0 { 0 } else if v > 255 { 255 } else { v }).to_u8() }
 
 @inline(never)
 priv fn multiply_run(mut d: [u8], a: [u8], b: [u8]) {
@@ -164,8 +164,8 @@ priv fn simple_run(op: u32, mut d: [u8], a: [u8], b: [u8]) {
         CHOP_LIGHTER => zip_vectors(mut d, a, b, { x, y => x.max(y) }, { x, y => std.num.max(x, y) })
         CHOP_DARKER => zip_vectors(mut d, a, b, { x, y => x.min(y) }, { x, y => std.num.min(x, y) })
         CHOP_DIFFERENCE => zip_vectors(mut d, a, b, { x, y => x.sat_sub(y) | y.sat_sub(x) }, { x, y => if x > y { x - y } else { y - x } })
-        CHOP_ADD => zip_vectors(mut d, a, b, { x, y => x.sat_add(y) }, { x, y => clip16(x.to_i16() + y.to_i16()) })
-        CHOP_SUBTRACT => zip_vectors(mut d, a, b, { x, y => x.sat_sub(y) }, { x, y => clip16(x.to_i16() - y.to_i16()) })
+        CHOP_ADD => zip_vectors(mut d, a, b, { x, y => x.sat_add(y) }, { x, y => chop_clip(x.to_i16() + y.to_i16()) })
+        CHOP_SUBTRACT => zip_vectors(mut d, a, b, { x, y => x.sat_sub(y) }, { x, y => chop_clip(x.to_i16() - y.to_i16()) })
         CHOP_AND => zip_vectors(mut d, a, b, { x, y => ((x != zero) & (y != zero)).select_u8(255, 0) }, { x, y => if x != 0 && y != 0 { 255 } else { 0 } })
         CHOP_OR => zip_vectors(mut d, a, b, { x, y => ((x | y) != zero).select_u8(255, 0) }, { x, y => if (x | y) != 0 { 255 } else { 0 } })
         CHOP_XOR => zip_vectors(mut d, a, b, { x, y => ((x != zero) ^ (y != zero)).select_u8(255, 0) }, { x, y => if (x != 0) != (y != 0) { 255 } else { 0 } })

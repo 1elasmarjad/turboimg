@@ -2,7 +2,7 @@
 namespace turboimg.ops
 
 @inline
-priv fn invert_run(mut d: [u8], s: [u8]) {
+pub fn invert_run(mut d: [u8], s: [u8]) {
     let n = std.num.min(d.len(), s.len())
     let ones = std.simd.u8x32.splat(255)
     let i: u64 = 0

@@ -41,10 +41,10 @@ priv fn normal_below(x: f64) -> f64 {
     if x > 0.0 { 1.0 - density / f } else { density / f }
 }
 
-const ONE: u64 = 1 << 48
-const INDEX_BITS: u64 = 14
-const TABLE: u64 = 1 << 14
-const REST: u64 = 48 - 14
+const NOISE_ONE: u64 = 1 << 48
+const NOISE_INDEX: u64 = 14
+const NOISE_TABLE: u64 = 1 << 14
+const NOISE_REST: u64 = 48 - 14
 
 /// Maps a uniform number to a byte of the wanted distribution, instead of drawing a Gaussian and
 /// rounding it. `below[v]` is the chance of a byte up to `v`, in units of 2^-48.
@@ -60,13 +60,13 @@ priv fn noise_table(sigma: f32, mut t: Noise) {
     for v in 0..255 {
         let edge = v.to_f64() + 1.0 - 128.0
         let p = if s == 0.0 { if edge > 0.0 { 1.0 } else { 0.0 } } else { normal_below(edge / s) }
-        t.below[v] = std.num.min((p * ONE.to_f64()).to_u64(), ONE)
+        t.below[v] = std.num.min((p * NOISE_ONE.to_f64()).to_u64(), NOISE_ONE)
     }
-    t.below[255] = ONE
+    t.below[255] = NOISE_ONE
     let v: u64 = 0
-    for i in 0..TABLE {
-        while t.below[v & 255] <= i << REST { v += 1 }
-        let split = t.below[v & 255] < (i + 1) << REST
+    for i in 0..NOISE_TABLE {
+        while t.below[v & 255] <= i << NOISE_REST { v += 1 }
+        let split = t.below[v & 255] < (i + 1) << NOISE_REST
         t.quick[i] = v.to_u16() | (if split { 256 } else { 0 })
     }
 }
@@ -74,8 +74,8 @@ priv fn noise_table(sigma: f32, mut t: Noise) {
 /// The byte for an index that straddles an edge: draw the remaining bits and walk up.
 @inline(never)
 priv fn noise_slow(t: Noise, index: u64, rest: u64) -> u8 {
-    let u = (index << REST) | (rest >> (64 - REST))
-    let v = (t.quick[index & (TABLE - 1)] & 255).to_u64()
+    let u = (index << NOISE_REST) | (rest >> (64 - NOISE_REST))
+    let v = (t.quick[index & (NOISE_TABLE - 1)] & 255).to_u64()
     while t.below[v & 255] <= u { v += 1 }
     v.to_u8()
 }
@@ -94,8 +94,8 @@ pub fn noise(sigma: f32, seed: u64, w: u64, h: u64, mut dst: [u8]) needs { std.t
             let bits = random64(seed, (from + k) / 4)
             let m = std.num.min(n, k + 4)
             while k < m {
-                let e = t.quick[bits & (TABLE - 1)]
-                band[k] = if e < 256 { e.to_u8() } else { noise_slow(t, bits & (TABLE - 1), random64(other, from + k)) }
+                let e = t.quick[bits & (NOISE_TABLE - 1)]
+                band[k] = if e < 256 { e.to_u8() } else { noise_slow(t, bits & (NOISE_TABLE - 1), random64(other, from + k)) }
                 bits >>= 16
                 k += 1
             }
@@ -107,7 +107,7 @@ pub fn noise(sigma: f32, seed: u64, w: u64, h: u64, mut dst: [u8]) needs { std.t
 /// that lands outside. Pillow swaps pixels in place and overwrites half of those swaps later, which
 /// leaves offsets of either sign; a spare bit flips the sign here. A negative distance only ever
 /// reaches forward, and nothing is overwritten.
-pub fn spread(distance: i64, seed: u64, w: u64, h: u64, px: u64, src: [u8], mut dst: [u8]) needs { std.tasks.Tasks } {
+pub fn spread_pixels(distance: i64, seed: u64, w: u64, h: u64, px: u64, src: [u8], mut dst: [u8]) needs { std.tasks.Tasks } {
     let span = distance.abs().to_u64()
     let low = distance / 2
     let step = turboimg.par.chunk_bytes(w * px, h, if px == 4 { 8 } else { 24 }, std.tasks.Tasks.width())

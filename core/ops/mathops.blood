@@ -41,10 +41,10 @@ pub const MATH_LOAD8: u32 = 72
 pub const MATH_LOAD32: u32 = 73
 
 /// Pixels in a tile, and the bytes a register takes.
-const TILE: u64 = 512
-const REG: u64 = 2048
+const MATH_TILE: u64 = 512
+const MATH_REG: u64 = 2048
 /// 16 registers.
-const FILE: u64 = 32768
+const MATH_FILE: u64 = 32768
 pub const MATH_INPUTS: u64 = 4
 
 /// `op | dst << 8 | a << 16 | b << 24`
@@ -63,7 +63,7 @@ priv fn i32s(v: i32) -> simd<i32, 8> { std.simd.i32x8.splat(v) }
 @inline(always)
 priv fn f32s(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
 
-/// `d[..n] = f(a, b)`, eight pixels at a time. Offsets are whole registers and `n <= REG`, and the
+/// `d[..n] = f(a, b)`, eight pixels at a time. Offsets are whole registers and `n <= MATH_REG`, and the
 /// masks let LLVM see that nothing here can leave the file.
 @inline(always)
 priv fn lanes_i(mut r: [u8; 32768], d: u64, a: u64, b: u64, n: u64, f: (simd<i32, 8>, simd<i32, 8>) -> simd<i32, 8>) {
@@ -217,22 +217,22 @@ priv fn math_store(r: [u8; 32768], a: u64, px: u64, mut out: [u8]) {
     let a = a & 30720
     if px == 4 {
         let i: u64 = 0
-        while i + 32 <= out.len() && i < REG {
+        while i + 32 <= out.len() && i < MATH_REG {
             std.simd.u8x32.load(r, a | (i & 2016)).store(mut out, i)
             i += 32
         }
-        while i < out.len() && i < REG {
+        while i < out.len() && i < MATH_REG {
             out[i] = r[a | (i & 2047)]
             i += 1
         }
         return
     }
     let i: u64 = 0
-    while i + 32 <= out.len() && i < TILE {
+    while i + 32 <= out.len() && i < MATH_TILE {
         low_bytes(r, a | (i * 4 & 1920)).store(mut out, i)
         i += 32
     }
-    while i < out.len() && i < TILE {
+    while i < out.len() && i < MATH_TILE {
         out[i] = r[a | (i * 4 & 2044)]
         i += 1
     }
@@ -278,14 +278,14 @@ priv fn math_cost(p: MathProgram) -> u64 {
 /// Runs `p` over `n` pixels of every input. The caller has checked the codes and that each input holds
 /// `n` pixels of the size its load asks for.
 pub fn math_run(p: MathProgram, n: u64, s0: [u8], s1: [u8], s2: [u8], s3: [u8], mut dst: [u8]) needs { std.tasks.Tasks } {
-    let tile = TILE * p.out_px
-    let tiles = (n - 1) / TILE + 1
+    let tile = MATH_TILE * p.out_px
+    let tiles = (n - 1) / MATH_TILE + 1
     let step = turboimg.par.chunk_bytes(tile, tiles, math_cost(p) * 4 / p.out_px, std.tasks.Tasks.width())
     std.tasks.par_for_chunks_mut(mut dst[0..n * p.out_px], step) { i, mut band =>
         let r: [u8; 32768] = [0; 32768]
         for c in 0..p.consts.len() / 2 {
-            let base = (p.consts[c * 2] & 15).to_u64() * REG
-            for k in 0..TILE { put32(mut r, base + k * 4, p.consts[c * 2 + 1]) }
+            let base = (p.consts[c * 2] & 15).to_u64() * MATH_REG
+            for k in 0..MATH_TILE { put32(mut r, base + k * 4, p.consts[c * 2 + 1]) }
         }
         let at = i * step / p.out_px
         let done: u64 = 0
@@ -295,9 +295,9 @@ pub fn math_run(p: MathProgram, n: u64, s0: [u8], s1: [u8], s2: [u8], s3: [u8], 
             let bytes = (m * 4 + 31) & 4064
             for ins in p.code {
                 let op = ins & 255
-                let d = ((ins >> 8) & 15).to_u64() * REG
-                let a = ((ins >> 16) & 15).to_u64() * REG
-                let b = ((ins >> 24) & 15).to_u64() * REG
+                let d = ((ins >> 8) & 15).to_u64() * MATH_REG
+                let a = ((ins >> 16) & 15).to_u64() * MATH_REG
+                let b = ((ins >> 24) & 15).to_u64() * MATH_REG
                 if op < MATH_F32 {
                     math_i32(op, mut r, d, a, b, bytes)
                 } else if op < 64 {
@@ -313,7 +313,7 @@ pub fn math_run(p: MathProgram, n: u64, s0: [u8], s1: [u8], s2: [u8], s3: [u8], 
                     }
                 }
             }
-            math_store(r, (p.out & 15).to_u64() * REG, p.out_px, mut band[done..end])
+            math_store(r, (p.out & 15).to_u64() * MATH_REG, p.out_px, mut band[done..end])
             done = end
         }
     }

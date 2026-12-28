@@ -141,7 +141,7 @@ pub fn ti_spread(src: [u8], w: u64, h: u64, px: u64, distance: i32, seed: u64, m
     if px != 1 && px != 2 && px != 4 || w > 0x3fff_ffff { return turboimg.BAD_ARG }
     if !rows_fit(src.len(), w * px, w * px, h) || !rows_fit(dst.len(), w * px, w * px, h) { return turboimg.BAD_ARG }
     if w == 0 || h == 0 { return turboimg.OK }
-    provide { std.tasks.PoolTasks } { turboimg.ops.spread(distance.to_i64(), seed, w, h, px, src, mut dst) }
+    provide { std.tasks.PoolTasks } { turboimg.ops.spread_pixels(distance.to_i64(), seed, w, h, px, src, mut dst) }
     turboimg.OK
 }
 
