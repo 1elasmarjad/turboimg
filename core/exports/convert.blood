@@ -6,7 +6,13 @@ namespace turboimg.exports
 pub fn ti_convert(op: u32, src: [u8], n: u64, mut dst: [u8]) -> i32 {
     let (spx, dpx) = turboimg.ops.convert_sizes(op)
     if spx == 0 || n > src.len() / spx || n > dst.len() / dpx { return turboimg.BAD_ARG }
-    let ok = provide { std.tasks.PoolTasks } { turboimg.ops.convert(op, src[0..n * spx], mut dst[0..n * dpx]) }
+    let ok = provide { std.tasks.PoolTasks } {
+        if turboimg.ops.convert_is_heavy(op) {
+            turboimg.ops.convert(op, src[0..n * spx], mut dst[0..n * dpx])
+        } else {
+            provide { turboimg.par.LightTasks } { turboimg.ops.convert(op, src[0..n * spx], mut dst[0..n * dpx]) }
+        }
+    }
     if ok { turboimg.OK } else { turboimg.BAD_ARG }
 }
 
@@ -35,7 +41,9 @@ pub fn ti_lut(kind: u32, src: [u8], n: u64, mut dst: [u8], table: [u8]) -> i32 {
     let k = match turboimg.ops.lut_kind(kind) { .Some(v) => v, .None => { return turboimg.BAD_ARG } }
     let (spx, dpx, size) = turboimg.ops.lut_sizes(k)
     if table.len() < size || n > src.len() / spx || n > dst.len() / dpx { return turboimg.BAD_ARG }
-    provide { std.tasks.PoolTasks } { turboimg.ops.lut_apply(k, table[0..size], src[0..n * spx], mut dst[0..n * dpx]) }
+    provide { std.tasks.PoolTasks } {
+        provide { turboimg.par.LightTasks } { turboimg.ops.lut_apply(k, table[0..size], src[0..n * spx], mut dst[0..n * dpx]) }
+    }
     turboimg.OK
 }
 
@@ -44,7 +52,9 @@ pub fn ti_lut(kind: u32, src: [u8], n: u64, mut dst: [u8], table: [u8]) -> i32 {
 pub fn ti_point_transform(kind: u32, src: [u8], n: u64, mut dst: [u8], scale: f64, offset: f64) -> i32 {
     let px: u64 = if kind == 2 { 2 } else { 4 }
     if kind > 2 || n > src.len() / px || n > dst.len() / px { return turboimg.BAD_ARG }
-    provide { std.tasks.PoolTasks } { turboimg.ops.point_transform(kind, px, src[0..n * px], mut dst[0..n * px], scale, offset) }
+    provide { std.tasks.PoolTasks } {
+        provide { turboimg.par.LightTasks } { turboimg.ops.point_transform(kind, px, src[0..n * px], mut dst[0..n * px], scale, offset) }
+    }
     turboimg.OK
 }
 

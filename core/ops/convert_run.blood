@@ -15,6 +15,10 @@ pub fn convert_sizes(op: u32) -> (u64, u64) {
     (0, 0)
 }
 
+/// Whether `op` computes enough per pixel to use every thread: `YCbCr` and `HSV`. The rest wait on
+/// memory, and run best under `turboimg.par.LightTasks`.
+pub fn convert_is_heavy(op: u32) -> bool { op >= 8 && op <= 12 }
+
 /// Converts whole pixels from `s` to `d`. Returns false when `op` isn't a conversion.
 pub fn convert_run(op: u32, s: [u8], mut d: [u8]) -> bool {
     match op / 20 {

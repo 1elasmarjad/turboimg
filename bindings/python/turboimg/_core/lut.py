@@ -4,6 +4,7 @@ from __future__ import annotations
 import array
 import ctypes
 import operator
+import struct
 
 from .image import INT32, MODES, UINT8, ImagingCore
 from .native import check, lib
@@ -55,8 +56,13 @@ def _floats(seq, length: int, message: str):
         raise TypeError("argument must be a sequence")
     if len(seq) != length:
         raise ValueError(message)
+    seq = list(seq)
     try:
-        return array.array("f", list(seq))
+        return array.array("f", struct.pack(f"{length}f", *seq))
+    except (struct.error, OverflowError):  # numbers too big for a float become infinite
+        pass
+    try:
+        return array.array("f", seq)
     except TypeError:
         return array.array("f", [_real(v) for v in seq])
 
@@ -132,8 +138,14 @@ def point_transform(self, scale=1.0, offset=0.0, /):
 _WRONG_TABLE = "The table should have table_channels * size1D * size2D * size3D float items."
 
 
+# The last table that came as a list, and its floats. Applying one look to many images is common, and
+# comparing two lists of the same objects takes a tenth of the time of converting one.
+_last: tuple[list, array.array] = ([], array.array("f"))
+
+
 def _table(table, length: int):
     """The table's address, its byte length, the size of one float and an owner to keep alive."""
+    global _last
     try:
         view = memoryview(table)
         if view.ndim == 1 and view.shape[0] == length and view.format in ("e", "f", "d") and view.contiguous:
@@ -141,7 +153,11 @@ def _table(table, length: int):
             return owner, view.nbytes, view.itemsize
     except TypeError:
         pass
-    owner = _floats(table, length, _WRONG_TABLE)
+    seen, owner = _last
+    if type(table) is not list or len(seen) != length or table != seen:
+        owner = _floats(table, length, _WRONG_TABLE)
+        if type(table) is list:
+            _last = table.copy(), owner
     return owner.buffer_info()[0], length * 4, 4, owner
 
 

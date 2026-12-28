@@ -54,3 +54,26 @@ def test_extremes():
 def test_errors(args):
     a, b = both("RGB", (5, 5))
     compare(a, b, lambda im: im.im.color_lut_3d(*args), str(args[:4]))
+
+
+def test_rounding():
+    """Single-precision products next to a half, where adding 0.5 in single precision goes wrong."""
+    steps = np.arange(-40000, 40000)
+    values = ((steps + 0.5) / 16320).astype(np.float32)
+    near = np.concatenate([values, np.nextafter(values, np.float32(9)), np.nextafter(values, np.float32(-9))])
+    near = np.concatenate([near, np.float32([1e-30, -1e-30, 2.0077512, 2.0077515, -2.0078123, -2.0078125, -2.0078128])])
+    n = 33 ** 3 * 4
+    a, b = both("RGBA", (40, 40), 3)
+    for i in range(0, len(near), n):
+        t = np.resize(near[i:i + n], n)
+        compare(a, b, lambda im: im.im.color_lut_3d("RGBA", 2, 4, (33, 33, 33), t), f"values from {i}")
+
+
+def test_lists_are_not_confused():
+    """The last list is remembered; one that changed in place must count as new."""
+    a, b = both("RGB", (30, 20))
+    table = [((i * 7) % 11) / 10 for i in range(5 ** 3 * 3)]
+    for change in (0, 100, 374):
+        table[change] = 0.123
+        for _ in range(2):
+            compare(a, b, lambda im: im.im.color_lut_3d("RGB", 2, 3, (5, 5, 5), table), f"entry {change}")
