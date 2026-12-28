@@ -39,3 +39,82 @@ pub fn ti_alpha_composite(dst: [u8], src: [u8], stride: u64, h: u64, mut out: [u
     provide { std.tasks.PoolTasks } { turboimg.ops.alpha_composite(dst, src, stride, h, mut out) }
     turboimg.OK
 }
+
+/// Counts land in `out`, 1024 slots. An empty `mask` counts everything. `kind` is 0 for bytes, 1 for
+/// int32 and 2 for float32, which use the range.
+@export("ti_histogram")
+pub fn ti_histogram(
+    kind: u32, bands: u64, w: u64, h: u64, src: [u8], stride: u64, mask: [u8], mask_stride: u64,
+    imin: i32, fmin: f32, scale: f32, mut out: [u32]
+) -> i32 {
+    if kind > 2 || bands < 1 || bands > 4 || out.len() < 1024 || w > 0x7fff_ffff { return turboimg.BAD_ARG }
+    let row = if kind == 0 && bands == 1 { w } else { w * 4 }
+    if !rows_fit(src.len(), stride, row, h) { return turboimg.BAD_ARG }
+    if !mask.is_empty() && (kind != 0 || !rows_fit(mask.len(), mask_stride, w, h)) { return turboimg.BAD_ARG }
+    let shape = turboimg.ops.HistShape { w, h, stride, mask_stride, bands }
+    let range: Option<turboimg.ops.HistRange> = if kind == 0 { .None } else {
+        .Some(turboimg.ops.HistRange { float: kind == 2, imin, fmin, scale })
+    }
+    provide { std.tasks.PoolTasks } { turboimg.ops.histogram(shape, src, mask, range, mut out) }
+    turboimg.OK
+}
+
+/// Smallest value of each byte position in `out[0..4]`, largest in `out[4..8]`.
+@export("ti_extrema_bytes")
+pub fn ti_extrema_bytes(src: [u8], care: u32, mut out: [u8]) -> i32 {
+    if src.is_empty() || out.len() < 8 { return turboimg.BAD_ARG }
+    let r = provide { std.tasks.PoolTasks } { turboimg.ops.extrema_bytes(src, care) }
+    for k in 0..4 {
+        out[k] = (r.lo >> (k.to_u32() * 8)).to_u8()
+        out[k + 4] = (r.hi >> (k.to_u32() * 8)).to_u8()
+    }
+    turboimg.OK
+}
+
+/// The bits of the smallest and largest u16 (0), i32 (1) or f32 (2).
+@export("ti_extrema_wide")
+pub fn ti_extrema_wide(kind: u32, src: [u8], mut out: [u32]) -> i32 {
+    if kind > 2 || src.len() < 4 && !(kind == 0 && src.len() >= 2) || out.len() < 2 { return turboimg.BAD_ARG }
+    if src.len() % (if kind == 0 { 2 } else { 4 }) != 0 { return turboimg.BAD_ARG }
+    let (lo, hi) = provide { std.tasks.PoolTasks } { turboimg.ops.extrema_wide(kind, src) }
+    out[0] = lo
+    out[1] = hi
+    turboimg.OK
+}
+
+priv fn grid(row: u64, h: u64, px: u64, mask: u32, len: u64) -> Option<turboimg.ops.Grid> {
+    if px != 1 && px != 2 && px != 4 || row == 0 || h == 0 || row % px != 0 || !rows_fit(len, row, row, h) { return .None }
+    .Some(turboimg.ops.Grid { row, h, px, mask })
+}
+
+/// Writes left, top, right, bottom in pixels. All zero when nothing is set.
+@export("ti_bbox")
+pub fn ti_bbox(src: [u8], row: u64, h: u64, px: u64, mask: u32, mut out: [u32]) -> i32 {
+    let .Some(g) = grid(row, h, px, mask, src.len()) else { return turboimg.BAD_ARG }
+    if out.len() < 4 { return turboimg.BAD_ARG }
+    let b = provide { std.tasks.PoolTasks } { turboimg.ops.bbox(g, src) }
+    let hit = b.y1 > 0
+    out[0] = if hit { (b.x0 / px).to_u32() } else { 0 }
+    out[1] = if hit { b.y0.to_u32() } else { 0 }
+    out[2] = if hit { (b.x1 / px).to_u32() } else { 0 }
+    out[3] = b.y1.to_u32()
+    turboimg.OK
+}
+
+@export("ti_projection")
+pub fn ti_projection(src: [u8], row: u64, h: u64, px: u64, mask: u32, mut xs: [u8], mut ys: [u8]) -> i32 {
+    let .Some(g) = grid(row, h, px, mask, src.len()) else { return turboimg.BAD_ARG }
+    if xs.len() < row / px || ys.len() < h { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.ops.projection(g, src, mut xs, mut ys) }
+    turboimg.OK
+}
+
+/// `table` is zeroed and as long as Pillow's would be. `out[0]` is the number of entries packed at its
+/// front, or `limit + 1`.
+@export("ti_getcolors")
+pub fn ti_getcolors(src: [u8], mask: u32, limit: u64, mut table: [u64], mut out: [u64]) -> i32 {
+    let n = table.len()
+    if n < 4 || n > 1073741824 || n & (n - 1) != 0 || limit >= n || src.len() % 4 != 0 || out.is_empty() { return turboimg.BAD_ARG }
+    out[0] = provide { std.tasks.PoolTasks } { turboimg.ops.get_colors(src, mask, limit, mut table) }
+    turboimg.OK
+}

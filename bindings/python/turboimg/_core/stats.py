@@ -2,10 +2,14 @@
 effects, gradients."""
 from __future__ import annotations
 
+import ctypes
+import math
+import mmap
 import operator
-from ctypes import c_float
+from ctypes import c_float, c_int32, c_uint8, c_uint32, c_uint64
 
-from .image import UINT8, ImagingCore
+from .buffers import Buffer
+from .image import FLOAT32, I16, INT32, UINT8, ImagingCore
 from .native import check, lib
 
 
@@ -107,6 +111,165 @@ def alpha_composite(im1, im2):
     return out
 
 
+# -- histogram ---------------------------------------------------------------------------------
+_Counts = c_uint32 * 1024
+
+
+def _range(im, extrema):
+    """`(imin, fmin, scale)` for a 32-bit image's bins, or None when every pixel misses them."""
+    try:
+        if type(extrema) is not tuple:
+            raise TypeError
+        lo, hi = extrema
+        if im.type == INT32:
+            lo, hi = _int(lo), _int(hi)
+        else:
+            lo, hi = c_float(lo).value, c_float(hi).value
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("min/max not given") from None
+    if lo >= hi or not im.xsize or not im.ysize:
+        return None
+    if im.type == INT32:
+        return lo, 0.0, c_float(255.0 / c_float(c_int32(hi - lo).value).value).value
+    width = c_float(hi - lo).value
+    return 0, lo, c_float(255.0 / width).value if width else math.nan
+
+
+def _histogram(im, extrema, mask):
+    """The counts as a ctypes array; the first `bands * 256` matter."""
+    if mask is not None:
+        _image(mask, 2)
+        if mask.size != im.size:
+            raise _mismatch()
+        if mask.mode not in ("1", "L"):
+            raise ValueError("bad transparency mask")
+        if im.pixelsize == 4 and im.type != UINT8:
+            raise _wrong_mode()
+    counts, kind, bins = _Counts(), 0, (0, 0.0, 0.0)
+    if im.pixelsize == 4 and im.type != UINT8:
+        kind = 1 if im.type == INT32 else 2
+        bins = _range(im, extrema)
+        if bins is None:
+            return counts
+    # Pillow reads I;16 images as bytes here, so it counts the first half of each row.
+    bands = 1 if im.pixelsize < 4 else im.bands
+    ptr, n = (mask.buf.ptr, mask.nbytes) if mask is not None else (None, 0)
+    if im.nbytes:
+        check(lib.ti_histogram(kind, bands, im.xsize, im.ysize, im.buf.ptr, im.nbytes, im.linesize, ptr, n, im.xsize,
+                               *bins, counts, 1024))
+    return counts
+
+
+def histogram(self, extrema=None, mask=None):
+    return _histogram(self, extrema, mask)[: self.bands * 256]
+
+
+def entropy(self, extrema=None, mask=None):
+    counts = [c for c in _histogram(self, extrema, mask)[: self.bands * 256] if c]
+    total = float(sum(counts))
+    if not total:
+        return math.nan
+    log, scale, out = math.log, 1.4426950408889634, 0.0
+    for c in counts:
+        p = c / total
+        out += p * log(p) * scale
+    return -out
+
+
+# -- bounding box, projection, extrema -----------------------------------------------------------
+_BYTES3 = 0x00FFFFFF
+
+
+def getbbox(self, alpha_only=1):
+    alpha_only = _int(alpha_only)
+    if not self.nbytes:
+        return None
+    mask = 0xFFFFFFFF
+    if self.bands == 3:
+        mask = _BYTES3
+    elif alpha_only and self.mode in ("RGBa", "RGBA", "La", "LA", "PA"):
+        mask = 0xFF000000
+    out = (c_uint32 * 4)()
+    check(lib.ti_bbox(self.buf.ptr, self.nbytes, self.linesize, self.ysize, self.pixelsize, mask, out, 4))
+    return tuple(out) if out[3] else None
+
+
+def getprojection(self):
+    w, h = self.size
+    if not self.nbytes:
+        return bytes(w), bytes(h)
+    src, n, row, px = self.buf.ptr, self.nbytes, self.linesize, self.pixelsize
+    if px == 2:  # Pillow looks at bytes here too: the first `w` of each row
+        half = ImagingCore("L", self.size, zero=False)
+        for y in range(h):
+            ctypes.memmove(half.buf.ptr + y * w, src + y * row, w)
+        src, n, row, px = half.buf.ptr, half.nbytes, w, 1
+    xs, ys = (c_uint8 * w)(), (c_uint8 * h)()
+    check(lib.ti_projection(src, n, row, h, px, _BYTES3 if self.bands == 3 else 0xFFFFFFFF, xs, w, ys, h))
+    return bytes(xs), bytes(ys)
+
+
+def getextrema(self):
+    if self.bands != 1:
+        raise _wrong_mode()
+    if not self.nbytes:
+        return None
+    if self.type == UINT8:
+        out = (c_uint8 * 8)()
+        check(lib.ti_extrema_bytes(self.buf.ptr, self.nbytes, 0xFFFFFFFF, out, 8))
+        return min(out[:4]), max(out[4:])
+    if self.type == I16 and self.mode != "I;16":
+        raise _wrong_mode()
+    kind = {I16: 0, INT32: 1, FLOAT32: 2}[self.type]
+    out = (c_uint32 * 2)()
+    check(lib.ti_extrema_wide(kind, self.buf.ptr, self.nbytes, out, 2))
+    return tuple(((c_float if kind == 2 else c_int32) * 2).from_buffer(out))
+
+
+def band_extrema(self):
+    """`getextrema` of every band, without splitting them out first."""
+    if not self.nbytes:
+        return (None,) * self.bands
+    out = (c_uint8 * 8)()
+    care = {2: 0xFF0000FF, 3: _BYTES3, 4: 0xFFFFFFFF}[self.bands]
+    check(lib.ti_extrema_bytes(self.buf.ptr, self.nbytes, care, out, 8))
+    return tuple((out[i], out[i + 4]) for i in ((0, 3) if self.bands == 2 else range(self.bands)))
+
+
+# -- getcolors ---------------------------------------------------------------------------------
+def getcolors(self, maxcolors):
+    maxcolors = _int(maxcolors)
+    size = 4
+    while size <= maxcolors:
+        size *= 2
+    if size > 1 << 30:
+        raise MemoryError
+    if self.pixelsize != 4:
+        raise _wrong_mode()
+    if maxcolors < 0:
+        return None
+    if not self.nbytes:
+        return []
+    if size <= 1 << 17:
+        block = Buffer(size * 8, zero=True)
+        ptr = block.ptr
+    else:  # pages nobody touches cost nothing
+        block = mmap.mmap(-1, size * 8)
+        ptr = ctypes.addressof(ctypes.c_char.from_buffer(block))
+    found = c_uint64()
+    mask = _BYTES3 if self.bands == 3 else 0xFFFFFFFF
+    check(lib.ti_getcolors(self.buf.ptr, self.nbytes, mask, maxcolors, ptr, size, ctypes.byref(found), 1))
+    n = found.value
+    if n > maxcolors:
+        return None
+    raw = ctypes.string_at(ptr, n * 8)
+    counts = memoryview(raw).cast("I")[1::2].tolist()
+    if self.type != UINT8:
+        return list(zip(counts, memoryview(raw).cast("i" if self.type == INT32 else "f")[::2].tolist()))
+    bands = (0, 3) if self.bands == 2 else range(self.bands)
+    return list(zip(counts, zip(*(raw[b::8] for b in bands))))
+
+
 def install(cls, module) -> None:
     cls.chop_invert = chop_invert
     cls.chop_add, cls.chop_subtract = chop_add, chop_subtract
@@ -114,4 +277,6 @@ def install(cls, module) -> None:
         setattr(cls, "chop_" + name, _binary_chop(name, op))
     for name, op in (("and", 7), ("or", 8), ("xor", 9)):
         setattr(cls, "chop_" + name, _binary_chop(name, op, bilevel=True))
+    for f in (histogram, entropy, getbbox, getprojection, getextrema, band_extrema, getcolors):
+        setattr(cls, f.__name__, f)
     module.blend, module.alpha_composite = blend, alpha_composite

@@ -1,0 +1,185 @@
+/// `ImagingGetExtrema`: smallest and largest values.
+namespace turboimg.ops
+
+/// Per byte position in a pixel: the minima in lanes 0..4 and the maxima in 4..8.
+@derive(Copy)
+pub struct ByteExtrema {
+    lo: u32
+    hi: u32
+}
+
+/// Folds 32 lanes to 4, one per byte of a pixel.
+@inline(always)
+priv fn fold_lanes(v: simd<u8, 32>, f: (u8, u8) -> u8) -> u32 {
+    let a = v.to_array()
+    let r: u32 = 0
+    for k in 0..4 {
+        let x = a[k]
+        for j in 1..8 { x = f(x, a[j * 4 + k]) }
+        r |= x.to_u32() << (k.to_u32() * 8)
+    }
+    r
+}
+
+/// Extrema of each byte position modulo 4. Stops once every position in `care` has seen 0 and 255.
+@inline(never)
+priv fn extrema_bytes_run(s: [u8], care: u32) -> ByteExtrema {
+    let lo = std.simd.u8x32.splat(255)
+    let hi = std.simd.u8x32.splat(0)
+    let n = s.len()
+    let i: u64 = 0
+    while i + 32 <= n {
+        let stop = std.num.min(n - 31, i + 4096)
+        while i < stop {
+            let v = std.simd.u8x32.load(s, i)
+            lo = lo.min(v)
+            hi = hi.max(v)
+            i += 32
+        }
+        let l = fold_lanes(lo, { a, b => std.num.min(a, b) })
+        let h = fold_lanes(hi, { a, b => std.num.max(a, b) })
+        if (l & care) == 0 && (h & care) == care { return ByteExtrema { lo: l, hi: h } }
+    }
+    let l = fold_lanes(lo, { a, b => std.num.min(a, b) })
+    let h = fold_lanes(hi, { a, b => std.num.max(a, b) })
+    let r = ByteExtrema { lo: l, hi: h }
+    while i < n {
+        let one: u32 = 255 << ((i & 3).to_u32() * 8)
+        let v = s[i].to_u32() << ((i & 3).to_u32() * 8)
+        r = merge_bytes(r, ByteExtrema { lo: v | ~one, hi: v })
+        i += 1
+    }
+    r
+}
+
+@inline(always)
+priv fn merge_bytes(a: ByteExtrema, b: ByteExtrema) -> ByteExtrema {
+    let lo: u32 = 0
+    let hi: u32 = 0
+    for k in 0..4 {
+        let m: u32 = 255 << (k.to_u32() * 8)
+        lo |= std.num.min(a.lo & m, b.lo & m)
+        hi |= std.num.max(a.hi & m, b.hi & m)
+    }
+    ByteExtrema { lo, hi }
+}
+
+/// `src` is whole pixels with no gaps; `care` marks the byte positions the caller wants.
+pub fn extrema_bytes(src: [u8], care: u32) -> ByteExtrema needs { std.tasks.Tasks } {
+    // Photos usually reach 0 and 255 early, and then nothing else has to wake up.
+    let head = std.num.min(src.len(), 65536)
+    let r = extrema_bytes_run(src[0..head], care)
+    if head == src.len() || ((r.lo & care) == 0 && (r.hi & care) == care) { return r }
+    let rest = src[head..]
+    let step = turboimg.par.chunk_bytes(4096, (rest.len() + 4095) / 4096, 1, std.tasks.Tasks.width())
+    let found = Vec.filled<ByteExtrema>((rest.len() + step - 1) / step, r)
+    std.tasks.par_for_chunks_mut(mut found, 1) { i, mut out =>
+        out[0] = extrema_bytes_run(rest[i * step..std.num.min(rest.len(), (i + 1) * step)], care)
+    }
+    for f in found { r = merge_bytes(r, f) }
+    r
+}
+
+/// The three wide pixel types.
+pub const WIDE_U16: u32 = 0
+pub const WIDE_I32: u32 = 1
+pub const WIDE_F32: u32 = 2
+
+@inline(never)
+priv fn extrema_u16_run(s: [u8]) -> (u32, u32) {
+    let lo: u16 = 0xffff
+    let hi: u16 = 0
+    for i in 0..s.len() / 2 {
+        let v = s[i * 2].to_u16() | (s[i * 2 + 1].to_u16() << 8)
+        lo = std.num.min(lo, v)
+        hi = std.num.max(hi, v)
+    }
+    (lo.to_u32(), hi.to_u32())
+}
+
+@inline(never)
+priv fn extrema_i32_run(s: [u8]) -> (u32, u32) {
+    let lo = std.i32.MAX
+    let hi = std.i32.MIN
+    for i in 0..s.len() / 4 {
+        let v = get32(s, i * 4).to_i32()
+        lo = std.num.min(lo, v)
+        hi = std.num.max(hi, v)
+    }
+    (lo.to_u32(), hi.to_u32())
+}
+
+/// `v < lo` is false for NaN, so NaN pixels never count, as in C.
+@inline(never)
+priv fn extrema_f32_run(s: [u8]) -> (u32, u32) {
+    let lo = [std.simd.f32x8.splat(std.f32.INFINITY); 4]
+    let hi = [std.simd.f32x8.splat(std.f32.NEG_INFINITY); 4]
+    let n = s.len()
+    let i: u64 = 0
+    while i + 128 <= n {
+        for k in 0..4 {
+            let v = std.simd.f32x8.load(s, i + k * 32)
+            lo[k] = std.simd.f32x8.select(v < lo[k], v, lo[k])
+            hi[k] = std.simd.f32x8.select(v > hi[k], v, hi[k])
+        }
+        i += 128
+    }
+    let l = std.f32.INFINITY
+    let h = std.f32.NEG_INFINITY
+    for k in 0..4 {
+        let a = lo[k].to_array()
+        let b = hi[k].to_array()
+        for j in 0..8 {
+            if a[j] < l { l = a[j] }
+            if b[j] > h { h = b[j] }
+        }
+    }
+    while i + 4 <= n {
+        let v = std.f32.from_bits(get32(s, i))
+        if v < l { l = v }
+        if v > h { h = v }
+        i += 4
+    }
+    (l.to_bits(), h.to_bits())
+}
+
+priv fn wide_run(kind: u32, s: [u8]) -> (u32, u32) {
+    if kind == WIDE_U16 { extrema_u16_run(s) } else if kind == WIDE_I32 { extrema_i32_run(s) } else { extrema_f32_run(s) }
+}
+
+@inline(always)
+priv fn wide_less(kind: u32, a: u32, b: u32) -> bool {
+    if kind == WIDE_U16 { a < b } else if kind == WIDE_I32 { a.to_i32() < b.to_i32() } else { std.f32.from_bits(a) < std.f32.from_bits(b) }
+}
+
+/// The bits of the smallest and largest pixel.
+pub fn extrema_wide(kind: u32, src: [u8]) -> (u32, u32) needs { std.tasks.Tasks } {
+    if kind == WIDE_F32 {
+        let first = get32(src, 0)
+        // C starts from the first pixel, and nothing compares below or above NaN.
+        if std.f32.from_bits(first).is_nan() { return (first, first) }
+    }
+    let step = turboimg.par.chunk_bytes(4096, (src.len() + 4095) / 4096, 2, std.tasks.Tasks.width())
+    let found = Vec.filled<(u32, u32)>((src.len() + step - 1) / step, (0, 0))
+    std.tasks.par_for_chunks_mut(mut found, 1) { i, mut out =>
+        out[0] = wide_run(kind, src[i * step..std.num.min(src.len(), (i + 1) * step)])
+    }
+    let (lo, hi) = found[0]
+    for (a, b) in found {
+        if wide_less(kind, a, lo) { lo = a }
+        if wide_less(kind, hi, b) { hi = b }
+    }
+    if kind == WIDE_F32 { (first_zero(src, lo), first_zero(src, hi)) } else { (lo, hi) }
+}
+
+/// 0.0 and -0.0 compare equal, so C keeps whichever comes first in the image.
+priv fn first_zero(src: [u8], v: u32) -> u32 {
+    if v << 1 != 0 { return v }
+    let i: u64 = 0
+    while i + 4 <= src.len() {
+        let p = get32(src, i)
+        if p << 1 == 0 { return p }
+        i += 4
+    }
+    v
+}

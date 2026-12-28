@@ -1,0 +1,142 @@
+/// `ImagingGetColors`: every distinct pixel with its count, in Pillow's order.
+///
+/// That order is the layout of Pillow's hash table, which depends only on the order colours first
+/// appear. So each chunk counts into its own table that remembers first appearances, and the chunks go
+/// into a copy of Pillow's table one after another.
+namespace turboimg.ops
+
+/// Distinct colours in the order they appeared. `slots` holds index + 1, or 0.
+pub struct ColorSet {
+    colors: Vec<u32>
+    counts: Vec<u32>
+    slots: Vec<u32>
+    over: bool
+}
+
+@inline(always) @overflow(wrap)
+priv fn color_hash(c: u32) -> u64 { ((c * 0x9e3779b1).to_u64() * 0x85ebca6b) >> 20 }
+
+priv fn grow_slots(mut set: ColorSet) {
+    let n = set.slots.len() * 2
+    let slots = Vec.filled<u32>(n, 0)
+    for i in 0..set.colors.len() {
+        let at = color_hash(set.colors[i]) & (n - 1)
+        while slots[at] != 0 { at = (at + 1) & (n - 1) }
+        slots[at] = (i + 1).to_u32()
+    }
+    set.slots = slots
+}
+
+priv fn add_color(mut set: ColorSet, c: u32, count: u32, limit: u64) {
+    let mask = set.slots.len() - 1
+    let at = color_hash(c) & mask
+    loop {
+        let s = set.slots[at]
+        if s == 0 { break }
+        let k = s.to_u64() - 1
+        if set.colors[k] == c {
+            set.counts[k] = set.counts[k].wrapping_add(count)
+            return
+        }
+        at = (at + 1) & mask
+    }
+    if set.colors.len() == limit {
+        set.over = true
+        return
+    }
+    set.colors.push(c)
+    set.counts.push(count)
+    set.slots[at] = set.colors.len().to_u32()
+    if set.colors.len() * 2 > set.slots.len() { grow_slots(mut set) }
+}
+
+/// Counts runs of equal pixels, so flat areas cost one lookup a run.
+priv fn count_colors(src: [u8], mask: u32, limit: u64) -> ColorSet {
+    let set = ColorSet { colors: [], counts: [], slots: Vec.filled<u32>(1024, 0), over: false }
+    let n = src.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let c = get32(src, i) & mask
+        let from = i
+        i += 4
+        while i + 4 <= n && (get32(src, i) & mask) == c { i += 4 }
+        add_color(mut set, c, ((i - from) / 4).to_u32(), limit)
+        if set.over { return set }
+    }
+    set
+}
+
+/// Pillow's table sizes and their polynomials.
+const TABLE_SIZES: [(u64, u64); 29] = [
+    (4, 3), (8, 3), (16, 3), (32, 5), (64, 3), (128, 3), (256, 29), (512, 17), (1024, 9), (2048, 5), (4096, 83), (8192, 27),
+    (16384, 43), (32768, 3), (65536, 45), (131072, 9), (262144, 39), (524288, 39), (1048576, 9), (2097152, 5), (4194304, 3),
+    (8388608, 33), (16777216, 27), (33554432, 9), (67108864, 71), (134217728, 39), (268435456, 9), (536870912, 5), (1073741824, 83)
+]
+
+/// Puts a set into Pillow's table, an entry being `count << 32 | colour`. False past the limit.
+@overflow(wrap)
+priv fn into_table(set: ColorSet, mut table: [u64], poly: u64, limit: u64, mut used: u64) -> bool {
+    let mask = table.len() - 1
+    for k in 0..set.colors.len() {
+        let c = set.colors[k].to_u64()
+        let count = set.counts[k].to_u64() << 32
+        let i = (c ^ 0xffff_ffff) & mask
+        let step = (c ^ (c >> 3)) & mask
+        if step == 0 { step = mask }
+        loop {
+            let v = table[i]
+            if v == 0 {
+                if used == limit { return false }
+                used += 1
+                table[i] = count | c
+                break
+            }
+            if (v & 0xffff_ffff) == c {
+                table[i] = v + count
+                break
+            }
+            i = (i + step) & mask
+            // The polynomials lack the top bit, so this keeps growing until a C `unsigned int` drops it.
+            step = (step << 1) & 0xffff_ffff
+            if step > mask { step = step ^ poly }
+        }
+    }
+    true
+}
+
+/// Fills `table`, which comes in zeroed, and packs its entries to the front in table order. The
+/// answer is how many there are, or `limit + 1` when there are more than `limit`.
+pub fn get_colors(src: [u8], mask: u32, limit: u64, mut table: [u64]) -> u64 needs { std.tasks.Tasks } {
+    let poly: u64 = 0
+    for (size, p) in TABLE_SIZES { if size == table.len() { poly = p } }
+    // Most calls with a small limit run past it in the first few rows.
+    let head = std.num.min(src.len(), 32768)
+    let first = count_colors(src[0..head], mask, limit)
+    let used: u64 = 0
+    if first.over || !into_table(first, mut table, poly, limit, mut used) { return limit + 1 }
+    if head < src.len() {
+        let rest = src[head..]
+        let step = turboimg.par.chunk_bytes(4096, (rest.len() + 4095) / 4096, 16, std.tasks.Tasks.width())
+        let starts: Vec<u64> = []
+        let at: u64 = 0
+        while at < rest.len() {
+            starts.push(at)
+            at += step
+        }
+        let sets = std.tasks.par_map_dynamic(starts.view_of(), 1) { from =>
+            count_colors(rest[from..std.num.min(rest.len(), from + step)], mask, limit)
+        }
+        for set in sets {
+            if set.over || !into_table(set, mut table, poly, limit, mut used) { return limit + 1 }
+        }
+    }
+    let n: u64 = 0
+    for i in 0..table.len() {
+        let v = table[i]
+        if v != 0 {
+            table[n] = v
+            n += 1
+        }
+    }
+    n
+}

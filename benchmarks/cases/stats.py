@@ -55,3 +55,57 @@ def over_opaque(P, size):
 @case("stats", "alpha_composite on opaque", over_opaque)
 def _(P, x):
     return P.Image.alpha_composite(*x)
+
+
+# -- statistics ---------------------------------------------------------------------------------
+def method(name, mode, *args, label=None, setup=None):
+    @case("stats", f"{label or name} {mode}", setup or of_mode(mode))
+    def _(P, im):
+        return getattr(im, name)(*args)
+
+
+def framed(mode):
+    """A photo in a wide black frame, so the box has to be found."""
+
+    def setup(P, size):
+        w, h = size
+        out = P.Image.new(mode, size)
+        out.paste(photo(P, (w // 2, h // 2), mode), (w // 4, h // 4))
+        return out
+
+    return setup
+
+
+def flat(P, size):
+    """A few dozen colours, like a screenshot or a chart."""
+    return photo(P, size, "L").point(lambda v: v & 0xF8).convert("RGB")
+
+
+for _mode in ("L", "RGB", "RGBA", "F"):
+    method("histogram", _mode)
+
+
+@case("stats", "histogram RGB masked", lambda P, size: (photo(P, size), photo(P, size, "L").point(lambda v: 255 if v > 128 else 0)))
+def _(P, x):
+    return x[0].histogram(x[1])
+
+
+method("entropy", "RGB")
+method("getextrema", "RGB")
+method("getextrema", "I")
+method("getextrema", "F")
+method("getextrema", "L", label="getextrema dull", setup=lambda P, size: photo(P, size, "L").point(lambda v: v // 2 + 9))
+method("getbbox", "RGB")
+method("getbbox", "RGB", label="getbbox framed", setup=framed("RGB"))
+method("getbbox", "L", label="getbbox empty", setup=lambda P, size: P.Image.new("L", size))
+method("getprojection", "RGB")
+method("getprojection", "L", label="getprojection framed", setup=framed("L"))
+method("getcolors", "RGB", label="getcolors over the limit")
+method("getcolors", "RGB", label="getcolors flat", setup=flat)
+method("getcolors", "RGB", 1 << 24, label="getcolors all")
+
+
+@case("stats", "ImageStat mean and stddev RGB")
+def _(P, im):
+    s = P.ImageStat.Stat(im)
+    return s.mean, s.stddev
