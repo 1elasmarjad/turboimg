@@ -418,12 +418,17 @@ priv fn rank_rows(src: [u8], v: Windows, of: RankOf, channels: u64, rank: u64, m
     let easy = rank == 0 || rank == last || v.size <= 5
     let rows = turboimg.par.rows_per_chunk(bytes, h, if easy { 8 } else { 400 }, threads)
     // Bands share `size` rows of work with their neighbours, so larger windows want thicker bands.
-    let rows = if rows < h { std.num.min(h, std.num.max(rows, std.num.min(v.size, (h + threads - 1) / threads))) } else { rows }
+    // Histograms also start each band by counting a whole window.
+    let share = (h + threads - 1) / threads
+    let thick = if easy { std.num.min(v.size, share) } else { share }
+    let rows = if rows < h { std.num.min(h, std.num.max(rows, thick)) } else { rows }
     std.tasks.par_for_chunks_mut(mut dst[0..bytes * h], rows * bytes) { i, mut band =>
         let y0 = i * rows
         match of {
             .Bytes => {
-                if easy { easy_band<ByteLanes>(src, v, rank, y0, mut band) } else { histogram_band(src, v, channels, rank, y0, mut band) }
+                if easy { easy_band<ByteLanes>(src, v, rank, y0, mut band) }
+                else if v.size <= 15 { bits_band(src, v, channels, rank, y0, mut band) }
+                else { histogram_band(src, v, channels, rank, y0, mut band) }
                 if v.px == 4 { settle_padding(mut band, channels) }
             }
             .Ints => { if easy { easy_band<IntLanes>(src, v, rank, y0, mut band) } else { sifted_band<i32>(src, v, rank, y0, mut band) } }

@@ -105,25 +105,33 @@ priv fn bump(mut counts: [u8], at: u64, by: u16) {
 /// Adds `by` (modulo `2^16`) to the bins of one row's pixels. `first` is the row's virtual column 0.
 priv fn Columns.count_row(mut c: Columns, row: [u8], v: Windows, first: u64, channel: u64, by: u16) {
     let half = v.lead() / v.px
-    for x in 0..c.count {
-        let from = std.num.min((first + x).saturating_sub(half), v.w - 1)
-        let p = row[from * v.px + channel].to_u64()
-        bump(mut c.coarse, (x * 16 + (p >> 4)) * 2, by)
-        bump(mut c.fine, (((p >> 4) * c.count + x) * 16 + (p & 15)) * 2, by)
-    }
+    let inside = std.num.clamp(half.saturating_sub(first), 0, c.count)
+    let end = std.num.clamp((v.w + half).saturating_sub(first), inside, c.count)
+    for x in 0..inside { c.count_pixel(x, row[channel], by) }
+    for x in inside..end { c.count_pixel(x, row[(first + x - half) * v.px + channel], by) }
+    for x in end..c.count { c.count_pixel(x, row[(v.w - 1) * v.px + channel], by) }
+}
+
+@inline(always)
+priv fn Columns.count_pixel(mut c: Columns, x: u64, value: u8, by: u16) {
+    let p = value.to_u64()
+    bump(mut c.coarse, (x * 16 + (p >> 4)) * 2, by)
+    bump(mut c.fine, (((p >> 4) * c.count + x) * 16 + (p & 15)) * 2, by)
 }
 
 /// Rows `y0..` of any rank for 8-bit channels.
 priv fn histogram_band(src: [u8], v: Windows, channels: u64, rank: u64, y0: u64, mut band: [u8]) {
     let w = v.out_width()
+    let widest = std.num.min(HIST_STRIP, w) + v.size - 1
+    let c = Columns { count: 0, coarse: std.Vec.zeroed_u8(widest * 32), fine: std.Vec.zeroed_u8(widest * 512) }
     for channel in 0..v.px {
         let wanted = if channels == 2 { channel % 3 == 0 } else { channel < channels }
         if wanted {
             let x: u64 = 0
             while x < w {
                 let n = std.num.min(HIST_STRIP, w - x)
-                if v.size <= 255 { histogram_strip<SmallTally>(SmallTally { v: std.simd.u16x16.splat(0) }, src, v, channel, rank.to_u32(), y0, x, n, mut band) }
-                else { histogram_strip<LargeTally>(widen_counts(std.simd.u16x16.splat(0)), src, v, channel, rank.to_u32(), y0, x, n, mut band) }
+                if v.size <= 255 { histogram_strip<SmallTally>(SmallTally { v: std.simd.u16x16.splat(0) }, src, v, channel, rank.to_u32(), y0, x, n, mut c, mut band) }
+                else { histogram_strip<LargeTally>(widen_counts(std.simd.u16x16.splat(0)), src, v, channel, rank.to_u32(), y0, x, n, mut c, mut band) }
                 x += n
             }
         }
@@ -131,10 +139,11 @@ priv fn histogram_band(src: [u8], v: Windows, channels: u64, rank: u64, y0: u64,
 }
 
 /// Output columns `x0..x0 + n`.
-priv fn histogram_strip<T: std.Copy + Tally>(none: T, src: [u8], v: Windows, channel: u64, rank: u32, y0: u64, x0: u64, n: u64, mut band: [u8]) {
+priv fn histogram_strip<T: std.Copy + Tally>(none: T, src: [u8], v: Windows, channel: u64, rank: u32, y0: u64, x0: u64, n: u64, mut c: Columns, mut band: [u8]) {
     let bytes = v.out_width() * v.px
-    let count = n + v.size - 1
-    let c = Columns { count, coarse: std.Vec.zeroed_u8(count * 32), fine: std.Vec.zeroed_u8(count * 512) }
+    c.count = n + v.size - 1
+    std.slice.fill(mut c.coarse[0..c.count * 32], 0)
+    std.slice.fill(mut c.fine[0..c.count * 512], 0)
     // Border rows repeat, so each distinct row is counted once with its weight.
     let i: u64 = 0
     while i < v.size {
