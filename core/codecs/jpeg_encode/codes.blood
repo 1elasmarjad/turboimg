@@ -1,0 +1,102 @@
+/// Huffman codes for writing: from table specs to lookups, and the best table for given counts.
+namespace turboimg.jpeg_encode
+
+/// Symbols of all four tables a scan can use share one numbering: `table << 8 | symbol`, where the table
+/// is 0 and 1 for averages, 2 and 3 for detail.
+pub const SYMBOLS: u64 = 1024
+
+@derive(Copy)
+pub struct Codes {
+    /// `code << 5 | length`. Length 0: the table has no such symbol.
+    code: [u32; 1024],
+    /// The same with room for the value bits a baseline symbol announces: `code << bits << 5 | total length`.
+    joined: [u32; 1024],
+}
+
+pub fn new_codes() -> Codes { Codes { code: [0; 1024], joined: [0; 1024] } }
+
+@overflow(wrap)
+pub fn add_codes(mut t: Codes, table: u32, s: turboimg.jpeg.HuffSpec) {
+    let code: u32 = 0
+    let p: u32 = 0
+    for l in 1..17u32 {
+        for _ in 0..s.bits[l].to_u32() {
+            let sym = s.vals[p & 255].to_u32()
+            let at = ((table & 3) << 8) | sym
+            let more = sym & 15
+            t.code[at] = (code << 5) | l
+            t.joined[at] = (code << (more + 5)) | (l + more)
+            code += 1
+            p += 1
+        }
+        code <<= 1
+    }
+}
+
+const LONGEST: u32 = 32
+
+/// The shortest table for these counts, exactly as libjpeg-turbo builds it: the choice between equal counts
+/// decides which symbol gets which length, and so the bytes of the file. `ok` is false if a code would come
+/// out longer than libjpeg allows.
+@overflow(wrap)
+pub fn best_table(counts: [u32]) -> (bool, turboimg.jpeg.HuffSpec) {
+    let out = turboimg.jpeg.HuffSpec { set: true, bits: [0; 17], vals: [0; 256] }
+    if counts.len() < 256 { return (false, out) }
+    let freq = [0u64; 257]
+    let name = [0u32; 257]
+    let size = [0u32; 257]
+    let next = [0xffffu32; 257]
+    let n: u32 = 0
+    for i in 0..256u32 { if counts[i.to_u64()] != 0 { freq[n] = counts[i.to_u64()].to_u64(); name[n] = i; n += 1 } }
+    // One imaginary symbol takes the all-ones code, which no real one may have.
+    freq[n] = 1
+    name[n] = 256
+    n += 1
+    loop {
+        let a: u32 = 0xffff; let b: u32 = 0xffff
+        let least: u64 = 1_000_000_000; let second: u64 = 1_000_000_000
+        for i in 0..n {
+            let f = freq[i]
+            if f <= second {
+                if f <= least { b = a; second = least; least = f; a = i } else { second = f; b = i }
+            }
+        }
+        if b == 0xffff { break }
+        freq[a] += freq[b]
+        freq[b] = 1_000_000_001
+        size[a] += 1
+        while next[a] != 0xffff { a = next[a]; size[a] += 1 }
+        next[a] = b
+        size[b] += 1
+        while next[b] != 0xffff { b = next[b]; size[b] += 1 }
+    }
+    let bits = [0u32; 34]
+    for i in 0..n {
+        if size[i] > LONGEST { return (false, out) }
+        bits[size[i]] += 1
+    }
+    let place = [0u32; 34]
+    let p: u32 = 0
+    for l in 1..LONGEST + 1 { place[l] = p; p += bits[l] }
+    // Codes over 16 bits: take two away, and make a shorter one the prefix of two.
+    let l = LONGEST
+    while l > 16 {
+        while bits[l] > 0 {
+            let j = l - 2
+            while bits[j] == 0 { j -= 1 }
+            bits[l] -= 2
+            bits[l - 1] += 1
+            bits[j + 1] += 2
+            bits[j] -= 1
+        }
+        l -= 1
+    }
+    while l > 0 && bits[l] == 0 { l -= 1 }
+    bits[l] -= 1
+    for i in 1..17u32 { out.bits[i] = bits[i].to_u8() }
+    for i in 0..n - 1 {
+        out.vals[place[size[i]] & 255] = name[i].to_u8()
+        place[size[i]] += 1
+    }
+    (true, out)
+}

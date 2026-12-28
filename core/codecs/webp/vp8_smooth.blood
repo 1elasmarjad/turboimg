@@ -1,0 +1,212 @@
+/// VP8's loop filter: it softens the edges between blocks, 16 pixels of an edge at a time.
+namespace turboimg.webp
+
+@inline(always)
+priv fn vp8_apart(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { a.sat_sub(b) | b.sat_sub(a) }
+
+@inline(always)
+priv fn vp8_within(v: simd<i16, 16>, lo: i16, hi: i16) -> simd<i16, 16> { std.simd.i16x16.min(std.simd.i16x16.max(v, std.simd.i16x16.splat(lo)), std.simd.i16x16.splat(hi)) }
+
+/// Filters the edge in place, moving two pixels on each side (three at a macroblock's border). False
+/// when nothing changed.
+@inline(always)
+@overflow(wrap)
+priv fn vp8_soften(mut c: [simd<u8, 16>; 8], edge: Vp8Edge, border: bool) -> bool {
+    let limit = if border { edge.limit + 4 } else { edge.limit }
+    let near = vp8_apart(c[3], c[4])
+    let far = (vp8_apart(c[2], c[5]) >> 1u8) & std.simd.u8x16.splat(0x7f)
+    let steps = std.simd.u8x16.max(vp8_apart(c[2], c[3]), vp8_apart(c[5], c[4]))
+    let outer = std.simd.u8x16.max(std.simd.u8x16.max(vp8_apart(c[0], c[1]), vp8_apart(c[1], c[2])), std.simd.u8x16.max(vp8_apart(c[7], c[6]), vp8_apart(c[6], c[5])))
+    let on = (near.sat_add(near).sat_add(far) <= std.simd.u8x16.splat(limit)) & (std.simd.u8x16.max(steps, outer) <= std.simd.u8x16.splat(edge.inner))
+    if on.bitmask() == 0 { return false }
+    let sharp = steps > std.simd.u8x16.splat(edge.hev)
+    let hard = on & sharp
+    let soft = on & !sharp
+    let p1 = std.simd.i16x16.widen_u8(c[2])
+    let p0 = std.simd.i16x16.widen_u8(c[3])
+    let q0 = std.simd.i16x16.widen_u8(c[4])
+    let q1 = std.simd.i16x16.widen_u8(c[5])
+    let step = (q0 - p0) * std.simd.i16x16.splat(3)
+    let full = step + vp8_within(p1 - q1, -128, 127)
+    let a1 = vp8_within((full + std.simd.i16x16.splat(4)) >> 3i16, -16, 15)
+    let a2 = vp8_within((full + std.simd.i16x16.splat(3)) >> 3i16, -16, 15)
+    let h3 = std.simd.u8x16.select(hard, wl_pack16(p0 + a2), c[3])
+    let h4 = std.simd.u8x16.select(hard, wl_pack16(q0 - a1), c[4])
+    if border {
+        let a = vp8_within(full, -128, 127)
+        let sixty3 = std.simd.i16x16.splat(63)
+        let nine = a * std.simd.i16x16.splat(9)
+        let b1 = (nine + nine + nine + sixty3) >> 7i16
+        let b2 = (nine + nine + sixty3) >> 7i16
+        let b3 = (nine + sixty3) >> 7i16
+        c[1] = std.simd.u8x16.select(soft, wl_pack16(std.simd.i16x16.widen_u8(c[1]) + b3), c[1])
+        c[6] = std.simd.u8x16.select(soft, wl_pack16(std.simd.i16x16.widen_u8(c[6]) - b3), c[6])
+        c[2] = std.simd.u8x16.select(soft, wl_pack16(p1 + b2), c[2])
+        c[5] = std.simd.u8x16.select(soft, wl_pack16(q1 - b2), c[5])
+        c[3] = std.simd.u8x16.select(soft, wl_pack16(p0 + b1), h3)
+        c[4] = std.simd.u8x16.select(soft, wl_pack16(q0 - b1), h4)
+    } else {
+        let s1 = vp8_within((step + std.simd.i16x16.splat(4)) >> 3i16, -16, 15)
+        let s2 = vp8_within((step + std.simd.i16x16.splat(3)) >> 3i16, -16, 15)
+        let s3 = (s1 + std.simd.i16x16.splat(1)) >> 1i16
+        c[2] = std.simd.u8x16.select(soft, wl_pack16(p1 + s3), c[2])
+        c[5] = std.simd.u8x16.select(soft, wl_pack16(q1 - s3), c[5])
+        c[3] = std.simd.u8x16.select(soft, wl_pack16(p0 + s2), h3)
+        c[4] = std.simd.u8x16.select(soft, wl_pack16(q0 - s1), h4)
+    }
+    true
+}
+
+/// The simple filter: only the two pixels at the edge move.
+@inline(always)
+@overflow(wrap)
+priv fn vp8_soften_simple(mut c: [simd<u8, 16>; 8], limit: u8) {
+    let near = vp8_apart(c[3], c[4])
+    let far = (vp8_apart(c[2], c[5]) >> 1u8) & std.simd.u8x16.splat(0x7f)
+    let on = near.sat_add(near).sat_add(far) <= std.simd.u8x16.splat(limit)
+    let p0 = std.simd.i16x16.widen_u8(c[3])
+    let q0 = std.simd.i16x16.widen_u8(c[4])
+    let full = (q0 - p0) * std.simd.i16x16.splat(3) + vp8_within(std.simd.i16x16.widen_u8(c[2]) - std.simd.i16x16.widen_u8(c[5]), -128, 127)
+    let a1 = vp8_within((full + std.simd.i16x16.splat(4)) >> 3i16, -16, 15)
+    let a2 = vp8_within((full + std.simd.i16x16.splat(3)) >> 3i16, -16, 15)
+    c[3] = std.simd.u8x16.select(on, wl_pack16(p0 + a2), c[3])
+    c[4] = std.simd.u8x16.select(on, wl_pack16(q0 - a1), c[4])
+}
+
+@inline(always)
+priv fn vp8_join(a: u64, b: u64) -> simd<u8, 16> {
+    let t = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut t, 0, a)
+    std.bytes.store_u64_le_slice(mut t, 8, b)
+    std.simd.u8x16.load(t, 0)
+}
+
+@inline(always)
+priv fn vp8_low(v: simd<u8, 16>) -> u64 {
+    let t = [0u8; 16]
+    std.simd.u8x16.store(v, mut t, 0)
+    std.bytes.load_u64_le(t, 0)
+}
+
+@inline(always)
+priv fn vp8_high(v: simd<u8, 16>) -> u64 {
+    let t = [0u8; 16]
+    std.simd.u8x16.store(v, mut t, 0)
+    std.bytes.load_u64_le(t, 8)
+}
+
+/// `a0 b0 a1 b1 ..` from the low halves, or the high ones.
+@inline(always)
+priv fn vp8_zip(x: simd<u8, 16>, y: simd<u8, 16>, from: u64) -> simd<u8, 16> {
+    let a = x.to_array()
+    let b = y.to_array()
+    let f = from
+    std.simd.u8x16.from_array([a[f], b[f], a[f + 1], b[f + 1], a[f + 2], b[f + 2], a[f + 3], b[f + 3], a[f + 4], b[f + 4], a[f + 5], b[f + 5], a[f + 6], b[f + 6], a[f + 7], b[f + 7]])
+}
+
+/// Two 8x8 transposes at once, one in each half. Zipping row `i` with row `i + 4` three times over is
+/// a transpose, and doing it again brings everything back.
+@inline(always)
+priv fn vp8_turn8(r: [simd<u8, 16>; 8]) -> [simd<u8, 16>; 8] {
+    // Bring rows i and i+4 of one 8x8 together, for each half on its own.
+    let lo = [vp8_zip(r[0], r[4], 0), vp8_zip(r[1], r[5], 0), vp8_zip(r[2], r[6], 0), vp8_zip(r[3], r[7], 0)]
+    let hi = [vp8_zip(r[0], r[4], 8), vp8_zip(r[1], r[5], 8), vp8_zip(r[2], r[6], 8), vp8_zip(r[3], r[7], 8)]
+    let l2 = [vp8_zip(lo[0], lo[2], 0), vp8_zip(lo[1], lo[3], 0), vp8_zip(lo[0], lo[2], 8), vp8_zip(lo[1], lo[3], 8)]
+    let h2 = [vp8_zip(hi[0], hi[2], 0), vp8_zip(hi[1], hi[3], 0), vp8_zip(hi[0], hi[2], 8), vp8_zip(hi[1], hi[3], 8)]
+    let l3 = [vp8_zip(l2[0], l2[1], 0), vp8_zip(l2[0], l2[1], 8), vp8_zip(l2[2], l2[3], 0), vp8_zip(l2[2], l2[3], 8)]
+    let h3 = [vp8_zip(h2[0], h2[1], 0), vp8_zip(h2[0], h2[1], 8), vp8_zip(h2[2], h2[3], 0), vp8_zip(h2[2], h2[3], 8)]
+    [
+        vp8_join(vp8_low(l3[0]), vp8_low(h3[0])), vp8_join(vp8_high(l3[0]), vp8_high(h3[0])),
+        vp8_join(vp8_low(l3[1]), vp8_low(h3[1])), vp8_join(vp8_high(l3[1]), vp8_high(h3[1])),
+        vp8_join(vp8_low(l3[2]), vp8_low(h3[2])), vp8_join(vp8_high(l3[2]), vp8_high(h3[2])),
+        vp8_join(vp8_low(l3[3]), vp8_low(h3[3])), vp8_join(vp8_high(l3[3]), vp8_high(h3[3])),
+    ]
+}
+
+/// Filters across a vertical edge at `at`: eight lines from `at` and eight from `other`.
+@inline(always)
+@overflow(wrap)
+priv fn vp8_beside(mut b: [u8], at: u64, other: u64, stride: u64, edge: Vp8Edge, border: bool) {
+    let r = [std.simd.u8x16.splat(0); 8]
+    for i in 0..8u64 { r[i] = vp8_join(std.bytes.load_u64_le(b, at - 4 + i * stride), std.bytes.load_u64_le(b, other - 4 + i * stride)) }
+    let c = vp8_turn8(r)
+    if !vp8_soften(mut c, edge, border) { return }
+    let o = vp8_turn8(c)
+    for i in 0..8u64 {
+        std.bytes.store_u64_le_slice(mut b, at - 4 + i * stride, vp8_low(o[i]))
+        std.bytes.store_u64_le_slice(mut b, other - 4 + i * stride, vp8_high(o[i]))
+    }
+}
+
+/// Filters across a horizontal edge below the line before `at`: 16 pixels, or eight and eight.
+@inline(always)
+@overflow(wrap)
+priv fn vp8_below(mut b: [u8], at: u64, other: u64, stride: u64, edge: Vp8Edge, border: bool) {
+    let top = at - 4 * stride
+    let side = other - 4 * stride
+    let c = [std.simd.u8x16.splat(0); 8]
+    let whole = other == at + 8
+    for i in 0..8u64 {
+        c[i] = if whole { std.simd.u8x16.load(b, top + i * stride) } else { vp8_join(std.bytes.load_u64_le(b, top + i * stride), std.bytes.load_u64_le(b, side + i * stride)) }
+    }
+    if !vp8_soften(mut c, edge, border) { return }
+    let first: u64 = if border { 1 } else { 2 }
+    for i in first..8 - first {
+        if whole { std.simd.u8x16.store(c[i], mut b, top + i * stride) } else {
+            std.bytes.store_u64_le_slice(mut b, top + i * stride, vp8_low(c[i]))
+            std.bytes.store_u64_le_slice(mut b, side + i * stride, vp8_high(c[i]))
+        }
+    }
+}
+
+/// Filters the edges of one macroblock: its left side, the lines inside it, its top, and across.
+/// `y` and `uv` hold it at `ya` and `ca`, V another `v` bytes on, with the lines above it before.
+@overflow(wrap)
+pub fn vp8_smooth(mut y: [u8], ya: u64, ys: u64, mut uv: [u8], ca: u64, cs: u64, v: u64, edge: Vp8Edge, inside: bool, left: bool, up: bool) {
+    if left {
+        vp8_beside(mut y, ya, ya + 8 * ys, ys, edge, true)
+        vp8_beside(mut uv, ca, ca + v, cs, edge, true)
+    }
+    if inside {
+        for i in 1..4u64 { vp8_beside(mut y, ya + 4 * i, ya + 4 * i + 8 * ys, ys, edge, false) }
+        vp8_beside(mut uv, ca + 4, ca + 4 + v, cs, edge, false)
+    }
+    if up {
+        vp8_below(mut y, ya, ya + 8, ys, edge, true)
+        vp8_below(mut uv, ca, ca + v, cs, edge, true)
+    }
+    if inside {
+        for i in 1..4u64 { vp8_below(mut y, ya + 4 * i * ys, ya + 4 * i * ys + 8, ys, edge, false) }
+        vp8_below(mut uv, ca + 4 * cs, ca + 4 * cs + v, cs, edge, false)
+    }
+}
+
+/// The same with the simple filter, which leaves chroma alone.
+@overflow(wrap)
+pub fn vp8_smooth_simple(mut y: [u8], ya: u64, ys: u64, edge: Vp8Edge, inside: bool, left: bool, up: bool) {
+    for pass in 0..2u64 {
+        for i in 0..4u64 {
+            let limit = if i == 0 { edge.limit + 4 } else { edge.limit }
+            if (if i == 0 { if pass == 0 { !left } else { !up } } else { !inside }) { continue }
+            if pass == 0 {
+                let r = [std.simd.u8x16.splat(0); 8]
+                let at = ya + 4 * i - 4
+                for k in 0..8u64 { r[k] = vp8_join(std.bytes.load_u64_le(y, at + k * ys), std.bytes.load_u64_le(y, at + (k + 8) * ys)) }
+                let c = vp8_turn8(r)
+                vp8_soften_simple(mut c, limit)
+                let o = vp8_turn8(c)
+                for k in 0..8u64 {
+                    std.bytes.store_u64_le_slice(mut y, at + k * ys, vp8_low(o[k]))
+                    std.bytes.store_u64_le_slice(mut y, at + (k + 8) * ys, vp8_high(o[k]))
+                }
+            } else {
+                let c = [std.simd.u8x16.splat(0); 8]
+                let at = ya + 4 * i * ys - 4 * ys
+                for k in 2..6u64 { c[k] = std.simd.u8x16.load(y, at + k * ys) }
+                vp8_soften_simple(mut c, limit)
+                std.simd.u8x16.store(c[3], mut y, at + 3 * ys)
+                std.simd.u8x16.store(c[4], mut y, at + 4 * ys)
+            }
+        }
+    }
+}

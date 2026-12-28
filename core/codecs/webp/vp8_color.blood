@@ -1,0 +1,72 @@
+/// VP8's planes to RGBA. Chroma has half the resolution, and libwebp's "fancy" way gives each pixel
+/// its four nearest samples in the proportion 9:3:3:1.
+namespace turboimg.webp
+
+@inline(always)
+@overflow(wrap)
+priv fn vp8_scale(v: simd<i16, 16>, k: i32) -> simd<i16, 16> { wl_mulhi_u(v << 8i16, std.simd.i16x16.splat(k.to_i16())) }
+
+/// Three parts of the nearer sample to one of the one on the other side, for 16 pixels. `c` starts at
+/// the sample before the first pixel's own.
+@inline(always)
+@overflow(wrap)
+priv fn vp8_spread(c: [u8], at: u64) -> simd<i16, 16> {
+    let raw = std.simd.u8x16.load(c, at)
+    let near = std.simd.i16x16.widen_u8(raw.swizzle(std.simd.u8x16.from_array([1u8, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8])))
+    let next = std.simd.i16x16.widen_u8(raw.swizzle(std.simd.u8x16.from_array([0u8, 2, 1, 3, 2, 4, 3, 5, 4, 6, 5, 7, 6, 8, 7, 9])))
+    near + near + near + next
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vp8_blend(near: [u8], far: [u8], at: u64) -> simd<i16, 16> {
+    let n = vp8_spread(near, at)
+    (n + n + n + vp8_spread(far, at) + std.simd.i16x16.splat(8)) >> 4i16
+}
+
+@inline(always)
+priv fn vp8_whole(x: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.min(std.simd.i16x16.max(x >> 6i16, std.simd.i16x16.splat(0)), std.simd.i16x16.splat(255)) }
+
+/// 16 pixels; `alpha` has its byte in the high half of each lane.
+@inline(always)
+@overflow(wrap)
+priv fn vp8_rgba16(y8: simd<u8, 16>, u: simd<i16, 16>, v: simd<i16, 16>, alpha: simd<i16, 16>, mut out: [u8], at: u64) {
+    let y = vp8_scale(std.simd.i16x16.widen_u8(y8), 19077)
+    let r = y - std.simd.i16x16.splat(14234) + vp8_scale(v, 26149)
+    let g = y + std.simd.i16x16.splat(8708) - vp8_scale(u, 6419) - vp8_scale(v, 13320)
+    // The sum for blue can pass 32767, where it is far above 255 anyway.
+    let b = y.sat_add(vp8_scale(u, 33050) - std.simd.i16x16.splat(17685))
+    let rg = (vp8_whole(r) | (vp8_whole(g) << 8i16)).to_array()
+    let ba = (vp8_whole(b) | alpha).to_array()
+    let lo = [rg[0], ba[0], rg[1], ba[1], rg[2], ba[2], rg[3], ba[3], rg[4], ba[4], rg[5], ba[5], rg[6], ba[6], rg[7], ba[7]]
+    let hi = [rg[8], ba[8], rg[9], ba[9], rg[10], ba[10], rg[11], ba[11], rg[12], ba[12], rg[13], ba[13], rg[14], ba[14], rg[15], ba[15]]
+    std.simd.i16x16.store(std.simd.i16x16.from_array(lo), mut out, at)
+    std.simd.i16x16.store(std.simd.i16x16.from_array(hi), mut out, at + 32)
+}
+
+/// Converts one line of `w` pixels. `near` and `far` are the two chroma lines around it, U then V `v`
+/// bytes on, with one repeated sample before the first and after the last. Everything readable must go
+/// 16 bytes past what is used. An empty `alpha` means opaque.
+@overflow(wrap)
+pub fn vp8_line(y: [u8], near: [u8], far: [u8], v: u64, alpha: [u8], w: u64, mut out: [u8]) {
+    let solid = std.simd.i16x16.splat(-256)
+    let x: u64 = 0
+    while x < w {
+        let c = x >> 1
+        let u16s = vp8_blend(near, far, c)
+        let v16s = vp8_blend(near, far, v + c)
+        let whole = x + 16 <= w
+        let a = solid
+        if alpha.len() > 0 {
+            let t = [0u8; 16]
+            if !whole { for i in 0..w - x { t[i] = alpha[x + i] } }
+            a = std.simd.i16x16.widen_u8(if whole { std.simd.u8x16.load(alpha, x) } else { std.simd.u8x16.load(t, 0) }) << 8i16
+        }
+        if whole { vp8_rgba16(std.simd.u8x16.load(y, x), u16s, v16s, a, mut out, x * 4) } else {
+            let t = [0u8; 64]
+            vp8_rgba16(std.simd.u8x16.load(y, x), u16s, v16s, a, mut t, 0)
+            for i in 0..(w - x) * 4 { out[x * 4 + i] = t[i] }
+        }
+        x += 16
+    }
+}

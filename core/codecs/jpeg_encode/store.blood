@@ -1,0 +1,122 @@
+/// All coefficients of an image, kept because a progressive file goes over them several times.
+///
+/// Most are zero, so a block is its average, three sets of zigzag positions, and the values that aren't zero,
+/// in order. The sets say which magnitudes are at least 1, 2 and 4. Those answer what a scan asks most (is
+/// there anything here for me?) without a look at the values. Each task fills one region: a small header, the
+/// offset of every block, then the blocks.
+namespace turboimg.jpeg_encode
+
+@derive(Copy)
+pub struct Store {
+    /// Words per region, and MCU rows in each.
+    len: u64,
+    rows: u64,
+}
+
+const BLOCKS_AT: u64 = 8
+
+/// Words before the first block's.
+pub fn store_head(f: Frame, rows: u64) -> u64 { BLOCKS_AT + rows * f.mcu_w * f.per }
+
+/// Blocks before component `c` in one MCU row's worth of offsets.
+@inline(always)
+fn blocks_before(f: Frame, c: u32) -> u64 {
+    let n: u64 = 0
+    for i in 0..c { n += (f.planes[i & 3].h * f.planes[i & 3].v).to_u64() }
+    n * f.mcu_w
+}
+
+/// Fills one region with MCU rows `r0..r1`. Its first word says if it ran out of room, the next four count
+/// the values of each component.
+@overflow(wrap)
+pub fn store_strip(src: [u8], f: Frame, r0: u64, r1: u64, mut out: [u32]) needs { turboimg.asm.Kernels } {
+    for i in 0..BLOCKS_AT { out[i] = 0 }
+    let b = new_bench(f)
+    let o = store_head(f, r1 - r0)
+    for r in r0..r1 {
+        let index = BLOCKS_AT + (r - r0) * f.mcu_w * f.per
+        let m0: u64 = 0
+        while m0 < f.mcu_w {
+            let count = std.num.min(RUN, f.mcu_w - m0)
+            blocks_run(src, f, r, m0, count, mut b)
+            if o + 71 * f.per * count > out.len() { out[0] = 1; return }
+            for c in 0..f.n {
+                let h = f.planes[c].h.to_u64()
+                let before = index + blocks_before(f, c)
+                let from = o
+                for y in 0..f.planes[c].v.to_u64() {
+                    for x in 0..count * h {
+                        let at = block_at(c, y) + x
+                        if at >= 330 { continue }
+                        out[before + y * f.mcu_w * h + m0 * h + x] = o.to_u32()
+                        o = store_block(b.coefs[at * 64..at * 64 + 64], b.masks[at], mut out, o)
+                    }
+                }
+                out[1 + c.to_u64()] += (o - from).to_u32()
+            }
+            m0 += count
+        }
+    }
+}
+
+/// Words in front of a block's values: the average, then the three sets.
+const SETS_AT: u64 = 1
+pub const VALUES_AT: u64 = 7
+
+@inline(always)
+@overflow(wrap)
+fn store_block(blk: [i16], mask: u64, mut out: [u32], at: u64) -> u64 {
+    if blk.len() < 64 || at + 71 > out.len() { return at }
+    let some = mask & ~1u64
+    let left = some
+    let two: u64 = 0
+    let four: u64 = 0
+    let o = at + VALUES_AT
+    while left != 0 {
+        let k = left.trailing_zeros()
+        left &= left - 1
+        let v = blk[turboimg.jpeg.NATURAL[k & 127].to_u64() & 63].to_i32()
+        if o < out.len() { out[o] = v.to_u32() }
+        o += 1
+        let a = (if v < 0 { -v } else { v }).to_u32()
+        two |= (if a >= 2 { 1u64 } else { 0u64 }) << k
+        four |= (if a >= 4 { 1u64 } else { 0u64 }) << k
+    }
+    out[at] = blk[0].to_i32().to_u32()
+    out[at + SETS_AT] = some.to_u32()
+    out[at + SETS_AT + 1] = (some >> 32).to_u32()
+    out[at + SETS_AT + 2] = two.to_u32()
+    out[at + SETS_AT + 3] = (two >> 32).to_u32()
+    out[at + SETS_AT + 4] = four.to_u32()
+    out[at + SETS_AT + 5] = (four >> 32).to_u32()
+    o
+}
+
+/// The positions in block `at` with magnitudes of at least `1 << level`; none for levels over 2.
+@inline(always)
+@overflow(wrap)
+pub fn set_of(part: [u32], at: u64, level: u64) -> u64 {
+    let i = at + SETS_AT + level * 2
+    part[i].to_u64() | (part[i + 1].to_u64() << 32)
+}
+
+/// Finds blocks of one component.
+@derive(Copy)
+pub struct Finder {
+    s: Store,
+    before: u64,
+    row_step: u64,
+    across: u64,
+    v: u64,
+}
+
+pub fn finder(f: Frame, s: Store, c: u32) -> Finder {
+    Finder { s, before: BLOCKS_AT + blocks_before(f, c), row_step: f.mcu_w * f.per, across: f.mcu_w * f.planes[c].h.to_u64(), v: f.planes[c].v.to_u64() }
+}
+
+/// The region that holds block row `row`, and where in it the offsets of the row's blocks start.
+@inline(always)
+pub fn find_row(g: Finder, row: u64) -> (u64, u64) {
+    let r = row / g.v
+    (r / g.s.rows * g.s.len, g.before + r % g.s.rows * g.row_step + row % g.v * g.across)
+}

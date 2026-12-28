@@ -1,0 +1,237 @@
+/// Decodes a VP8 frame to RGBA.
+///
+/// Reading the bits is a chain nobody can cut, so it runs on its own while other threads rebuild,
+/// filter and convert the rows whose bits are ready. Each row follows two macroblocks behind the one
+/// above, and gets from it the pixels it needs: the last line before filtering, for prediction, and
+/// the last lines after, which its own top edge changes once more. A row therefore finishes, and
+/// converts, the picture from seven lines above its own start to eight lines below it.
+namespace turboimg.webp
+
+/// Lines of room the caller leaves above the picture. Two chunks of 16 stand for the two reading
+/// jobs, and the first row's chunk starts seven lines early.
+pub const VP8_HEADROOM: u64 = 39
+
+/// Words a macroblock passes down: 4 unfiltered, 16 filtered luma, 8 filtered chroma.
+priv const VP8_PASS: u64 = 28
+/// Filtered lines handed down, luma and chroma.
+priv const VP8_UP_Y: u64 = 8
+priv const VP8_UP_C: u64 = 4
+priv const VP8_MARGIN: u64 = 16
+
+/// A frame this small is quicker on one thread than waking the others.
+priv const VP8_SERIAL: u64 = 40_000
+
+/// Threads worth having: the reader is the slow part, and rows wait for each other.
+pub layer Vp8Tasks: std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.num.min(std.tasks.Tasks.width(), 8) }
+    ..
+}
+
+pub layer Vp8Alone: std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { 1 }
+    ..
+}
+
+/// A row's own pixels, with the lines from the row above before them. U and V lines alternate.
+priv struct Vp8Band {
+    y: Vec<u8>
+    ys: u64
+    uv: Vec<u8>
+    /// From a U line to the V line beside it, and from line to line.
+    v: u64
+    cs: u64
+}
+
+@overflow(wrap)
+priv fn vp8_band(across: u64) -> Vp8Band {
+    let ys = across * 16 + 2 * VP8_MARGIN
+    let v = across * 8 + 2 * VP8_MARGIN
+    Vp8Band { y: std.Vec.zeroed_u8(ys * (VP8_UP_Y + 16)), ys, uv: std.Vec.zeroed_u8(2 * v * (VP8_UP_C + 8)), v, cs: 2 * v }
+}
+
+/// Decodes `data`, a `w` by `h` frame, into `out`: `VP8_HEADROOM` lines of room, then the picture.
+/// `alpha` is empty or has a byte per pixel. False for damaged data.
+@overflow(wrap)
+pub fn vp8_decode(data: [u8], w: u64, h: u64, alpha: [u8], mut out: [u8]) -> bool needs { std.tasks.Tasks } {
+    let start = Vp8Bool {}
+    let .Some(head) = vp8_head(data, mut start) else { return false }
+    if head.width != w || head.height != h || out.len() < (h + VP8_HEADROOM) * w * 4 { return false }
+    if w * h < VP8_SERIAL { provide { Vp8Alone } { vp8_run(data, start, head, alpha, mut out) } } else { provide { Vp8Tasks } { vp8_run(data, start, head, alpha, mut out) } }
+}
+
+@overflow(wrap)
+priv fn vp8_run(data: [u8], start: Vp8Bool, head: Vp8Head, alpha: [u8], mut out: [u8]) -> bool needs { std.tasks.Tasks } {
+    let shared = vp8_shared(head)
+    // Rows start in order and none can finish before the one above, so this many never overlap.
+    let lanes = std.tasks.Tasks.width() + 1
+    let pass = std.Vec.zeroed_atomic_u64(lanes * head.across * VP8_PASS)
+    let done = std.Vec.zeroed_atomic_u64(head.down + 2)
+    done[0].store(head.across, std.sync.Ordering.Relaxed)
+    let line = head.width * 4
+    std.tasks.par_for_chunks_mut(mut out[0..(head.height + VP8_HEADROOM) * line], 16 * line) { i, mut dst =>
+        if i == 0 { vp8_read_modes(data, start, head, shared) } else if i == 1 { vp8_read_blocks(data, head, shared) } else { vp8_row(head, shared, pass, lanes, done, i - 2, alpha, mut dst) }
+    }
+    done[head.down].load(std.sync.Ordering.Acquire) < VP8_FAILED
+}
+
+/// Rebuilds, filters and converts row `r`. The row after the last only converts what was left.
+@overflow(wrap)
+priv fn vp8_row(head: Vp8Head, s: Vp8Shared, pass: [std.sync.Atomic<u64>], lanes: u64, done: [std.sync.Atomic<u64>], r: u64, alpha: [u8], mut dst: [u8]) {
+    let across = head.across
+    let last = r >= head.down
+    let b = vp8_band(across)
+    if !last && !vp8_wait(s.rows[0], r + 1) {
+        done[r + 1].store(VP8_FAILED, std.sync.Ordering.Release)
+        return
+    }
+    let words = across * VP8_PASS
+    let above = if r == 0 { 0 } else { (r - 1) % lanes * words }
+    let below = r % lanes * words
+    let y = [127u8; 1040]
+    let uv = [127u8; 1040]
+    vp8_left_border(mut y, mut uv, r)
+    for x in 0..across {
+        if !vp8_wait(done[r], std.num.min(x + 2, across)) {
+            if !last { done[r + 1].store(VP8_FAILED, std.sync.Ordering.Release) }
+            return
+        }
+        if r > 0 { vp8_receive(pass[above + x * VP8_PASS..above + (x + 1) * VP8_PASS], mut b, x) }
+        if last { continue }
+        if r > 0 { vp8_top_border(pass, above, x, across, mut y, mut uv) }
+        let mb = (r * across + x) * VP8_MB
+        vp8_rebuild(s, mb, x > 0, r > 0, mut y, mut uv)
+        vp8_keep(mut y, mut uv, mut b, x, pass, below)
+        if head.filter > 0 {
+            let info = s.mbs[mb + 1].load(std.sync.Ordering.Relaxed)
+            let edge = head.edges[((info >> 8) & 3) * 2 + ((info >> 4) & 1)]
+            let inside = s.mbs[mb + 3].load(std.sync.Ordering.Relaxed) >> 63 == 1
+            let ya = VP8_UP_Y * b.ys + VP8_MARGIN + x * 16
+            if edge.limit == 0 {} else if head.filter == 1 { vp8_smooth_simple(mut b.y, ya, b.ys, edge, inside, x > 0, r > 0) } else {
+                let ys = b.ys
+                let cs = b.cs
+                let v = b.v
+                vp8_smooth(mut b.y, ya, ys, mut b.uv, VP8_UP_C * cs + VP8_MARGIN + x * 8, cs, v, edge, inside, x > 0, r > 0)
+            }
+        }
+        // The next macroblock's left edge still changes this one, so only the one before is final.
+        if x > 0 { vp8_send(b, x - 1, pass, below) }
+        if x + 1 == across { vp8_send(b, x, pass, below) } else if x > 0 { done[r + 1].store(x, std.sync.Ordering.Release) }
+    }
+    if !last { done[r + 1].store(across + 1, std.sync.Ordering.Release) }
+    vp8_convert(head, mut b, r, alpha, mut dst)
+}
+
+/// The first macroblock's left neighbours: 129 beside it, and above that corner in lower rows.
+@overflow(wrap)
+priv fn vp8_left_border(mut y: [u8; 1040], mut uv: [u8; 1040], r: u64) {
+    let from: u64 = if r == 0 { 1 } else { 0 }
+    for i in from..17u64 { y[i * VP8_BPS + 7] = 129 }
+    for i in from..9u64 {
+        uv[i * VP8_BPS + 7] = 129
+        uv[i * VP8_BPS + 23] = 129
+    }
+}
+
+/// Puts the unfiltered line above macroblock `x` over it, and what is right of that.
+@inline
+@overflow(wrap)
+priv fn vp8_top_border(pass: [std.sync.Atomic<u64>], above: u64, x: u64, across: u64, mut y: [u8; 1040], mut uv: [u8; 1040]) {
+    let at = above + x * VP8_PASS
+    let second = pass[at + 1].load(std.sync.Ordering.Relaxed)
+    std.bytes.store_u64_le_slice(mut y, 8, pass[at].load(std.sync.Ordering.Relaxed))
+    std.bytes.store_u64_le_slice(mut y, 16, second)
+    // At the right border the last pixel repeats.
+    let right = if x + 1 < across { pass[at + VP8_PASS].load(std.sync.Ordering.Relaxed).to_u32() } else { (second >> 56).to_u32() * 0x0101_0101 }
+    std.bytes.store_u32_le_slice(mut y, 24, right)
+    std.bytes.store_u64_le_slice(mut uv, 8, pass[at + 2].load(std.sync.Ordering.Relaxed))
+    std.bytes.store_u64_le_slice(mut uv, 24, pass[at + 3].load(std.sync.Ordering.Relaxed))
+}
+
+/// Copies a rebuilt macroblock into the band, passes its last line down, and makes its right side
+/// the left border of the next one.
+@inline
+@overflow(wrap)
+priv fn vp8_keep(mut y: [u8; 1040], mut uv: [u8; 1040], mut b: Vp8Band, x: u64, pass: [std.sync.Atomic<u64>], below: u64) {
+    for i in 0..16u64 { std.simd.u8x16.store(std.simd.u8x16.load(y, VP8_AT + i * VP8_BPS), mut b.y, (VP8_UP_Y + i) * b.ys + VP8_MARGIN + x * 16) }
+    for i in 0..8u64 {
+        let to = (VP8_UP_C + i) * b.cs + VP8_MARGIN + x * 8
+        std.bytes.store_u64_le_slice(mut b.uv, to, std.bytes.load_u64_le(uv, VP8_AT + i * VP8_BPS))
+        std.bytes.store_u64_le_slice(mut b.uv, to + b.v, std.bytes.load_u64_le(uv, VP8_AT + 16 + i * VP8_BPS))
+    }
+    let at = below + x * VP8_PASS
+    let end = VP8_AT + 15 * VP8_BPS
+    pass[at].store(std.bytes.load_u64_le(y, end), std.sync.Ordering.Relaxed)
+    pass[at + 1].store(std.bytes.load_u64_le(y, end + 8), std.sync.Ordering.Relaxed)
+    pass[at + 2].store(std.bytes.load_u64_le(uv, VP8_AT + 7 * VP8_BPS), std.sync.Ordering.Relaxed)
+    pass[at + 3].store(std.bytes.load_u64_le(uv, VP8_AT + 16 + 7 * VP8_BPS), std.sync.Ordering.Relaxed)
+    for i in 0..17u64 { y[i * VP8_BPS + 7] = y[i * VP8_BPS + 23] }
+    for i in 0..9u64 {
+        uv[i * VP8_BPS + 7] = uv[i * VP8_BPS + 15]
+        uv[i * VP8_BPS + 23] = uv[i * VP8_BPS + 31]
+    }
+}
+
+/// Passes the last filtered lines of macroblock `x` down.
+@inline
+@overflow(wrap)
+priv fn vp8_send(b: Vp8Band, x: u64, pass: [std.sync.Atomic<u64>], below: u64) {
+    let to = pass[below + x * VP8_PASS + 4..below + (x + 1) * VP8_PASS]
+    for i in 0..VP8_UP_Y {
+        let at = (16 + i) * b.ys + VP8_MARGIN + x * 16
+        to[2 * i].store(std.bytes.load_u64_le(b.y, at), std.sync.Ordering.Relaxed)
+        to[2 * i + 1].store(std.bytes.load_u64_le(b.y, at + 8), std.sync.Ordering.Relaxed)
+    }
+    for i in 0..VP8_UP_C {
+        let at = (8 + i) * b.cs + VP8_MARGIN + x * 8
+        to[16 + 2 * i].store(std.bytes.load_u64_le(b.uv, at), std.sync.Ordering.Relaxed)
+        to[17 + 2 * i].store(std.bytes.load_u64_le(b.uv, at + b.v), std.sync.Ordering.Relaxed)
+    }
+}
+
+/// Takes them from the row above.
+@inline
+@overflow(wrap)
+priv fn vp8_receive(from: [std.sync.Atomic<u64>], mut b: Vp8Band, x: u64) {
+    for i in 0..VP8_UP_Y {
+        let at = i * b.ys + VP8_MARGIN + x * 16
+        std.bytes.store_u64_le_slice(mut b.y, at, from[4 + 2 * i].load(std.sync.Ordering.Relaxed))
+        std.bytes.store_u64_le_slice(mut b.y, at + 8, from[5 + 2 * i].load(std.sync.Ordering.Relaxed))
+    }
+    for i in 0..VP8_UP_C {
+        let at = i * b.cs + VP8_MARGIN + x * 8
+        std.bytes.store_u64_le_slice(mut b.uv, at, from[20 + 2 * i].load(std.sync.Ordering.Relaxed))
+        std.bytes.store_u64_le_slice(mut b.uv, at + b.v, from[21 + 2 * i].load(std.sync.Ordering.Relaxed))
+    }
+}
+
+/// Converts the lines row `r` finished. `dst` starts at the picture's line `16 r - 7`.
+@overflow(wrap)
+priv fn vp8_convert(head: Vp8Head, mut b: Vp8Band, r: u64, alpha: [u8], mut dst: [u8]) {
+    let w = head.width
+    let cw = (w + 1) >> 1
+    let lines = dst.len() / (w * 4)
+    for i in 0..VP8_UP_C + 5 {
+        for k in 0..2u64 {
+            let at = i * b.cs + k * b.v + VP8_MARGIN
+            b.uv[at - 1] = b.uv[at]
+            b.uv[at + cw] = b.uv[at + cw - 1]
+        }
+    }
+    // Line `j` of `dst` is line `j + 1` of the band. Odd picture lines are nearer to the chroma line
+    // above, even ones to the one below.
+    let most = (head.height + 1) >> 1
+    for j in 0..lines {
+        if 16 * r + j < 7 { continue }
+        let line = 16 * r + j - 7
+        let up = if line == 0 { 0 } else { (line - 1) >> 1 }
+        let down = std.num.min((line + 1) >> 1, most - 1)
+        let first = 8 * r - VP8_UP_C
+        let near = if line & 1 == 1 { up } else { down }
+        let far = if line & 1 == 1 { down } else { up }
+        let y0 = (j + 1) * b.ys + VP8_MARGIN
+        let n0 = (near - first) * b.cs + VP8_MARGIN - 1
+        let f0 = (far - first) * b.cs + VP8_MARGIN - 1
+        let a = if alpha.len() > 0 { alpha[line * w..(line + 1) * w] } else { alpha }
+        vp8_line(b.y[y0..y0 + w + 15], b.uv[n0..n0 + b.cs - 15], b.uv[f0..f0 + b.cs - 15], b.v, a, w, mut dst[j * w * 4..(j + 1) * w * 4])
+    }
+}

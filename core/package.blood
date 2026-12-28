@@ -7,6 +7,6 @@ Package {
     deps: [Dep { name: "image", source: .Blood }]
     ffi: Ffi {
         symbols: ["ti_*"]
-        common: Link { c_sources: ["asm/jpeg_idct.S", "asm/jpeg_color.S"], include_dirs: ["asm"] }
+        common: Link { c_sources: ["asm/jpeg_idct.S", "asm/jpeg_color.S", "asm/jpeg_fdct.S", "asm/jpeg_split.S"], include_dirs: ["asm"] }
     }
 }

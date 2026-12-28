@@ -1,0 +1,108 @@
+/// VP8's arithmetic decoder.
+namespace turboimg.webp
+
+/// `range` is one less than the real range, 126 to 254. `value` holds `bits + 8` bits still to use.
+/// `eof` turns on when a read needed a byte past the end, which is how libwebp notices short data.
+@derive(Copy)
+pub struct Vp8Bool {
+    value: u64 = 0
+    range: u64 = 254
+    bits: i64 = -8
+    pos: u64 = 0
+    end: u64 = 0
+    eof: bool = false
+}
+
+@overflow(wrap)
+pub fn vp8_open(data: [u8], from: u64, to: u64) -> Vp8Bool {
+    let end = std.num.min(to, data.len())
+    let b = Vp8Bool { pos: std.num.min(from, end), end }
+    vp8_need(data, mut b)
+    b
+}
+
+/// Makes sure the next bit can be decoded. It calls nothing: a state whose address is passed on would
+/// have to live in memory, and every bit waits for the one before.
+@inline(always)
+@overflow(wrap)
+pub fn vp8_need(data: [u8], mut b: Vp8Bool) {
+    if b.bits >= 0 { return }
+    if b.pos + 8 <= b.end && b.pos + 8 <= data.len() {
+        b.value = (b.value << 56) | (std.bytes.load_u64_be(data, b.pos) >> 8)
+        b.pos += 7
+        b.bits += 56
+    } else if b.pos < b.end && b.pos < data.len() {
+        b.value = (b.value << 8) | data[b.pos].to_u64()
+        b.pos += 1
+        b.bits += 8
+    } else if b.eof { b.bits = 0 } else {
+        b.value <<= 8
+        b.bits += 8
+        b.eof = true
+    }
+}
+
+/// Where the current range splits when a 0 has probability `prob / 256`.
+@inline(always)
+@overflow(wrap)
+pub fn vp8_split(b: Vp8Bool, prob: u64) -> u64 { (b.range * prob) >> 8 }
+
+/// Whether the next bit is 1. Callers branch on it and take the bit in each branch: the processor then
+/// guesses ahead, where picking the new range with a conditional move would have it wait.
+@inline(always)
+@overflow(wrap)
+pub fn vp8_is_one(b: Vp8Bool, split: u64) -> bool { (b.value >> (b.bits.to_u64() & 63)) > split }
+
+@inline(always)
+@overflow(wrap)
+priv fn vp8_narrow(mut b: Vp8Bool, range: u64) {
+    let shift = range.leading_zeros() - 56
+    b.range = (range << (shift & 63)) - 1
+    b.bits -= shift.to_i64()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn vp8_take_one(mut b: Vp8Bool, split: u64) {
+    b.value -= (split + 1) << (b.bits.to_u64() & 63)
+    vp8_narrow(mut b, b.range - split)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn vp8_take_zero(mut b: Vp8Bool, split: u64) { vp8_narrow(mut b, split + 1) }
+
+/// The next bit, which is 0 with probability `prob / 256`.
+@inline(always)
+@overflow(wrap)
+pub fn vp8_bit(data: [u8], mut b: Vp8Bool, prob: u64) -> bool {
+    vp8_need(data, mut b)
+    let split = vp8_split(b, prob)
+    if vp8_is_one(b, split) {
+        vp8_take_one(mut b, split)
+        true
+    } else {
+        vp8_take_zero(mut b, split)
+        false
+    }
+}
+
+pub fn vp8_flag(data: [u8], mut b: Vp8Bool) -> bool { vp8_bit(data, mut b, 128) }
+
+/// An `n`-bit number, highest bit first.
+@overflow(wrap)
+pub fn vp8_number(data: [u8], mut b: Vp8Bool, n: u64) -> i32 {
+    let v: i32 = 0
+    for _ in 0..n { v = v * 2 + (if vp8_flag(data, mut b) { 1 } else { 0 }) }
+    v
+}
+
+/// A number followed by its sign.
+@overflow(wrap)
+pub fn vp8_signed(data: [u8], mut b: Vp8Bool, n: u64) -> i32 {
+    let v = vp8_number(data, mut b, n)
+    if vp8_flag(data, mut b) { -v } else { v }
+}
+
+/// A flag, then a signed number when it is set; 0 when it isn't.
+pub fn vp8_optional(data: [u8], mut b: Vp8Bool, n: u64) -> i32 { if vp8_flag(data, mut b) { vp8_signed(data, mut b, n) } else { 0 } }

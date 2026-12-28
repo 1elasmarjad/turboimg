@@ -1,0 +1,231 @@
+/// Pixels to component samples: colour conversion and chroma averaging, for one stretch of an MCU row.
+///
+/// The usual layouts go through hand-written kernels, whose Blood twins are here. Everything else (input
+/// smoothing, four-colour images with a halved component) takes the plain route at the bottom.
+namespace turboimg.jpeg_encode
+
+/// MCUs handled at a time: few enough that samples and coefficients stay in the first-level cache.
+pub const RUN: u64 = 32
+/// Bytes between rows of samples, and samples in one stretch. The spare 64 are for kernels that finish
+/// their last step past the end.
+pub const PITCH: u64 = RUN * 16 + 64
+pub const SAMPLES: u64 = PITCH * 16 * 4
+
+/// Where component `c` starts in the samples.
+@inline(always)
+pub fn plane_at(c: u32) -> u64 { c.to_u64() * PITCH * 16 }
+
+@inline(always)
+@overflow(wrap)
+fn luma(r: i32, g: i32, b: i32) -> u8 { ((r * 19595 + g * 38470 + b * 7471 + 32768) >> 16).to_u8() }
+@inline(always)
+@overflow(wrap)
+fn blue(r: i32, g: i32, b: i32) -> i32 { (b * 32768 - r * 11059 - g * 21709 + 8421375) >> 16 }
+@inline(always)
+@overflow(wrap)
+fn red(r: i32, g: i32, b: i32) -> i32 { (r * 32768 - g * 27439 - b * 5329 + 8421375) >> 16 }
+
+/// Converts `n` pixels of one row and keeps chroma at full size. Twin of `split_444`.
+@overflow(wrap)
+fn plain_444(row: [u8], mut s: [u8], at: [u64; 4], n: u64) {
+    for i in 0..n {
+        let r = row[i * 4].to_i32(); let g = row[i * 4 + 1].to_i32(); let b = row[i * 4 + 2].to_i32()
+        s[at[0] + i] = luma(r, g, b)
+        s[at[1] + i] = blue(r, g, b).to_u8()
+        s[at[2] + i] = red(r, g, b).to_u8()
+    }
+}
+
+/// Twin of `split_422`.
+@overflow(wrap)
+fn plain_422(row: [u8], mut s: [u8], at: [u64; 4], n: u64) {
+    for i in 0..n / 2 {
+        let sum = [0i32; 2]
+        for k in 0..2u64 {
+            let p = i * 8 + k * 4
+            let r = row[p].to_i32(); let g = row[p + 1].to_i32(); let b = row[p + 2].to_i32()
+            s[at[0] + i * 2 + k] = luma(r, g, b)
+            sum[0] += blue(r, g, b)
+            sum[1] += red(r, g, b)
+        }
+        let bias = (i & 1).to_i32()
+        s[at[1] + i] = ((sum[0] + bias) >> 1).to_u8()
+        s[at[2] + i] = ((sum[1] + bias) >> 1).to_u8()
+    }
+}
+
+/// Twin of `split_420`; `at` is luma of both rows, then the two chroma rows.
+@overflow(wrap)
+fn plain_420(row0: [u8], row1: [u8], mut s: [u8], at: [u64; 4], n: u64) {
+    for i in 0..n / 2 {
+        let sum = [0i32; 2]
+        for k in 0..4u64 {
+            let p = i * 8 + (k & 1) * 4
+            let (r, g, b) = if k < 2 { (row0[p].to_i32(), row0[p + 1].to_i32(), row0[p + 2].to_i32()) } else { (row1[p].to_i32(), row1[p + 1].to_i32(), row1[p + 2].to_i32()) }
+            s[at[k >> 1] + i * 2 + (k & 1)] = luma(r, g, b)
+            sum[0] += blue(r, g, b)
+            sum[1] += red(r, g, b)
+        }
+        let bias = 1 + (i & 1).to_i32()
+        s[at[2] + i] = ((sum[0] + bias) >> 2).to_u8()
+        s[at[3] + i] = ((sum[1] + bias) >> 2).to_u8()
+    }
+}
+
+/// Twin of `unzip4`.
+fn plain_unzip(row: [u8], mut s: [u8], at: [u64; 4], n: u64, flip: u8) {
+    for c in 0..4u64 { for i in 0..n { s[at[c] + i] = row[i * 4 + c] ^ flip } }
+}
+
+const LAST_PIXELS: u64 = 32
+
+/// The final pixels of a row, with the last one repeated up to 32.
+fn tail_of(src: [u8], row: u64, from: u64, w: u64) -> [u8; 128] {
+    let t = [0u8; 128]
+    for i in 0..LAST_PIXELS {
+        let p = row + std.num.min(from + i, w - 1) * 4
+        for c in 0..4u64 { t[i * 4 + c] = src[p + c] }
+    }
+    t
+}
+
+const KIND_444: u32 = 0
+const KIND_422: u32 = 1
+const KIND_420: u32 = 2
+const KIND_UNZIP: u32 = 3
+
+/// Runs one kernel or its twin over whole groups of 32 pixels.
+fn split(kind: u32, row0: [u8], row1: [u8], mut s: [u8], at: [u64; 4], n: u64, flip: u8) needs { turboimg.asm.Kernels } {
+    if row0.len() < n * 4 || row1.len() < n * 4 { return }
+    for c in 0..4u64 { if at[c] + n > s.len() { return } }
+    let done = match kind {
+        KIND_444 => turboimg.asm.Kernels.split_444(row0, mut s, at, n),
+        KIND_422 => turboimg.asm.Kernels.split_422(row0, mut s, at, n),
+        KIND_420 => turboimg.asm.Kernels.split_420(row0, row1, mut s, at, n),
+        _ => turboimg.asm.Kernels.unzip4(row0, mut s, at, n, flip.to_u64() * 0x0101_0101_0101_0101),
+    }
+    if done != 0 { return }
+    match kind {
+        KIND_444 => plain_444(row0, mut s, at, n),
+        KIND_422 => plain_422(row0, mut s, at, n),
+        KIND_420 => plain_420(row0, row1, mut s, at, n),
+        _ => plain_unzip(row0, mut s, at, n, flip),
+    }
+}
+
+/// The same for pixels `x0..x0 + n` of rows `y0` and `y1`, repeating the last pixel past the right edge.
+fn split_edge(kind: u32, src: [u8], f: Frame, y0: u64, y1: u64, x0: u64, n: u64, mut s: [u8], at: [u64; 4], flip: u8) needs { turboimg.asm.Kernels } {
+    let a = y0 * f.stride
+    let b = y1 * f.stride
+    let whole = std.num.min(n, if f.w > x0 { f.w - x0 } else { 0 }) / 32 * 32
+    if whole > 0 { split(kind, src[a + x0 * 4..a + (x0 + whole) * 4], src[b + x0 * 4..b + (x0 + whole) * 4], mut s, at, whole, flip) }
+    if whole >= n { return }
+    // At most one more group holds pixels, and what lies past it belongs to no block.
+    let across = if kind == KIND_422 || kind == KIND_420 { whole / 2 } else { whole }
+    let to = [at[0] + whole, at[1] + across, at[2] + across, at[3] + across]
+    if kind == KIND_420 { to[1] = at[1] + whole }
+    split(kind, tail_of(src, a, x0 + whole, f.w), tail_of(src, b, x0 + whole, f.w), mut s, to, 32, flip)
+}
+
+fn copy_row(mut s: [u8], from: u64, to: u64, n: u64) { for i in 0..n { s[to + i] = s[from + i] } }
+
+/// Samples of MCUs `m0..m0 + count` in MCU row `r`. Component `c` starts at `plane_at(c)`.
+pub fn sample_run(src: [u8], f: Frame, r: u64, m0: u64, count: u64, mut s: [u8]) needs { turboimg.asm.Kernels } {
+    if s.len() < SAMPLES || count > RUN { return }
+    let tall = f.max_v.to_u64() * 8
+    let wide = f.max_h.to_u64() * 8
+    let top = r * tall
+    let x0 = m0 * wide
+    let n = count * wide
+    // Groups of rows that hold pixels; the ones below repeat the last sampled row, not the last pixels.
+    let step = f.max_v.to_u64()
+    let real = std.num.min(8, (f.h - top + step - 1) / step)
+    if f.smooth != 0 || (f.max_h > 1 && f.space != IN_RGB) { sample_plain(src, f, top, x0, n, mut s); return }
+    if f.space == IN_GREY {
+        for y in 0..real {
+            let row = (top + y) * f.stride
+            let some = std.num.min(n, f.w - x0)
+            let (a, b) = (row + x0, y * PITCH)
+            std.slice.copy_bytes(mut s[b..b + some], src[a..a + some])
+            std.slice.fill(mut s[b + some..b + n], src[row + f.w - 1])
+        }
+    } else {
+        let kind = if f.space != IN_RGB { KIND_UNZIP } else if f.max_v == 2 { KIND_420 } else if f.max_h == 2 { KIND_422 } else { KIND_444 }
+        let flip = if f.space == IN_CMYK_INV { 255u8 } else { 0u8 }
+        for y in 0..real {
+            let line = top + y * step
+            let below = std.num.min(line + step - 1, f.h - 1)
+            let c = y * PITCH
+            let at = if kind == KIND_420 { [c * 2, c * 2 + PITCH, plane_at(1) + c, plane_at(2) + c] } else { [c, plane_at(1) + c, plane_at(2) + c, plane_at(3) + c] }
+            split_edge(kind, src, f, line, below, x0, n, mut s, at, flip)
+        }
+    }
+    for i in 0..f.n {
+        let v = f.planes[i].v.to_u64()
+        for y in real * v..8 * v { copy_row(mut s, plane_at(i) + (real * v - 1) * PITCH, plane_at(i) + y * PITCH, n) }
+    }
+}
+
+/// One component of one pixel, unhalved.
+@inline(always)
+@overflow(wrap)
+fn sample(src: [u8], f: Frame, c: u32, x: u64, y: u64) -> i64 {
+    let at = y * f.stride
+    if f.space == IN_GREY { return src[at + x].to_i64() }
+    at += x * 4
+    if f.space != IN_RGB { return (src[at + c.to_u64()] ^ (if f.space == IN_CMYK_INV { 255u8 } else { 0u8 })).to_i64() }
+    let r = src[at].to_i32(); let g = src[at + 1].to_i32(); let b = src[at + 2].to_i32()
+    match c { 0 => luma(r, g, b).to_i64(), 1 => blue(r, g, b).to_i64(), _ => red(r, g, b).to_i64() }
+}
+
+const WIDE: u64 = RUN * 16 + 2
+
+/// The route for everything unusual: whole samples of one component with a border of one, then libjpeg's
+/// averaging or smoothing written out. Outside the image, the nearest pixel counts.
+@overflow(wrap)
+fn sample_plain(src: [u8], f: Frame, top: u64, x0: u64, n: u64, mut s: [u8]) {
+    let tall = f.max_v.to_u64() * 8
+    let full = [0i64; 9252]
+    // Without smoothing libjpeg pads after halving, which differs from halving the padding.
+    let step = f.max_v.to_u64()
+    let real = if f.smooth != 0 { 8u64 } else { std.num.min(8, (f.h - top + step - 1) / step) }
+    for c in 0..f.n {
+        for y in 0..tall + 2 {
+            let line = std.num.min(if top + y == 0 { 0u64 } else { top + y - 1 }, f.h - 1)
+            for x in 0..n + 2 { full[y * WIDE + x] = sample(src, f, c, std.num.min(if x0 + x == 0 { 0u64 } else { x0 + x - 1 }, f.w - 1), line) }
+        }
+        let p = f.planes[c]
+        let hx = (f.max_h / p.h).to_u64()
+        let hy = (f.max_v / p.v).to_u64()
+        let sf = f.smooth.to_i64()
+        let to = plane_at(c)
+        for y in 0..real * p.v.to_u64() {
+            for x in 0..n / hx {
+                let a = (y * hy + 1) * WIDE + x * hx + 1
+                let v: i64 = 0
+                if hx == 1 {
+                    v = full[a]
+                    if sf != 0 {
+                        let near: i64 = 0
+                        for dy in 0..3u64 { for dx in 0..3u64 { near += full[a - WIDE - 1 + dy * WIDE + dx] } }
+                        v = (v * (65536 - sf * 512) + (near - v) * (sf * 64) + 32768) >> 16
+                    }
+                } else if hy == 1 {
+                    v = (full[a] + full[a + 1] + (x & 1).to_i64()) >> 1
+                } else {
+                    let own = full[a] + full[a + 1] + full[a + WIDE] + full[a + WIDE + 1]
+                    if sf == 0 {
+                        v = (own + 1 + (x & 1).to_i64()) >> 2
+                    } else {
+                        let up = a - WIDE; let down = a + 2 * WIDE
+                        let near = full[up] + full[up + 1] + full[down] + full[down + 1] + full[a - 1] + full[a + 2] + full[a + WIDE - 1] + full[a + WIDE + 2]
+                        near = near * 2 + full[up - 1] + full[up + 2] + full[down - 1] + full[down + 2]
+                        v = (own * (16384 - sf * 80) + near * (sf * 16) + 32768) >> 16
+                    }
+                }
+                s[to + y * PITCH + x] = v.to_u8()
+            }
+        }
+        for y in real * p.v.to_u64()..8 * p.v.to_u64() { copy_row(mut s, to + (real * p.v.to_u64() - 1) * PITCH, to + y * PITCH, n / hx) }
+    }
+}
