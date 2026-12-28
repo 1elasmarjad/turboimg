@@ -157,7 +157,7 @@ pub fn icc_read(d: [u8]) -> Option<Profile> {
     let tones: [str; 3] = ["rTRC", "gTRC", "bTRC"]
     for i in 0..3 {
         let .Some(t) = icc_tag(d, points[i]) else { return .None }
-        if t.len() < 20 { return .None }
+        if t.len() < 20 || !holds(t, 0, "XYZ ") { return .None }
         for k in 0..3 { p.m[k * 3 + i] = s15(t, 8 + k * 4) }
         let .Some(c) = icc_tag(d, tones[i]) else { return .None }
         let .Some(v) = icc_curve(c) else { return .None }
