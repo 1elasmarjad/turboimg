@@ -1,0 +1,41 @@
+/// Channel operations, blending, statistics and generated images.
+namespace turboimg.exports
+
+/// True when `h` rows of `row` bytes, `stride` apart, fit in `len` bytes.
+priv fn rows_fit(len: u64, stride: u64, row: u64, h: u64) -> bool {
+    if h == 0 || row == 0 { return true }
+    row <= stride && stride <= 0xffff_ffff && h <= 0x7fff_ffff && stride * (h - 1) + row <= len
+}
+
+@export("ti_chop")
+pub fn ti_chop(op: u32, scale: f32, offset: i32, a: [u8], a_stride: u64, b: [u8], b_stride: u64, row: u64, h: u64, mut dst: [u8]) -> i32 {
+    if op >= turboimg.ops.CHOP_COUNT { return turboimg.BAD_ARG }
+    if !rows_fit(a.len(), a_stride, row, h) || !rows_fit(b.len(), b_stride, row, h) || !rows_fit(dst.len(), row, row, h) {
+        return turboimg.BAD_ARG
+    }
+    provide { std.tasks.PoolTasks } {
+        turboimg.ops.chop(turboimg.ops.ChopArgs { op, scale, offset }, turboimg.ops.Pair { a_stride, b_stride, row, h }, a, b, mut dst)
+    }
+    turboimg.OK
+}
+
+@export("ti_blend")
+pub fn ti_blend(a: [u8], b: [u8], alpha: f32, stride: u64, h: u64, mut dst: [u8]) -> i32 {
+    if !rows_fit(a.len(), stride, stride, h) || !rows_fit(b.len(), stride, stride, h) || !rows_fit(dst.len(), stride, stride, h) {
+        return turboimg.BAD_ARG
+    }
+    if stride == 0 || h == 0 { return turboimg.OK }
+    provide { std.tasks.PoolTasks } { turboimg.ops.blend(a, b, alpha, stride, h, mut dst) }
+    turboimg.OK
+}
+
+@export("ti_alpha_composite")
+pub fn ti_alpha_composite(dst: [u8], src: [u8], stride: u64, h: u64, mut out: [u8]) -> i32 {
+    if !rows_fit(dst.len(), stride, stride, h) || !rows_fit(src.len(), stride, stride, h) || !rows_fit(out.len(), stride, stride, h) {
+        return turboimg.BAD_ARG
+    }
+    if stride % 4 != 0 { return turboimg.BAD_ARG }
+    if stride == 0 || h == 0 { return turboimg.OK }
+    provide { std.tasks.PoolTasks } { turboimg.ops.alpha_composite(dst, src, stride, h, mut out) }
+    turboimg.OK
+}

@@ -35,7 +35,7 @@ class Palette:
             raise ValueError("unrecognized image mode")
         self.mode = mode
         self.size = 0
-        self.data = bytearray(b"".join(bytes((i, i, i, 255)) for i in range(256)))
+        self.data = bytearray(b"\0\0\0\xff" * 256)
 
     def copy(self) -> Palette:
         new = object.__new__(Palette)
