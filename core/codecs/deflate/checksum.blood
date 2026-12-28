@@ -1,0 +1,50 @@
+/// Joining checksums that were computed apart.
+namespace turboimg.deflate
+
+/// The Adler-32 of `a` followed by `b`, from the sums of each and the length of `b`.
+@overflow(wrap)
+pub fn adler_join(a: u32, b: u32, b_len: u64) -> u32 {
+    let m: u64 = 65_521
+    let a1 = (a & 0xffff).to_u64()
+    let lo = (a1 + (b & 0xffff).to_u64() + m - 1) % m
+    let hi = ((a >> 16).to_u64() + (b >> 16).to_u64() + (b_len % m) * (a1 + m - 1)) % m
+    ((hi << 16) | lo).to_u32()
+}
+
+/// The product of two polynomials modulo the CRC-32 one, bits reflected.
+@overflow(wrap)
+priv fn crc_times(a: u32, b: u32) -> u32 {
+    let x = a
+    let y = b
+    let sum: u32 = 0
+    while x != 0 {
+        if x & 0x8000_0000 != 0 { sum ^= y }
+        x <<= 1
+        y = (y >> 1) ^ (if y & 1 != 0 { 0xedb8_8320 } else { 0 })
+    }
+    sum
+}
+
+/// `CRC_STEP[k]` moves a CRC past `2^k` bytes.
+priv fn crc_steps() -> [u32; 32] {
+    let t = [0u32; 32]
+    t[0] = 0x0080_0000
+    for k in 1..32u64 { t[k] = crc_times(t[k - 1], t[k - 1]) }
+    t
+}
+
+priv const CRC_STEP: [u32; 32] = crc_steps()
+
+/// The CRC-32 of `a` followed by `b`, from the CRCs of each and the length of `b`.
+@overflow(wrap)
+pub fn crc_join(a: u32, b: u32, b_len: u64) -> u32 {
+    let c = a
+    let n = b_len
+    let k: u64 = 0
+    while n != 0 {
+        if n & 1 != 0 { c = crc_times(CRC_STEP[k & 31], c) }
+        n >>= 1
+        k += 1
+    }
+    c ^ b
+}

@@ -1,0 +1,383 @@
+/// Turning a parse into DEFLATE blocks.
+namespace turboimg.deflate
+
+/// Bits waiting to be written. `out` must have 8 bytes free past `pos` at every flush.
+@derive(Copy)
+pub struct BitWriter {
+    pub pos: u64
+    pub acc: u64
+    pub used: u64
+}
+
+/// Adds the bits of one code. At most 57 fit between flushes.
+@inline(always)
+@overflow(wrap)
+priv fn BitWriter.add(mut w: BitWriter, code: u32) {
+    w.acc |= (code >> 8).to_u64() << (w.used & 63)
+    w.used += (code & 255).to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn BitWriter.flush(mut w: BitWriter, mut out: [u8]) {
+    std.bytes.store_u64_le_slice(mut out, w.pos, w.acc)
+    w.pos += w.used >> 3
+    w.acc >>= w.used & 56
+    w.used &= 7
+}
+
+@inline
+@overflow(wrap)
+priv fn BitWriter.bits(mut w: BitWriter, mut out: [u8], value: u64, n: u64) {
+    w.acc |= value << w.used
+    w.used += n
+    w.flush(mut out)
+}
+
+/// Pads to a byte boundary.
+@overflow(wrap)
+pub fn BitWriter.align(mut w: BitWriter, mut out: [u8]) {
+    w.used = (w.used + 7) & ~7u64
+    w.flush(mut out)
+}
+
+/// An empty stored block: ends on a byte boundary, so the next part can be written on its own.
+pub fn BitWriter.sync(mut w: BitWriter, mut out: [u8]) {
+    w.bits(mut out, 0, 3)
+    w.align(mut out)
+    std.bytes.store_u32_le_slice(mut out, w.pos, 0xffff_0000)
+    w.pos += 4
+}
+
+/// How often each symbol occurs in a stretch of a parse.
+@derive(Copy)
+pub struct Counts {
+    pub lit: [u32; 288]
+    pub dist: [u32; 32]
+}
+
+pub fn Counts.new() -> Counts { Counts { lit: [0; 288], dist: [0; 32] } }
+
+/// Adds the bytes of `src` to `lit`. Four tables keep runs of one byte from stalling on the store
+/// they just made.
+@overflow(wrap)
+pub fn count_bytes(src: [u8], mut lit: [u32; 288]) {
+    if src.len() < 1024 {
+        for b in src { lit[b.to_u64()] += 1 }
+        return
+    }
+    let t = [0u32; 1024]
+    let i: u64 = 0
+    while i + 8 <= src.len() {
+        let x = std.bytes.load_u64_le(src, i)
+        t[x & 255] += 1
+        t[256 | ((x >> 8) & 255)] += 1
+        t[512 | ((x >> 16) & 255)] += 1
+        t[768 | ((x >> 24) & 255)] += 1
+        t[(x >> 32) & 255] += 1
+        t[256 | ((x >> 40) & 255)] += 1
+        t[512 | ((x >> 48) & 255)] += 1
+        t[768 | (x >> 56)] += 1
+        i += 8
+    }
+    while i < src.len() {
+        t[src[i].to_u64()] += 1
+        i += 1
+    }
+    for k in 0..256u64 { lit[k] += t[k] + t[256 | k] + t[512 | k] + t[768 | k] }
+}
+
+/// Counts the symbols of `steps`, which start at `src[at]`. Returns where they end.
+@overflow(wrap)
+pub fn count_steps(src: [u8], at: u64, steps: [u64], mut c: Counts) -> u64 {
+    let pos = at
+    for s in steps {
+        let run = step_literals(s)
+        if run < 1024 {
+            for k in pos..pos + run { c.lit[src[k].to_u64()] += 1 }
+        } else {
+            count_bytes(src[pos..pos + run], mut c.lit)
+        }
+        pos += run
+        let len = step_len(s)
+        if len != 0 {
+            c.lit[(257 + LEN_SYMBOL[(len - 3) & 255].to_u64()) & 287] += 1
+            c.dist[(dist_symbol(step_dist(s).to_u32()) & 31).to_u64()] += 1
+            pos += len
+        }
+    }
+    pos
+}
+
+/// The code lengths of a block and how they are sent.
+priv struct Header {
+    lens: [u8; 320]
+    lits: u64
+    dists: u64
+    /// Code-length symbols: symbol in the low byte, then its repeat count.
+    ops: [u16; 320]
+    n_ops: u64
+    cl: [u32; 19]
+    n_cl: u64
+    bits: u64
+}
+
+/// Run-length codes the code lengths (RFC 1951, 3.2.7) and prices the header.
+@overflow(wrap)
+priv fn plan_header(lit: [u8; 288], dist: [u8; 32], mut h: Header) {
+    let lits: u64 = 286
+    while lits > 257 && lit[lits - 1] == 0 { lits -= 1 }
+    let dists: u64 = 30
+    while dists > 1 && dist[dists - 1] == 0 { dists -= 1 }
+    h.lits = lits
+    h.dists = dists
+    for i in 0..lits { h.lens[i] = lit[i] }
+    for i in 0..dists { h.lens[lits + i] = dist[i] }
+    let total = lits + dists
+    let freq = [0u32; 19]
+    h.n_ops = 0
+    let i: u64 = 0
+    while i < total {
+        let l = h.lens[i]
+        let run: u64 = 1
+        while i + run < total && h.lens[i + run] == l { run += 1 }
+        i += run
+        if l == 0 {
+            while run >= 11 {
+                let n = std.num.min(run, 138)
+                h.ops[h.n_ops] = 18 | ((n - 11) << 8).to_u16()
+                h.n_ops += 1
+                freq[18] += 1
+                run -= n
+            }
+            if run >= 3 {
+                h.ops[h.n_ops] = 17 | ((run - 3) << 8).to_u16()
+                h.n_ops += 1
+                freq[17] += 1
+                run = 0
+            }
+        } else {
+            h.ops[h.n_ops] = l.to_u16()
+            h.n_ops += 1
+            freq[(l & 15).to_u64()] += 1
+            run -= 1
+            while run >= 3 {
+                let n = std.num.min(run, 6)
+                h.ops[h.n_ops] = 16 | ((n - 3) << 8).to_u16()
+                h.n_ops += 1
+                freq[16] += 1
+                run -= n
+            }
+        }
+        for _ in 0..run {
+            h.ops[h.n_ops] = l.to_u16()
+            h.n_ops += 1
+            freq[(l & 15).to_u64()] += 1
+        }
+    }
+    let cl_lens = [0u8; 19]
+    code_lengths(freq, 7, mut cl_lens)
+    assign_codes(cl_lens, mut h.cl)
+    let n: u64 = 19
+    while n > 4 && cl_lens[CL_ORDER[n - 1].to_u64()] == 0 { n -= 1 }
+    h.n_cl = n
+    let bits = 14 + 3 * n
+    for k in 0..19u64 { bits += freq[k].to_u64() * cl_lens[k].to_u64() }
+    h.bits = bits + freq[16].to_u64() * 2 + freq[17].to_u64() * 3 + freq[18].to_u64() * 7
+}
+
+/// Everything needed to write a block's symbols.
+pub struct Codes {
+    priv lit: [u32; 288]
+    /// The code and extra bits of each match length, by length minus 3.
+    priv len: [u32; 256]
+    priv dist: [u32; 32]
+}
+
+@overflow(wrap)
+priv fn Codes.from_lengths(lit: [u8; 288], dist: [u8; 32]) -> Codes {
+    let c = Codes { lit: [0; 288], len: [0; 256], dist: [0; 32] }
+    assign_codes(lit, mut c.lit)
+    assign_codes(dist, mut c.dist)
+    for l in 0..256u64 {
+        let s = LEN_SYMBOL[l].to_u64()
+        let code = c.lit[(257 + s) & 287]
+        let extra = l.to_u32() + 3 - LEN_BASE[s].to_u32()
+        let n = code & 255
+        c.len[l] = (((code >> 8) | (extra << n)) << 8) | (n + LEN_EXTRA[s].to_u32())
+    }
+    c
+}
+
+priv fn fixed_lengths() -> [u8; 288] {
+    let l = [8u8; 288]
+    for i in 144..256u64 { l[i] = 9 }
+    for i in 256..280u64 { l[i] = 7 }
+    l
+}
+
+priv const FIXED_LIT: [u8; 288] = fixed_lengths()
+
+@overflow(wrap)
+priv fn body_bits(c: Counts, lit: [u8; 288], dist: [u8; 32]) -> u64 {
+    let n: u64 = 0
+    for i in 0..286u64 { n += c.lit[i].to_u64() * lit[i].to_u64() }
+    for i in 0..29u64 { n += c.lit[257 + i].to_u64() * LEN_EXTRA[i].to_u64() }
+    for i in 0..30u64 { n += c.dist[i].to_u64() * (dist[i] + DIST_EXTRA[i]).to_u64() }
+    n
+}
+
+/// Writes `src[from..to]` four codes at a time. No code is longer than 14 bits, so four fit
+/// beside the bits left from the step before.
+@overflow(wrap)
+priv fn put_literals(src: [u8], codes: [u32; 288], mut out: [u8], mut w: BitWriter) {
+    let pos = w.pos
+    let acc = w.acc
+    let used = w.used & 7
+    let i: u64 = 0
+    while i + 8 <= src.len() && pos + 16 <= out.len() {
+        let x = std.bytes.load_u64_le(src, i)
+        let a = codes[x & 255]
+        let b = codes[(x >> 8) & 255]
+        let c = codes[(x >> 16) & 255]
+        let d = codes[(x >> 24) & 255]
+        let ab = (a >> 8) | ((b >> 8) << (a & 31))
+        let cd = (c >> 8) | ((d >> 8) << (c & 31))
+        let nab = ((a + b) & 63).to_u64()
+        acc |= (ab.to_u64() | (cd.to_u64() << nab)) << used
+        used += nab + ((c + d) & 63).to_u64()
+        std.bytes.store_u64_le_slice(mut out, pos, acc)
+        pos += used >> 3
+        acc >>= used & 56
+        used &= 7
+        let e = codes[(x >> 32) & 255]
+        let f = codes[(x >> 40) & 255]
+        let g = codes[(x >> 48) & 255]
+        let h = codes[x >> 56]
+        let ef = (e >> 8) | ((f >> 8) << (e & 31))
+        let gh = (g >> 8) | ((h >> 8) << (g & 31))
+        let nef = ((e + f) & 63).to_u64()
+        acc |= (ef.to_u64() | (gh.to_u64() << nef)) << used
+        used += nef + ((g + h) & 63).to_u64()
+        std.bytes.store_u64_le_slice(mut out, pos, acc)
+        pos += used >> 3
+        acc >>= used & 56
+        used &= 7
+        i += 8
+    }
+    w = BitWriter { pos, acc, used }
+    while i < src.len() {
+        w.add(codes[src[i].to_u64()])
+        w.flush(mut out)
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn put_steps(src: [u8], at: u64, steps: [u64], c: Codes, mut out: [u8], mut w: BitWriter) {
+    let pos = at
+    let q = w
+    for s in steps {
+        let run = step_literals(s)
+        if run != 0 {
+            if run <= 8 {
+                for k in pos..pos + run {
+                    q.add(c.lit[src[k].to_u64()])
+                    if (k - pos) & 3 == 3 { q.flush(mut out) }
+                }
+                q.flush(mut out)
+            } else {
+                put_literals(src[pos..pos + run], c.lit, mut out, mut q)
+            }
+            pos += run
+        }
+        let len = step_len(s)
+        if len != 0 {
+            let dist = step_dist(s).to_u32()
+            let sym = (dist_symbol(dist) & 31).to_u64()
+            q.add(c.len[(len - 3) & 255])
+            q.add(c.dist[sym])
+            // At most 20 + 15 + 13 bits since the flush.
+            let extra = dist - DIST_BASE[std.num.min(sym, 29)].to_u32()
+            q.acc |= extra.to_u64() << (q.used & 63)
+            q.used += DIST_EXTRA[std.num.min(sym, 29)].to_u64()
+            q.flush(mut out)
+            pos += len
+        }
+    }
+    w = q
+}
+
+/// Stored blocks, for bytes that do not compress.
+@overflow(wrap)
+pub fn put_stored(bytes: [u8], last: bool, mut out: [u8], mut w: BitWriter) {
+    let at: u64 = 0
+    loop {
+        let n = std.num.min(65_535, bytes.len() - at)
+        let end = at + n == bytes.len()
+        w.bits(mut out, if last && end { 1 } else { 0 }, 3)
+        w.align(mut out)
+        let head = n.to_u32() | ((~n.to_u32() & 0xffff) << 16)
+        std.bytes.store_u32_le_slice(mut out, w.pos, head)
+        w.pos += 4
+        let _ = std.slice.copy_bytes(mut out[w.pos..w.pos + n], bytes[at..at + n])
+        w.pos += n
+        at += n
+        if end { break }
+    }
+}
+
+/// The bytes a block of `n` input bytes can never outgrow, with room for the writer's 8-byte stores.
+pub fn bound(n: u64) -> u64 { n + n / 1000 * 3 + (n / 65_535 + 1) * 5 + 600 }
+
+/// Writes one block in whichever form is smallest.
+@overflow(wrap)
+pub fn put_block(src: [u8], from: u64, to: u64, steps: [u64], c: Counts, last: bool, fixed_only: bool, mut out: [u8], mut w: BitWriter) {
+    let freq = c
+    freq.lit[256] = 1
+    // Some decoders want at least two codes in each tree.
+    let used: u32 = 0
+    for i in 0..256u64 { if freq.lit[i] != 0 { used += 1 } }
+    if used == 0 { freq.lit[0] = 1 }
+    let dused: u32 = 0
+    for i in 0..30u64 { if freq.dist[i] != 0 { dused += 1 } }
+    let forced = freq.dist
+    if dused < 2 {
+        if forced[0] == 0 { forced[0] = 1 } else { forced[1] = 1 }
+        if dused == 0 { forced[1] = 1 }
+    }
+    let lit = [0u8; 288]
+    let dist = [0u8; 32]
+    code_lengths(freq.lit, 14, mut lit)
+    code_lengths(forced, 14, mut dist)
+    let h = Header { lens: [0; 320], lits: 0, dists: 0, ops: [0; 320], n_ops: 0, cl: [0; 19], n_cl: 0, bits: 0 }
+    plan_header(lit, dist, mut h)
+    freq.lit[0] = c.lit[0]
+    let dynamic = h.bits + body_bits(freq, lit, dist)
+    let fixed = body_bits(freq, FIXED_LIT, [5u8; 32])
+    let stored = (to - from) * 8 + ((to - from) / 65_535 + 1) * 40
+    let final_bit: u64 = if last { 1 } else { 0 }
+    if stored <= fixed && (fixed_only || stored <= dynamic) {
+        put_stored(src[from..to], last, mut out, mut w)
+        return
+    }
+    if fixed_only || fixed <= dynamic {
+        w.bits(mut out, final_bit | 2, 3)
+        put_steps(src, from, steps, Codes.from_lengths(FIXED_LIT, [5u8; 32]), mut out, mut w)
+        w.bits(mut out, 0, 7)
+        return
+    }
+    w.bits(mut out, final_bit | 4 | ((h.lits - 257) << 3) | ((h.dists - 1) << 8) | ((h.n_cl - 4) << 13), 17)
+    for k in 0..h.n_cl { w.bits(mut out, (h.cl[CL_ORDER[k].to_u64()] & 255).to_u64(), 3) }
+    for k in 0..h.n_ops {
+        let op = h.ops[k]
+        let sym = (op & 31).to_u64()
+        w.add(h.cl[std.num.min(sym, 18)])
+        let n: u64 = if sym == 16 { 2 } else if sym == 17 { 3 } else if sym == 18 { 7 } else { 0 }
+        w.bits(mut out, (op >> 8).to_u64(), n)
+    }
+    let codes = Codes.from_lengths(lit, dist)
+    put_steps(src, from, steps, codes, mut out, mut w)
+    w.add(codes.lit[256])
+    w.flush(mut out)
+}

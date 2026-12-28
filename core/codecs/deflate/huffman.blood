@@ -1,0 +1,117 @@
+/// Length-limited canonical Huffman codes for the encoder.
+///
+/// A code is one `u32`: its bits, already reversed for a least-significant-first stream, above an
+/// 8-bit length. Codes with extra bits appended use the same shape.
+namespace turboimg.deflate
+
+/// Symbols a tree can have: 288 is the literal/length alphabet, spare codes included.
+pub const MAX_SYMBOLS: u64 = 288
+
+/// Gives every used symbol a code length of at most `limit`, writing 0 for unused ones.
+/// `freq` holds at least one use, and at most 2^23 in total.
+@overflow(wrap)
+pub fn code_lengths(freq: [u32], limit: u32, mut lens: [u8])
+    requires freq.len() <= 288 && lens.len() == freq.len() && limit <= 15
+{
+    let n = freq.len()
+    // Frequency above symbol number, so that sorting the words sorts the symbols.
+    let order = [0u32; 288]
+    let used: u64 = 0
+    for s in 0..n {
+        lens[s] = 0
+        if freq[s] != 0 && used < 288 {
+            order[used] = (freq[s] << 9) | s.to_u32()
+            used += 1
+        }
+    }
+    if used == 0 { return }
+    if used == 1 {
+        lens[(order[0] & 511).to_u64()] = 1
+        return
+    }
+    std.slice.sort_u32(mut order[0..used])
+    // Moffat and Katajainen's in-place algorithm: `w` holds weights, then parents, then depths.
+    let w = [0u32; 288]
+    for i in 0..used { w[i] = order[i] >> 9 }
+    let leaf: u64 = 0
+    let root: u64 = 0
+    for next in 0..used - 1 {
+        let sum: u32 = 0
+        for _ in 0..2u64 {
+            if leaf >= used || (root < next && w[root] < w[leaf]) {
+                sum += w[root]
+                w[root] = next.to_u32()
+                root += 1
+            } else {
+                sum += w[leaf]
+                leaf += 1
+            }
+        }
+        w[next] = sum
+    }
+    // `count[d]` is how many codes have length `d`, with everything deeper than `limit` moved up.
+    let count = [0u32; 33]
+    w[used - 2] = 0
+    let open: u64 = used - 2
+    while open > 0 {
+        open -= 1
+        w[open] = w[w[open].to_u64()] + 1
+    }
+    let avail: u32 = 1
+    let inner: u64 = used - 1
+    let depth: u32 = 0
+    while avail > 0 {
+        let taken: u32 = 0
+        while inner > 0 && w[inner - 1] == depth {
+            taken += 1
+            inner -= 1
+        }
+        count[std.num.min(depth, limit).to_u64()] += avail - taken
+        avail = taken * 2
+        depth += 1
+    }
+    // Codes cut to `limit` overfill the tree. Each round frees one slot at the bottom.
+    let room: u32 = 0
+    for d in 1..=limit { room += count[d.to_u64()] << (limit - d) }
+    while room > (1u32 << limit) {
+        let d = (limit - 1).to_u64()
+        while count[d] == 0 { d -= 1 }
+        count[d] -= 1
+        count[d + 1] += 2
+        count[limit.to_u64()] -= 1
+        room -= 1
+    }
+    // The rarest symbols come first and take the longest codes.
+    let at: u64 = 0
+    let d = limit.to_u64()
+    while d > 0 {
+        for _ in 0..count[d] {
+            lens[(order[at] & 511).to_u64()] = d.to_u8()
+            at += 1
+        }
+        d -= 1
+    }
+}
+
+/// Canonical codes (RFC 1951, 3.2.2) for `lens`.
+@overflow(wrap)
+pub fn assign_codes(lens: [u8], mut codes: [u32]) {
+    let count = [0u32; 16]
+    for l in lens { count[(l & 15).to_u64()] += 1 }
+    let next = [0u32; 16]
+    let code: u32 = 0
+    for d in 1..16u64 {
+        code = (code + (if d == 1 { 0 } else { count[d - 1] })) << 1
+        next[d] = code
+    }
+    for s in 0..std.num.min(lens.len(), codes.len()) {
+        let l = lens[s].to_u32()
+        if l == 0 {
+            codes[s] = 0
+        } else {
+            let c = next[(l & 15).to_u64()]
+            next[(l & 15).to_u64()] = c + 1
+            codes[s] = ((c.reverse_bits() >> (32 - l)) << 8) | l
+        }
+    }
+}

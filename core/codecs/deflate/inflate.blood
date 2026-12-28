@@ -1,0 +1,401 @@
+/// Reading zlib streams, all at once or a piece at a time.
+///
+/// `inflate_run` stops only between symbols: when the input runs out in the middle of one, it goes
+/// back to where that symbol began. So the caller's position, 64 bits and the code lengths of the
+/// open block are all there is to keep between calls.
+namespace turboimg.deflate
+
+/// The input ran out.
+pub const WANT_INPUT: i32 = 0
+/// The stream ended and its checksum is right.
+pub const ENDED: i32 = 1
+/// `limit` bytes are out and the next symbol would add more. The stream cannot go on after this.
+pub const FULL: i32 = 2
+/// The stream asks for a preset dictionary.
+pub const WANT_DICTIONARY: i32 = 3
+pub const BAD: i32 = -1
+
+pub const AT_HEADER: u32 = 0
+pub const AT_BLOCK: u32 = 1
+pub const IN_CODES: u32 = 2
+pub const IN_STORED: u32 = 3
+pub const AT_TRAILER: u32 = 4
+pub const AT_END: u32 = 5
+pub const AT_DICTIONARY: u32 = 6
+pub const AT_ERROR: u32 = 7
+
+/// What a stream needs to go on. The caller keeps it between calls; all zeros is a fresh start.
+@repr(C)
+pub struct Resume {
+    /// Bits taken from the last consumed byte but not used yet.
+    pub acc: u64
+    pub used_bits: u64
+    /// Bytes produced so far.
+    pub pos: u64
+    pub stored_left: u64
+    pub phase: u32
+    pub last: u32
+    pub adler: u32
+    pub n_lit: u32
+    pub n_dist: u32
+    pub spare: u32
+    pub lens: [u8; 320]
+}
+
+/// Where the reader is: `n` bits in `acc`, then `input[at..]`.
+@derive(Copy)
+pub struct Bits { pub at: u64, pub acc: u64, pub n: u64 }
+
+/// Tops `acc` up to at least 56 bits while there is input.
+@inline(always)
+@overflow(wrap)
+pub fn refill(input: [u8], mut b: Bits) {
+    if b.at + 8 <= input.len() {
+        b.acc |= std.bytes.load_u64_le(input, b.at) << (b.n & 63)
+        b.at += (63 - b.n) >> 3
+        b.n |= 56
+    } else {
+        // The fast path leaves whole bytes above `n` in `acc`; here every bit must be counted.
+        b.acc &= (1u64 << (b.n & 63)) - 1
+        while b.n < 56 && b.at < input.len() {
+            b.acc |= input[b.at].to_u64() << b.n
+            b.at += 1
+            b.n += 8
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Bits.drop(mut b: Bits, n: u64) {
+    b.acc >>= n & 63
+    b.n -= n
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn low(x: u64, n: u64) -> u64 { x & ((1u64 << (n & 63)) - 1) }
+
+/// Reads a dynamic block's code lengths (RFC 1951, 3.2.7). `WANT_INPUT` leaves `b` anywhere.
+@overflow(wrap)
+pub fn read_lengths(input: [u8], mut b: Bits, mut lens: [u8; 320], mut n_lit: u32, mut n_dist: u32) -> i32 {
+    refill(input, mut b)
+    if b.n < 14 { return WANT_INPUT }
+    let lits = low(b.acc, 5) + 257
+    let dists = low(b.acc >> 5, 5) + 1
+    let n_cl = low(b.acc >> 10, 4) + 4
+    b.drop(14)
+    if lits > 286 || dists > 30 { return BAD }
+    let cl = [0u8; 19]
+    for i in 0..n_cl {
+        if b.n < 3 { refill(input, mut b) }
+        if b.n < 3 { return WANT_INPUT }
+        cl[CL_ORDER[i].to_u64()] = low(b.acc, 3).to_u8()
+        b.drop(3)
+    }
+    let table = [0u16; 128]
+    if !build_lengths_table(cl, mut table) { return BAD }
+    let total = lits + dists
+    let i: u64 = 0
+    while i < total {
+        // 7 bits of code and 7 of repeat count.
+        if b.n < 14 { refill(input, mut b) }
+        let e = table[b.acc & 127].to_u64()
+        let width = e & 15
+        let sym = e >> 4
+        let extra: u64 = if sym < 16 { 0 } else if sym == 16 { 2 } else if sym == 17 { 3 } else { 7 }
+        if b.n < width + extra { return WANT_INPUT }
+        if width == 0 { return BAD }
+        let more = low(b.acc >> width, extra)
+        b.drop(width + extra)
+        if sym < 16 {
+            lens[i] = sym.to_u8()
+            i += 1
+            continue
+        }
+        let fill: u8 = 0
+        let n = more + 3
+        if sym == 16 {
+            if i == 0 { return BAD }
+            fill = lens[i - 1]
+        } else if sym == 18 {
+            n = more + 11
+        }
+        if n > total - i { return BAD }
+        for k in i..i + n { lens[k] = fill }
+        i += n
+    }
+    if lens[256] == 0 { return BAD }
+    n_lit = lits.to_u32()
+    n_dist = dists.to_u32()
+    ENDED
+}
+
+/// `width | symbol << 4` by the next 7 bits. The code-length code must be complete.
+@overflow(wrap)
+pub fn build_lengths_table(cl: [u8; 19], mut table: [u16; 128]) -> bool {
+    let count = [0u32; 8]
+    for i in 0..19u64 { count[(cl[i] & 7).to_u64()] += 1 }
+    count[0] = 0
+    let left: i32 = 1
+    let next = [0u32; 8]
+    let code: u32 = 0
+    for d in 1..8u64 {
+        left = left * 2 - count[d].to_i32()
+        if left < 0 { return false }
+        next[d] = code
+        code = (code + count[d]) << 1
+    }
+    if left != 0 { return false }
+    for s in 0..19u64 {
+        let d = (cl[s] & 7).to_u64()
+        if d == 0 { continue }
+        let i = (next[d].reverse_bits() >> (32 - d.to_u32())).to_u64()
+        next[d] += 1
+        while i < 128 {
+            table[i] = (d | (s << 4)).to_u16()
+            i += 1u64 << d
+        }
+    }
+    true
+}
+
+/// Both tables of the open block.
+pub struct Tables {
+    pub lit: Vec<u32>
+    pub dist: Vec<u32>
+    pub ready: bool
+}
+
+pub fn Tables.new() -> Tables { Tables { lit: Vec.filled(5120, 0), dist: Vec.filled(1536, 0), ready: false } }
+
+@overflow(wrap)
+pub fn Tables.build(mut t: Tables, lens: [u8; 320], n_lit: u32, n_dist: u32) -> bool {
+    let a = std.num.min(n_lit.to_u64(), 288)
+    let b = std.num.min(a + n_dist.to_u64(), 320)
+    let lit = t.lit.view_of_mut()
+    let dist = t.dist.view_of_mut()
+    if !build_table(.Literals, lens[0..a], LIT_BITS, mut lit) { return false }
+    if !build_table(.Distances, lens[a..b], DIST_BITS, mut dist) { return false }
+    // Joining pays when literals are most of what comes.
+    let weight: u32 = 0
+    for i in 0..256u64 { if lens[i] != 0 { weight += 0x8000u32 >> lens[i].to_u32() } }
+    if weight >= 0x5000 { join_literals(mut lit) }
+    t.ready = true
+    true
+}
+
+priv fn fixed_code_lengths() -> [u8; 320] {
+    let l = [8u8; 320]
+    for i in 144..256u64 { l[i] = 9 }
+    for i in 256..280u64 { l[i] = 7 }
+    for i in 288..320u64 { l[i] = 5 }
+    l
+}
+
+pub const FIXED_LENGTHS: [u8; 320] = fixed_code_lengths()
+
+/// Copies a match that may overlap itself. Writes up to 32 bytes too many.
+@inline(always)
+@overflow(wrap)
+priv fn copy_match(mut out: [u8], pos: u64, dist: u64, len: u64) {
+    let end = pos + len
+    let at = pos
+    if dist >= 32 {
+        while at < end && at + 32 <= out.len() {
+            std.simd.u8x32.load(out, at - dist).store(mut out, at)
+            at += 32
+        }
+        return
+    }
+    if dist == 1 {
+        let v = std.simd.u8x32.splat(out[pos - 1])
+        while at < end && at + 32 <= out.len() {
+            v.store(mut out, at)
+            at += 32
+        }
+        return
+    }
+    // Repeat the period until it is 8 bytes wide, then 16.
+    let gap = dist
+    while gap < 8 && at < end {
+        std.bytes.store_u64_le_slice(mut out, at, std.bytes.load_u64_le(out, at - gap))
+        at += gap
+        gap *= 2
+    }
+    let wide = if dist >= 16 { dist } else { dist * ((15 + dist) / dist) }
+    while at < end && at + dist < pos + wide {
+        std.bytes.store_u64_le_slice(mut out, at, std.bytes.load_u64_le(out, at - gap))
+        at += 8
+    }
+    while at < end && at + 16 <= out.len() {
+        std.simd.u8x16.load(out, at - wide).store(mut out, at)
+        at += 16
+    }
+}
+
+/// The most bytes one trip around the fast loop can write: three groups of literals and a match.
+priv const TRIP: u64 = 9 + 258 + 32 + 4
+
+/// Decodes symbols of the open block. Stops with `WANT_INPUT`, `FULL`, `BAD`, or `ENDED` after the
+/// end-of-block code. `out` may be longer than `limit`; the spare room is scratch.
+@overflow(wrap)
+priv fn run_codes(input: [u8], mut bits: Bits, t: Tables, mut out: [u8], mut pos_io: u64, limit: u64) -> i32 {
+    let lit = t.lit.view_of()
+    let dist = t.dist.view_of()
+    if lit.len() < LIT_SPACE || dist.len() < DIST_SPACE || limit > out.len() { return BAD }
+    let b = bits
+    let pos = pos_io
+    if input.len() >= 16 && limit >= TRIP {
+        let in_stop = input.len() - 16
+        let out_stop = limit - TRIP
+        while b.at <= in_stop && pos <= out_stop {
+            b.acc |= std.bytes.load_u64_le(input, b.at) << (b.n & 63)
+            b.at += (63 - b.n) >> 3
+            b.n |= 56
+            let e = lit[b.acc & (LIT_SIZE - 1)]
+            if e & 0xc0 != 0 {
+                std.bytes.store_u32_le_slice(mut out, pos, e >> 8)
+                pos += ((e >> 6) & 3).to_u64()
+                b.drop((e & 63).to_u64())
+                e = lit[b.acc & (LIT_SIZE - 1)]
+                if e & 0xc0 != 0 {
+                    std.bytes.store_u32_le_slice(mut out, pos, e >> 8)
+                    pos += ((e >> 6) & 3).to_u64()
+                    b.drop((e & 63).to_u64())
+                    e = lit[b.acc & (LIT_SIZE - 1)]
+                    if e & 0xc0 != 0 {
+                        std.bytes.store_u32_le_slice(mut out, pos, e >> 8)
+                        pos += ((e >> 6) & 3).to_u64()
+                        b.drop((e & 63).to_u64())
+                        continue
+                    }
+                }
+                b.acc |= std.bytes.load_u64_le(input, b.at) << (b.n & 63)
+                b.at += (63 - b.n) >> 3
+                b.n |= 56
+            }
+            if e & RARE != 0 {
+                if kind_of(e) == IS_LINK {
+                    e = lit[(((e >> 10) & 0x3fff).to_u64() + low(b.acc >> LIT_BITS, ((e >> 24) & 15).to_u64())) & 8191]
+                    if e & 0xc0 != 0 {
+                        out[pos] = (e >> 8).to_u8()
+                        pos += 1
+                        b.drop((e & 63).to_u64())
+                        continue
+                    }
+                }
+                if e & RARE != 0 {
+                    if kind_of(e) != IS_END { bits = b; pos_io = pos; return BAD }
+                    b.drop((e & 63).to_u64())
+                    bits = b
+                    pos_io = pos
+                    return ENDED
+                }
+            }
+            let width = (e & 63).to_u64()
+            let len = ((e >> 8) & 0x7fff).to_u64() + (low(b.acc, width) >> ((e >> 23) & 15).to_u64())
+            let rest = b.acc >> width
+            let d = dist[rest & (DIST_SIZE - 1)]
+            if d & RARE != 0 {
+                if kind_of(d) == IS_LINK {
+                    d = dist[(((d >> 10) & 0x3fff).to_u64() + low(rest >> DIST_BITS, ((d >> 24) & 15).to_u64())) & 2047]
+                }
+                if d & RARE != 0 { bits = b; pos_io = pos; return BAD }
+            }
+            let dwidth = (d & 63).to_u64()
+            let back = ((d >> 8) & 0x7fff).to_u64() + (low(rest, dwidth) >> ((d >> 23) & 15).to_u64()) + 1
+            if back > pos { bits = b; pos_io = pos; return BAD }
+            b.acc = rest >> dwidth
+            b.n -= width + dwidth
+            copy_match(mut out, pos, back, len)
+            pos += len
+        }
+    }
+    let code = run_codes_carefully(input, mut b, lit, dist, mut out, mut pos, limit)
+    bits = b
+    pos_io = pos
+    code
+}
+
+/// One symbol at a time, for the ends of the input and the output.
+@overflow(wrap)
+priv fn run_codes_carefully(input: [u8], mut b: Bits, lit: [u32], dist: [u32], mut out: [u8], mut pos: u64, limit: u64) -> i32 {
+    if lit.len() < LIT_SPACE || dist.len() < DIST_SPACE { return BAD }
+    loop {
+        refill(input, mut b)
+        let e = lit[b.acc & (LIT_SIZE - 1)]
+        if e & 0xc0 == 0 && kind_of(e) == IS_LINK {
+            e = lit[(((e >> 10) & 0x3fff).to_u64() + low(b.acc >> LIT_BITS, ((e >> 24) & 15).to_u64())) & 8191]
+        }
+        let width = (e & 63).to_u64()
+        if e & 0xc0 != 0 {
+            // A joined entry may reach past what is there or wanted, so take its literals singly.
+            let n = ((e >> 6) & 3).to_u64()
+            if n > 1 && (pos + n > limit || b.n < width) {
+                let first = first_width(b, lit)
+                if first == 0 { return WANT_INPUT }
+                if pos == limit { return FULL }
+                out[pos] = (e >> 8).to_u8()
+                pos += 1
+                b.drop(first)
+                continue
+            }
+            if b.n < width { return WANT_INPUT }
+            if pos == limit { return FULL }
+            for k in 0..n { out[pos + k] = (e >> (8 + 8 * k.to_u32())).to_u8() }
+            pos += n
+            b.drop(width)
+            continue
+        }
+        if e & RARE != 0 {
+            if b.n < width { return WANT_INPUT }
+            if kind_of(e) != IS_END { return BAD }
+            b.drop(width)
+            return ENDED
+        }
+        if b.n < width { return WANT_INPUT }
+        let len = ((e >> 8) & 0x7fff).to_u64() + (low(b.acc, width) >> ((e >> 23) & 15).to_u64())
+        let rest = b.acc >> width
+        let d = dist[rest & (DIST_SIZE - 1)]
+        if kind_of(d) == IS_LINK {
+            d = dist[(((d >> 10) & 0x3fff).to_u64() + low(rest >> DIST_BITS, ((d >> 24) & 15).to_u64())) & 2047]
+        }
+        let dwidth = (d & 63).to_u64()
+        if b.n < width + dwidth { return WANT_INPUT }
+        if d & RARE != 0 { return BAD }
+        let back = ((d >> 8) & 0x7fff).to_u64() + (low(rest, dwidth) >> ((d >> 23) & 15).to_u64()) + 1
+        if back > pos { return BAD }
+        if pos + len > limit {
+            // The caller only learns that the match does not fit; what fits of it is written.
+            while pos < limit {
+                out[pos] = out[pos - back]
+                pos += 1
+            }
+            return FULL
+        }
+        for k in pos..pos + len { out[k] = out[k - back] }
+        pos += len
+        b.drop(width + dwidth)
+    }
+}
+
+/// The code length of the first literal where the table holds several joined, or 0 if the input
+/// ends inside it.
+@overflow(wrap)
+priv fn first_width(b: Bits, lit: [u32]) -> u64 {
+    if lit.len() < LIT_SPACE { return 0 }
+    let byte = (lit[b.acc & (LIT_SIZE - 1)] >> 8) & 255
+    // It is the shortest prefix after which every entry starts with this literal. This runs at
+    // most a few times per call.
+    for n in 1..=std.num.min(b.n, LIT_BITS) {
+        let pad = b.acc & ((1u64 << n) - 1)
+        let alike = true
+        for hi in 0..(1u64 << (LIT_BITS - n)) {
+            let f = lit[pad | (hi << n)]
+            if f & 0xc0 == 0 || (f >> 8) & 255 != byte { alike = false; break }
+        }
+        if alike { return n }
+    }
+    0
+}

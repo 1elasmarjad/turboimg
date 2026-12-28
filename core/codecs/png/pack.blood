@@ -1,0 +1,147 @@
+/// Image rows to PNG scanlines: the raw modes Pillow's PNG writer uses (see `Pack.c`).
+namespace turboimg.png
+
+/// Pixels already lie the way the file wants them (L, P, RGBA, big-endian I;16).
+pub const PACK_COPY: u32 = 0
+pub const PACK_RGB: u32 = 1
+pub const PACK_LA: u32 = 2
+pub const PACK_SWAP16: u32 = 3
+pub const PACK_1: u32 = 4
+pub const PACK_2: u32 = 5
+pub const PACK_4: u32 = 6
+
+/// Bits a pixel takes in the file. `px` is its size in memory.
+pub fn pack_bits(kind: u32, px: u64) -> u64 {
+    match kind {
+        PACK_COPY => px * 8,
+        PACK_RGB => 24,
+        PACK_LA => 16,
+        PACK_SWAP16 => 16,
+        PACK_1 => 1,
+        PACK_2 => 2,
+        PACK_4 => 4,
+        _ => 0,
+    }
+}
+
+/// The lanes of four RGBX pixels in the order R,G,B, R,G,B, .. with four spare zero bytes.
+@inline(always)
+priv fn rgb_order() -> simd<u8, 32> {
+    std.simd.u8x32.from_array([
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 255, 255, 255, 255,
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 255, 255, 255, 255,
+    ])
+}
+
+@overflow(wrap)
+priv fn pack_rgb(src: [u8], mut dst: [u8], w: u64) {
+    let i: u64 = 0
+    let o: u64 = 0
+    let order = std.simd.u8x16.from_array([0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 255, 255, 255, 255])
+    // Each step stores 16 bytes and keeps 12, so it stays 4 bytes away from the end.
+    while i + 16 <= w && (i + 16) * 4 <= src.len() && o + 52 <= dst.len() {
+        let a = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, i * 4), order)
+        let b = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, i * 4 + 16), order)
+        let c = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, i * 4 + 32), order)
+        let d = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, i * 4 + 48), order)
+        a.store(mut dst, o)
+        b.store(mut dst, o + 12)
+        c.store(mut dst, o + 24)
+        d.store(mut dst, o + 36)
+        i += 16
+        o += 48
+    }
+    while i < w {
+        dst[o] = src[i * 4]
+        dst[o + 1] = src[i * 4 + 1]
+        dst[o + 2] = src[i * 4 + 2]
+        i += 1
+        o += 3
+    }
+}
+
+@overflow(wrap)
+priv fn pack_la(src: [u8], mut dst: [u8], w: u64) {
+    let order = std.simd.u8x16.from_array([0, 3, 4, 7, 8, 11, 12, 15, 255, 255, 255, 255, 255, 255, 255, 255])
+    let i: u64 = 0
+    while i + 4 <= w && i * 4 + 16 <= src.len() && i * 2 + 16 <= dst.len() {
+        std.simd.u8x16.swizzle(std.simd.u8x16.load(src, i * 4), order).store(mut dst, i * 2)
+        i += 4
+    }
+    while i < w {
+        dst[i * 2] = src[i * 4]
+        dst[i * 2 + 1] = src[i * 4 + 3]
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn swap16(src: [u8], mut dst: [u8], w: u64) {
+    let order = std.simd.u8x16.from_array([1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14])
+    let i: u64 = 0
+    let n = w * 2
+    while i + 16 <= n && i + 16 <= src.len() && i + 16 <= dst.len() {
+        std.simd.u8x16.swizzle(std.simd.u8x16.load(src, i), order).store(mut dst, i)
+        i += 16
+    }
+    while i + 2 <= n {
+        dst[i] = src[i + 1]
+        dst[i + 1] = src[i]
+        i += 2
+    }
+}
+
+/// Eight pixels a byte, first pixel in the high bit. Any nonzero pixel is a 1.
+@overflow(wrap)
+priv fn pack_1(src: [u8], mut dst: [u8], w: u64) {
+    let flip = std.simd.u8x32.from_array([
+        7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8,
+    ])
+    let zero = std.simd.u8x32.splat(0)
+    let i: u64 = 0
+    let o: u64 = 0
+    while i + 32 <= w && i + 32 <= src.len() && o + 4 <= dst.len() {
+        let v = std.simd.u8x32.swizzle(std.simd.u8x32.load(src, i), flip)
+        std.bytes.store_u32_le_slice(mut dst, o, (v != zero).bitmask())
+        i += 32
+        o += 4
+    }
+    while i < w {
+        let n = std.num.min(8, w - i)
+        let b: u8 = 0
+        for k in 0..n { if src[i + k] != 0 { b |= 128u8 >> k.to_u8() } }
+        dst[o] = b
+        i += 8
+        o += 1
+    }
+}
+
+/// `bits` (2 or 4) a pixel. The first pixel of a byte sheds its high bits by the shift.
+@overflow(wrap)
+priv fn pack_small(src: [u8], mut dst: [u8], w: u64, bits: u8) {
+    let per = 8 / bits.to_u64()
+    let mask = (1u8 << bits) - 1
+    let i: u64 = 0
+    let o: u64 = 0
+    while i < w {
+        let n = std.num.min(per, w - i)
+        let b: u8 = 0
+        for k in 0..n { b |= (src[i + k] & mask) << (8 - bits - bits * k.to_u8()) }
+        dst[o] = b
+        i += per
+        o += 1
+    }
+}
+
+/// Packs `w` pixels. `dst` needs `(w * bits + 7) / 8` bytes; spare room lets the SIMD loops run on.
+pub fn pack_row(kind: u32, px: u64, src: [u8], mut dst: [u8], w: u64) {
+    match kind {
+        PACK_RGB => pack_rgb(src, mut dst, w),
+        PACK_LA => pack_la(src, mut dst, w),
+        PACK_SWAP16 => swap16(src, mut dst, w),
+        PACK_1 => pack_1(src, mut dst, w),
+        PACK_2 => pack_small(src, mut dst, w, 2),
+        PACK_4 => pack_small(src, mut dst, w, 4),
+        _ => { let _ = std.slice.copy_bytes(mut dst[0..w * px], src[0..w * px]) },
+    }
+}

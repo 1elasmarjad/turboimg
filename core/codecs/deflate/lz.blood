@@ -1,0 +1,112 @@
+/// Finding repeats. A parse is a list of steps: some literals, then a match (or none, at the end).
+namespace turboimg.deflate
+
+/// One step in 64 bits: literal count (high 32), match length (16), distance (16, minus 1).
+@inline(always)
+@overflow(wrap)
+pub fn step_of(literals: u64, len: u64, dist: u64) -> u64 { (literals << 32) | (len << 16) | (dist - 1) }
+
+@inline(always)
+pub fn step_literals(s: u64) -> u64 { s >> 32 }
+
+@inline(always)
+pub fn step_len(s: u64) -> u64 { (s >> 16) & 0xffff }
+
+@inline(always)
+@overflow(wrap)
+pub fn step_dist(s: u64) -> u64 { (s & 0xffff) + 1 }
+
+/// How hard to look for repeats.
+@derive(Copy)
+pub struct Effort {
+    /// Candidates to look at for each position.
+    pub depth: u32
+    /// A match this long is taken without looking further.
+    pub nice: u64
+    /// Positions to look ahead for something better: 0, 1 or 2.
+    pub lazy: u32
+    /// Weigh every choice by its real cost in bits.
+    pub optimal: bool
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash4(v: u32, bits: u32) -> u64 { (v.wrapping_mul(0x9e37_79b1) >> (32 - bits)).to_u64() }
+
+priv const FAST_BITS: u32 = 14
+
+/// One probe per position, and longer strides the longer nothing turns up. Used on its own at
+/// level 1, and at higher levels to learn what symbols cost before the real search.
+@overflow(wrap)
+pub fn parse_fast(src: [u8], from: u64, to: u64, p: Prices, mut steps: Vec<u64>) {
+    let seen: Vec<u32> = Vec.filled(1 << FAST_BITS.to_u64(), 0)
+    let table = seen.view_of_mut()
+    let base = from.saturating_sub(WINDOW)
+    // Prime with the tail of what came before; a sparse sample is enough here.
+    let q = base
+    while q + 4 <= from {
+        table[hash4(std.bytes.load_u32_le(src, q), FAST_BITS)] = (q - base).to_u32() + 1
+        q += 3
+    }
+    let anchor = from
+    let pos = from
+    while pos + 8 <= to {
+        let v = std.bytes.load_u32_le(src, pos)
+        let h = hash4(v, FAST_BITS)
+        let e = table[h].to_u64()
+        table[h] = (pos - base).to_u32() + 1
+        let cand = base + e - 1
+        if e == 0 || pos - cand > WINDOW || std.bytes.load_u32_le(src, cand) != v {
+            pos += 1 + ((pos - anchor) >> 6)
+            continue
+        }
+        let len = 4 + same_bytes(src, cand + 4, pos + 4, std.num.min(MAX_MATCH, to - pos) - 4)
+        let probe = pos
+        while pos > anchor && cand > base && len < MAX_MATCH && src[pos - 1] == src[cand - 1] {
+            pos -= 1
+            cand -= 1
+            len += 1
+        }
+        let dist = pos - cand
+        if len < 12 {
+            // A few literals of filtered pixels often cost less than a far match.
+            let save: u32 = 0
+            for k in pos..pos + len { save += p.lit[src[k].to_u64()].to_u32() }
+            if save < p.len[(len - 3) & 255].to_u32() + p.dist[(dist_symbol(dist.to_u32()) & 31).to_u64()].to_u32() {
+                pos = probe + 1
+                continue
+            }
+        }
+        steps.push(step_of(pos - anchor, len, dist))
+        pos += len
+        anchor = pos
+        if pos + 4 <= to { table[hash4(std.bytes.load_u32_le(src, pos - 2), FAST_BITS)] = (pos - 2 - base).to_u32() + 1 }
+        // A run goes on in steps of 258 with nothing left to look up.
+        while len == MAX_MATCH && dist <= 8 && pos + 8 <= to {
+            len = same_bytes(src, pos - dist, pos, std.num.min(MAX_MATCH, to - pos))
+            if len < 4 { break }
+            steps.push(step_of(0, len, dist))
+            pos += len
+            anchor = pos
+        }
+    }
+    if anchor < to { steps.push(step_of(to - anchor, 0, 1)) }
+}
+
+/// Only runs of one repeated byte (`Z_RLE`).
+@overflow(wrap)
+pub fn parse_runs(src: [u8], from: u64, to: u64, mut steps: Vec<u64>) {
+    let anchor = from
+    let pos = std.num.max(from, 1)
+    while pos + 3 <= to {
+        let len = same_bytes(src, pos - 1, pos, std.num.min(MAX_MATCH, to - pos))
+        if len >= 3 {
+            steps.push(step_of(pos - anchor, len, 1))
+            pos += len
+            anchor = pos
+        } else {
+            pos += 1
+        }
+    }
+    if anchor < to { steps.push(step_of(to - anchor, 0, 1)) }
+}

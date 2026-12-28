@@ -1,0 +1,125 @@
+/// Unfiltered PNG samples to pixels: the raw modes Pillow's PNG reader asks for that do not lie in
+/// memory the way they lie in the file (see `Unpack.c`).
+namespace turboimg.png
+
+/// The stream's bytes are the pixels (L, P, RGBA, and I;16 where the file is little-endian).
+pub const TO_SAME: u32 = 0
+/// R,G,B to R,G,B,255.
+pub const TO_RGBX: u32 = 1
+/// Big-endian 16-bit samples to the machine's order.
+pub const TO_SWAP16: u32 = 2
+/// 1, 2 or 4 bits a pixel to a byte each, times `scale`.
+pub const TO_BYTES: u32 = 3
+/// L,A to L,L,L,A.
+pub const TO_LA: u32 = 4
+/// The high bytes of 16-bit R,G,B, then 255.
+pub const TO_RGB_HIGH: u32 = 5
+pub const TO_RGBA_HIGH: u32 = 6
+pub const TO_LA_HIGH: u32 = 7
+/// The samples as they are, whole bytes, for someone else to unpack.
+pub const TO_FLAT: u32 = 8
+
+/// How samples in the file become pixels in memory.
+@derive(Copy)
+pub struct Format {
+    pub kind: u32
+    pub scale: u32
+    /// Bits a pixel takes in the file.
+    pub bits: u64
+    /// Bytes a pixel takes in memory.
+    pub px: u64
+}
+
+/// Whether unfiltering can write the pixels itself.
+pub fn Format.direct(f: Format) -> bool { f.kind == TO_SAME || f.kind == TO_RGBX }
+
+pub fn Format.valid(f: Format) -> bool {
+    match f.kind {
+        TO_SAME => (f.px == 1 || f.px == 2 || f.px == 4) && f.bits == f.px * 8,
+        TO_RGBX => f.bits == 24 && f.px == 4,
+        TO_SWAP16 => f.bits == 16 && f.px == 2,
+        TO_BYTES => (f.bits == 1 || f.bits == 2 || f.bits == 4) && f.px == 1 && f.scale <= 255,
+        TO_LA => f.bits == 16 && f.px == 4,
+        TO_RGB_HIGH => f.bits == 48 && f.px == 4,
+        TO_RGBA_HIGH => f.bits == 64 && f.px == 4,
+        TO_LA_HIGH => f.bits == 32 && f.px == 4,
+        TO_FLAT => f.bits == f.px * 8 && f.px <= 8,
+        _ => false,
+    }
+}
+
+/// Bits to bytes, the highest bit first.
+@overflow(wrap)
+priv fn bits_to_bytes(src: [u8], mut dst: [u8], n: u64, scale: u64) {
+    let i: u64 = 0
+    while i + 8 <= n && i / 8 < src.len() && i + 8 <= dst.len() {
+        let v = (src[i / 8].to_u64() * 0x0101010101010101) & 0x0102040810204080
+        std.bytes.store_u64_le_slice(mut dst, i, (((v + 0x7f7f7f7f7f7f7f7f) >> 7) & 0x0101010101010101) * scale)
+        i += 8
+    }
+    while i < n {
+        dst[i] = (((src[i / 8] >> (7 - (i & 7)).to_u8()) & 1).to_u64() * scale).to_u8()
+        i += 1
+    }
+}
+
+/// Writes `n` pixels from `src` to `dst`. Both start at a whole byte.
+@overflow(wrap)
+pub fn unpack(f: Format, src: [u8], mut dst: [u8], n: u64) {
+    if dst.len() < n * f.px || src.len() < (n * f.bits + 7) / 8 { return }
+    match f.kind {
+        TO_BYTES => {
+            let scale = f.scale.to_u8()
+            if f.bits == 1 {
+                bits_to_bytes(src, mut dst, n, f.scale.to_u64())
+            } else if f.bits == 2 {
+                for i in 0..n { dst[i] = ((src[i >> 2] >> (6 - 2 * (i & 3)).to_u8()) & 3) * scale }
+            } else {
+                for i in 0..n / 2 {
+                    dst[2 * i] = (src[i] >> 4) * scale
+                    dst[2 * i + 1] = (src[i] & 15) * scale
+                }
+                if n & 1 != 0 { dst[n - 1] = (src[n / 2] >> 4) * scale }
+            }
+        },
+        TO_SWAP16 => {
+            for i in 0..n {
+                dst[2 * i] = src[2 * i + 1]
+                dst[2 * i + 1] = src[2 * i]
+            }
+        },
+        TO_LA => {
+            for i in 0..n {
+                dst[4 * i] = src[2 * i]
+                dst[4 * i + 1] = src[2 * i]
+                dst[4 * i + 2] = src[2 * i]
+                dst[4 * i + 3] = src[2 * i + 1]
+            }
+        },
+        TO_LA_HIGH => {
+            for i in 0..n {
+                dst[4 * i] = src[4 * i]
+                dst[4 * i + 1] = src[4 * i]
+                dst[4 * i + 2] = src[4 * i]
+                dst[4 * i + 3] = src[4 * i + 2]
+            }
+        },
+        TO_RGB_HIGH => {
+            for i in 0..n {
+                dst[4 * i] = src[6 * i]
+                dst[4 * i + 1] = src[6 * i + 2]
+                dst[4 * i + 2] = src[6 * i + 4]
+                dst[4 * i + 3] = 255
+            }
+        },
+        TO_RGBA_HIGH => {
+            for i in 0..n {
+                dst[4 * i] = src[8 * i]
+                dst[4 * i + 1] = src[8 * i + 2]
+                dst[4 * i + 2] = src[8 * i + 4]
+                dst[4 * i + 3] = src[8 * i + 6]
+            }
+        },
+        _ => { let _ = std.slice.copy_bytes(mut dst[0..n * f.px], src[0..n * f.px]) },
+    }
+}

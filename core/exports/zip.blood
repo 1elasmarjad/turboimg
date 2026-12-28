@@ -1,0 +1,136 @@
+/// PNG scanlines and zlib streams for `ZipDecode.c` and `ZipEncode.c`.
+namespace turboimg.exports
+
+/// The bytes `ti_zlib_compress` and `ti_png_encode` can need for `n` bytes of scanlines.
+@export("ti_zlib_bound")
+pub fn ti_zlib_bound(n: u64) -> u64 { turboimg.deflate.whole_bound(n) }
+
+/// Writes `w` x `h` pixels as the filtered, compressed scanlines of a PNG. `origin` is the byte
+/// offset of the first pixel in `im`. With `plain`, rows are not filtered. `scratch` holds the
+/// dictionary (its first `dict` bytes) and takes the scanlines after it; `prefix` as in
+/// `ti_zlib_compress`.
+@export("ti_png_encode")
+pub fn ti_png_encode(im: [u8], kind: u32, px: u64, linesize: u64, origin: u64, w: u64, h: u64, plain: u32, dict: u64, level: i32, strategy: i32, prefix: [u8], mut scratch: [u8], mut out: [u8]) -> i64 {
+    let bits = turboimg.png.pack_bits(kind, px)
+    let row = (w * bits + 7) / 8
+    if row == 0 || h == 0 || origin + linesize * (h - 1) + w * px > im.len() || scratch.len() < dict + (row + 1) * h { return -1 }
+    if level < 0 || level > 9 || prefix.len() > 64 { return -1 }
+    let bpp = std.num.max(1, bits / 8)
+    let s = turboimg.png.Source { kind, px, linesize, origin, w, h, row, bpp, plain: plain != 0 }
+    let end = dict + (row + 1) * h
+    let n = provide { std.tasks.PoolTasks } {
+        let stride = row + 1
+        let step = turboimg.par.chunk_bytes(stride, h, 4, std.tasks.Tasks.width())
+        std.tasks.par_for_chunks_mut(mut scratch[dict..end], step) { i, mut band =>
+            turboimg.png.filter_rows(im, s, i * (step / stride), mut band)
+        }
+        turboimg.deflate.write_zlib(scratch[0..end], dict, level, strategy, prefix, mut out)
+    }
+    if n == 0 { return -5 }
+    n.to_i64()
+}
+
+@export("ti_zlib_compress")
+pub fn ti_zlib_compress(src: [u8], dict: u64, level: i32, strategy: i32, prefix: [u8], mut out: [u8]) -> i64 {
+    if dict > src.len() || level < 0 || level > 9 || prefix.len() > 64 { return -1 }
+    let n = provide { std.tasks.PoolTasks } { turboimg.deflate.write_zlib(src, dict, level, strategy, prefix, mut out) }
+    if n == 0 { return -5 }
+    n.to_i64()
+}
+
+@export("ti_zlib_decompress")
+pub fn ti_zlib_decompress(src: [u8], limit: u64, mut out: [u8]) -> i32 {
+    if out.len() < limit { return turboimg.BAD_ARG }
+    if turboimg.deflate.inflate_whole(src, mut out, limit) { turboimg.OK } else { turboimg.MALFORMED }
+}
+
+/// Bytes of caller memory one resumable stream needs.
+@export("ti_zlib_state_size")
+pub fn ti_zlib_state_size() -> u64 { std.mem.size_of<turboimg.deflate.Resume>() }
+
+/// Continues a stream. `consumed` counts input bytes this call is done with, `pos` all output so far.
+/// Returns `inflate_run`'s code plus 2, so that a trap (0) stays apart.
+@export("ti_zlib_resume")
+pub fn ti_zlib_resume(src: [u8], mut state: turboimg.deflate.Resume, limit: u64, mut out: [u8], mut consumed: u64, mut pos: u64) -> i32 {
+    if out.len() < limit { return -100 }
+    let t = turboimg.deflate.Tables.new()
+    let code = turboimg.deflate.inflate_run(src, mut state, mut t, mut out, limit, mut consumed)
+    pos = state.pos
+    code + 2
+}
+
+/// The image format an export was asked for, or nothing if it makes no sense.
+priv fn format_of(kind: u32, scale: u32, bits: u64, px: u64, w: u64, h: u64, out: u64) -> Option<turboimg.png.Format> {
+    let f = turboimg.png.Format { kind, scale, bits, px }
+    if !f.valid() || w > 0x7fffffff || h > 0x7fffffff || w == 0 || h == 0 || out / (w * px) < h { return .None }
+    .Some(f)
+}
+
+/// Writes the rows that are whole within `raw[..avail]`. `raw` needs 16 bytes after them.
+@export("ti_png_unfilter")
+pub fn ti_png_unfilter(raw: [u8], avail: u64, kind: u32, scale: u32, bits: u64, px: u64, w: u64, h: u64, interlaced: u32, mut out: [u8]) -> i32 {
+    let f = match format_of(kind, scale, bits, px, w, h, out.len()) { .Some(f) => f, .None => return turboimg.BAD_ARG }
+    if avail + 16 > raw.len() { return turboimg.BAD_ARG }
+    let good = provide { std.tasks.PoolTasks } { turboimg.png.decode_image(raw, avail, f, w, h, interlaced != 0, mut out) }
+    if good { turboimg.OK } else { turboimg.MALFORMED }
+}
+
+/// Inflates a whole image's data into `raw` and writes its pixels. Anything out of the ordinary is
+/// `MALFORMED`: the caller then goes through the stream step by step to say exactly what is wrong.
+@export("ti_png_decode")
+pub fn ti_png_decode(data: [u8], kind: u32, scale: u32, bits: u64, px: u64, w: u64, h: u64, interlaced: u32, mut raw: [u8], mut out: [u8]) -> i32 {
+    let f = match format_of(kind, scale, bits, px, w, h, out.len()) { .Some(f) => f, .None => return turboimg.BAD_ARG }
+    let size = turboimg.png.stream_size(f, w, h, interlaced != 0)
+    if raw.len() < size + 16 { return turboimg.BAD_ARG }
+    let good = provide { std.tasks.PoolTasks } {
+        turboimg.deflate.inflate_whole(data, mut raw, size) && turboimg.png.decode_image(raw, size, f, w, h, interlaced != 0, mut out)
+    }
+    if good { turboimg.OK } else { turboimg.MALFORMED }
+}
+
+/// Where the first row that ends in `raw[from..to]` and has an unknown filter starts, or `to`.
+@export("ti_png_unknown_filter")
+pub fn ti_png_unknown_filter(raw: [u8], from: u64, to: u64, kind: u32, scale: u32, bits: u64, px: u64, w: u64, h: u64, interlaced: u32) -> u64 {
+    if to > raw.len() { return to }
+    turboimg.png.unknown_filter(raw, from, to, turboimg.png.Format { kind, scale, bits, px }, w, h, interlaced != 0)
+}
+
+/// Copies `h` rows of `row` bytes to `dst`, whose rows are `stride` apart and start at `at`.
+@export("ti_png_place")
+pub fn ti_png_place(src: [u8], row: u64, h: u64, at: u64, stride: u64, mut dst: [u8]) -> i32 {
+    if h == 0 || src.len() / h < row || at + stride * (h - 1) + row > dst.len() || stride < row { return turboimg.BAD_ARG }
+    for y in 0..h {
+        let d = at + y * stride
+        let _ = std.slice.copy_bytes(mut dst[d..d + row], src[y * row..(y + 1) * row])
+    }
+    turboimg.OK
+}
+
+/// Follows the image data chunks in `file`, whose first one's data starts at 0 and is `first` bytes
+/// long. `file` may stop anywhere; `whole` says that nothing comes after it. See `turboimg.png.Walk`.
+@export("ti_png_walk")
+pub fn ti_png_walk(file: [u8], first: u64, sequence: i64, whole: u32, mut w: turboimg.png.Walk) -> i32 {
+    w = turboimg.png.walk(file, first, sequence, whole != 0)
+    turboimg.OK
+}
+
+/// Joins the data of the chunks `ti_png_walk` counted.
+@export("ti_png_join")
+pub fn ti_png_join(file: [u8], first: u64, chunks: u64, mut out: [u8]) -> i32 {
+    if turboimg.png.join(file, first, chunks, mut out) { turboimg.OK } else { turboimg.BAD_ARG }
+}
+
+/// Bytes of filtered scanlines an image takes.
+@export("ti_png_stream_size")
+pub fn ti_png_stream_size(kind: u32, scale: u32, bits: u64, px: u64, w: u64, h: u64, interlaced: u32) -> u64 {
+    turboimg.png.stream_size(turboimg.png.Format { kind, scale, bits, px }, w, h, interlaced != 0)
+}
+
+/// Whether a scanline ends exactly at `at`.
+@export("ti_png_is_row_end")
+pub fn ti_png_is_row_end(at: u64, kind: u32, scale: u32, bits: u64, px: u64, w: u64, h: u64, interlaced: u32) -> i32 {
+    for p in turboimg.png.passes(turboimg.png.Format { kind, scale, bits, px }, w, h, interlaced != 0) {
+        if at > p.at && at <= p.at + p.h * (p.row + 1) { return if (at - p.at) % (p.row + 1) == 0 { 1 } else { -1 } }
+    }
+    -1
+}
