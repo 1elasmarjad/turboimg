@@ -74,6 +74,8 @@ pub struct Header {
     sof: bool,
     progressive: bool,
     unsupported: bool,
+    /// The image arrives in more than one scan, so all of them must be read before any output.
+    many: bool,
     precision: u32,
     w: u64,
     h: u64,
@@ -114,7 +116,7 @@ pub fn new_header() -> Header {
         latched: false, q: [0; 64], bits: [-1; 64], prev_bits: [-1; 64],
     }
     Header {
-        pos: 0, marker: 0, soi: false, sof: false, progressive: false, unsupported: false,
+        pos: 0, marker: 0, soi: false, sof: false, progressive: false, unsupported: false, many: false,
         precision: 0, w: 0, h: 0, n: 0, max_h: 1, max_v: 1, mcu_w: 0, mcu_h: 0, blocks: 0,
         jfif: false, adobe: false, transform: 0, restart: 0, next_restart: 0,
         scans: 0, good: 0, full: 0, scan_n: 0, scan: [0; 4], ss: 0, se: 0, ah: 0, al: 0,

@@ -15,7 +15,7 @@ pub fn ti_jpeg_header(src: [u8], mut info: [u64]) -> i32 {
     info[0] = h.w
     info[1] = h.h
     info[2] = h.n.to_u64()
-    info[3] = if turboimg.jpeg.multi_scan(h) { 1 } else { 0 }
+    info[3] = if h.many { 1 } else { 0 }
     info[4] = h.blocks * 128
     info[5] = h.blocks * 128
     turboimg.OK
@@ -37,7 +37,7 @@ pub fn ti_jpeg_decode(src: [u8], space: u32, out: u32, scale: u32, fancy: u32, w
     std.slice.fill(mut coefs[0..h.blocks * 64], 0i16)
     st = turboimg.jpeg.careful_image(src, mut h, mut coefs[0..h.blocks * 64])
     // A damaged single-scan file still shows the rows that came through, as it does in Pillow.
-    let partial = st != turboimg.OK && h.full > 0 && !turboimg.jpeg.multi_scan(h)
+    let partial = st != turboimg.OK && h.full > 0 && !h.many
     if st != turboimg.OK && !partial { return st }
     let (st2, p) = turboimg.jpeg.make_plan(h, space, out, scale, fancy != 0)
     if st2 != turboimg.OK { return st2 }

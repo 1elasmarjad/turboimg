@@ -191,6 +191,7 @@ pub fn read_markers(src: [u8], mut h: Header) -> i32 {
             st = s
         } else if m >= 0xc0 && m <= 0xcf && m != 0xcc {
             if (m >= 0xc5 && m <= 0xc8) || m >= 0xcd { return turboimg.MALFORMED }
+            if h.sof { return turboimg.MALFORMED }
             h.progressive = m == 0xc2 || m == 0xca
             h.unsupported = m > 0xc2
             st = read_sof(src, mut h)
@@ -216,6 +217,7 @@ pub fn setup(mut h: Header) -> i32 {
     if h.w > 65500 || h.h > 65500 { return turboimg.MALFORMED }
     if h.unsupported || h.precision == 12 { return turboimg.UNSUPPORTED }
     if h.precision != 8 { return turboimg.MALFORMED }
+    h.many = h.progressive || h.scan_n < h.n
     h.max_h = 1
     h.max_v = 1
     for i in 0..h.n {
@@ -240,9 +242,6 @@ pub fn setup(mut h: Header) -> i32 {
     h.blocks = off
     turboimg.OK
 }
-
-/// True when the image arrives in more than one scan, so all of them must be read before any output.
-pub fn multi_scan(h: Header) -> bool { h.progressive || h.scan_n < h.n }
 
 /// Checks a scan header and fixes the quantisers of components seen for the first time.
 pub fn start_scan(mut h: Header) -> i32 {

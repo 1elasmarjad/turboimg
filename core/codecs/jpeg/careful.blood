@@ -284,16 +284,15 @@ pub fn careful_scan(src: [u8], mut h: Header, mut coefs: [i16]) -> i32 {
 
 /// Decodes every scan of the file. `h` has read as far as the first scan header; `coefs` is zeroed.
 pub fn careful_image(src: [u8], mut h: Header, mut coefs: [i16]) -> i32 {
-    let many = multi_scan(h)
     if !h.progressive { fill_std_tables(mut h) }
     loop {
         let st = start_scan(mut h)
         if st != turboimg.OK { return st }
         st = careful_scan(src, mut h, mut coefs)
         if st != turboimg.OK { return st }
-        if !many { h.full = h.mcu_h }
+        if !h.many { h.full = h.mcu_h }
         st = read_markers(src, mut h)
-        if !many {
+        if !h.many {
             // The picture is complete, so a missing end marker is fine, but a second scan is not.
             return if st == AT_END || st == turboimg.TRUNCATED { turboimg.OK } else { turboimg.MALFORMED }
         }
