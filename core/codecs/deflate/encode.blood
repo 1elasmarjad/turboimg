@@ -18,8 +18,8 @@ pub fn effort_of(level: i32, stride: u64) -> Effort {
         5 => Effort { depth: 4, nice: 64, lazy: 1, optimal: false, stride },
         6 => Effort { depth: 8, nice: 128, lazy: 1, optimal: false, stride },
         7 => Effort { depth: 8, nice: 128, lazy: 2, optimal: false, stride },
-        8 => Effort { depth: 32, nice: 128, lazy: 2, optimal: true, stride },
-        _ => Effort { depth: 64, nice: 128, lazy: 2, optimal: true, stride },
+        8 => Effort { depth: 8, nice: 258, lazy: 2, optimal: false, stride },
+        _ => Effort { depth: 64, nice: 64, lazy: 2, optimal: true, stride },
     }
 }
 
@@ -43,6 +43,11 @@ pub fn few_lengths(freq: [u32], mut lens: [u8]) -> bool requires freq.len() <= 2
     if used > 24 { return false }
     code_lengths(freq, 15, mut lens)
     true
+}
+
+priv fn few_bytes(freq: [u32; 288]) -> bool {
+    let lens = [0u8; 288]
+    few_lengths(freq, mut lens)
 }
 
 /// The bits a block with these counts would take, to about 1%, without extra bits.
@@ -183,7 +188,9 @@ priv fn parse(src: [u8], from: u64, to: u64, level: i32, stride: u64, mut steps:
             size = 0
         }
     } else if level > 1 {
-        let rounds: u64 = if size + size / 512 >= before { 0 } else if level == 9 { 2 } else { 1 }
+        // With few different bytes, matches and literals cost nearly the same and guesses go wrong.
+        let hard = level >= 8 && few_bytes(plain.lit)
+        let rounds: u64 = if size + size / 512 >= before { 0 } else if hard { 2 } else { 1 }
         let e = effort_of(level, stride)
         let bytes = look * looks
         size = if rounds == 0 { alone } else { size }
@@ -191,7 +198,7 @@ priv fn parse(src: [u8], from: u64, to: u64, level: i32, stride: u64, mut steps:
             let p = Prices.from_counts(counts)
             p.usual = ((before - std.num.min(before, size)) * 16 / bytes).to_i32() * 3 / 4
             steps.clear()
-            if e.optimal { parse_optimal(src, from, to, p, e, mut steps) } else { parse_lazy(src, from, to, p, e, mut steps) }
+            if e.optimal || hard { parse_optimal(src, from, to, p, e, mut steps) } else { parse_lazy(src, from, to, p, e, mut steps) }
             counts = Counts.new()
             let _ = count_steps(src, from, steps, mut counts)
             size = estimate(counts) + extra_bits(counts)
@@ -233,8 +240,8 @@ pub struct Part {
 }
 
 /// How many bytes to give each part.
-priv fn part_size(n: u64, width: u64) -> u64 {
-    std.num.clamp(n / (width * 2) + 1, 49_152, 524_288)
+priv fn part_size(n: u64, level: i32, width: u64) -> u64 {
+    std.num.clamp(n / (width * 2) + 1, if level < 8 { 49_152 } else { 98_304 }, 524_288)
 }
 
 /// The bytes a whole stream of `n` input bytes can never outgrow, frame included.
@@ -243,7 +250,7 @@ pub fn whole_bound(n: u64) -> u64 { bound(n) + (n / 49_152 + 1) * 700 + 128 }
 /// Compresses `src[dict..]` with `src[..dict]` as the preset dictionary.
 pub fn deflate_parts(src: [u8], dict: u64, level: i32, strategy: i32, stride: u64) -> Vec<Part> needs { std.tasks.Tasks } {
     let n = src.len() - dict
-    let size = part_size(n, std.tasks.Tasks.width())
+    let size = part_size(n, level, std.tasks.Tasks.width())
     let count = std.num.max(1, (n + size / 2) / size)
     let parts: Vec<Part> = Vec.with_capacity(count)
     for _ in 0..count { parts.push(Part { bytes: [], adler: 1, crc: 0 }) }
@@ -292,7 +299,7 @@ pub fn write_zlib(src: [u8], dict: u64, level: i32, strategy: i32, stride: u64, 
     let crc = if framed { std.hash.crc32(out[4..at]) } else { 0 }
     let adler: u32 = 1
     let left = src.len() - dict
-    let part = part_size(left, std.tasks.Tasks.width())
+    let part = part_size(left, level, std.tasks.Tasks.width())
     for i in 0..parts.len() {
         let len = parts[i].bytes.len()
         let raw = if i + 1 == parts.len() { left - i * part } else { part }

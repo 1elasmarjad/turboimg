@@ -281,6 +281,7 @@ pub fn parse_optimal(src: [u8], from: u64, to: u64, p: Prices, e: Effort, mut st
         let max = std.num.min(MAX_MATCH, to - pos)
         let known: u64 = 2
         let above: u64 = 0
+        let far = false
         if e.stride != 0 && e.stride <= 32768 && pos >= base + e.stride && std.bytes.load_u32_le(src, pos - e.stride) == v {
             above = 4 + same_bytes(src, pos - e.stride + 4, pos + 4, max - 4)
             offer(mut best, at, if above >= e.nice { above } else { 3 }, above, e.stride.to_u32(), cost, p)
@@ -306,20 +307,22 @@ pub fn parse_optimal(src: [u8], from: u64, to: u64, p: Prices, e: Effort, mut st
                 if len > known {
                     offer(mut best, at, if len >= e.nice { len } else { known + 1 }, len, here - c, cost, p)
                     known = len
+                    far = here - c > 8
                     if len >= e.nice || len == max { break }
                 }
             }
         }
         insert(mut cells, mut short, v, here, 16)
         at += 1
-        known = std.num.max(known, above)
+        if above > known { known = above; far = true }
         if known >= e.nice {
-            // Take it, and look again only near its end.
+            // Take it. The inside of a run looks like its end, but a far match must go in whole: its
+            // source will leave the window first.
             let end = at - 1 + known
             let skip = std.num.min(end, n)
             while at < skip {
                 let k = from + at
-                if k + 4 <= to && at + 32 > skip { insert(mut cells, mut short, std.bytes.load_u32_le(src, k), (k - base).to_u32() + 1, 16) }
+                if k + 4 <= to && (far || at + 4 > skip) { insert(mut cells, mut short, std.bytes.load_u32_le(src, k), (k - base).to_u32() + 1, 16) }
                 at += 1
             }
         }
