@@ -241,7 +241,7 @@ def test_encode_fixture(path):
     try:
         with RealImage.open(path) as im:
             im.load()
-    except (OSError, SyntaxError):
+    except (OSError, SyntaxError, RealImage.DecompressionBombError):
         pytest.skip("Pillow can't read it")
     im = RealImage.frombytes(im.mode, im.size, im.tobytes())
     for kw in ({}, {"quality": 95, "optimize": True}, {"progressive": True}):
