@@ -1,0 +1,121 @@
+/// The marker segments of a file, in the order libjpeg writes them.
+namespace turboimg.jpeg_encode
+
+fn word(mut o: Vec<u8>, v: u32) { o.push(((v >> 8) & 255).to_u8()); o.push((v & 255).to_u8()) }
+fn marker(mut o: Vec<u8>, code: u8) { o.push(0xff); o.push(code) }
+
+/// Everything in front of the quantisers. `extra` is the caller's own segments, ready to go.
+fn opening(mut o: Vec<u8>, f: Frame, opt: Options, extra: [u8]) {
+    marker(mut o, 0xd8)
+    let dpi = opt.xdpi > 0 && opt.ydpi > 0
+    if f.space == IN_GREY || f.space == IN_RGB || f.space == IN_YCC || dpi {
+        marker(mut o, 0xe0)
+        word(mut o, 16)
+        word(mut o, 0x4a46)
+        word(mut o, 0x4946)
+        o.push(0)
+        word(mut o, 0x0101)
+        o.push(if dpi { 1 } else { 0 })
+        word(mut o, if dpi { opt.xdpi.to_u32() } else { 1 })
+        word(mut o, if dpi { opt.ydpi.to_u32() } else { 1 })
+        word(mut o, 0)
+    }
+    if f.space == IN_RGB_KEEP || f.n == 4 {
+        marker(mut o, 0xee)
+        word(mut o, 14)
+        word(mut o, 0x4164)
+        word(mut o, 0x6f62)
+        o.push(0x65)
+        word(mut o, 100)
+        word(mut o, 0)
+        word(mut o, 0)
+        o.push(0)
+    }
+    for i in 0..extra.len() { o.push(extra[i]) }
+}
+
+/// Writes quantiser `t` unless it is out already. True if it needs 16 bits an entry.
+fn quantiser(mut o: Vec<u8>, q: [u16; 64], t: u32, write: bool) -> bool {
+    let wide = false
+    for i in 0..64u32 { if q[i] > 255 { wide = true } }
+    if !write { return wide }
+    marker(mut o, 0xdb)
+    word(mut o, if wide { 131 } else { 67 })
+    o.push((t | (if wide { 16 } else { 0 })).to_u8())
+    for k in 0..64u32 {
+        let v = q[turboimg.jpeg.NATURAL[k].to_u32() & 63].to_u32()
+        if wide { word(mut o, v) } else { o.push(v.to_u8()) }
+    }
+    wide
+}
+
+/// Writes one Huffman table; `table` is numbered as in `Codes`.
+pub fn huffman(mut o: Vec<u8>, table: u32, s: turboimg.jpeg.HuffSpec) {
+    let n: u32 = 0
+    for i in 1..17u32 { n += s.bits[i].to_u32() }
+    marker(mut o, 0xc4)
+    word(mut o, 19 + n)
+    o.push(((table & 1) | (if table >= 2 { 16 } else { 0 })).to_u8())
+    for i in 1..17u32 { o.push(s.bits[i]) }
+    for i in 0..std.num.min(n, 256) { o.push(s.vals[i]) }
+}
+
+/// The standard table with that number.
+pub fn standard(table: u32) -> turboimg.jpeg.HuffSpec { turboimg.jpeg.std_table(table < 2, table & 1) }
+
+/// From the start of the file to the frame header.
+pub fn file_head(mut o: Vec<u8>, f: Frame, opt: Options, extra: [u8]) {
+    opening(mut o, f, opt, extra)
+    let done = [false; 4]
+    let wide = false
+    for i in 0..f.n {
+        let t = f.planes[i].tq & 3
+        if quantiser(mut o, f.q[t], t, !done[t] && opt.stream != 2) { wide = true }
+        done[t] = true
+    }
+    marker(mut o, if opt.progressive { 0xc2 } else if wide { 0xc1 } else { 0xc0 })
+    word(mut o, 8 + 3 * f.n)
+    o.push(8)
+    word(mut o, f.h.to_u32())
+    word(mut o, f.w.to_u32())
+    o.push(f.n.to_u8())
+    for i in 0..f.n {
+        o.push(f.planes[i].id.to_u8())
+        o.push(f.stated[i].to_u8())
+        o.push(f.planes[i].tq.to_u8())
+    }
+}
+
+/// A file that only carries the tables.
+pub fn tables_only(mut o: Vec<u8>, f: Frame) {
+    marker(mut o, 0xd8)
+    for t in 0..TABLES { if f.q_set[t] { quantiser(mut o, f.q[t], t, true) } }
+    for s in 0..2u32 { huffman(mut o, s, standard(s)); huffman(mut o, 2 + s, standard(2 + s)) }
+    marker(mut o, 0xd9)
+}
+
+/// The restart interval, when it changes, and the scan header. `scan` is None for a file with one scan.
+pub fn scan_head(mut o: Vec<u8>, f: Frame, scan: Option<Scan>, every: u64, mut last_every: u64) {
+    if every != last_every {
+        marker(mut o, 0xdd)
+        word(mut o, 4)
+        word(mut o, (every & 0xffff).to_u32())
+        last_every = every
+    }
+    let s = match scan { .Some(x) => x, .None => Scan { comp: ALL, from: 0, to: 63, high: 0, low: 0 } }
+    let n = if s.comp == ALL { f.n } else { 1 }
+    marker(mut o, 0xda)
+    word(mut o, 6 + 2 * n)
+    o.push(n.to_u8())
+    for i in 0..f.n {
+        if s.comp != ALL && s.comp != i { continue }
+        let th = f.planes[i].th
+        let dc = if s.from == 0 && s.high == 0 { th } else { 0 }
+        let ac = if s.to != 0 { th } else { 0 }
+        o.push(f.planes[i].id.to_u8())
+        o.push(((dc << 4) | ac).to_u8())
+    }
+    o.push(s.from.to_u8())
+    o.push(s.to.to_u8())
+    o.push(((s.high << 4) | s.low).to_u8())
+}

@@ -63,3 +63,42 @@ pub fn ti_jpeg_dbg(src: [u8], mut words: [u32], mut info: [u64]) -> i32 {
     }
     1
 }
+
+/// Memory an encode needs, in `need`: coefficients and tokens (32-bit), bits (64-bit), bytes. `options` is
+/// `jpeg_encode.Options` as numbers. `level` 0 suits ordinary pictures; 1 is enough for any.
+@export("ti_jpeg_encode_need")
+pub fn ti_jpeg_encode_need(w: u64, h: u64, options: [i32], tables: [u16], extra: u64, level: u32, mut need: [u64]) -> i32 {
+    if options.len() < 12 || need.len() < 4 { return turboimg.BAD_ARG }
+    let o = turboimg.jpeg_encode.options(options)
+    let (st, f) = turboimg.jpeg_encode.frame(w, h, 0, o, tables)
+    if st != turboimg.OK { return st }
+    let n = provide { std.tasks.PoolTasks } { turboimg.jpeg_encode.first_need(f, o, extra, std.tasks.Tasks.width(), level) }
+    for i in 0..4u32 { need[i.to_u64()] = n.n[i] }
+    turboimg.OK
+}
+
+/// Encodes `src` and leaves the file in parts, with its length in `info[0]`; `ti_jpeg_join` writes it out.
+/// TOO_SMALL means a buffer was; `info[1..5]` then says what is known about the sizes wanted.
+@export("ti_jpeg_encode")
+pub fn ti_jpeg_encode(src: [u8], w: u64, h: u64, stride: u64, options: [i32], tables: [u16], extra: [u8],
+    mut store: [u32], mut tokens: [u32], mut bits: [u64], mut bytes: [u8], mut info: [u64]) -> i32 {
+    if options.len() < 12 || info.len() < 5 { return turboimg.BAD_ARG }
+    let o = turboimg.jpeg_encode.options(options)
+    let (st, f) = turboimg.jpeg_encode.frame(w, h, stride, o, tables)
+    if st != turboimg.OK { return st }
+    let row = if o.space == turboimg.jpeg_encode.IN_GREY { w } else { w * 4 }
+    if stride < row || stride > 1 << 20 || (o.stream != 1 && src.len() < stride * (h - 1) + row) { return turboimg.BAD_ARG }
+    let need = turboimg.jpeg_encode.Need { n: [0; 4] }
+    let (status, len) = provide { std.tasks.PoolTasks, turboimg.asm.Kernels } {
+        turboimg.jpeg_encode.encode_image(src, f, o, extra, mut store, mut tokens, mut bits, mut bytes, mut need)
+    }
+    info[0] = len
+    for i in 0..4u32 { info[1 + i.to_u64()] = need.n[i] }
+    status
+}
+
+/// Writes the file `ti_jpeg_encode` left in `bits` and `bytes`. `dst` has exactly its length.
+@export("ti_jpeg_join")
+pub fn ti_jpeg_join(bits: [u64], bytes: [u8], mut dst: [u8]) -> i32 {
+    if provide { std.tasks.PoolTasks } { turboimg.jpeg_encode.gather(bits, bytes, mut dst) } { turboimg.OK } else { turboimg.BAD_ARG }
+}

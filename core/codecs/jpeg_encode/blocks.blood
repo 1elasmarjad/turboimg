@@ -1,0 +1,56 @@
+/// One stretch of an MCU row, from pixels to quantised blocks.
+namespace turboimg.jpeg_encode
+
+/// Blocks a component can have in one stretch, rounded up for the kernel that works in pairs.
+const ACROSS: u64 = RUN * 2 + 2
+
+/// Working memory of one task.
+pub struct Bench {
+    samples: [u8; 36864],
+    /// Values in natural order and a bit per zigzag position that isn't zero. Component `c`'s block `x` of
+    /// block row `y` is at `block_at(c, y) + x`; only the first component can have two rows.
+    coefs: [i16; 21120],
+    masks: [u64; 330],
+    /// The reciprocals of each component's quantiser.
+    by: [Divider; 4],
+}
+
+@inline(always)
+pub fn block_at(c: u32, y: u64) -> u64 { (if c == 0 { y } else { c.to_u64() + 1 }) * ACROSS }
+
+pub fn new_bench(f: Frame) -> Bench {
+    let none = Divider { t: [0; 384], same: 0 }
+    let b = Bench { samples: [0; 36864], coefs: [0; 21120], masks: [0; 330], by: [none; 4] }
+    for i in 0..f.n { b.by[i] = divider(f.q[f.planes[i].tq & 3]) }
+    b
+}
+
+/// Fills the bench with MCUs `m0..m0 + count` of MCU row `r`, filler blocks included: they carry no detail
+/// and the average of the block before them, so that they cost next to nothing.
+pub fn blocks_run(src: [u8], f: Frame, r: u64, m0: u64, count: u64, mut b: Bench) needs { turboimg.asm.Kernels } {
+    sample_run(src, f, r, m0, count, mut b.samples)
+    for c in 0..f.n {
+        let p = f.planes[c]
+        let h = p.h.to_u64()
+        let v = p.v.to_u64()
+        let x0 = m0 * h
+        let n = count * h
+        let real = std.num.min(n, p.wb - x0)
+        for y in 0..v {
+            let at = block_at(c, y)
+            if r * v + y < p.hb {
+                let from = plane_at(c) + y * 8 * PITCH
+                fdct_row(b.samples[from..from + 7 * PITCH + PITCH], PITCH, real, b.by[c], mut b.coefs[at * 64..(at + ACROSS) * 64], mut b.masks[at..at + ACROSS])
+                for x in real..n { flat(mut b, at + x, b.coefs[(at + x - 1) * 64]) }
+            } else {
+                for x in 0..n { flat(mut b, at + x, b.coefs[(at - ACROSS + (x / h) * h + h - 1) * 64]) }
+            }
+        }
+    }
+}
+
+fn flat(mut b: Bench, at: u64, dc: i16) {
+    std.slice.fill(mut b.coefs[at * 64..at * 64 + 64], 0i16)
+    b.coefs[at * 64] = dc
+    b.masks[at] = 0
+}
