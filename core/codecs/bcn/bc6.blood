@@ -1,0 +1,125 @@
+/// BC6H: three 16-bit float channels, clipped here to 0..1 and scaled to bytes as Pillow does.
+namespace turboimg.bcn
+
+/// Subsets, whether later ends are stored as differences from the first, partition bits, bits of the
+/// first end, and bits of each channel's later ends.
+@derive(Copy)
+priv struct Layout6 { ns: u64, delta: bool, pb: u64, ep: u32, r: u32, g: u32, b: u32 }
+
+const LAYOUTS6: [Layout6; 14] = [
+    Layout6 { ns: 2, delta: true, pb: 5, ep: 10, r: 5, g: 5, b: 5 },
+    Layout6 { ns: 2, delta: true, pb: 5, ep: 7, r: 6, g: 6, b: 6 },
+    Layout6 { ns: 2, delta: true, pb: 5, ep: 11, r: 5, g: 4, b: 4 },
+    Layout6 { ns: 2, delta: true, pb: 5, ep: 11, r: 4, g: 5, b: 4 },
+    Layout6 { ns: 2, delta: true, pb: 5, ep: 11, r: 4, g: 4, b: 5 },
+    Layout6 { ns: 2, delta: true, pb: 5, ep: 9, r: 5, g: 5, b: 5 },
+    Layout6 { ns: 2, delta: true, pb: 5, ep: 8, r: 6, g: 5, b: 5 },
+    Layout6 { ns: 2, delta: true, pb: 5, ep: 8, r: 5, g: 6, b: 5 },
+    Layout6 { ns: 2, delta: true, pb: 5, ep: 8, r: 5, g: 5, b: 6 },
+    Layout6 { ns: 2, delta: false, pb: 5, ep: 6, r: 6, g: 6, b: 6 },
+    Layout6 { ns: 1, delta: false, pb: 0, ep: 10, r: 10, g: 10, b: 10 },
+    Layout6 { ns: 1, delta: true, pb: 0, ep: 11, r: 9, g: 9, b: 9 },
+    Layout6 { ns: 1, delta: true, pb: 0, ep: 12, r: 8, g: 8, b: 8 },
+    Layout6 { ns: 1, delta: true, pb: 0, ep: 16, r: 4, g: 4, b: 4 },
+]
+
+/// Where the bits of the ends lie, in block order, as runs: length, end number (4 bits) and first bit
+/// (4 bits). Layout `m` has runs `RUN_START[m]..RUN_START[m + 1]`.
+const RUN_START: [u16; 15] = [0, 19, 40, 58, 78, 97, 116, 134, 155, 176, 198, 204, 213, 225, 249]
+const RUNS: [u16; 249] = [
+    0x0174, 0x0184, 0x01b4, 0x0a00, 0x0a10, 0x0a20, 0x0530, 0x01a4, 0x0470, 0x0540, 0x01b0, 0x04a0, 0x0550, 0x01b1,
+    0x0480, 0x0560, 0x01b2, 0x0590, 0x01b3, 0x0175, 0x02a4, 0x0700, 0x02b0, 0x0184, 0x0710, 0x0185, 0x01b2, 0x0174,
+    0x0720, 0x01b3, 0x01b5, 0x01b4, 0x0630, 0x0470, 0x0640, 0x04a0, 0x0650, 0x0480, 0x0660, 0x0690, 0x0a00, 0x0a10,
+    0x0a20, 0x0530, 0x010a, 0x0470, 0x0440, 0x011a, 0x01b0, 0x04a0, 0x0450, 0x012a, 0x01b1, 0x0480, 0x0560, 0x01b2,
+    0x0590, 0x01b3, 0x0a00, 0x0a10, 0x0a20, 0x0430, 0x010a, 0x01a4, 0x0470, 0x0540, 0x011a, 0x04a0, 0x0450, 0x012a,
+    0x01b1, 0x0480, 0x0460, 0x01b0, 0x01b2, 0x0490, 0x0174, 0x01b3, 0x0a00, 0x0a10, 0x0a20, 0x0430, 0x010a, 0x0184,
+    0x0470, 0x0440, 0x011a, 0x01b0, 0x04a0, 0x0550, 0x012a, 0x0480, 0x0460, 0x02b1, 0x0490, 0x01b4, 0x01b3, 0x0900,
+    0x0184, 0x0910, 0x0174, 0x0920, 0x01b4, 0x0530, 0x01a4, 0x0470, 0x0540, 0x01b0, 0x04a0, 0x0550, 0x01b1, 0x0480,
+    0x0560, 0x01b2, 0x0590, 0x01b3, 0x0800, 0x01a4, 0x0184, 0x0810, 0x01b2, 0x0174, 0x0820, 0x02b3, 0x0630, 0x0470,
+    0x0540, 0x01b0, 0x04a0, 0x0550, 0x01b1, 0x0480, 0x0660, 0x0690, 0x0800, 0x01b0, 0x0184, 0x0810, 0x0175, 0x0174,
+    0x0820, 0x01a5, 0x01b4, 0x0530, 0x01a4, 0x0470, 0x0640, 0x04a0, 0x0550, 0x01b1, 0x0480, 0x0560, 0x01b2, 0x0590,
+    0x01b3, 0x0800, 0x01b1, 0x0184, 0x0810, 0x0185, 0x0174, 0x0820, 0x01b5, 0x01b4, 0x0530, 0x01a4, 0x0470, 0x0540,
+    0x01b0, 0x04a0, 0x0650, 0x0480, 0x0560, 0x01b2, 0x0590, 0x01b3, 0x0600, 0x01a4, 0x02b0, 0x0184, 0x0610, 0x0175,
+    0x0185, 0x01b2, 0x0174, 0x0620, 0x01a5, 0x01b3, 0x01b5, 0x01b4, 0x0630, 0x0470, 0x0640, 0x04a0, 0x0650, 0x0480,
+    0x0660, 0x0690, 0x0a00, 0x0a10, 0x0a20, 0x0a30, 0x0a40, 0x0a50, 0x0a00, 0x0a10, 0x0a20, 0x0930, 0x010a, 0x0940,
+    0x011a, 0x0950, 0x012a, 0x0a00, 0x0a10, 0x0a20, 0x0830, 0x010b, 0x010a, 0x0840, 0x011b, 0x011a, 0x0850, 0x012b,
+    0x012a, 0x0a00, 0x0a10, 0x0a20, 0x0430, 0x010f, 0x010e, 0x010d, 0x010c, 0x010b, 0x010a, 0x0440, 0x011f, 0x011e,
+    0x011d, 0x011c, 0x011b, 0x011a, 0x0450, 0x012f, 0x012e, 0x012d, 0x012c, 0x012b, 0x012a,
+]
+
+@inline
+@overflow(wrap)
+priv fn extend(v: u32, bits: u32) -> u32 { ((v << (32 - bits)).to_i32() >> (32 - bits).to_i32()).to_u32() }
+
+/// Stored end value to the 16-bit range interpolation works in.
+@inline
+@overflow(wrap)
+priv fn unquantize(v: u32, bits: u32, signed: bool) -> i32 {
+    if !signed {
+        let x = v & 0xffff
+        return if bits >= 15 || x == 0 { x.to_i32() }
+            else if x == (1 << bits) - 1 { 0xffff }
+            else { (((x << 15) + 0x4000) >> (bits - 1)).to_i32() }
+    }
+    let x = extend(v, 16).to_i32()
+    if bits >= 16 || x == 0 { return x }
+    let a = if x < 0 { -x } else { x }
+    let u = if a >= (1 << (bits - 1).to_i32()) - 1 { 0x7fff } else { ((a << 15) + 0x4000) >> (bits - 1).to_i32() }
+    if x < 0 { -u } else { u }
+}
+
+/// An interpolated value as a byte. It is the bits of a half float once scaled by 31/64 or 31/32.
+@inline
+@overflow(wrap)
+priv fn finish(v: i32, signed: bool) -> u32 {
+    if v <= 0 { return 0 }
+    let h = if signed { v * 31 / 32 } else { v * 31 / 64 }
+    if h >= 0x3c00 { return 255 } // 1.0 and up
+    (std.f32.from_bits((h << 13).to_u32()) * std.f32.from_bits(0x7780_0000) * 255.0).to_u32()
+}
+
+@overflow(wrap)
+pub fn bc6_block(lo: u64, hi: u64, signed: bool) -> [u32; 16] {
+    let out = [OPAQUE; 16]
+    let low = lo & 0x1f
+    let mode = if low & 3 < 2 { low & 3 } else if low & 3 == 2 { 2 + (low >> 2) } else { 10 + (low >> 2) }
+    if mode >= 14 { return out }
+    let l = LAYOUTS6[mode]
+    let at: u64 = if low & 3 < 2 { 2 } else { 5 }
+    let e = [0u32; 12]
+    for k in RUN_START[mode].to_u64()..RUN_START[mode + 1].to_u64() {
+        let run = RUNS[k].to_u64()
+        let n = run >> 8
+        let i = run >> 4 & 15
+        e[i] = e[i] | (field(lo, hi, at, n) << (run & 15)).to_u32()
+        at += n
+    }
+    let part = field(lo, hi, at, l.pb)
+    at += l.pb
+    let count = l.ns * 6
+    if signed { for i in 0..3 { e[i] = extend(e[i], l.ep) } }
+    for i in 3..count {
+        let c = i % 3
+        if signed || l.delta { e[i] = extend(e[i], if c == 0 { l.r } else if c == 1 { l.g } else { l.b }) }
+        if l.delta { e[i] = (e[i] + e[c]) & ((1 << l.ep) - 1) }
+    }
+    let u = [0i32; 12]
+    for i in 0..count { u[i] = unquantize(e[i], l.ep, signed) }
+    let ib: u64 = if l.ns == 1 { 4 } else { 3 }
+    let table = (ib - 2) * 16
+    let short = if l.ns == 2 { ANCHOR2[part].to_u64() } else { 16 }
+    let halves = if l.ns == 2 { SPLIT2[part].to_u32() } else { 0 }
+    for i in 0..16 {
+        let n = ib - (if i == 0 || i == short { 1 } else { 0 })
+        let w = WEIGHTS[table + field(lo, hi, at, n)].to_i32()
+        at += n
+        let s = (halves >> i.to_u32() & 1).to_u64() * 6
+        let v = OPAQUE
+        for c in 0..3 {
+            let x = (u[s + c] * (64 - w) + u[s + c + 3] * w) >> 6
+            v = v | finish(x, signed) << (c * 8).to_u32()
+        }
+        out[i] = v
+    }
+    out
+}
