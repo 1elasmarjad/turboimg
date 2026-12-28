@@ -42,7 +42,11 @@ class _Scratch:
                     return m
         n = max(n, 1 << 20)
         # The default on Unix is shared memory, whose pages cost more to get.
-        return mmap.mmap(-1, n, flags=_PRIVATE) if _PRIVATE else mmap.mmap(-1, n)
+        m = mmap.mmap(-1, n, flags=_PRIVATE) if _PRIVATE else mmap.mmap(-1, n)
+        # Large pages would make every part a task never reaches real after all.
+        if hasattr(mmap, "MADV_NOHUGEPAGE"):
+            m.madvise(mmap.MADV_NOHUGEPAGE)
+        return m
 
     def give(self, m):
         if len(m) <= self.KEEP:
@@ -274,7 +278,7 @@ class ImagingEncoder:
         need, info = (ctypes.c_uint64 * 4)(), (ctypes.c_uint64 * 5)()
         tables, n = self.tables, len(self.tables or ())
         room = im.linesize * (h - 1) + w * im.pixelsize
-        for level in (0, 1, 1):
+        for level in range(5):
             status = lib.ti_jpeg_encode_need(w, h, self.options, 12, tables, n, len(self.extra), level, need, 4)
             if status == MALFORMED:
                 return BROKEN

@@ -5,22 +5,16 @@
 /// follow (5), and the bits (16).
 namespace turboimg.jpeg_encode
 
-/// A region of tokens: how many pieces, whether it ran out of room, value bits in total, one spare; the
+/// The tokens of one scan in one strip: how many pieces, whether it ran out of room, value bits in total, one spare; the
 /// counts of every symbol; two words per piece (first token, with the top bit set after a restart marker,
 /// and one past the last); then the tokens.
-@derive(Copy)
-pub struct TokenRoom {
-    len: u64,
-    pieces: u64,
-}
-
 pub const COUNTS_AT: u64 = 4
 const PIECES_AT: u64 = COUNTS_AT + SYMBOLS
 const RESTART_BIT: u32 = 0x8000_0000
 pub const RAW: u32 = 1 << 21
 
 @inline(always)
-pub fn tokens_at(r: TokenRoom) -> u64 { PIECES_AT + r.pieces * 2 }
+pub fn tokens_at(pieces: u64) -> u64 { PIECES_AT + pieces * 2 }
 
 pub struct TokenPen {
     o: u64,
@@ -30,7 +24,7 @@ pub struct TokenPen {
     counts: [u32; 1024],
 }
 
-pub fn token_pen(r: TokenRoom) -> TokenPen { TokenPen { o: tokens_at(r), start: tokens_at(r), piece: 0, extra: 0, counts: [0; 1024] } }
+pub fn token_pen(pieces: u64) -> TokenPen { TokenPen { o: tokens_at(pieces), start: tokens_at(pieces), piece: 0, extra: 0, counts: [0; 1024] } }
 
 @inline(always)
 @overflow(wrap)
@@ -64,9 +58,9 @@ pub fn end_tokens(mut p: TokenPen, mut out: [u32], more: bool) {
     p.start = p.o
 }
 
-/// Clears a region's head; the first piece may follow a restart marker.
-pub fn open_tokens(room: TokenRoom, mut out: [u32], after_restart: bool) {
-    std.slice.fill(mut out[0..tokens_at(room)], 0u32)
+/// Clears the front; the first piece may follow a restart marker.
+pub fn open_tokens(pieces: u64, mut out: [u32], after_restart: bool) {
+    std.slice.fill(mut out[0..tokens_at(pieces)], 0u32)
     if after_restart { out[PIECES_AT] = RESTART_BIT }
 }
 
@@ -75,23 +69,24 @@ pub fn close_tokens(p: TokenPen, mut out: [u32]) {
     for i in 0..SYMBOLS { out[COUNTS_AT + i] = p.counts[i] }
 }
 
-/// The tokens of MCU rows `r0..r1` of a one-scan file.
+/// The tokens of MCU rows `r0..r1` of a one-scan file. Returns where they end, or some place past the end of
+/// `out` if they didn't fit.
 @overflow(wrap)
-pub fn token_strip(src: [u8], f: Frame, r0: u64, r1: u64, every: u64, room: TokenRoom, mut out: [u32]) needs { turboimg.asm.Kernels } {
+pub fn token_strip(src: [u8], f: Frame, r0: u64, r1: u64, every: u64, pieces: u64, mut out: [u32]) -> u64 needs { turboimg.asm.Kernels } {
     let m = r0 * f.mcu_w
     let fresh = every > 0 && m % every == 0
-    open_tokens(room, mut out, fresh && m > 0)
+    open_tokens(pieces, mut out, fresh && m > 0)
     let b = new_bench(f)
     let order = mcu_order(f)
     let pred = if fresh { [0i32; 4] } else { averages_before(src, f, r0, mut b) }
     let to_go = if every > 0 { every - m % every } else { 0xffff_ffff_ffff }
-    let p = token_pen(room)
+    let p = token_pen(pieces)
     for r in r0..r1 {
         let m0: u64 = 0
         while m0 < f.mcu_w {
             let count = std.num.min(RUN, f.mcu_w - m0)
             blocks_run(src, f, r, m0, count, mut b)
-            if p.o + 65 * f.per * count > out.len() { out[1] = 1; return }
+            if p.o + 65 * f.per * count > out.len() { return p.o + 65 * f.per * count }
             for i in 0..count {
                 if to_go == 0 {
                     end_tokens(mut p, mut out, true)
@@ -116,6 +111,7 @@ pub fn token_strip(src: [u8], f: Frame, r0: u64, r1: u64, every: u64, room: Toke
     }
     end_tokens(mut p, mut out, false)
     close_tokens(p, mut out)
+    p.o
 }
 
 @inline(always)
@@ -136,7 +132,7 @@ fn token_block(blk: [i16], mask: u64, table: u32, mut p: TokenPen, mut out: [u32
     if last != 63 { symbol(mut p, mut out, table, 0, 0) }
 }
 
-/// Bits a region's tokens will take with these codes.
+/// Bits these tokens will take with these codes.
 @overflow(wrap)
 pub fn coded_bits(tokens: [u32], t: Codes) -> u64 {
     let n = tokens[2].to_u64()
@@ -144,9 +140,9 @@ pub fn coded_bits(tokens: [u32], t: Codes) -> u64 {
     n
 }
 
-/// Turns one region of tokens into one of bits.
+/// Turns one scan's tokens into bits. Returns the end of what it wrote.
 @overflow(wrap)
-pub fn code_tokens(tokens: [u32], t: Codes, room: BitRoom, mut out: [u64]) {
+pub fn code_tokens(tokens: [u32], t: Codes, room: u64, mut out: [u64]) -> u64 {
     for i in 0..bits_at(room) { out[i] = 0 }
     let pieces = tokens[0].to_u64()
     if tokens[PIECES_AT] >= RESTART_BIT { out[2] = AFTER_RESTART }
@@ -165,4 +161,5 @@ pub fn code_tokens(tokens: [u32], t: Codes, room: BitRoom, mut out: [u64]) {
         }
         end_piece(mut p, mut out, i + 1 < pieces)
     }
+    p.o
 }
