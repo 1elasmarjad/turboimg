@@ -5,7 +5,7 @@ namespace turboimg.ops
 
 /// Width of a task's columns: a multiple of the 24- and 32-byte cells rows are written in. Every row of a
 /// strip is on another page, so narrow strips spend their time on address translation.
-priv const STRIP: u64 = 384
+priv const STRIP: u64 = 192
 /// Rows blurred along x at a time.
 priv const BAND: u64 = 32
 /// Passes that columns take together. More would need too much memory for the rows between them.
@@ -74,23 +74,14 @@ priv fn Work.blur(mut k: Work, i: u64, n: u64, w: BoxWeights, passes: u64) -> bo
 /// wrong about a fourth byte; the output is then useless.
 priv fn blur_rows(src: [u8], y0: u64, p: Plan, sink: Sink, mut out: [u8]) -> bool {
     let n = p.stride / p.px
-    let k = Work.new((p.stride + 31) / 32 * (32 / p.px), if p.packed && sink.rows > 24 { 4 } else { 1 })
+    let k = Work.new((p.stride + 31) / 32 * (32 / p.px), if p.packed && sink.rows > 24 { 3 } else { 1 })
     let y: u64 = 0
     while p.packed && sink.rows - y > 24 {
         let rows = std.num.min(32, sink.rows - y)
-        for s in 0..4 {
-            let count = std.num.min(8, rows.saturating_sub(s * 8))
-            rows_to_lines(src, (y0 + y + s * 8) * p.stride, p.stride, count, 4, p.fourth, mut k.a[s * k.pitch..])
-        }
-        if pack_sets(mut k.a, k.pitch, n, p.fourth) != 0 { return false }
+        if !rows_to_sets(src, (y0 + y) * p.stride, p.stride, rows, p.fourth, k.pitch, mut k.a) { return false }
         let in_b = false
         for s in 0..3 { in_b = k.blur(s, n, p.xa.w, p.passes) }
-        if in_b { std.mem.swap(mut k.a, mut k.b) }
-        unpack_sets(mut k.a, k.pitch, n)
-        for s in 0..4 {
-            let count = std.num.min(8, rows.saturating_sub(s * 8))
-            lines_to_rows(k.a[s * k.pitch..], y + s * 8, count, 4, sink, mut out)
-        }
+        sets_to_rows(if in_b { k.b } else { k.a }, k.pitch, y, rows, sink, mut out)
         y += rows
     }
     let group = 32 / p.px
@@ -154,7 +145,7 @@ priv fn blur_band(src: [u8], y0: u64, p: Plan, mut band: [u8]) -> bool {
             if !blur_rows(src, from + fed, p, sink, mut feed[at * width..(at + more) * width]) { return false }
             fed += more
         }
-        if c.turn(feed, 0, width, keep, fed) is .Some(y) && from + y >= y0 {
+        if c.turn(feed, plain_feed(keep, 0, width), fed) is .Some(y) && from + y >= y0 {
             let to = done * p.stride
             finish_row(c.line, p, src[(y0 + done) * p.stride..(y0 + done + 1) * p.stride], mut band[to..to + p.stride])
             done += 1
@@ -168,23 +159,20 @@ pub shareable extern service RawCopy {
     fn put(to: u64, from: [u8]) -> u64 = "memcpy"
 }
 
-/// Blurs along y the bytes `x..x + n` of every row of `rows`, whose rows are `step` bytes apart, and writes
-/// them to the image at address `out`.
-priv fn blur_strip(rows: [u8], step: u64, x: u64, n: u64, p: Plan, src: [u8], out: u64) needs { RawCopy } {
-    // Reading whole vectors must not run past the last row, so a last strip starts further left. If the
-    // row is too short for that, work on a copy.
-    let width = (n + 31) / 32 * 32
-    let skip = if x + width <= step { 0 } else { std.num.min(x, x + width - step) }
-    let copy = std.Vec.zeroed_u8(if x + width - skip > step || p.passes > MOST_PASSES { p.h * width } else { 0 })
-    let swap = std.Vec.zeroed_u8(if p.passes > MOST_PASSES { p.h * width } else { 0 })
-    let copied = copy.len() > 0
-    if copied { for y in 0..p.h { let _ = std.slice.copy_bytes(mut copy[y * width..y * width + n], rows[y * step + x..y * step + x + n]) } }
+/// Blurs `n` columns along y and writes them to the image at address `out`, starting at byte `x` of its rows.
+/// `width`, a multiple of 32, is what may be read of each row; the columns are its last `n` bytes.
+priv fn blur_strip(rows: [u8], lay: Feed, width: u64, x: u64, n: u64, p: Plan, src: [u8], out: u64) needs { RawCopy } {
+    let size = if p.packed { n / 3 * 4 } else { n }
+    let piece = std.Vec.zeroed_u8(size)
+    let copy = std.Vec.zeroed_u8(if p.passes > MOST_PASSES { p.h * width } else { 0 })
+    let swap = std.Vec.zeroed_u8(copy.len())
     let left = p.passes
     while left > MOST_PASSES {
         let c = Cascade.new(p.ya.w, p.h, true, true, MOST_PASSES, width)
         let done: u64 = 0
         while done < p.h {
-            if c.turn(copy, 0, width, p.h, p.h) is .Some(y) {
+            let made = if left == p.passes { c.turn(rows, lay, p.h) } else { c.turn(copy, plain_feed(p.h, 0, width), p.h) }
+            if made is .Some(y) {
                 let _ = std.slice.copy_bytes(mut swap[y * width..(y + 1) * width], c.line)
                 done += 1
             }
@@ -193,16 +181,13 @@ priv fn blur_strip(rows: [u8], step: u64, x: u64, n: u64, p: Plan, src: [u8], ou
         left -= MOST_PASSES
     }
     let c = Cascade.new(p.ya.w, p.h, true, true, left, width)
-    let to = if p.packed { x / 3 * 4 } else { x }
-    let size = if p.packed { n / 3 * 4 } else { n }
-    let piece = std.Vec.zeroed_u8(size)
-    let first = if copied { 0 } else { skip }
     let done: u64 = 0
     while done < p.h {
-        let made = if copied { c.turn(copy, 0, width, p.h, p.h) } else { c.turn(rows, x - skip, step, p.h, p.h) }
+        let made = if left == p.passes { c.turn(rows, lay, p.h) } else { c.turn(copy, plain_feed(p.h, 0, width), p.h) }
         if made is .Some(y) {
-            finish_row(c.line[first..], p, src[y * p.stride + to..y * p.stride + to + size], mut piece)
-            let _ = RawCopy.put(out + y * p.stride + to, piece)
+            let to = y * p.stride + x
+            finish_row(c.line[width - n..], p, src[to..to + size], mut piece)
+            let _ = RawCopy.put(out + to, piece)
             done += 1
         }
     }
@@ -234,7 +219,7 @@ priv fn blur_with(src: [u8], p: Plan, out: u64, mut dst: [u8], mut scratch: [u8]
     let width = std.tasks.Tasks.width()
     let cost = 200 + p.passes * 60
     if !p.xa.on {
-        blur_columns(src, p.stride, p, src, filter_rows(p.stride, p.h, cost, width) >= p.h, out)
+        blur_columns(src, p, filter_rows(p.stride, p.h, cost, width) >= p.h, out)
         return true
     }
     let wrong = std.sync.Atomic.new(false)
@@ -252,7 +237,7 @@ priv fn blur_with(src: [u8], p: Plan, out: u64, mut dst: [u8], mut scratch: [u8]
     }
     let rows = filter_rows(p.stride, p.h, cost * 2, width)
     let thick = if rows >= p.h { p.h } else { std.num.max(rows, (p.h + width - 1) / width) }
-    if scratch.len() < total || (p.passes <= MOST_PASSES && (thick == p.h || p.margin() * 2 <= thick)) {
+    if scratch.len() < total || (p.passes <= MOST_PASSES && (thick == p.h || p.margin() * 100 <= thick)) {
         std.tasks.par_for_chunks_mut(mut dst[0..total], thick * p.stride) { i, mut band =>
             if !wrong.load(std.sync.Ordering.Relaxed) && !blur_band(src, i * thick, p, mut band) {
                 wrong.store(true, std.sync.Ordering.Relaxed)
@@ -263,21 +248,47 @@ priv fn blur_with(src: [u8], p: Plan, out: u64, mut dst: [u8], mut scratch: [u8]
     // Bands would mostly repeat each other's work. All rows first, then strips of columns.
     let row = p.row()
     std.tasks.par_for_chunks_mut(mut scratch[0..row * p.h], BAND * row) { i, mut band =>
-        let sink = Sink { rows: band.len() / row, width: row, strip: row, packed: p.packed }
+        let sink = Sink { rows: band.len() / row, width: row, strip: STRIP, packed: p.packed }
         if !wrong.load(std.sync.Ordering.Relaxed) && !blur_rows(src, i * BAND, p, sink, mut band) {
             wrong.store(true, std.sync.Ordering.Relaxed)
         }
     }
     if wrong.load(std.sync.Ordering.Relaxed) { return false }
-    blur_columns(scratch, row, p, src, thick == p.h, out)
+    let tail = p.h / BAND * BAND
+    std.tasks.parallel_for((row + STRIP - 1) / STRIP) { i =>
+        let x = i * STRIP
+        let n = std.num.min(STRIP, row - x)
+        let to = if p.packed { x / 3 * 4 } else { x }
+        // Whole vectors may be read, which only the very last row has no room for.
+        let lay = Feed { rows: p.h, at: x * BAND, step: n, block: row * BAND, tail, tail_at: tail * row + x * (p.h - tail) }
+        let width = (n + 31) / 32 * 32
+        if n % 32 != 0 {
+            let copy = std.Vec.zeroed_u8(p.h * width)
+            for y in 0..p.h {
+                let from = lay.row(y)
+                let _ = std.slice.copy_bytes(mut copy[(y + 1) * width - n..(y + 1) * width], scratch[from..from + n])
+            }
+            blur_strip(copy, plain_feed(p.h, 0, width), width, to, n, p, src, out)
+        } else { blur_strip(scratch, lay, width, to, n, p, src, out) }
+    }
     true
 }
 
-/// The passes along y of a whole image whose rows of `step` bytes are in `rows`.
-priv fn blur_columns(rows: [u8], step: u64, p: Plan, src: [u8], alone: bool, out: u64) needs { std.tasks.Tasks, RawCopy } {
-    let strip = if !alone { STRIP } else if step < 96 { 96 } else { step / 96 * 96 }
-    std.tasks.parallel_for((step + strip - 1) / strip) { i =>
-        blur_strip(rows, step, i * strip, std.num.min(strip, step - i * strip), p, src, out)
+/// The passes along y alone.
+priv fn blur_columns(src: [u8], p: Plan, alone: bool, out: u64) needs { std.tasks.Tasks, RawCopy } {
+    let row = p.stride
+    let strip = if !alone { STRIP } else if row < 32 { 32 } else { row / 32 * 32 }
+    std.tasks.parallel_for((row + strip - 1) / strip) { i =>
+        let x = i * strip
+        let n = std.num.min(strip, row - x)
+        // The last vector of a row can't be read past its end, so it starts further left.
+        let width = (n + 31) / 32 * 32
+        if x + n >= width { blur_strip(src, plain_feed(p.h, x + n - width, row), width, x, n, p, src, out) }
+        else {
+            let copy = std.Vec.zeroed_u8(p.h * width)
+            for y in 0..p.h { let _ = std.slice.copy_bytes(mut copy[(y + 1) * width - n..(y + 1) * width], src[y * row..y * row + n]) }
+            blur_strip(copy, plain_feed(p.h, 0, width), width, x, n, p, src, out)
+        }
     }
 }
 

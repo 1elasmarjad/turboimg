@@ -53,6 +53,31 @@ pub fn Cascade.new(w: BoxWeights, n: u64, top: bool, bottom: bool, passes: u64, 
     }
 }
 
+/// Where the rows of a strip are. They come in blocks of 32 rows, `block` bytes apart, whose rows are `step`
+/// bytes apart starting at `at`. The rows from `tail` on, less than a block, start at `tail_at` instead.
+/// Row numbers wrap at `rows`.
+@derive(Copy)
+pub struct Feed {
+    rows: u64
+    at: u64
+    step: u64
+    block: u64
+    tail: u64
+    tail_at: u64
+}
+
+@inline
+pub fn Feed.row(f: Feed, y: u64) -> u64 {
+    let i = y % f.rows
+    if i >= f.tail { return f.tail_at + (i - f.tail) * f.step }
+    f.at + i / 32 * f.block + i % 32 * f.step
+}
+
+/// Rows `step` bytes apart, the first one at `at`.
+pub fn plain_feed(rows: u64, at: u64, step: u64) -> Feed {
+    Feed { rows, at, step, block: step * 32, tail: rows, tail_at: 0 }
+}
+
 /// Input rows of pass `j` that exist so far, repeated ones included.
 @inline
 priv fn Cascade.ready(c: Cascade, j: u64, fed: u64) -> u64 {
@@ -64,9 +89,9 @@ priv fn Cascade.ready(c: Cascade, j: u64, fed: u64) -> u64 {
     if have >= c.n && c.bottom { c.n + r + 1 } else { std.num.min(have, c.n) }
 }
 
-/// Moves every pass on by up to one row, given that the rows `0..fed` are in `feed`, where row `i` starts at
-/// `(i % feed_rows) * step + at`. Returns the number of the row now in `line`, if the last pass made one.
-pub fn Cascade.turn(mut c: Cascade, feed: [u8], at: u64, step: u64, feed_rows: u64, fed: u64) -> Option<u64> {
+/// Moves every pass on by up to one row, given that the rows `0..fed` are in `feed`, placed as `lay` says.
+/// Returns the number of the row now in `line`, if the last pass made one.
+pub fn Cascade.turn(mut c: Cascade, feed: [u8], lay: Feed, fed: u64) -> Option<u64> {
     let r = c.w.radius
     let width = c.width
     let made: Option<u64> = .None
@@ -85,7 +110,7 @@ pub fn Cascade.turn(mut c: Cascade, feed: [u8], at: u64, step: u64, feed_rows: u
                 times += r - row
                 c.next[j] = r + 1
             }
-            let lead = if j == 0 { row % feed_rows * step + at } else { from + row % c.cap * width }
+            let lead = if j == 0 { lay.row(row) } else { from + row % c.cap * width }
             let v = if j == 0 { feed[lead..lead + width] } else if j % 2 == 1 { c.a[lead..lead + width] } else { c.b[lead..lead + width] }
             column_add(v, times, c.kind, i == start, mut c.sums[sums..sums + width * 4])
             continue
@@ -95,8 +120,8 @@ pub fn Cascade.turn(mut c: Cascade, feed: [u8], at: u64, step: u64, feed_rows: u
         let last = j + 1 == c.passes
         let to = j / 2 * c.ring + y % c.cap * width
         if j == 0 {
-            let lead = row % feed_rows * step + at
-            let tail = old % feed_rows * step + at
+            let lead = lay.row(row)
+            let tail = lay.row(old)
             if last { column_step(feed[lead..lead + width], feed[tail..tail + width], c.w, c.split, c.kind, mut c.sums[sums..sums + width * 4], mut c.line) }
             else { column_step(feed[lead..lead + width], feed[tail..tail + width], c.w, c.split, c.kind, mut c.sums[sums..sums + width * 4], mut c.a[to..to + width]) }
         } else {
