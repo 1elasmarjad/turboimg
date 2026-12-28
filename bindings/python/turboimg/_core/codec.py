@@ -7,6 +7,8 @@ import os
 # Pillow's IMAGING_CODEC_* codes.
 END, OVERRUN, BROKEN, UNKNOWN, CONFIG, MEMORY = 1, -1, -2, -3, -8, -9
 _INT_MAX = 2**31 - 1
+# What plugins ask for at a time. Pillow's 64 KB wakes the thread pool for a few rows at a time.
+READ_BLOCK = 1 << 24
 
 
 class _Codec:
@@ -110,32 +112,23 @@ class WholeEncoder(Encoder):
         return END
 
 
-def packed_rows(codec, core, rawmode: str):
+def packed_rows(codec, rawmode: str):
     """The codec's part of its image as packed rows: address, bytes from one row to the next, bytes per
     row, and an object to keep alive. Modes that store what the file wants need no copy."""
     im = codec.im
     if im.mode in ("L", "P") and rawmode in ("L", "P"):
         return im.buf.ptr + codec.yoff * im.linesize + codec.xoff, im.linesize, codec.xsize, im.buf
-    import ctypes
-
     from .buffers import Buffer
+    from .native import check, lib
+    from .raw import find_packer
 
-    raw = core.raw_encoder(im.mode, rawmode, 0, 1)
-    raw.setimage(im, (codec.xoff, codec.yoff, codec.xoff + codec.xsize, codec.yoff + codec.ysize))
-    data = _drain(raw)
-    row = len(data) // codec.ysize
-    out = Buffer(len(data))
-    ctypes.memmove(out.ptr, data, len(data))
+    op, bits = find_packer(im.mode, rawmode)
+    w, h, line, px = codec.xsize, codec.ysize, im.linesize, im.pixelsize
+    row = (w * bits + 7) // 8
+    out = Buffer(row * h)
+    check(lib.ti_pack(
+        op, im.buf.ptr + codec.yoff * line + codec.xoff * px, (h - 1) * line + w * px, line, out.ptr, row * h, row, w, h, 0))
     return out.ptr, row, row, out
-
-
-def _drain(encoder) -> bytes:
-    pieces = []
-    while True:
-        _, err, data = encoder.encode(1 << 24)
-        pieces.append(data)
-        if err:
-            return b"".join(pieces)
 
 
 def address(data) -> tuple[int, int, object]:

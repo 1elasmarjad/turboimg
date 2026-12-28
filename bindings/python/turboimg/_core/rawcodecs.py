@@ -7,6 +7,7 @@ import os
 from .buffers import Buffer
 from .codec import CONFIG, MEMORY, OVERRUN, UNKNOWN, Decoder, WholeEncoder, address, packed_rows
 from .native import check, lib
+from .raw import find_packer, raw_encoder
 from .rawrows import RowDecoder
 
 _PACKBITS, _PCX, _SUN, _TGA, _HEX, _XBM = range(6)
@@ -187,16 +188,12 @@ _BCN_MODES = {1: "RGBA", 2: "RGBA", 3: "RGBA", 7: "RGBA", 4: "L", 5: "RGB", 6: "
 
 
 class _PackedEncoder(WholeEncoder):
-    core = None
-
     def __init__(self, mode, rawmode):
-        if (mode, rawmode) not in _packable:
-            self.core.raw_encoder(mode, rawmode)  # raises for a pair that has no packer
-            _packable.add((mode, rawmode))
-        self.rawmode = rawmode
+        raw_encoder(mode, rawmode)  # raises for a pair that has no packer
+        self.mode, self.rawmode = mode, rawmode
 
     def _compress(self, unit, planes, flip):
-        ptr, stride, row, keep = packed_rows(self, self.core, self.rawmode)
+        ptr, stride, row, keep = packed_rows(self, self.rawmode)
         h = self.ysize
         if unit is None:
             unit = max(row // self.xsize, 1)
@@ -216,9 +213,6 @@ class _PackedEncoder(WholeEncoder):
         return want, want, wide.ptr, wide
 
 
-_packable: set = set()
-
-
 class TgaRleEncoder(_PackedEncoder):
     def __init__(self, mode, rawmode, ystep=1):
         super().__init__(mode, rawmode)
@@ -233,9 +227,7 @@ class PcxEncoder(_PackedEncoder):
         super().__init__(mode, rawmode)
 
     def produce(self, bufsize):
-        from .rawrows import BITS
-
-        bits, planes = BITS.get(self.rawmode, 8), 1
+        bits, planes = find_packer(self.mode, self.rawmode)[1], 1
         if bits == 24:
             bits, planes = 8, 3
         return self._compress((self.xsize * bits + 7) // 8, planes, 0)
@@ -249,7 +241,7 @@ class XbmEncoder(_PackedEncoder):
         if bufsize < 6 * (self.xsize + 7) // 8:
             self.errcode = MEMORY
             return b""
-        ptr, stride, row, keep = packed_rows(self, self.core, self.rawmode)
+        ptr, stride, row, keep = packed_rows(self, self.rawmode)
         out = Buffer(lib.ti_hextext_size(row * self.ysize, 0))
         check(lib.ti_xbm_encode(ptr, row * self.ysize, out.ptr, out.nbytes))
         self._keep = out
@@ -301,7 +293,6 @@ def getcodecstatus(status):
 
 
 def install(cls, module) -> None:
-    RowDecoder.core = _PackedEncoder.core = module
     module.bit_decoder = BitDecoder
     module.hex_decoder = HexDecoder
     module.hex_encoder = EpsEncoder  # the same function in Pillow
