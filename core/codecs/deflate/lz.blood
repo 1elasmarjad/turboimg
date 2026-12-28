@@ -27,6 +27,8 @@ pub struct Effort {
     pub lazy: u32
     /// Weigh every choice by its real cost in bits.
     pub optimal: bool
+    /// Bytes from one row to the next: what stands above is always worth a look. 0 if there are no rows.
+    pub stride: u64
 }
 
 @inline(always)
@@ -38,7 +40,8 @@ priv const FAST_BITS: u32 = 14
 /// One probe per position, and longer strides the longer nothing turns up. Used on its own at
 /// level 1, and at higher levels to learn what symbols cost before the real search.
 @overflow(wrap)
-pub fn parse_fast(src: [u8], from: u64, to: u64, p: Prices, mut steps: Vec<u64>) {
+pub fn parse_fast(src: [u8], from: u64, to: u64, p: Prices, stride: u64, mut steps: Vec<u64>) {
+    let above = if stride == 0 || stride > WINDOW { 0 } else { stride }
     let seen: Vec<u32> = Vec.filled(1 << FAST_BITS.to_u64(), 0)
     let table = seen.view_of_mut()
     let base = from.saturating_sub(WINDOW)
@@ -56,7 +59,9 @@ pub fn parse_fast(src: [u8], from: u64, to: u64, p: Prices, mut steps: Vec<u64>)
         let e = table[h].to_u64()
         table[h] = (pos - base).to_u32() + 1
         let cand = base + e - 1
-        if e == 0 || pos - cand > WINDOW || std.bytes.load_u32_le(src, cand) != v {
+        if above != 0 && pos >= base + above && std.bytes.load_u32_le(src, pos - above) == v {
+            cand = pos - above
+        } else if e == 0 || pos - cand > WINDOW || std.bytes.load_u32_le(src, cand) != v {
             pos += 1 + ((pos - anchor) >> 6)
             continue
         }

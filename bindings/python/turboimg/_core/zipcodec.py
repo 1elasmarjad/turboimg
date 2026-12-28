@@ -63,6 +63,7 @@ def _region(im, extents, error=ValueError) -> tuple[int, int, int, int]:
 
 
 class ZipDecoder:
+    _raw = None
     pulls_fd = False
 
     def __init__(self, mode: str, rawmode: str, interlaced: int = 0):

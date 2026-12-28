@@ -24,7 +24,8 @@ pub fn ti_png_encode(im: [u8], kind: u32, px: u64, linesize: u64, origin: u64, w
         std.tasks.par_for_chunks_mut(mut scratch[dict..end], step) { i, mut band =>
             turboimg.png.filter_rows(im, s, i * (step / stride), mut band)
         }
-        turboimg.deflate.write_zlib(scratch[0..end], dict, level, strategy, prefix, mut out)
+        // Filters have already taken away what a row shares with the one above.
+        turboimg.deflate.write_zlib(scratch[0..end], dict, level, strategy, if s.plain { stride } else { 0 }, prefix, mut out)
     }
     if n == 0 { return -5 }
     n.to_i64()
@@ -33,7 +34,7 @@ pub fn ti_png_encode(im: [u8], kind: u32, px: u64, linesize: u64, origin: u64, w
 @export("ti_zlib_compress")
 pub fn ti_zlib_compress(src: [u8], dict: u64, level: i32, strategy: i32, prefix: [u8], mut out: [u8]) -> i64 {
     if dict > src.len() || level < 0 || level > 9 || prefix.len() > 64 { return -1 }
-    let n = provide { std.tasks.PoolTasks } { turboimg.deflate.write_zlib(src, dict, level, strategy, prefix, mut out) }
+    let n = provide { std.tasks.PoolTasks } { turboimg.deflate.write_zlib(src, dict, level, strategy, 0, prefix, mut out) }
     if n == 0 { return -5 }
     n.to_i64()
 }
