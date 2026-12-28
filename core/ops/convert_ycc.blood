@@ -8,14 +8,14 @@ priv fn u16s(x: u16) -> simd<u16, 16> { std.simd.u16x16.splat(x) }
 
 @inline(always)
 @overflow(wrap)
-priv fn convert_line(x: simd<u16, 16>, a: i32, b: u16, o: u16) -> simd<u16, 16> {
+priv fn ycc_line(x: simd<u16, 16>, a: i32, b: u16, o: u16) -> simd<u16, 16> {
     let slope = (a & 0xffff).to_u16()
     x * u16s(slope) + ((cs_mulhi(x << u16s(8), b) + u16s(o)) >> u16s(8))
 }
 
 /// 1 where `x > at`, else 0.
 @inline(always)
-priv fn dither_above(x: simd<u16, 16>, at: u16) -> simd<u16, 16> {
+priv fn ycc_above(x: simd<u16, 16>, at: u16) -> simd<u16, 16> {
     std.simd.u16x16.select(x.sat_sub(u16s(at)) == u16s(0), u16s(0), u16s(1))
 }
 
@@ -28,10 +28,10 @@ priv fn blk_rgb_ycc(s: [u8], mut d: [u8]) {
         let r = cs_u16_of_u32(band_pair(p0, p1, 0))
         let g = cs_u16_of_u32(band_pair(p0, p1, 8))
         let b = cs_u16_of_u32(band_pair(p0, p1, 16))
-        let y = (convert_line(r, 19, 8920, 124) + convert_line(g, 37, 37228, 126) + convert_line(b, 7, 19398, 128)) >> u16s(6)
+        let y = (ycc_line(r, 19, 8920, 124) + ycc_line(g, 37, 37228, 126) + ycc_line(b, 7, 19398, 128)) >> u16s(6)
         // 8192 is 128 << 6: it centres the chroma and keeps the sum positive.
-        let cb = (convert_line(r, -11, 13165, 119) + convert_line(g, -22, 52373, 136) + dither_above(r, 0) + dither_above(g, 0) + (b << u16s(5)) + u16s(8192)) >> u16s(6)
-        let cr = (convert_line(g, -27, 13357, 128) + convert_line(b, -6, 52180, 127) + dither_above(g, 0) + dither_above(b, 0) + (r << u16s(5)) + u16s(8192)) >> u16s(6)
+        let cb = (ycc_line(r, -11, 13165, 119) + ycc_line(g, -22, 52373, 136) + ycc_above(r, 0) + ycc_above(g, 0) + (b << u16s(5)) + u16s(8192)) >> u16s(6)
+        let cr = (ycc_line(g, -27, 13357, 128) + ycc_line(b, -6, 52180, 127) + ycc_above(g, 0) + ycc_above(b, 0) + (r << u16s(5)) + u16s(8192)) >> u16s(6)
         put_pair(cs_u32_of_u16(y), cs_u32_of_u16(cb & u16s(255)), cs_u32_of_u16(cr & u16s(255)), p0, p1, mut d[q * 64..q * 64 + 64])
     }
 }
@@ -46,17 +46,17 @@ priv fn blk_ycc_rgb(s: [u8], mut d: [u8]) {
         let cb = cs_u16_of_u32(band_pair(p0, p1, 8))
         let cr = cs_u16_of_u32(band_pair(p0, p1, 16))
         let one = u16s(1)
-        let r = u16s(54051) + convert_line(cr, 89, 47711, 80) + one - dither_above(cr, 127)
-        let g = u16s(8669) + convert_line(cb, -23, 63907, 174) + dither_above(cb, 128) + convert_line(cr, -46, 19339, 185) + dither_above(cr, 128)
-        let b = u16s(51020) + convert_line(cb, 113, 26737, 71) + one - dither_above(cb, 127)
-        put_pair(dither_shade(y, r), dither_shade(y, g), dither_shade(y, b), p0, p1, mut d[q * 64..q * 64 + 64])
+        let r = u16s(54051) + ycc_line(cr, 89, 47711, 80) + one - ycc_above(cr, 127)
+        let g = u16s(8669) + ycc_line(cb, -23, 63907, 174) + ycc_above(cb, 128) + ycc_line(cr, -46, 19339, 185) + ycc_above(cr, 128)
+        let b = u16s(51020) + ycc_line(cb, 113, 26737, 71) + one - ycc_above(cb, 127)
+        put_pair(ycc_shade(y, r), ycc_shade(y, g), ycc_shade(y, b), p0, p1, mut d[q * 64..q * 64 + 64])
     }
 }
 
 /// `y + (c >> 6)`, clipped.
 @inline(always)
 @overflow(wrap)
-priv fn dither_shade(y: simd<u16, 16>, c: simd<u16, 16>) -> simd<u32, 8> {
+priv fn ycc_shade(y: simd<u16, 16>, c: simd<u16, 16>) -> simd<u32, 8> {
     let v = cs_i16_of_u16(y) + (cs_i16_of_u16(c) >> std.simd.i16x16.splat(6))
     cs_u32_of_u16(cs_u16_of_i16(v.max(std.simd.i16x16.splat(0)).min(std.simd.i16x16.splat(255))))
 }

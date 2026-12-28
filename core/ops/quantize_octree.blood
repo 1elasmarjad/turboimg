@@ -189,7 +189,7 @@ pub fn octree(px: [u8], alpha: bool, entries: u64, mut dst: [u8]) -> Vec<u32> ne
     let grid = oct_fine_grid(alpha)
     let fine = std.Vec.filled<OctCell>(oct_grid_size(grid), oct_no_cell())
     // Few stretches, since each brings its own table to merge; short enough that no sum overflows.
-    let width = if n < 16384 { 1 } else { std.tasks.Tasks.width() * 2 }
+    let width = if n < 16384 { 1 } else { std.num.min(std.tasks.Tasks.width(), 16) }
     let span = std.num.min(n / width + 1, OCT_SPAN)
     let at = std.Vec.from_fn<u64>((n + span - 1) / span, { i => i * span })
     let parts = std.tasks.par_map_dynamic(at, 1, { i => oct_tally(px[i * 4..std.num.min(i + span, n) * 4], alpha) })
