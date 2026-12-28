@@ -36,37 +36,39 @@ def _pair(x, convert):
     if not isinstance(x, (tuple, list)):
         raise TypeError(f"argument 1 must be 2-item tuple, not {type(x).__name__}")
     if len(x) != 2:
-        raise TypeError(f"argument 1 must be sequence of length 2, not {len(x)}")
+        raise TypeError(f"argument 1 must be tuple of length 2, not {len(x)}")
     return convert(x[0]), convert(x[1])
 
 
 # -- blur --------------------------------------------------------------------------
-def _blur(self, radius, passes: int, gaussian: bool):
+def _blur(self, fn, *args):
+    """Runs `fn(src, layout, *args, out, scratch)`."""
     out = self.like()
     if not self.xsize or not self.ysize:
         return out
-    n = self.nbytes
     usable = self.mode in _BLUR_MODES
-    xr, yr = radius
-    big = usable and n > _SCRATCH_MIN and yr
-    scratch = self.like() if big else None
-    status = lib.ti_blur(
-        self.buf.ptr, n if usable else 0, self.linesize, self.ysize if usable else 0, self.pixelsize, xr, yr, passes,
-        gaussian, out.buf.ptr, n if usable else 0, scratch.buf.ptr if big else None, n if big else 0,
-    )
+    n, stride, h, px = (self.nbytes, self.linesize, self.ysize, self.pixelsize) if usable else (0, 0, 0, 1)
+    scratch = self.like() if n > _SCRATCH_MIN else None
+    status = fn(
+        self.buf.ptr, n, stride, h, px, *args, out.buf.ptr, n, scratch.buf.ptr if scratch else None, n if scratch else 0)
     if status in _BLUR_ERRORS:
         raise ValueError(_BLUR_ERRORS[status])
     return scratch if check(status if usable else BAD_MODE) == 2 else out
 
 
 def gaussian_blur(self, radius, passes=3):
-    return _blur(self, _pair(radius, _float), _int(passes), True)
+    return _blur(self, lib.ti_blur, *_pair(radius, _float), _int(passes), True)
 
 
 def box_blur(self, radius, n=1):
-    return _blur(self, _pair(radius, _float), _int(n), False)
+    return _blur(self, lib.ti_blur, *_pair(radius, _float), _int(n), False)
+
+
+def unsharp_mask(self, radius, percent, threshold):
+    return _blur(self, lib.ti_unsharp, _float(radius), _int(percent), _int(threshold))
 
 
 def install(cls, module) -> None:
     cls.gaussian_blur = gaussian_blur
     cls.box_blur = box_blur
+    cls.unsharp_mask = unsharp_mask

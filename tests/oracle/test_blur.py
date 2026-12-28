@@ -73,6 +73,27 @@ def test_threaded_sizes():
                 check(mode, size, "box_blur", (r, 0), 2)
 
 
+@pytest.mark.parametrize("percent", (0, 1, 37, 99, 100, 150, 1024, 25599, 25600, 25601, 8421504, 8421505, 2**31 - 1, -1, -80, -300, -(2**31)))
+def test_unsharp(percent):
+    for i, size in enumerate(SHAPES):
+        for mode in ("L", "RGB", "RGBA", "LA"):
+            for threshold in ((0, 3), (-5, 255), (1, 254), (300, 17))[i % 4]:
+                check(mode, size, "unsharp_mask", (0, 0.3, 2, 9.5, 200)[i % 5], percent, threshold, seed=i)
+
+
+def test_unsharp_threaded():
+    for mode in ("L", "RGB"):
+        for r in (1, 2, 40):
+            check(mode, (1920, 1080), "unsharp_mask", r, 150, 3)
+
+
+def test_unsharp_random():
+    rng = random.Random(5)
+    for i in range(60):
+        args = rng.random() * 4, rng.randint(-500, 500), rng.randint(-1, 40)
+        check("L", (256, 300), "unsharp_mask", *args, seed=i)
+
+
 @pytest.mark.parametrize("mode", ("1", "P", "I", "F", "I;16", "YCbCr", "LAB", "HSV", "PA", "L"))
 def test_errors(mode):
     for args in (((1, 1),), ((1, 1), 0), ((1, 1), -3), ((-1, 1),), ((1, float("nan")),), ((1, 2.0**31),),

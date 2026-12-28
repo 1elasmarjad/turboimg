@@ -18,10 +18,28 @@ priv fn fits(stride: u64, h: u64, len: u64) -> bool { h == 0 || stride <= len / 
 pub fn ti_blur(
     src: [u8], stride: u64, h: u64, px: u64, xr: f32, yr: f32, passes: i32, gaussian: bool, mut dst: [u8], mut scratch: [u8],
 ) -> i32 {
-    if (px != 1 && px != 4) || stride % px != 0 { return turboimg.BAD_ARG }
-    if !fits(stride, h, src.len()) || !fits(stride, h, dst.len()) { return turboimg.BAD_ARG }
     let x = if gaussian { turboimg.ops.gaussian_box_radius(xr, passes) } else { xr }
     let y = if gaussian { turboimg.ops.gaussian_box_radius(yr, passes) } else { yr }
+    let plain = turboimg.ops.Sharpen { on: false, percent: 0, threshold: 0 }
+    provide { std.tasks.PoolTasks } { blur(src, stride, h, px, x, y, passes, plain, mut dst, mut scratch) }
+}
+
+/// An unsharp mask over a three-pass Gaussian. Results as for `ti_blur`.
+@export("ti_unsharp")
+pub fn ti_unsharp(
+    src: [u8], stride: u64, h: u64, px: u64, radius: f32, percent: i32, threshold: i32, mut dst: [u8], mut scratch: [u8],
+) -> i32 {
+    let r = turboimg.ops.gaussian_box_radius(radius, 3)
+    let sharpen = turboimg.ops.Sharpen { on: true, percent, threshold }
+    provide { std.tasks.PoolTasks } { blur(src, stride, h, px, r, r, 3, sharpen, mut dst, mut scratch) }
+}
+
+priv fn blur(
+    src: [u8], stride: u64, h: u64, px: u64, x: f32, y: f32, passes: i32, sharpen: turboimg.ops.Sharpen,
+    mut dst: [u8], mut scratch: [u8],
+) -> i32 needs { std.tasks.Tasks } {
+    if (px != 1 && px != 4) || stride % px != 0 { return turboimg.BAD_ARG }
+    if !fits(stride, h, src.len()) || !fits(stride, h, dst.len()) { return turboimg.BAD_ARG }
     let status = blur_status(x, y, passes)
     if status != turboimg.OK { return status }
     let xa = turboimg.ops.box_axis(x)
@@ -31,8 +49,6 @@ pub fn ti_blur(
         let _ = std.slice.copy_bytes(mut dst[0..stride * h], src[0..stride * h])
         return turboimg.OK
     }
-    provide { std.tasks.PoolTasks } {
-        let r = turboimg.ops.box_blur(src, stride, h, px, xa, ya, passes.to_u64(), mut dst, mut scratch)
-        if r == .InScratch { 2 } else { turboimg.OK }
-    }
+    let r = turboimg.ops.box_blur(src, stride, h, px, xa, ya, passes.to_u64(), sharpen, mut dst, mut scratch)
+    if r == .InScratch { 2 } else { turboimg.OK }
 }

@@ -32,6 +32,7 @@ priv struct Plan {
     xa: BoxAxis
     ya: BoxAxis
     passes: u64
+    sharpen: Sharpen
 }
 
 /// Two buffers for `sets` runs of `n` vectors; passes go back and forth between them. Runs start at
@@ -114,16 +115,21 @@ priv fn fourth_is(row: [u8], fourth: u32) -> bool {
 }
 
 /// Writes blurred strip rows to the image: `piece` is one strip of `total` rows, of which rows
-/// `y..y + band rows` belong to `band`, starting at byte `x` of a (possibly packed) row.
-priv fn strip_to_rows(piece: [u8], y: u64, x: u64, width: u64, p: Plan, mut band: [u8]) {
+/// `y..y + band rows` belong to `band`, starting at byte `x` of a (possibly packed) row. `old` holds
+/// the same rows of the source, for `p.sharpen`.
+priv fn strip_to_rows(piece: [u8], y: u64, x: u64, width: u64, p: Plan, old: [u8], mut band: [u8]) {
     let rows = band.len() / p.stride
     for i in 0..rows {
         let from = piece[(y + i) * width..(y + i + 1) * width]
         if p.packed {
             let to = i * p.stride + x / 3 * 4
-            widen3(from, mut band[to..to + width / 3 * 4], p.fourth)
+            let end = to + width / 3 * 4
+            widen3(from, mut band[to..end], p.fourth)
+            if p.sharpen.on { sharpen_run(old[to..end], p.sharpen, mut band[to..end]) }
         } else {
-            let _ = std.slice.copy_bytes(mut band[i * p.stride + x..i * p.stride + x + width], from)
+            let to = i * p.stride + x
+            let _ = std.slice.copy_bytes(mut band[to..to + width], from)
+            if p.sharpen.on { sharpen_run(old[to..to + width], p.sharpen, mut band[to..to + width]) }
         }
     }
 }
@@ -147,7 +153,7 @@ priv fn blur_band(src: [u8], y0: u64, p: Plan, mut band: [u8]) -> bool {
         if p.xa.on { strip_to_lines(rowwise, x * h, n, n, h, 0, k.pitch, mut k.a) }
         else { strip_to_lines(src, from * p.stride + x, p.stride, n, h, 0, k.pitch, mut k.a) }
         blur_strip(mut k, h, n, p, y0 - from, rows, mut piece[0..rows * n])
-        strip_to_rows(piece, 0, x, n, p, mut band)
+        strip_to_rows(piece, 0, x, n, p, src[y0 * p.stride..(y0 + rows) * p.stride], mut band)
         x += n
     }
     true
@@ -165,12 +171,13 @@ priv fn blur_strip(mut k: Work, h: u64, width: u64, p: Plan, y: u64, rows: u64, 
 pub enum BlurResult { InDst, InScratch }
 
 /// `passes` box passes along x, then along y. `scratch` is either empty or as big as the image;
-/// without it, large radii repeat work in rows that neighbouring threads share.
+/// without it, large radii repeat work in rows that neighbouring threads share. `sharpen` needs `ya.on`.
 pub fn box_blur(
-    src: [u8], stride: u64, h: u64, px: u64, xa: BoxAxis, ya: BoxAxis, passes: u64, mut dst: [u8], mut scratch: [u8],
+    src: [u8], stride: u64, h: u64, px: u64, xa: BoxAxis, ya: BoxAxis, passes: u64, sharpen: Sharpen,
+    mut dst: [u8], mut scratch: [u8],
 ) -> BlurResult needs { std.tasks.Tasks } {
     let fourth: u32 = if px == 4 { src[3].to_u32() } else { 0 }
-    let p = Plan { stride, h, px, packed: px == 4 && xa.on && fourth_likely(src, stride, h, fourth), fourth, xa, ya, passes }
+    let p = Plan { stride, h, px, packed: px == 4 && xa.on && fourth_likely(src, stride, h, fourth), fourth, xa, ya, passes, sharpen }
     if blur_with(src, p, mut dst, mut scratch) is .Some(r) { return r }
     blur_with(src, Plan { packed: false, ..p }, mut dst, mut scratch) ?? .InDst
 }
@@ -237,10 +244,11 @@ priv fn blur_with(src: [u8], p: Plan, mut dst: [u8], mut scratch: [u8]) -> Optio
     }
     let step = turboimg.par.rows_per_chunk(p.stride, p.h, 1, width)
     std.tasks.par_for_chunks_mut(mut scratch[0..total], step * p.stride) { i, mut band =>
+        let old = src[i * step * p.stride..i * step * p.stride + band.len()]
         let x: u64 = 0
         while x < row {
             let n = std.num.min(STRIP, row - x)
-            strip_to_rows(dst[x * p.h..(x + n) * p.h], i * step, x, n, p, mut band)
+            strip_to_rows(dst[x * p.h..(x + n) * p.h], i * step, x, n, p, old, mut band)
             x += n
         }
     }
