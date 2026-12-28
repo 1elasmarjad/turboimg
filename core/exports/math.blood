@@ -1,0 +1,31 @@
+/// ImageMath and ImageMorph.
+namespace turboimg.exports
+
+/// Runs a program (see `turboimg.ops.math_run`) over `n` pixels. `consts` holds pairs of a register and
+/// its bits; `out` is the register to store and `out_px` its bytes per pixel, 4 or 1.
+@export("ti_math")
+pub fn ti_math(n: u64, code: [u32], consts: [u32], out: u32, out_px: u64, a: [u8], b: [u8], c: [u8], d: [u8], mut dst: [u8]) -> i32 {
+    if n > 0x3fff_ffff_ffff || out > 15 || out_px != 1 && out_px != 4 || dst.len() < n * out_px { return turboimg.BAD_ARG }
+    if code.len() > 4096 || consts.len() > 32 { return turboimg.BAD_ARG }
+    for ins in code {
+        let op = ins & 255
+        if op == turboimg.ops.MATH_LOAD8 || op == turboimg.ops.MATH_LOAD32 {
+            let need = if op == turboimg.ops.MATH_LOAD8 { n } else { n * 4 }
+            let have = match (ins >> 16) & 255 {
+                0 => a.len()
+                1 => b.len()
+                2 => c.len()
+                3 => d.len()
+                _ => return turboimg.BAD_ARG
+            }
+            if have < need { return turboimg.BAD_ARG }
+        } else if op > turboimg.ops.MATH_LOAD32 {
+            return turboimg.BAD_ARG
+        }
+    }
+    if n == 0 { return turboimg.OK }
+    provide { std.tasks.PoolTasks } {
+        turboimg.ops.math_run(turboimg.ops.MathProgram { code, consts, out, out_px }, n, a, b, c, d, mut dst)
+    }
+    turboimg.OK
+}

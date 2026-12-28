@@ -1,0 +1,189 @@
+/// The operators that need more than one instruction: truncation, integer division and power, remainders.
+namespace turboimg.ops
+
+/// The low and high halves as f64. Both conversions are exact.
+@inline(always)
+priv fn low4_i(v: simd<i32, 8>) -> simd<f64, 4> {
+    let a = v.to_array()
+    std.simd.f64x4.from_array([a[0].to_f64(), a[1].to_f64(), a[2].to_f64(), a[3].to_f64()])
+}
+
+@inline(always)
+priv fn high4_i(v: simd<i32, 8>) -> simd<f64, 4> {
+    let a = v.to_array()
+    std.simd.f64x4.from_array([a[4].to_f64(), a[5].to_f64(), a[6].to_f64(), a[7].to_f64()])
+}
+
+@inline(always)
+priv fn low4_f(v: simd<f32, 8>) -> simd<f64, 4> {
+    let a = v.to_array()
+    std.simd.f64x4.from_array([a[0].to_f64(), a[1].to_f64(), a[2].to_f64(), a[3].to_f64()])
+}
+
+@inline(always)
+priv fn high4_f(v: simd<f32, 8>) -> simd<f64, 4> {
+    let a = v.to_array()
+    std.simd.f64x4.from_array([a[4].to_f64(), a[5].to_f64(), a[6].to_f64(), a[7].to_f64()])
+}
+
+@inline(always)
+priv fn trunc4(v: simd<f64, 4>) -> simd<f64, 4> {
+    let a = v.to_array()
+    std.simd.f64x4.from_array([a[0].trunc(), a[1].trunc(), a[2].trunc(), a[3].trunc()])
+}
+
+/// Two halves of whole f64s back to i32, modulo 2^32. Adding 1.5 * 2^52 leaves the integer in the low
+/// bits; a plain `to_i32` saturates, one lane at a time.
+@inline(always)
+priv fn narrow_i(lo: simd<f64, 4>, hi: simd<f64, 4>) -> simd<i32, 8> {
+    let magic = f64s(6755399441055744.0)
+    let a = (lo + magic).to_array()
+    let b = (hi + magic).to_array()
+    std.simd.i32x8.from_array([
+        a[0].to_bits().to_i32(), a[1].to_bits().to_i32(), a[2].to_bits().to_i32(), a[3].to_bits().to_i32(),
+        b[0].to_bits().to_i32(), b[1].to_bits().to_i32(), b[2].to_bits().to_i32(), b[3].to_bits().to_i32(),
+    ])
+}
+
+/// `(INT32)v` on x86: toward zero, and `INT_MIN` for NaN and everything an int can't hold.
+@inline(always)
+priv fn trunc_i(v: simd<f32, 8>) -> simd<i32, 8> {
+    let fits = (v >= f32s(-2147483648.0)) & (v < f32s(2147483648.0))
+    let w = pick_f(fits, v, f32s(-2147483648.0))
+    narrow_i(trunc4(low4_f(w)), trunc4(high4_f(w)))
+}
+
+/// `y ? x / y : 0`. An i32 quotient is never within 2^-31 of the next integer without reaching it, so
+/// the f64 quotient truncates to the right one. `INT_MIN / -1`, which kills Pillow, wraps.
+@inline(always)
+priv fn div_i(x: simd<i32, 8>, y: simd<i32, 8>) -> simd<i32, 8> {
+    let zero = y == i32s(0)
+    let d = pick_i(zero, i32s(1), y)
+    pick_i(zero, i32s(0), narrow_i(trunc4(low4_i(x) / low4_i(d)), trunc4(high4_i(x) / high4_i(d))))
+}
+
+/// `(int)clamp(pow(x, y) + 0.5)`, quirks included: a negative power comes out one too high.
+///
+/// Repeated squaring in f64 is exact up to 2^53, and past an int the answer is clamped anyway.
+@inline(always)
+priv fn pow_i(x: simd<i32, 8>, y: simd<i32, 8>) -> simd<i32, 8> {
+    // Any |x| >= 2 is out of range by the 32nd power; for 0, 1 and -1 only the parity counts.
+    let count = pick_i(y > i32s(33), i32s(32) | (y & i32s(1)), y)
+    let up = narrow_i(pow4(low4_i(x), low4_i(count)), pow4(high4_i(x), high4_i(count)))
+    if !(y < i32s(0)).any() { return up }
+    // Below zero: 1/x^-y + 0.5 truncates to 1 for 1/1 and 1/2, and to 0 otherwise.
+    let odd = (y & i32s(1)) == i32s(1)
+    let one = (x == i32s(1)) | (x == i32s(-1)) & !odd | (x == i32s(2)) & (y == i32s(-1))
+    let down = pick_i(x == i32s(0), i32s(2147483647), pick_i(one, i32s(1), i32s(0)))
+    pick_i(y < i32s(0), down, up)
+}
+
+/// `trunc(clamp(x^k + 0.5))` for whole `k` in `0..=33`.
+@inline(always)
+priv fn pow4(x: simd<f64, 4>, k: simd<f64, 4>) -> simd<f64, 4> {
+    let one = f64s(1.0)
+    let half = f64s(0.5)
+    let left = k
+    let base = x
+    let out = one
+    while (left > f64s(0.0)).any() {
+        let next = trunc4(left * half)
+        // A lane that is done has `next == left / 2 == 0`, so it keeps multiplying by one.
+        out = out * std.simd.f64x4.select(next + next != left, base, one)
+        base = base * base
+        left = std.simd.f64x4.select(left > f64s(0.0), next, f64s(0.0))
+    }
+    let v = out + half
+    let c = std.simd.f64x4.select(v < f64s(-2147483648.0), f64s(-2147483648.0), std.simd.f64x4.select(v > f64s(2147483647.0), f64s(2147483647.0), v))
+    trunc4(c)
+}
+
+/// `y ? fmod(x, y) : 0`. While the quotient stays under 2^28 it is right in f64, and so are the product
+/// and the difference. The few other lanes go to `fmod_slow`.
+@inline(always)
+priv fn mod_f(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let sign = -0x80000000
+    let ax = bits_f(bits_i(x) & i32s(0x7fffffff))
+    let ay = bits_f(bits_i(y) & i32s(0x7fffffff))
+    let easy = (ax / ay < f32s(200000000.0)) & (ay < f32s(3.0e38)) & (ax < f32s(3.0e38))
+    if easy.all() {
+        let lo = rest4(low4_f(ax), low4_f(ay)).to_array()
+        let hi = rest4(high4_f(ax), high4_f(ay)).to_array()
+        let r = std.simd.f32x8.from_array([
+            lo[0].to_f32(), lo[1].to_f32(), lo[2].to_f32(), lo[3].to_f32(), hi[0].to_f32(), hi[1].to_f32(), hi[2].to_f32(), hi[3].to_f32(),
+        ])
+        return bits_f(bits_i(r) | (bits_i(x) & i32s(sign)))
+    }
+    fmod8(x, y)
+}
+
+@inline(always)
+priv fn rest4(x: simd<f64, 4>, y: simd<f64, 4>) -> simd<f64, 4> { x - trunc4(x / y) * y }
+
+@inline(always)
+priv fn bits_i(v: simd<f32, 8>) -> simd<i32, 8> {
+    let a = v.to_array()
+    std.simd.i32x8.from_array([
+        a[0].to_bits().to_i32(), a[1].to_bits().to_i32(), a[2].to_bits().to_i32(), a[3].to_bits().to_i32(),
+        a[4].to_bits().to_i32(), a[5].to_bits().to_i32(), a[6].to_bits().to_i32(), a[7].to_bits().to_i32(),
+    ])
+}
+
+@inline(always)
+priv fn bits_f(v: simd<i32, 8>) -> simd<f32, 8> {
+    let a = v.to_array()
+    std.simd.f32x8.from_array([
+        std.f32.from_bits(a[0].to_u32()), std.f32.from_bits(a[1].to_u32()), std.f32.from_bits(a[2].to_u32()), std.f32.from_bits(a[3].to_u32()),
+        std.f32.from_bits(a[4].to_u32()), std.f32.from_bits(a[5].to_u32()), std.f32.from_bits(a[6].to_u32()), std.f32.from_bits(a[7].to_u32()),
+    ])
+}
+
+@inline(never)
+priv fn fmod8(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let a = x.to_array()
+    let b = y.to_array()
+    let out: [f32; 8] = [0.0; 8]
+    for i in 0..8 { out[i] = fmod_slow(a[i], b[i]) }
+    std.simd.f32x8.from_array(out)
+}
+
+/// The bits of the NaN x86 makes for an invalid operation.
+const NAN_BITS: u32 = 0xffc00000
+
+/// Long division on the mantissas, for any two floats.
+@overflow(wrap)
+priv fn fmod_slow(x: f32, y: f32) -> f32 {
+    if y == 0.0 { return 0.0 }
+    if x.is_nan() || y.is_nan() { return x + y }
+    let ax = x.abs()
+    let ay = y.abs()
+    if ax.is_infinite() { return std.f32.from_bits(NAN_BITS) }
+    if ax < ay { return x }
+    // As multiples of the smallest subnormal, 2^-149: at most 24 bits, shifted by the exponent.
+    let (mx, ex) = split_f(ax)
+    let (my, ey) = split_f(ay)
+    let r = mx % my
+    if ex >= ey {
+        let left = ex - ey
+        while left > 0 && r != 0 {
+            let s = std.num.min(left, 32)
+            r = (r << s) % my
+            left -= s
+        }
+    } else {
+        // Only when both are subnormal or `x` has the smaller exponent, and then x < y returned above.
+        r = mx
+    }
+    let v = r.to_f64() * std.f64.from_bits((ey + 1023 - 149) << 52)
+    let bits = v.to_f32().to_bits() | (x.to_bits() & 0x80000000)
+    std.f32.from_bits(bits)
+}
+
+/// A finite positive float as `m * 2^(e - 149)`.
+@overflow(wrap)
+priv fn split_f(v: f32) -> (u64, u64) {
+    let b = v.to_bits().to_u64()
+    let e = b >> 23
+    if e == 0 { return (b, 0) }
+    ((b & 0x7fffff) | 0x800000, e - 1)
+}
