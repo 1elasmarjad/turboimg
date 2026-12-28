@@ -7,7 +7,7 @@ the pixels, so only the inputs and the result touch memory.
 from __future__ import annotations
 
 import ctypes
-from ctypes import c_uint32
+from ctypes import c_float, c_uint32
 
 from ._core.buffers import Buffer
 from ._core.image import ImagingCore
@@ -82,6 +82,20 @@ def binop(op, out, im1, im2) -> None:
     _apply(op, 2, out, im1, im2)
 
 
+def number_bits(mode: str, value) -> int | None:
+    """The 32 bits a plain number has as a pixel, or None for anything out of the ordinary."""
+    if mode == "I":
+        return value & 0xFFFFFFFF if type(value) is int and -(2**31) <= value < 2**31 else None
+    if type(value) is float or type(value) is int and -(2**31) <= value < 2**31:
+        return c_uint32.from_buffer(c_float(value)).value
+    return None
+
+
+def pixel_bits(core: ImagingCore) -> int:
+    """The bits of the first pixel."""
+    return c_uint32.from_address(core.buf.ptr).value
+
+
 class Node:
     """A value in an expression: pixels we have (`core`), a constant (`bits`), or an instruction over
     other nodes. `mode` is "I", "F", or "L" for whole numbers in 0..255."""
@@ -90,7 +104,9 @@ class Node:
 
     def __init__(self, mode, size, core=None, bits=None, code=None, args=()):
         self.mode, self.size, self.core, self.bits, self.code, self.args = mode, size, core, bits, code, args
-        self.length = 1 + sum(a.length for a in args)
+        self.length = 1
+        for a in args:
+            self.length += a.length
         if self.length > _LONGEST:  # keeps programs short when a loop builds the expression
             for a in args:
                 a.pixels()
@@ -100,11 +116,6 @@ class Node:
     def of(core: ImagingCore) -> Node:
         """`core` as it is now. A later write to it splits the shared buffer and doesn't show here."""
         return Node("L" if core.pixelsize == 1 else core.mode, core.size, core=core.copy())
-
-    @staticmethod
-    def constant(core: ImagingCore, size) -> Node:
-        """The one pixel in `core`, on every pixel of an image."""
-        return Node(core.mode, size, bits=c_uint32.from_address(core.buf.ptr).value)
 
     def convert(self, mode: str) -> Node:
         if mode == self.mode:

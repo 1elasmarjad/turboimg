@@ -58,11 +58,13 @@ class _Operand:
             return node
         else:
             # argument was a constant
+            mode = "F"
             if isinstance(im1, int) and self._im.mode in ("1", "L", "I"):
-                pixel = Image.new("I", (1, 1), im1)
-            else:
-                pixel = Image.new("F", (1, 1), im1)
-            return _imagingmath.Node.constant(pixel.im, self._im.size)
+                mode = "I"
+            bits = _imagingmath.number_bits(mode, im1)
+            if bits is None:  # Image.new knows what else is a colour
+                bits = _imagingmath.pixel_bits(Image.new(mode, (1, 1), im1).im)
+            return _imagingmath.Node(mode, self._im.size, bits=bits)
 
     def _node(self) -> _imagingmath.Node:
         if isinstance(self._im, _imagingmath.Node):
