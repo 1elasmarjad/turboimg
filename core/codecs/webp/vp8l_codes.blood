@@ -259,3 +259,13 @@ pub fn vp8l_read_groups(data: [u8], mut r: Vp8lBits, cache_bits: u64, keep: [u32
     }
     .Some(Vp8lCodes { tables, groups })
 }
+
+/// Whether green alone varies, in every group: such an image is read a byte at a time by libwebp.
+pub fn vp8l_only_green(codes: Vp8lCodes) -> bool {
+    let g = VP8L_GROUP
+    while g <= codes.groups.len() {
+        if codes.groups[g - VP8L_GROUP + 6] == VP8L_FIXED_NONE { return false }
+        g += VP8L_GROUP
+    }
+    true
+}

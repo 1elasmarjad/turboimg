@@ -29,7 +29,7 @@ priv fn vp8l_inner(data: [u8], mut r: Vp8lBits, w: u64, h: u64) -> Option<Vec<u3
     let .Some(codes) = vp8l_read_groups(data, mut r, cache_bits, [0u32], 1) else { return .None }
     let out: Vec<u32> = Vec.filled<u32>(w * h + VP8L_SPILL, 0)
     let meta = Vp8lMeta { bits: 0, across: 0, index: Vec.new() }
-    if !vp8l_pixels(data, mut r, codes, meta, cache_bits, w, h, mut out) { return .None }
+    if !vp8l_pixels(data, mut r, codes, meta, cache_bits, w, h, false, mut out) { return .None }
     .Some(out)
 }
 
@@ -235,7 +235,8 @@ priv fn vp8l_stream(data: [u8], mut r: Vp8lBits, w: u64, h: u64, kind: u64, mut 
     let meta = Vp8lMeta { bits: 0, across: 0, index: Vec.new() }
     let .Some(codes) = vp8l_main_codes(data, mut r, cache_bits, inner, h, mut meta) else { return false }
     let px: Vec<u32> = Vec.filled<u32>(inner * h + VP8L_SPILL, 0)
-    if !vp8l_pixels(data, mut r, codes, meta, cache_bits, inner, h, mut px) { return false }
+    let lenient = kind == VP8L_ALPHA && cache_bits == 0 && list.len() == 1 && list[0].kind == VP8L_PALETTE && vp8l_only_green(codes)
+    if !vp8l_pixels(data, mut r, codes, meta, cache_bits, inner, h, lenient, mut px) { return false }
     vp8l_finish(list, mut px, inner, w, h, kind, mut dst)
     true
 }

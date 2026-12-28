@@ -141,9 +141,10 @@ priv fn vp8l_singles(data: [u8], tables: [u32], mut run: Vp8lRun, stop: u64, lim
 }
 
 /// Decodes `width * height` pixels, as `A << 24 | R << 16 | G << 8 | B`. `out` needs `VP8L_SPILL` more.
-/// False when the data is damaged or short.
+/// False when the data is damaged or short. `lenient` lets the last symbol run over the end, as libwebp
+/// does for the alpha planes it decodes a byte at a time.
 @overflow(wrap)
-pub fn vp8l_pixels(data: [u8], mut bits: Vp8lBits, codes: Vp8lCodes, meta: Vp8lMeta, cache_bits: u64, width: u64, height: u64, mut out: [u32]) -> bool {
+pub fn vp8l_pixels(data: [u8], mut bits: Vp8lBits, codes: Vp8lCodes, meta: Vp8lMeta, cache_bits: u64, width: u64, height: u64, lenient: bool, mut out: [u32]) -> bool {
     let total = width * height
     if out.len() < total + VP8L_SPILL { return false }
     let tables: [u32] = codes.tables
@@ -157,6 +158,7 @@ pub fn vp8l_pixels(data: [u8], mut bits: Vp8lBits, codes: Vp8lCodes, meta: Vp8lM
     let col: u64 = 0
     let row: u64 = 0
     while pos < total {
+        if vp8l_overrun(r) { return false }
         // A group lasts to the end of its tile, or the row; only a copy crosses into another.
         let g = if meta.bits == 0 { 0 } else { meta.index[(row >> meta.bits) * meta.across + (col >> meta.bits)].to_u64() * VP8L_GROUP }
         let t = groups[g..g + VP8L_GROUP]
@@ -183,7 +185,7 @@ pub fn vp8l_pixels(data: [u8], mut bits: Vp8lBits, codes: Vp8lCodes, meta: Vp8lM
             col += run.pos - pos
             pos = run.pos
             if code != 0 {
-                if code == 1 || vp8l_overrun(r) { return false }
+                if code == 1 || (vp8l_overrun(r) && !lenient) { return false }
                 let len = vp8l_extra(data, mut r, code - 256)
                 let d = vp8l_symbol(data, tables, run.dist, mut r)
                 let dist = vp8l_distance(vp8l_extra(data, mut r, d), width)
@@ -200,5 +202,5 @@ pub fn vp8l_pixels(data: [u8], mut bits: Vp8lBits, codes: Vp8lCodes, meta: Vp8lM
         }
     }
     bits = r
-    !vp8l_overrun(r)
+    lenient || !vp8l_overrun(r)
 }

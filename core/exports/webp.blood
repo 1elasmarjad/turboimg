@@ -34,3 +34,21 @@ pub fn ti_webp_lossy_decode(chunk: [u8], alph: [u8], w: u64, h: u64, mut out: [u
     }
     if ok { turboimg.OK } else { turboimg.MALFORMED }
 }
+
+/// The canvas of a `w` x `h` animation after a frame of `fw` x `fh` at (`fx`, `fy`). `prev` is the canvas
+/// before it, empty for a blank one; its rectangle at (`ox`, `oy`) is cleared first if `clear`.
+@export("ti_webp_compose")
+pub fn ti_webp_compose(
+    prev: [u8], ox: u64, oy: u64, ow: u64, oh: u64, clear: i32, frame: [u8], fx: u64, fy: u64, fw: u64, fh: u64,
+    blend: i32, w: u64, h: u64, mut out: [u8],
+) -> i32 {
+    let most: u64 = 1 << 24
+    if w == 0 || h == 0 || w > most || h > most || out.len() < w * h * 4 { return turboimg.BAD_ARG }
+    if prev.len() != 0 && prev.len() < w * h * 4 { return turboimg.BAD_ARG }
+    let old = turboimg.webp.WebpRect { x: ox, y: oy, w: ow, h: oh }
+    let at = turboimg.webp.WebpRect { x: fx, y: fy, w: fw, h: fh }
+    if !turboimg.webp.webp_rect_fits(old, w, h) || !turboimg.webp.webp_rect_fits(at, w, h) { return turboimg.BAD_ARG }
+    if frame.len() < fw * fh * 4 { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.webp.webp_compose(prev, old, clear != 0, frame, at, blend != 0, w, h, mut out) }
+    turboimg.OK
+}
