@@ -80,6 +80,11 @@ Rows are contiguous: `stride = width * pixelsize`. `1`/`L`/`P` 1 byte (`1` store
 - Blood's `sin`/`cos`/`pow` differ from libm in the last bit; where Pillow uses them, match libm.
 - Waking the pool costs 40 us or more and one core copies about 25 GB/s, so a copy under 3 MB stays on one thread.
 
+## The planner
+
+`_core/plan.py` lets an image wait as one colour, or as a table look-up over another image. `point`, `invert`, `blend` and the
+chops merge such plans instead of running them, and reading `im.buf` does the work. `TURBOIMG_PLAN=0` turns it off; test both ways.
+
 ## The connector
 
 `bindings/python/src/connector.c` replaces ctypes' 280 ns per call with about 40. It is optional, uses only Python's
