@@ -134,3 +134,26 @@ def _(P, _none):
 @case("stats", "radial_gradient L", lambda P, size: None)
 def _(P, _none):
     return P.Image.radial_gradient("L")
+
+
+# -- ImageMath ------------------------------------------------------------------------------------
+def math(label, expression, modes="LL"):
+    def setup(P, size):
+        im = photo(P, size, "L")
+        ims = im, im.transpose(P.Image.Transpose.FLIP_LEFT_RIGHT)
+        return {n: x.convert(m) for n, x, m in zip("ab", ims, modes)}
+
+    @case("stats", f"math {label}", setup)
+    def _(P, x):
+        return P.ImageMath.lambda_eval(expression, **x)
+
+
+math("a + b, I", lambda v: v["a"] + v["b"], "II")
+math("a * b, F", lambda v: v["a"] * v["b"], "FF")
+math("average of two L", lambda v: v["convert"]((v["a"] + v["b"]) / 2, "L"))
+math("threshold", lambda v: v["convert"]((v["a"] > 100) * 255, "L"))
+math("weighted, float", lambda v: v["convert"](v["float"](v["a"]) * 0.7 + v["float"](v["b"]) * 0.3, "L"))
+math("gamma", lambda v: v["convert"]((v["float"](v["a"]) / 255) ** 2.2 * 255, "L"))
+math("a / b, I", lambda v: v["a"] / v["b"], "II")
+math("a % 7, F", lambda v: v["a"] % 7, "FF")
+math("a ** 2, I", lambda v: v["a"] ** 2, "II")

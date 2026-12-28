@@ -141,20 +141,20 @@ class _TooBig(Exception):
 
 def _compile(root: Node):
     """`(code, consts, inputs, result register)` for the engine."""
-    order, uses, seen = [], {}, set()
-
-    def visit(node):
-        if id(node) in seen:
-            return
-        seen.add(id(node))
-        if node.core is None:
-            for a in node.args:
-                visit(a)
-                uses[id(a)] = uses.get(id(a), 0) + 1
-        order.append(node)
-
-    visit(root)
-    uses[id(root)] = uses.get(id(root), 0) + 1
+    # Arguments before their users. No recursive closure: it would be a reference cycle that keeps
+    # megabytes of pixels alive until the collector runs.
+    order, uses, seen, stack = [], {id(root): 1}, set(), [(root, False)]
+    while stack:
+        node, ready = stack.pop()
+        if ready:
+            order.append(node)
+        elif id(node) not in seen:
+            seen.add(id(node))
+            stack.append((node, True))
+            if node.core is None:
+                for a in node.args:
+                    uses[id(a)] = uses.get(id(a), 0) + 1
+                    stack.append((a, False))
     code, consts, inputs, slots, reg = [], [], [], {}, {}
     # Constants keep their register through every tile, so they take theirs first.
     for node in order:
