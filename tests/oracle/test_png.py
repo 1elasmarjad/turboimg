@@ -215,6 +215,50 @@ def test_broken_files_fail_the_same(seed):
     agree(file, how)
 
 
+def big_file(writer: str, kind: str, level: int) -> bytes:
+    """Large enough that several threads share its data."""
+    rng = np.random.default_rng(4)
+    w, h = 1600, 1100
+    y, x = np.mgrid[0:h, 0:w]
+    if kind == "smooth":
+        a = np.stack([x // 9 + y // 5, x // 4, (x * y) >> 13], 2) + rng.integers(0, 6, (h, w, 3))
+    else:
+        a = rng.integers(0, 256, (40, 40, 3))[(y // 7) % 40, (x // 3 + y // 50) % 40]
+    image = OurImage if writer == "ours" else RealImage
+    out = io.BytesIO()
+    image.frombytes("RGB", (w, h), a.astype(np.uint8).tobytes()).save(out, "PNG", compress_level=level)
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("level", [1, 6])
+@pytest.mark.parametrize("kind", ["smooth", "tiles"])
+@pytest.mark.parametrize("writer", ["ours", "pillow"])
+def test_large_files_and_broken_ones(writer, kind, level):
+    data = big_file(writer, kind, level)
+    agree(data)
+    rng = np.random.default_rng(level)
+    parts, at = [], 8
+    while at < len(data):
+        n = int.from_bytes(data[at:at + 4], "big")
+        if data[at + 4:at + 8] == b"IDAT":
+            parts.append(data[at + 8:at + 8 + n])
+        at += n + 12
+    stream = b"".join(parts)
+    head = data[:data.index(b"IDAT") - 4]
+
+    def wrap(s: bytes) -> bytes:
+        return head + chunk(b"IDAT", s) + chunk(b"IEND", b"")
+
+    agree(wrap(stream))
+    agree(data[:len(data) * 2 // 3], "cut short")
+    agree(wrap(stream[:len(stream) // 2]), "stream cut short")
+    agree(wrap(stream[:-2]), "checksum cut")
+    agree(wrap(stream[:-1] + bytes([stream[-1] ^ 1])), "checksum")
+    for _ in range(12):  # one flipped bit, with a chunk checksum that says all is well
+        k = int(rng.integers(2, len(stream) - 4))
+        agree(wrap(stream[:k] + bytes([stream[k] ^ (1 << int(rng.integers(8)))]) + stream[k + 1:]), f"bit in byte {k}")
+
+
 @pytest.mark.parametrize("seed", range(60))
 def test_decoder_in_pieces(seed):
     """The bare decoder, fed as `ImageFile.load` might: same answers, same pixels."""
