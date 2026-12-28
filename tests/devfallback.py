@@ -106,7 +106,7 @@ def install() -> None:
                     continue
                 if im.xsize and im.ysize:
                     _copy(im, r, to_real=False)
-                if im.palette is not None:
+                if im.mode in ("P", "PA"):
                     sync_palette(im, r)
 
     class Proxy:
