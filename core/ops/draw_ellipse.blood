@@ -1,0 +1,312 @@
+/// Ellipses, arcs, chords and pies. Pillow traces a quarter of the outline with an integer walk on a
+/// doubled grid and mirrors each row it finishes. The walk stays serial, since each step depends on
+/// the last, but it is only a few hundred steps. The rows it yields can be painted in any order.
+namespace turboimg.ops.draw
+
+/// The walk along a quarter ellipse, one point a step.
+@derive(Copy)
+priv struct Quarter {
+    cx: i32
+    cy: i32
+    ex: i32
+    ey: i32
+    a2: i64
+    b2: i64
+    a2b2: i64
+    done: bool
+}
+
+@overflow(wrap)
+priv fn quarter(a: i32, b: i32) -> Quarter {
+    let a2 = a.to_i64() * a.to_i64()
+    let b2 = b.to_i64() * b.to_i64()
+    Quarter { cx: a, cy: b % 2, ex: a % 2, ey: b, a2: a2, b2: b2, a2b2: a2 * b2, done: a < 0 || b < 0 }
+}
+
+@inline(always) @overflow(wrap)
+priv fn off_curve(q: Quarter, x: i32, y: i32) -> i64 {
+    let xx = x.to_i64()
+    let yy = y.to_i64()
+    let d = q.a2 * yy * yy + q.b2 * xx * xx - q.a2b2
+    if d < 0 { -d } else { d }
+}
+
+/// Moves on to the neighbour nearest the curve: up, up and left, or left.
+@inline @overflow(wrap)
+priv fn advance(mut q: Quarter) {
+    if q.cx == q.ex && q.cy == q.ey {
+        q.done = true
+        return
+    }
+    let nx = q.cx
+    let ny = q.cy + 2
+    if nx > 1 {
+        let best = off_curve(q, nx, ny)
+        let diagonal = off_curve(q, q.cx - 2, q.cy + 2)
+        if best > diagonal {
+            nx = q.cx - 2
+            best = diagonal
+        }
+        if best > off_curve(q, q.cx - 2, q.cy) {
+            nx = q.cx - 2
+            ny = q.cy
+        }
+    }
+    q.cx = nx
+    q.cy = ny
+}
+
+/// Walks a ring row by row, from the center row out. Row `y` holds `-r..=-l` and `l..=r`.
+@derive(Copy)
+pub struct Ring {
+    outer: Quarter
+    inner: Quarter
+    pub y: i32
+    pub l: i32
+    pub r: i32
+    next_y: i32
+    next_l: i32
+    next_r: i32
+    odd: i32
+    over: bool
+}
+
+@overflow(wrap)
+pub fn ring(a: i32, b: i32, w: i32) -> Ring {
+    let outer = quarter(a, b)
+    let odd = a % 2
+    let r = outer.cx
+    let y = outer.cy
+    let over = w < 1 || outer.done
+    if !over { advance(mut outer) }
+    Ring {
+        outer: outer,
+        inner: quarter(a - 2 * (w - 1), b - 2 * (w - 1)),
+        y: 0,
+        l: 0,
+        r: 0,
+        next_y: y,
+        next_l: odd,
+        next_r: r,
+        odd: odd,
+        over: over,
+    }
+}
+
+/// Steps to the next row. False when there is none.
+@inline @overflow(wrap)
+pub fn next_row(mut s: Ring) -> bool {
+    if s.over { return false }
+    s.y = s.next_y
+    s.l = s.next_l
+    s.r = s.next_r
+    while !s.outer.done && s.outer.cy <= s.y { advance(mut s.outer) }
+    if s.outer.done {
+        s.over = true
+    } else {
+        s.next_r = s.outer.cx
+        s.next_y = s.outer.cy
+        advance(mut s.outer)
+    }
+    while !s.inner.done && s.inner.cy <= s.y {
+        s.l = s.inner.cx
+        advance(mut s.inner)
+    }
+    if s.inner.done {
+        s.next_l = s.odd
+    } else {
+        s.next_l = s.inner.cx
+        advance(mut s.inner)
+    }
+    true
+}
+
+/// One ring to paint: its box's corner, its doubled radii, how thick it is and what cuts it.
+@derive(Copy)
+pub struct Job {
+    pub x0: i32
+    pub y0: i32
+    pub a: i32
+    pub b: i32
+    pub w: i32
+    pub k: Clip
+}
+
+pub const NO_JOB: Job = Job { x0: 0, y0: 0, a: -1, b: -1, w: 0, k: NO_CLIP }
+
+/// A guess at how many bytes a job touches.
+@overflow(wrap)
+pub fn job_bytes(c: Canvas, j: Job) -> u64 {
+    if j.a < 0 || j.b < 0 { return 0 }
+    let tall = std.num.min(j.b.to_i64() + 1, c.h).to_u64()
+    let thick = 2 * std.num.max(j.w, 0).to_i64()
+    let wide = std.num.min(std.num.min(j.a.to_i64() + 1, thick), c.w).to_u64()
+    tall * (wide * c.px + (if j.k.form == NONE { 32 } else { 256 }))
+}
+
+@inline @overflow(wrap)
+priv fn piece(mut px: [u8], c: Canvas, o: Job, lo: i32, y: i32, hi: i32) {
+    let row = (o.y0 + (y + o.b) / 2).to_i64()
+    if row < c.top || row >= c.end { return }
+    if o.k.form == NONE {
+        hline(mut px, c, (o.x0 + (lo + o.a) / 2).to_i64(), row, (o.x0 + (hi + o.a) / 2).to_i64())
+        return
+    }
+    let out: [Span; 3] = [Span { lo: 0, hi: 0 }; 3]
+    let n = clip_span(o.k, Span { lo: lo, hi: hi }, y, mut out)
+    for i in 0..n {
+        let s = out[i]
+        hline(mut px, c, (o.x0 + (s.lo + o.a) / 2).to_i64(), row, (o.x0 + (s.hi + o.a) / 2).to_i64())
+    }
+}
+
+/// Paints row `y` of a ring, on one side of the center.
+@inline @overflow(wrap)
+priv fn ring_row(mut px: [u8], c: Canvas, o: Job, y: i32, l: i32, r: i32) {
+    if l <= 1 && r > 0 && o.k.form == NONE {
+        // The halves touch: one run instead of two.
+        piece(mut px, c, o, -r, y, r)
+        return
+    }
+    if l > 0 || l < r { piece(mut px, c, o, if l == 0 { 2 } else { l }, y, r) }
+    piece(mut px, c, o, -r, y, -l)
+}
+
+/// The rows of the walk that can show on the canvas, as distances from the center row: `lo..=hi`.
+@overflow(wrap)
+priv fn seen(c: Canvas, o: Job) -> Span {
+    // Row = y0 + (b +- y) / 2, so y = 2 * (row - y0) - b on either side.
+    let t = 2 * (c.top - o.y0.to_i64()) - o.b.to_i64()
+    let e = 2 * (c.end - 1 - o.y0.to_i64()) - o.b.to_i64()
+    if t > o.b.to_i64() || e < -(o.b.to_i64()) { return Span { lo: 1, hi: 0 } }
+    let far = std.num.max(if t < 0 { -t } else { t }, if e < 0 { -e } else { e })
+    let near: i64 = if t <= 0 && e >= 0 { 0 } else { std.num.min(if t < 0 { -t } else { t }, if e < 0 { -e } else { e }) }
+    Span { lo: near.to_i32(), hi: std.num.min(far, o.b.to_i64()).to_i32() }
+}
+
+/// A whole ring on the calling thread.
+@overflow(wrap)
+pub fn ring_serial(mut px: [u8], c: Canvas, o: Job) {
+    if o.a < 0 || o.b < 0 { return }
+    let v = seen(c, o)
+    if v.lo > v.hi { return }
+    let s = ring(o.a, o.b, o.w)
+    while next_row(mut s) {
+        if s.y > v.hi { return }
+        if s.y < v.lo { continue }
+        if s.y > 0 { ring_row(mut px, c, o, s.y, s.l, s.r) }
+        ring_row(mut px, c, o, -s.y, s.l, s.r)
+    }
+}
+
+/// A large ring: the walk fills a table of rows, then threads share the image's rows.
+@overflow(wrap)
+pub fn ring_shared(mut px: [u8], c: Canvas, o: Job) needs { std.tasks.Tasks } {
+    if o.a < 0 || o.b < 0 { return }
+    let v = seen(c, o)
+    if v.lo > v.hi { return }
+    let first: i32 = v.lo - (v.lo - o.b) % 2
+    let table: Vec<Span> = Vec.with_capacity<Span>(((v.hi - first) / 2 + 2).to_u64())
+    let s = ring(o.a, o.b, o.w)
+    while next_row(mut s) {
+        if s.y > v.hi { break }
+        if s.y >= first { table.push(Span { lo: s.l, hi: s.r }) }
+    }
+    let rows = table.view_of()
+    let from = std.num.max(o.y0.to_i64(), c.top)
+    let to = std.num.min(o.y0.to_i64() + o.b.to_i64() + 1, c.end)
+    if to <= from { return }
+    let h = (to - from).to_u64()
+    let cost: u64 = if c.kind == BLEND { 3 } else { 1 }
+    let row_bytes = job_bytes(c, o) / h + 1
+    let step = turboimg.par.rows_per_chunk(row_bytes, h, cost, std.tasks.Tasks.width())
+    let at = from.to_u64() * c.stride
+    std.tasks.par_for_chunks_mut(mut px[at..at + h * c.stride], step * c.stride) { i, mut band =>
+        let top = from + (i * step).to_i64()
+        let part = Canvas { top: top, end: top + (band.len() / c.stride).to_i64(), ..c }
+        table_rows(mut band, part, o, rows, first)
+    }
+}
+
+@overflow(wrap)
+priv fn table_rows(mut px: [u8], c: Canvas, o: Job, rows: [Span], first: i32) {
+    for row in c.top..c.end {
+        let y = 2 * (row.to_i32() - o.y0) - o.b
+        let i = ((if y < 0 { -y } else { y }) - first) / 2
+        if i >= 0 && i.to_u64() < rows.len() {
+            let s = rows[i.to_u64()]
+            ring_row(mut px, c, o, y, s.lo, s.hi)
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn ellipse_job(x0: i32, y0: i32, x1: i32, y1: i32, fill: bool, width: i32) -> Job {
+    let a = x1 - x0
+    let b = y1 - y0
+    Job { x0: x0, y0: y0, a: a, b: b, w: if fill { a + b } else { width }, k: NO_CLIP }
+}
+
+/// Handles the angles every shape treats alike: a full turn is an ellipse and none is nothing.
+/// Gives -1 when there is a real cut to make.
+priv fn whole_or_none(g: Angles, whole: Job, mut out: [Job]) -> i64 {
+    if g.al + 360.0 == g.ar {
+        out[0] = whole
+        return 1
+    }
+    if g.al == g.ar { 0 } else { -1 }
+}
+
+pub fn arc_jobs(x0: i32, y0: i32, x1: i32, y1: i32, w: i32, t: [f64], mut out: [Job]) -> u64 {
+    let o = ellipse_job(x0, y0, x1, y1, false, w)
+    let n = whole_or_none(angles_from(t[0..8]), o, mut out)
+    if n >= 0 { return n.to_u64() }
+    if o.a < 0 || o.b < 0 { return 0 }
+    out[0] = Job { k: arc_clip(o.a, o.b, angles_from(t[8..16]), angles_from(t[16..24])), ..o }
+    1
+}
+
+@overflow(wrap)
+pub fn chord_jobs(x0: i32, y0: i32, x1: i32, y1: i32, fill: bool, w: i32, t: [f64], mut out: [Job]) -> u64 {
+    let g = angles_from(t[0..8])
+    let o = ellipse_job(x0, y0, x1, y1, fill, w)
+    let n = whole_or_none(g, o, mut out)
+    if n >= 0 { return n.to_u64() }
+    if o.a < 0 || o.b < 0 { return 0 }
+    let solid = o.a + o.b + 1
+    let k = chord_clip(o.a, o.b, g)
+    if fill {
+        out[0] = Job { w: solid, k: k, ..o }
+        return 1
+    }
+    out[0] = Job { w: solid, k: chord_line_clip(o.a, o.b, w, g), ..o }
+    out[1] = Job { k: k, ..o }
+    2
+}
+
+/// `lround(v / 2.0)`: halves go away from zero.
+@overflow(wrap)
+priv fn half_round(v: i32) -> i32 { ((if v < 0 { v.to_i64() - 1 } else { v.to_i64() + 1 }) / 2).to_i32() }
+
+/// A pie outline is two straight sides, a dot where they meet and the arc.
+@overflow(wrap)
+pub fn pie_jobs(x0: i32, y0: i32, x1: i32, y1: i32, fill: bool, w: i32, t: [f64], mut out: [Job]) -> u64 {
+    let g = angles_from(t[0..8])
+    let o = ellipse_job(x0, y0, x1, y1, fill, w)
+    let n = whole_or_none(g, o, mut out)
+    if n >= 0 { return n.to_u64() }
+    if fill {
+        if o.a < 0 || o.b < 0 { return 0 }
+        out[0] = Job { k: pie_clip(o.a, o.b, g), ..o }
+        return 1
+    }
+    let solid = o.a + o.b + 1
+    let xc = half_round(x0 + x1 - w)
+    let yc = half_round(y0 + y1 - w)
+    out[0] = ellipse_job(xc, yc, xc + w - 1, yc + w - 1, true, 0)
+    if o.a < 0 || o.b < 0 { return 1 }
+    out[1] = Job { w: solid, k: pie_side_clip(o.a, o.b, w, g.sl, g.cl), ..o }
+    out[2] = Job { w: solid, k: pie_side_clip(o.a, o.b, w, g.sr, g.cr), ..o }
+    out[3] = Job { k: pie_clip(o.a, o.b, g), ..o }
+    4
+}
