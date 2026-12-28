@@ -332,8 +332,10 @@ pub fn inflate_parallel(input: [u8], real: u64, mut scratch: [u8], mut out: [u8]
     let share = need / count
     let starts: Vec<u64> = Vec.filled(count, 0)
     let look = starts.view_of_mut()
-    // A drawing may compress into a few long blocks. Then one thread is faster, so look before starting.
+    // A drawing may compress into a few long blocks. Then one thread is faster, so look before
+    // starting; a small one is done before the looking would be.
     let drawing = size / real >= 8
+    if drawing && real < 500_000 { return false }
     if drawing {
         std.tasks.par_for_chunks_mut(mut look, 1) { i, mut s =>
             let to = std.num.min(16 + (i + 1) * step, (real - 4) * 8)

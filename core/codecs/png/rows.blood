@@ -71,53 +71,78 @@ pub fn decode_rows(raw: [u8], at: u64, f: Format, w: u64, h: u64, mut out: [u8])
         for _ in 0..bands * 8 { progress.push(std.sync.Atomic.new(0u64)) }
         for _ in 0..bands * words { edges.push(std.sync.Atomic.new(0u64)) }
     }
-    let done = progress.view_of()
-    let last_rows = edges.view_of()
+    let wave = Wave { progress: progress.view_of(), edges: edges.view_of(), words, tile, bands }
     let bad = std.sync.Atomic.new(0u32)
-    let never = std.sync.WaitFlag.new()
     std.tasks.par_for_chunks_mut(mut out[0..stride * h], rows * stride) { band, mut part =>
         let y0 = band * rows
         let y1 = y0 + part.len() / stride
-        let wait = band > 0 && raw[at + y0 * (row + 1)] > 1
         // Row 0 is the last row of the band above. Pixels that need unpacking gather here whole;
         // others only pass through on the first row, and then go straight to `part`.
         let line = job.w * job.px + if f.direct() { 0 } else { 16 }
         let own: Vec<u8> = Vec.filled(line * (if f.direct() { 2 } else { y1 - y0 + 1 }) + 16, 0)
         let side = own.view_of_mut()
-        let x: u64 = 0
-        let count: u64 = 0
-        while x < w {
-            let n = std.num.min(tile, w - x)
-            let from = if f.direct() { x * job.px } else { x * f.bits / 8 }
-            let to = if f.direct() { (x + n) * job.px } else { ((x + n) * f.bits + 7) / 8 }
-            if wait {
-                let turns: u32 = 0
-                while done[(band - 1) * 8].load(.Acquire) <= count {
-                    // A wait this long means the other thread lost its core. Give up ours for a while.
-                    turns += 1
-                    if turns > 50_000 { let _ = never.wait_timeout(20_000) }
-                }
-                collect(last_rows, (band - 1) * words, mut side, from, to)
-            }
-            let good = if f.direct() {
-                tile_direct(raw, job, y0, y1, x, n, mut side, mut part)
-            } else {
-                tile_unpacked(raw, job, y0, y1, x, n, line, mut side, mut part)
-            }
-            if !good { bad.store(1, .Relaxed) }
-            if band + 1 < bands {
-                if f.direct() {
-                    publish(part[part.len() - stride..part.len()], from, to, last_rows, band * words)
-                } else {
-                    publish(side[(y1 - y0) * line..(y1 - y0 + 1) * line], from, to, last_rows, band * words)
-                }
-                done[band * 8].store(count + 1, .Release)
-            }
-            x += n
-            count += 1
-        }
+        // From the first row that does not look up, a band can start at once, and it lets the next
+        // band go early. The rows before that one come last.
+        let k = y0
+        if band > 0 { while k < y1 && raw[at + k * (row + 1)] > 1 { k += 1 } }
+        if k == y1 { k = y0 }
+        let skip = k - y0
+        let looks_up = band > 0 && raw[at + k * (row + 1)] > 1
+        let from = if f.direct() { 0 } else { skip * line }
+        let ends = side.len()
+        let whole = part.len()
+        let good = run_band(raw, job, k, y1, wave, band, looks_up, true, line, mut side[from..ends], mut part[skip * stride..whole])
+        if skip > 0 && !run_band(raw, job, y0, k, wave, band, true, false, line, mut side, mut part[0..skip * stride]) { good = false }
+        if !good { bad.store(1, .Relaxed) }
     }
     bad.load(.Relaxed) == 0
+}
+
+/// How far each band is, and its last row once done, for the band below.
+@derive(Copy)
+priv struct Wave { progress: [std.sync.Atomic<u64>], edges: [std.sync.Atomic<u64>], words: u64, tile: u64, bands: u64 }
+
+/// Rows `y0..y1` of a band, tile by tile. With `wait`, each tile waits for the one above it; with
+/// `tell`, the band below learns of each.
+@overflow(wrap)
+priv fn run_band(raw: [u8], j: Job, y0: u64, y1: u64, wave: Wave, band: u64, wait: bool, tell: bool, line: u64, mut side: [u8], mut part: [u8]) -> bool {
+    let f = j.f
+    let stride = j.w * f.px
+    let good = true
+    let x: u64 = 0
+    let count: u64 = 0
+    let never = std.sync.WaitFlag.new()
+    while x < j.w {
+        let n = std.num.min(wave.tile, j.w - x)
+        let from = if f.direct() { x * j.px } else { x * f.bits / 8 }
+        let to = if f.direct() { (x + n) * j.px } else { ((x + n) * f.bits + 7) / 8 }
+        if wait {
+            let turns: u32 = 0
+            while wave.progress[(band - 1) * 8].load(.Acquire) <= count {
+                // A wait this long means the other thread lost its core. Give up ours for a while.
+                turns += 1
+                if turns > 50_000 { let _ = never.wait_timeout(20_000) }
+            }
+            collect(wave.edges, (band - 1) * wave.words, mut side, from, to)
+        }
+        let fine = if f.direct() {
+            tile_direct(raw, j, y0, y1, x, n, mut side, mut part)
+        } else {
+            tile_unpacked(raw, j, y0, y1, x, n, line, mut side, mut part)
+        }
+        if !fine { good = false }
+        if tell && band + 1 < wave.bands {
+            if f.direct() {
+                publish(part[part.len() - stride..part.len()], from, to, wave.edges, band * wave.words)
+            } else {
+                publish(side[(y1 - y0) * line..(y1 - y0 + 1) * line], from, to, wave.edges, band * wave.words)
+            }
+            wave.progress[band * 8].store(count + 1, .Release)
+        }
+        x += n
+        count += 1
+    }
+    good
 }
 
 @inline
