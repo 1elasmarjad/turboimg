@@ -348,7 +348,20 @@ def save(im, mode: str, rawmode: str, config: tuple, prefix: bytes) -> memoryvie
     return encoder.compress(prefix)
 
 
+def _blank(mode: str, size: tuple[int, int]):
+    """An image with undefined pixels, for `load` to fill or its caller to `clear`."""
+    from .image import ImagingCore
+
+    return ImagingCore(mode, size, zero=False)
+
+
+def _clear(im) -> None:
+    ctypes.memset(im.wptr(), 0, im.nbytes)
+
+
 def install(cls, module) -> None:
+    cls.clear = _clear
+    module.zip_blank = _blank
     module.zip_decoder = ZipDecoder
     module.zip_encoder = ZipEncoder
     module.zip_load = load

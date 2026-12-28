@@ -304,7 +304,7 @@ priv fn resolve(src: [u8], meaning: [u8], mut dst: [u8]) -> bool {
 
 /// How many stretches to cut a stream into; fewer than 3 are not worth it.
 priv fn pieces_for(real: u64, size: u64, threads: u64) -> u64 {
-    std.num.min(threads, std.num.min(real / 6_000, size / 100_000))
+    std.num.min(threads * 3 / 2, std.num.min(real / 6_000, size / 100_000))
 }
 
 /// Scratch bytes `inflate_parallel` needs, or 0 if it would decline.

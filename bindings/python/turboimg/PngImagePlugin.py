@@ -1007,10 +1007,21 @@ class PngImageFile(ImageFile.ImageFile):
             self.decoderconfig = self.decoderconfig + (1,)
 
         self.__idat = self.__prepare_idat  # used by load_read()
+        self.__blank = self._im is None and hasattr(Image.core, "zip_blank")
+        if self.__blank:
+            # turboimg: no use clearing memory that load_at_once() will write anyway
+            self.im = Image.core.zip_blank(self.mode, self.size)
         ImageFile.ImageFile.load_prepare(self)
 
     def load_at_once(self) -> bool:
         """internal: read and decode every chunk of this image's data together"""
+        if self.__load_whole():
+            return True
+        if self.__blank:
+            self.im.clear()
+        return False
+
+    def __load_whole(self) -> bool:
         load = getattr(Image.core, "zip_load", None)
         if load is None or self.png is None or self.fp is None or len(self.tile) != 1:
             return False
@@ -1018,6 +1029,8 @@ class PngImageFile(ImageFile.ImageFile):
             return False
         if self.png.queue:
             return False
+        if self.__blank and self.tile[0][1] != (0, 0, *self.size):
+            self.im.clear()
         done = load(
             self.im,
             self.fp,
