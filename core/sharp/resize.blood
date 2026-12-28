@@ -1,0 +1,397 @@
+/// Shrinks pictures the way `vips_resize` does: rows first, then columns.
+///
+/// Each worker takes a run of output rows and does both passes on it, so nothing bigger than a few
+/// rows is ever held between them. Both 8-bit passes sum pairs of samples with 16-bit weights.
+namespace turboimg.sharp
+
+/// Shrink to `ax.to` by `ay.to`.
+pub fn shrink(move im: Img, ax: Axis, ay: Axis) -> Img needs { std.tasks.Tasks } {
+    let bands = im.bands
+    let out_n = ax.to * ay.to * bands
+    let cost = (ax.box + ax.points + 1) * 2 + (im.w / ax.to + 1) * (ay.points + ay.box)
+    let step = turboimg.par.chunk_bytes(ax.to * bands, ay.to, cost, std.tasks.Tasks.width())
+    if im.is8() {
+        let table = if bands == 3 || bands == 4 { quad_table(ax) } else { [] }
+        let quads = table.view_of()
+        let src = im.b.view_of()
+        let out: Vec<u8> = Vec.filled(out_n, 0)
+        std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+            strip_u8(src, bands, ax, ay, quads, i * step / (ax.to * bands), mut band)
+        }
+        return Img.of_u8(ax.to, ay.to, bands, im.space, move out)
+    }
+    let src = im.f.view_of()
+    let out: Vec<f32> = Vec.filled(out_n, 0.0)
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        strip_f32(src, bands, ax, ay, i * step / (ax.to * bands), mut band)
+    }
+    if im.fmt.is_int() { round_down(mut out, im.fmt) }
+    Img.of_f32(ax.to, ay.to, bands, im.fmt, im.space, move out)
+}
+
+/// Integer formats round to nearest at the end of each pass; one rounding at the end is within one.
+priv fn round_down(mut f: Vec<f32>, fmt: Fmt) needs { std.tasks.Tasks } {
+    let (lo, hi) = fmt.range()
+    let step = turboimg.par.chunk_bytes(1024, f.len() / 1024 + 1, 4, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut f[..], step) { i, mut band =>
+        let _ = i
+        for k in 0..band.len() { band[k] = std.num.clamp((band[k] + 0.5).floor(), lo, hi) }
+    }
+}
+
+// ---- 8-bit ----
+
+/// Weights laid out for the 3 and 4 band column kernel: sixteen values per four taps, each pair
+/// repeated once per band.
+priv fn quad_table(ax: Axis) -> Vec<i16> {
+    let out: Vec<i16> = []
+    if ax.points == 0 { return out }
+    let n = ax.points
+    let groups = (n + 3) / 4
+    for p in 0..PHASES + 1 {
+        for g in 0..groups {
+            let w = [0i16; 4]
+            for k in 0..4u64 {
+                if g * 4 + k < n { w[k] = ax.fixed[p * n + g * 4 + k] }
+            }
+            for _ in 0..4u64 {
+                out.push(w[0])
+                out.push(w[1])
+            }
+            for _ in 0..4u64 {
+                out.push(w[2])
+                out.push(w[3])
+            }
+        }
+    }
+    out
+}
+
+priv fn strip_u8(src: [u8], bands: u64, ax: Axis, ay: Axis, quads: [i16], first: u64, mut out: [u8]) {
+    let row_in = ax.from * bands
+    let row_out = ax.to * bands
+    let rows = out.len() / row_out
+    let (lo, hi) = ay.span(first, first + rows)
+    let boxed: Vec<u8> = []
+    if ay.box > 1 {
+        boxed = Vec.filled((hi - lo) * row_in, 0)
+        let sums: Vec<u32> = Vec.filled(row_in, 0)
+        for y in lo..hi {
+            box_rows(src, row_in, y * ay.box, ay.box, ay.from, mut sums[..], mut boxed[(y - lo) * row_in..(y - lo + 1) * row_in])
+        }
+    }
+    let base = if ay.box > 1 { boxed.view_of() } else { src }
+    let base_row = if ay.box > 1 { lo } else { 0 }
+    let tall: Vec<u8> = Vec.filled(row_in, 0)
+    let pad = ax.points * bands
+    // Room for the taps that hang off each end, plus what a vector load may read past them.
+    let wide: Vec<u8> = Vec.filled(pad * 2 + ax.mid * bands + 32, 0)
+    let offs: Vec<u64> = Vec.filled(ay.points, 0)
+    for y in 0..rows {
+        let oy = first + y
+        if ay.points > 0 {
+            for k in 0..ay.points {
+                let line = std.num.clamp(ay.start[oy].to_i64() + k.to_i64(), 0, (ay.mid - 1).to_i64()).to_u64()
+                offs[k] = (line - base_row) * row_in
+            }
+            let p = ay.phase[oy].to_u64() * ay.points
+            sum_rows(base, offs.view_of(), ay.fixed[p..p + ay.points], mut tall[..])
+        } else {
+            std.slice.copy_bytes(mut tall[..], base[(oy - base_row) * row_in..(oy - base_row + 1) * row_in])
+        }
+        let line = tall.view_of()
+        if ax.points == 0 {
+            if ax.box == 1 { std.slice.copy_bytes(mut out[y * row_out..(y + 1) * row_out], line) }
+            else { box_cols(line, bands, ax.box, ax.from, mut out[y * row_out..(y + 1) * row_out]) }
+            continue
+        }
+        if ax.box == 1 { std.slice.copy_bytes(mut wide[pad..pad + row_in], line) }
+        else { box_cols(line, bands, ax.box, ax.from, mut wide[pad..pad + ax.mid * bands]) }
+        hang_edges(mut wide[..], bands, ax.points, ax.mid)
+        if bands == 3 || bands == 4 { sum_cols_quad(wide.view_of(), bands, ax, quads, mut out[y * row_out..(y + 1) * row_out]) }
+        else { sum_cols(wide.view_of(), bands, ax, mut out[y * row_out..(y + 1) * row_out]) }
+    }
+}
+
+/// Repeat the first and last pixel into the margins.
+priv fn hang_edges(mut row: [u8], bands: u64, n: u64, w: u64) {
+    let last = (n + w - 1) * bands
+    for i in 0..n {
+        for k in 0..bands {
+            row[i * bands + k] = row[n * bands + k]
+            row[(n + w + i) * bands + k] = row[last + k]
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn box_mean(sum: u32, amend: u32, mult: u32) -> u8 { ((sum + amend) * mult >> 24).to_u8() }
+
+@inline
+@overflow(wrap)
+priv fn box_mult(n: u64) -> u32 { (4294967296u64 / (256 * n)).to_u32() }
+
+/// Average `n` rows starting at `y`, repeating the last row if they run off the end.
+@overflow(wrap)
+priv fn box_rows(src: [u8], stride: u64, y: u64, n: u64, h: u64, mut sums: [u32], mut out: [u8]) {
+    for i in 0..sums.len() { sums[i] = 0 }
+    for k in 0..n {
+        let line = std.num.min(y + k, h - 1) * stride
+        add_row(src[line..line + stride], mut sums)
+    }
+    let mult = box_mult(n)
+    let amend = (n / 2).to_u32()
+    let m = std.num.min(out.len(), sums.len())
+    for i in 0..m { out[i] = box_mean(sums[i], amend, mult) }
+}
+
+@inline
+@overflow(wrap)
+priv fn add_row(s: [u8], mut sums: [u32]) {
+    let n = std.num.min(s.len(), sums.len())
+    for i in 0..n { sums[i] = sums[i] + s[i].to_u32() }
+}
+
+@overflow(wrap)
+priv fn box_cols(src: [u8], bands: u64, n: u64, w: u64, mut out: [u8]) {
+    let mult = box_mult(n)
+    let amend = (n / 2).to_u32()
+    let count = out.len() / bands
+    let whole = std.num.min(count, w / n)
+    if bands == 3 {
+        for x in 0..whole {
+            let a: u32 = 0
+            let b: u32 = 0
+            let c: u32 = 0
+            let run = src[x * n * 3..(x + 1) * n * 3]
+            let i: u64 = 0
+            while i + 3 <= run.len() {
+                a += run[i].to_u32()
+                b += run[i + 1].to_u32()
+                c += run[i + 2].to_u32()
+                i += 3
+            }
+            out[x * 3] = box_mean(a, amend, mult)
+            out[x * 3 + 1] = box_mean(b, amend, mult)
+            out[x * 3 + 2] = box_mean(c, amend, mult)
+        }
+    }
+    for x in (if bands == 3 { whole } else { 0 })..count {
+        for k in 0..bands {
+            let sum: u32 = 0
+            for i in 0..n { sum += src[std.num.min(x * n + i, w - 1) * bands + k].to_u32() }
+            out[x * bands + k] = box_mean(sum, amend, mult)
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn plus(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { a + b }
+
+/// `[a0 b0 a1 b1 ...]` for the low and high halves of two byte runs.
+@inline(always)
+priv fn weave(a: simd<u8, 16>, b: simd<u8, 16>) -> (simd<i16, 16>, simd<i16, 16>) {
+    let p = a.to_array()
+    let q = b.to_array()
+    let lo = std.simd.u8x16.from_array([p[0], q[0], p[1], q[1], p[2], q[2], p[3], q[3], p[4], q[4], p[5], q[5], p[6], q[6], p[7], q[7]])
+    let hi = std.simd.u8x16.from_array([p[8], q[8], p[9], q[9], p[10], q[10], p[11], q[11], p[12], q[12], p[13], q[13], p[14], q[14], p[15], q[15]])
+    (std.simd.i16x16.widen_u8(lo), std.simd.i16x16.widen_u8(hi))
+}
+
+/// Clamp sixteen sums to bytes and store them.
+@inline(always)
+@overflow(wrap)
+priv fn store16(a: simd<i32, 8>, b: simd<i32, 8>, mut dst: [u8], at: u64) {
+    let p = std.simd.i32x8.clamp(a, 0, 255).to_array()
+    let q = std.simd.i32x8.clamp(b, 0, 255).to_array()
+    std.simd.u8x16.from_array([
+        p[0].to_u8(), p[1].to_u8(), p[2].to_u8(), p[3].to_u8(), p[4].to_u8(), p[5].to_u8(), p[6].to_u8(), p[7].to_u8(),
+        q[0].to_u8(), q[1].to_u8(), q[2].to_u8(), q[3].to_u8(), q[4].to_u8(), q[5].to_u8(), q[6].to_u8(), q[7].to_u8(),
+    ]).store(mut dst, at)
+}
+
+@inline
+@overflow(wrap)
+priv fn pair_weight(a: i16, b: i16) -> simd<i16, 16> {
+    std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b])
+}
+
+/// One output row: a weighted sum of the rows at `offs`.
+@overflow(wrap)
+pub fn sum_rows(src: [u8], offs: [u64], w: [i16], mut out: [u8]) {
+    sum_rows_shift(src, offs, w, 12, 0, mut out)
+}
+
+/// The same with the fixed point at `bits` and `add` added to each result before clamping.
+@overflow(wrap)
+pub fn sum_rows_shift(src: [u8], offs: [u64], w: [i16], bits: u32, add: i32, mut out: [u8]) {
+    let n = std.num.min(offs.len(), w.len())
+    let len = out.len()
+    // Folding `add` into the rounding term keeps it out of the loop.
+    let half = (1u32 << (bits - 1)).to_i32() + (add << bits.to_i32())
+    let sh = std.simd.i32x8.splat(bits.to_i32())
+    let x: u64 = 0
+    while x + 16 <= len {
+        let s0 = std.simd.i32x8.splat(half)
+        let s1 = s0
+        let i: u64 = 0
+        while i + 2 <= n {
+            let k = pair_weight(w[i], w[i + 1])
+            let (lo, hi) = weave(std.simd.u8x16.load(src, offs[i] + x), std.simd.u8x16.load(src, offs[i + 1] + x))
+            s0 = plus(s0, lo.madd(k))
+            s1 = plus(s1, hi.madd(k))
+            i += 2
+        }
+        if i < n {
+            let k = pair_weight(w[i], 0)
+            let (lo, hi) = weave(std.simd.u8x16.load(src, offs[i] + x), std.simd.u8x16.splat(0))
+            s0 = plus(s0, lo.madd(k))
+            s1 = plus(s1, hi.madd(k))
+        }
+        store16(s0 >> sh, s1 >> sh, mut out, x)
+        x += 16
+    }
+    while x < len {
+        let s = half
+        for i in 0..n { s += w[i].to_i32() * src[offs[i] + x].to_i32() }
+        out[x] = std.num.clamp(s >> bits.to_i32(), 0, 255).to_u8()
+        x += 1
+    }
+}
+
+/// Four taps of a 3 or 4 band row, paired up by band for `madd`.
+@inline(always)
+priv fn quad(row: [u8], at: u64, three: bool) -> simd<i16, 16> {
+    let p = std.simd.u8x16.load(row, at).to_array()
+    let v = if three {
+        std.simd.u8x16.from_array([p[0], p[3], p[1], p[4], p[2], p[5], 0, 0, p[6], p[9], p[7], p[10], p[8], p[11], 0, 0])
+    } else {
+        std.simd.u8x16.from_array([p[0], p[4], p[1], p[5], p[2], p[6], p[3], p[7], p[8], p[12], p[9], p[13], p[10], p[14], p[11], p[15]])
+    }
+    std.simd.i16x16.widen_u8(v)
+}
+
+@overflow(wrap)
+priv fn sum_cols_quad(row: [u8], bands: u64, ax: Axis, quads: [i16], mut out: [u8]) {
+    let n = ax.points
+    let groups = (n + 3) / 4
+    let three = bands == 3
+    let starts = ax.start.view_of()
+    let phases = ax.phase.view_of()
+    for x in 0..ax.to {
+        let at = (starts[x].to_i64() + n.to_i64()).to_u64() * bands
+        let k = phases[x].to_u64() * groups * 16
+        let sum = std.simd.i32x8.splat(0)
+        for g in 0..groups {
+            sum = plus(sum, quad(row, at + g * 4 * bands, three).madd(std.simd.i16x16.load_slice(quads, k + g * 16)))
+        }
+        let s = sum.to_array()
+        let o = x * bands
+        out[o] = clip12(s[0] + s[4])
+        out[o + 1] = clip12(s[1] + s[5])
+        out[o + 2] = clip12(s[2] + s[6])
+        if !three { out[o + 3] = clip12(s[3] + s[7]) }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn clip12(s: i32) -> u8 { std.num.clamp((s + 2048) >> 12, 0, 255).to_u8() }
+
+@overflow(wrap)
+priv fn sum_cols(row: [u8], bands: u64, ax: Axis, mut out: [u8]) {
+    let n = ax.points
+    for x in 0..ax.to {
+        let at = (ax.start[x].to_i64() + n.to_i64()).to_u64() * bands
+        let p = ax.phase[x].to_u64() * n
+        let w = ax.fixed[p..p + n]
+        for k in 0..bands {
+            let s: i32 = 0
+            for i in 0..n { s += w[i].to_i32() * row[at + i * bands + k].to_i32() }
+            out[x * bands + k] = clip12(s)
+        }
+    }
+}
+
+// ---- every other format ----
+
+priv fn strip_f32(src: [f32], bands: u64, ax: Axis, ay: Axis, first: u64, mut out: [f32]) {
+    let row_in = ax.from * bands
+    let row_out = ax.to * bands
+    let rows = out.len() / row_out
+    let tall: Vec<f32> = Vec.filled(row_in, 0.0)
+    let slim: Vec<f32> = Vec.filled(ax.mid * bands, 0.0)
+    for y in 0..rows {
+        let oy = first + y
+        for i in 0..row_in { tall[i] = 0.0 }
+        let taps_y = std.num.max(ay.points, 1)
+        for k in 0..taps_y {
+            let line = if ay.points == 0 { oy }
+                else { std.num.clamp(ay.start[oy].to_i64() + k.to_i64(), 0, (ay.mid - 1).to_i64()).to_u64() }
+            let w = if ay.points == 0 { 1.0f32 } else { ay.real[ay.phase[oy].to_u64() * ay.points + k] }
+            for j in 0..ay.box {
+                let r = std.num.min(line * ay.box + j, ay.from - 1) * row_in
+                add_scaled(src[r..r + row_in], w / ay.box.to_f32(), mut tall[..])
+            }
+        }
+        if ax.box > 1 {
+            for x in 0..ax.mid {
+                for k in 0..bands {
+                    let s: f32 = 0.0
+                    for i in 0..ax.box { s += tall[std.num.min(x * ax.box + i, ax.from - 1) * bands + k] }
+                    slim[x * bands + k] = s / ax.box.to_f32()
+                }
+            }
+        } else {
+            for i in 0..row_in { slim[i] = tall[i] }
+        }
+        let o = y * row_out
+        if ax.points == 0 {
+            for i in 0..row_out { out[o + i] = slim[i] }
+            continue
+        }
+        for x in 0..ax.to {
+            let p = ax.phase[x].to_u64() * ax.points
+            for k in 0..bands {
+                let s: f32 = 0.0
+                for i in 0..ax.points {
+                    let c = std.num.clamp(ax.start[x].to_i64() + i.to_i64(), 0, (ax.mid - 1).to_i64()).to_u64()
+                    s += ax.real[p + i] * slim[c * bands + k]
+                }
+                out[o + x * bands + k] = s
+            }
+        }
+    }
+}
+
+@inline
+priv fn add_scaled(s: [f32], w: f32, mut d: [f32]) {
+    let n = std.num.min(s.len(), d.len())
+    for i in 0..n { d[i] = d[i] + s[i] * w }
+}
+
+/// Keep every `nx`-th column and `ny`-th row.
+pub fn subsample(im: Img, nx: u64, ny: u64) -> Img {
+    let w = im.w / nx
+    let h = im.h / ny
+    let bands = im.bands
+    let out = blank(w, h, bands, im.fmt, im.space)
+    for y in 0..h {
+        for x in 0..w {
+            let s = (y * ny * im.w + x * nx) * bands
+            let d = (y * w + x) * bands
+            for k in 0..bands {
+                if im.is8() { out.b[d + k] = im.b[s + k] } else { out.f[d + k] = im.f[s + k] }
+            }
+        }
+    }
+    out
+}
+
+/// A picture of zeros.
+pub fn blank(w: u64, h: u64, bands: u64, fmt: Fmt, space: Space) -> Img {
+    if fmt == .U8 { return Img.of_u8(w, h, bands, space, Vec.filled(w * h * bands, 0)) }
+    Img.of_f32(w, h, bands, fmt, space, Vec.filled(w * h * bands, 0.0))
+}

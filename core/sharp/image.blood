@@ -1,0 +1,345 @@
+/// The picture the sharp pipeline passes from step to step.
+///
+/// Samples are interleaved with no padding. 8-bit samples live in `b`; every other format lives in
+/// `f`, so an operation needs one fast 8-bit path and one general path. `fmt` is what the samples
+/// mean, and `cast` applies libvips' rule for moving between formats: clip, then drop the fraction.
+namespace turboimg.sharp
+
+@derive(Copy, Eq)
+pub enum Fmt { U8, I8, U16, I16, U32, I32, F32, F64 }
+
+@derive(Copy, Eq)
+pub enum Space { Multi, Bw, Xyz, Lab, Cmyk, Rgb, Cmc, Lch, Labs, Srgb, Yxy, Rgb16, Grey16, ScRgb, Hsv, Oklab, Oklch }
+
+/// What went wrong, in the words the caller will read.
+pub struct Fault { pub msg: str }
+
+pub struct Img {
+    pub w: u64,
+    pub h: u64,
+    pub bands: u64,
+    pub fmt: Fmt,
+    pub space: Space,
+    pub b: Vec<u8>,
+    pub f: Vec<f32>,
+}
+
+pub fn Fmt.nick(f: Fmt) -> str {
+    match f {
+        .U8 => "uchar",
+        .I8 => "char",
+        .U16 => "ushort",
+        .I16 => "short",
+        .U32 => "uint",
+        .I32 => "int",
+        .F32 => "float",
+        .F64 => "double",
+    }
+}
+
+pub fn Fmt.parse(name: str) -> Option<Fmt> {
+    if name == "uchar" { return .Some(.U8) }
+    if name == "char" { return .Some(.I8) }
+    if name == "ushort" { return .Some(.U16) }
+    if name == "short" { return .Some(.I16) }
+    if name == "uint" { return .Some(.U32) }
+    if name == "int" { return .Some(.I32) }
+    if name == "float" { return .Some(.F32) }
+    if name == "double" { return .Some(.F64) }
+    .None
+}
+
+pub fn Fmt.bytes(f: Fmt) -> u64 {
+    match f {
+        .U8 | .I8 => 1,
+        .U16 | .I16 => 2,
+        .U32 | .I32 | .F32 => 4,
+        .F64 => 8,
+    }
+}
+
+pub fn Fmt.is_int(f: Fmt) -> bool { f != .F32 && f != .F64 }
+
+/// Smallest and largest value a format holds. Floats have no limit that matters here.
+pub fn Fmt.range(f: Fmt) -> (f32, f32) {
+    match f {
+        .U8 => (0.0, 255.0),
+        .I8 => (-128.0, 127.0),
+        .U16 => (0.0, 65535.0),
+        .I16 => (-32768.0, 32767.0),
+        .U32 => (0.0, 4294967295.0),
+        .I32 => (-2147483648.0, 2147483647.0),
+        .F32 | .F64 => (-3.0e38, 3.0e38),
+    }
+}
+
+pub fn Space.nick(s: Space) -> str {
+    match s {
+        .Multi => "multiband",
+        .Bw => "b-w",
+        .Xyz => "xyz",
+        .Lab => "lab",
+        .Cmyk => "cmyk",
+        .Rgb => "rgb",
+        .Cmc => "cmc",
+        .Lch => "lch",
+        .Labs => "labs",
+        .Srgb => "srgb",
+        .Yxy => "yxy",
+        .Rgb16 => "rgb16",
+        .Grey16 => "grey16",
+        .ScRgb => "scrgb",
+        .Hsv => "hsv",
+        .Oklab => "oklab",
+        .Oklch => "oklch",
+    }
+}
+
+pub fn Space.parse(name: str) -> Option<Space> {
+    if name == "srgb" { return .Some(.Srgb) }
+    if name == "b-w" { return .Some(.Bw) }
+    if name == "rgb" { return .Some(.Rgb) }
+    if name == "rgb16" { return .Some(.Rgb16) }
+    if name == "grey16" { return .Some(.Grey16) }
+    if name == "lab" { return .Some(.Lab) }
+    if name == "lch" { return .Some(.Lch) }
+    if name == "labs" { return .Some(.Labs) }
+    if name == "xyz" { return .Some(.Xyz) }
+    if name == "yxy" { return .Some(.Yxy) }
+    if name == "scrgb" { return .Some(.ScRgb) }
+    if name == "cmyk" { return .Some(.Cmyk) }
+    if name == "hsv" { return .Some(.Hsv) }
+    if name == "cmc" { return .Some(.Cmc) }
+    if name == "oklab" { return .Some(.Oklab) }
+    if name == "oklch" { return .Some(.Oklch) }
+    if name == "multiband" { return .Some(.Multi) }
+    .None
+}
+
+pub fn Space.is16(s: Space) -> bool { s == .Rgb16 || s == .Grey16 }
+
+/// The value of a fully opaque alpha sample.
+pub fn Space.max_alpha(s: Space) -> f32 {
+    match s {
+        .Rgb16 | .Grey16 => 65535.0,
+        .ScRgb => 1.0,
+        _ => 255.0,
+    }
+}
+
+pub fn Img.of_u8(w: u64, h: u64, bands: u64, space: Space, move b: Vec<u8>) -> Img {
+    Img { w, h, bands, fmt: .U8, space, b: move b, f: [] }
+}
+
+pub fn Img.of_f32(w: u64, h: u64, bands: u64, fmt: Fmt, space: Space, move f: Vec<f32>) -> Img {
+    Img { w, h, bands, fmt, space, b: [], f: move f }
+}
+
+pub fn Img.stride(im: Img) -> u64 { im.w * im.bands }
+pub fn Img.is8(im: Img) -> bool { im.fmt == .U8 }
+pub fn Img.samples(im: Img) -> u64 { im.w * im.h * im.bands }
+
+pub fn Img.has_alpha(im: Img) -> bool {
+    im.bands == 2 || (im.bands == 4 && im.space != .Cmyk) || im.bands > 4
+}
+
+pub fn Img.at(im: Img, x: u64, y: u64, band: u64) -> f32 {
+    let i = (y * im.w + x) * im.bands + band
+    if im.is8() { im.b[i].to_f32() } else { im.f[i] }
+}
+
+/// The samples as floats, copied out of an 8-bit picture or taken from any other.
+pub fn floats(move im: Img) -> Vec<f32> needs { std.tasks.Tasks } {
+    if im.fmt != .U8 { return move im.f }
+    widen(im.b.view_of())
+}
+
+pub fn widen(src: [u8]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = Vec.filled(src.len(), 0.0)
+    let step = turboimg.par.chunk_bytes(1024, src.len() / 1024 + 1, 1, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        widen_row(src[i * step..i * step + band.len()], mut band)
+    }
+    out
+}
+
+pub fn widen_row(src: [u8], mut dst: [f32]) {
+    let n = std.num.min(src.len(), dst.len())
+    let s = src[0..n]
+    for i in 0..n { dst[i] = s[i].to_f32() }
+}
+
+/// Clip to 0..255 and drop the fraction.
+pub fn narrow_row(src: [f32], mut dst: [u8]) {
+    let n = std.num.min(src.len(), dst.len())
+    let s = src[0..n]
+    for i in 0..n { dst[i] = trunc_u8(s[i]) }
+}
+
+@inline
+pub fn trunc_u8(v: f32) -> u8 {
+    let a = if v > 0.0 { v } else { 0.0 }
+    let b = if a < 255.0 { a } else { 255.0 }
+    b.to_i32().to_u8()
+}
+
+pub fn narrow(src: [f32]) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out: Vec<u8> = Vec.filled(src.len(), 0)
+    let step = turboimg.par.chunk_bytes(1024, src.len() / 1024 + 1, 4, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        narrow_row(src[i * step..i * step + band.len()], mut band)
+    }
+    out
+}
+
+/// Clip and truncate float samples to what `fmt` can hold.
+pub fn settle(mut f: Vec<f32>, fmt: Fmt) needs { std.tasks.Tasks } {
+    if !fmt.is_int() { return }
+    let (lo, hi) = fmt.range()
+    let n = f.len()
+    let step = turboimg.par.chunk_bytes(1024, n / 1024 + 1, 4, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut f[..], step) { i, mut band =>
+        let _ = i
+        for k in 0..band.len() {
+            let v = band[k]
+            let a = if v > lo { v } else { lo }
+            let c = if a < hi { a } else { hi }
+            band[k] = c.trunc()
+        }
+    }
+}
+
+/// Build a picture in `fmt` from float samples.
+pub fn from_floats(w: u64, h: u64, bands: u64, fmt: Fmt, space: Space, move f: Vec<f32>) -> Img needs { std.tasks.Tasks } {
+    if fmt == .U8 { return Img.of_u8(w, h, bands, space, narrow(f.view_of())) }
+    settle(mut f, fmt)
+    Img.of_f32(w, h, bands, fmt, space, move f)
+}
+
+/// Change format without scaling, as `vips_cast` does.
+pub fn cast(move im: Img, fmt: Fmt) -> Img needs { std.tasks.Tasks } {
+    if im.fmt == fmt { return im }
+    let w = im.w
+    let h = im.h
+    let bands = im.bands
+    let space = im.space
+    from_floats(w, h, bands, fmt, space, floats(move im))
+}
+
+/// Copy a run of `n` bands starting at `first` into a new picture.
+pub fn take_bands(im: Img, first: u64, n: u64, space: Space) -> Img needs { std.tasks.Tasks } {
+    let bands = im.bands
+    let px = im.w * im.h
+    let w = im.w
+    if im.is8() {
+        let out: Vec<u8> = Vec.filled(px * n, 0)
+        let src = im.b.view_of()
+        let step = turboimg.par.chunk_bytes(w * n, im.h, 2, std.tasks.Tasks.width())
+        std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+            pick_u8(src[i * step / n * bands..], bands, first, n, mut band)
+        }
+        return Img.of_u8(w, im.h, n, space, move out)
+    }
+    let out: Vec<f32> = Vec.filled(px * n, 0.0)
+    let src = im.f.view_of()
+    let step = turboimg.par.chunk_bytes(w * n, im.h, 4, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        let from = i * step / n * bands
+        for p in 0..band.len() / n {
+            for k in 0..n { band[p * n + k] = src[from + p * bands + first + k] }
+        }
+    }
+    Img.of_f32(w, im.h, n, im.fmt, space, move out)
+}
+
+priv fn pick_u8(src: [u8], bands: u64, first: u64, n: u64, mut dst: [u8]) {
+    let px = dst.len() / n
+    if bands == 4 && n == 3 && first == 0 {
+        let s = src[0..px * 4]
+        for p in 0..px {
+            dst[p * 3] = s[p * 4]
+            dst[p * 3 + 1] = s[p * 4 + 1]
+            dst[p * 3 + 2] = s[p * 4 + 2]
+        }
+        return
+    }
+    for p in 0..px {
+        for k in 0..n { dst[p * n + k] = src[p * bands + first + k] }
+    }
+}
+
+/// Put two pictures of the same size side by side in one, band after band. The result takes the
+/// wider of the two formats.
+pub fn join_bands(move a: Img, move b: Img, space: Space) -> Img needs { std.tasks.Tasks } {
+    let w = a.w
+    let h = a.h
+    let na = a.bands
+    let nb = b.bands
+    let n = na + nb
+    if a.is8() && b.is8() {
+        let out: Vec<u8> = Vec.filled(w * h * n, 0)
+        let sa = a.b.view_of()
+        let sb = b.b.view_of()
+        let step = turboimg.par.chunk_bytes(w * n, h, 2, std.tasks.Tasks.width())
+        std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+            let first = i * step / n
+            for p in 0..band.len() / n {
+                for k in 0..na { band[p * n + k] = sa[(first + p) * na + k] }
+                for k in 0..nb { band[p * n + na + k] = sb[(first + p) * nb + k] }
+            }
+        }
+        return Img.of_u8(w, h, n, space, move out)
+    }
+    let fmt = wider(a.fmt, b.fmt)
+    let fa = floats(move a)
+    let fb = floats(move b)
+    let sa = fa.view_of()
+    let sb = fb.view_of()
+    let out: Vec<f32> = Vec.filled(w * h * n, 0.0)
+    let step = turboimg.par.chunk_bytes(w * n, h, 4, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        let first = i * step / n
+        for p in 0..band.len() / n {
+            for k in 0..na { band[p * n + k] = sa[(first + p) * na + k] }
+            for k in 0..nb { band[p * n + na + k] = sb[(first + p) * nb + k] }
+        }
+    }
+    Img.of_f32(w, h, n, fmt, space, move out)
+}
+
+pub fn wider(a: Fmt, b: Fmt) -> Fmt {
+    if a == b { return a }
+    if a == .F64 || b == .F64 { return .F64 }
+    if a == .F32 || b == .F32 { return .F32 }
+    if a == .I32 || b == .I32 { return .I32 }
+    if a == .U32 || b == .U32 { return .U32 }
+    if a == .I16 || b == .I16 || a == .I8 || b == .I8 { return .I16 }
+    .U16
+}
+
+/// One band holding the same value everywhere.
+pub fn flat_band(w: u64, h: u64, fmt: Fmt, value: f32) -> Img {
+    if fmt == .U8 { return Img.of_u8(w, h, 1, .Bw, Vec.filled(w * h, trunc_u8(value))) }
+    Img.of_f32(w, h, 1, fmt, .Bw, Vec.filled(w * h, value))
+}
+
+pub fn drop_alpha(move im: Img) -> Img needs { std.tasks.Tasks } {
+    if !im.has_alpha() { return im }
+    take_bands(im, 0, im.bands - 1, im.space)
+}
+
+/// Add an alpha band. `alpha` is 0 for clear and 1 for opaque.
+pub fn ensure_alpha(move im: Img, alpha: f32) -> Img needs { std.tasks.Tasks } {
+    if im.has_alpha() { return im }
+    let space = im.space
+    let a = flat_band(im.w, im.h, im.fmt, alpha * space.max_alpha())
+    join_bands(move im, move a, space)
+}
+
+/// Split off the last band. The colour bands keep their space.
+pub fn split_alpha(move im: Img) -> (Img, Img) needs { std.tasks.Tasks } {
+    let n = im.bands
+    let alpha = take_bands(im, n - 1, 1, .Bw)
+    let colour = take_bands(im, 0, n - 1, im.space)
+    (move colour, move alpha)
+}

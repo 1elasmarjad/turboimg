@@ -1,0 +1,216 @@
+/// Reads the options blob the JavaScript layer writes (`bindings/node/lib/blob.js`).
+///
+/// A blob is a run of entries: a name, a type byte and a value. JavaScript leaves out every option
+/// that still has its default, so there are only a few entries and a plain scan finds them fastest.
+/// Each reader here takes the default to use when the entry is missing.
+namespace turboimg.sharp
+
+pub struct Opts { pub d: Vec<u8> }
+
+priv const T_FALSE: u8 = 0
+priv const T_TRUE: u8 = 1
+priv const T_NUM: u8 = 2
+priv const T_STR: u8 = 3
+priv const T_NUMS: u8 = 4
+priv const T_OBJ: u8 = 5
+priv const T_OBJS: u8 = 6
+
+priv fn u32_at(d: [u8], at: u64) -> u64 {
+    if at + 4 > d.len() { return 0 }
+    std.bytes.load_u32_le(d, at).to_u64()
+}
+
+priv fn f64_at(d: [u8], at: u64) -> f64 {
+    if at + 8 > d.len() { return 0.0 }
+    std.f64.from_bits(std.bytes.load_u64_le(d, at))
+}
+
+/// Bytes the value of type `t` at `at` takes up.
+priv fn value_len(d: [u8], t: u8, at: u64) -> u64 {
+    match t {
+        T_NUM => 8,
+        T_STR => 4 + u32_at(d, at),
+        T_NUMS => 4 + u32_at(d, at) * 8,
+        T_OBJ => 4 + u32_at(d, at),
+        T_OBJS => 4 + u32_at(d, at),
+        _ => 0,
+    }
+}
+
+/// Where the value called `key` starts, just after its type byte.
+priv fn Opts.find(o: Opts, key: str) -> Option<(u8, u64)> {
+    let d = o.d.view_of()
+    let at: u64 = 0
+    let k = key.len()
+    while at < d.len() {
+        let n = d[at].to_u64()
+        let t_at = at + 1 + n
+        if t_at >= d.len() { return .None }
+        let t = d[t_at]
+        if n == k {
+            let same = true
+            for i in 0..n {
+                if d[at + 1 + i] != key.byte(i) {
+                    same = false
+                    break
+                }
+            }
+            if same { return .Some((t, t_at + 1)) }
+        }
+        at = t_at + 1 + value_len(d, t, t_at + 1)
+    }
+    .None
+}
+
+pub fn Opts.has(o: Opts, key: str) -> bool { o.find(key).is_some() }
+
+pub fn Opts.num(o: Opts, key: str, fallback: f64) -> f64 {
+    let .Some((t, at)) = o.find(key) else { return fallback }
+    if t == T_NUM { return f64_at(o.d.view_of(), at) }
+    if t == T_TRUE { return 1.0 }
+    if t == T_FALSE { return 0.0 }
+    fallback
+}
+
+pub fn Opts.int(o: Opts, key: str, fallback: i64) -> i64 {
+    o.num(key, fallback.to_f64()).to_i64()
+}
+
+pub fn Opts.on(o: Opts, key: str, fallback: bool) -> bool {
+    let .Some((t, _)) = o.find(key) else { return fallback }
+    t == T_TRUE
+}
+
+pub fn Opts.text(o: Opts, key: str, fallback: str) -> str {
+    let .Some((t, at)) = o.find(key) else { return fallback.clone() }
+    if t != T_STR { return fallback.clone() }
+    let d = o.d.view_of()
+    let n = u32_at(d, at)
+    if at + 4 + n > d.len() { return fallback.clone() }
+    std.text.from_utf8_slice(d[at + 4..at + 4 + n]) ?? fallback.clone()
+}
+
+pub fn Opts.nums(o: Opts, key: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let .Some((t, at)) = o.find(key) else { return out }
+    if t != T_NUMS { return out }
+    let d = o.d.view_of()
+    for i in 0..u32_at(d, at) { out.push(f64_at(d, at + 4 + i * 8)) }
+    out
+}
+
+pub fn Opts.child(o: Opts, key: str) -> Option<Opts> {
+    let .Some((t, at)) = o.find(key) else { return .None }
+    if t != T_OBJ { return .None }
+    let d = o.d.view_of()
+    let n = u32_at(d, at)
+    if at + 4 + n > d.len() { return .None }
+    .Some(Opts { d: copy_bytes(d[at + 4..at + 4 + n]) })
+}
+
+pub fn Opts.children(o: Opts, key: str) -> Vec<Opts> {
+    let out: Vec<Opts> = []
+    let .Some((t, at)) = o.find(key) else { return out }
+    if t != T_OBJS { return out }
+    let d = o.d.view_of()
+    let end = std.num.min(at + 4 + u32_at(d, at), d.len())
+    let p = at + 4
+    while p + 4 <= end {
+        let n = u32_at(d, p)
+        if p + 4 + n > end { return out }
+        out.push(Opts { d: copy_bytes(d[p + 4..p + 4 + n]) })
+        p += 4 + n
+    }
+    out
+}
+
+pub fn copy_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    out.push_bytes(src)
+    out
+}
+
+/// Writes the JSON object that goes back with a result. Binary fields are kept in `blobs` and
+/// named by offset, so JavaScript can cut them out of one buffer.
+pub struct Info { pub s: str, pub blobs: Vec<u8> }
+
+pub fn Info.new() -> Info { Info { s: "{", blobs: [] } }
+
+priv fn Info.key(mut i: Info, key: str) {
+    if i.s.len() > 1 { i.s.push(",") }
+    i.s.push("\"")
+    i.s.push(key)
+    i.s.push("\":")
+}
+
+pub fn Info.int(mut i: Info, key: str, v: i64) {
+    i.key(key)
+    std.text.push_i64(mut i.s, v)
+}
+
+pub fn Info.num(mut i: Info, key: str, v: f64) {
+    i.key(key)
+    i.push_num(v)
+}
+
+pub fn Info.push_num(mut i: Info, v: f64) {
+    if v != v || v > 1.0e300 || v < -1.0e300 {
+        i.s.push("null")
+        return
+    }
+    if v == v.floor() && v < 9.0e15 && v > -9.0e15 {
+        std.text.push_i64(mut i.s, v.to_i64())
+        return
+    }
+    i.s.push(std.text.show(v))
+}
+
+pub fn Info.flag(mut i: Info, key: str, v: bool) {
+    i.key(key)
+    i.s.push(if v { "true" } else { "false" })
+}
+
+pub fn Info.text(mut i: Info, key: str, v: str) {
+    i.key(key)
+    i.push_text(v)
+}
+
+pub fn Info.push_text(mut i: Info, v: str) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte('"')
+    for k in 0..v.len() {
+        let c = v.byte(k)
+        if c == '"' || c == '\\' {
+            b.push_byte('\\')
+            b.push_byte(c)
+        } else if c < 32 {
+            b.push_str("\\u00")
+            b.push_byte(HEX[(c >> 4).to_u64()])
+            b.push_byte(HEX[(c & 15).to_u64()])
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.push_byte('"')
+    i.s.push(b.to_str() ?? "\"\"")
+}
+
+priv const HEX: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+
+/// Add a field whose text is already JSON.
+pub fn Info.raw(mut i: Info, key: str, json: str) {
+    i.key(key)
+    i.s.push(json)
+}
+
+pub fn Info.blob(mut i: Info, key: str, v: [u8]) {
+    let at = i.blobs.len()
+    i.blobs.push_bytes(v)
+    i.raw(key, "{\"at\":$at,\"len\":${v.len()}}")
+}
+
+pub fn Info.finish(move i: Info) -> (str, Vec<u8>) {
+    let s = move i.s
+    s.push("}")
+    (move s, move i.blobs)
+}

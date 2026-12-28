@@ -1,0 +1,240 @@
+/// Moves pixels without changing them: crop, extend, mirror, flip, tile, join, quarter turns.
+///
+/// All but the turns are one operation, `remap`: for each output column and row, say which source
+/// column and row it comes from, or that it is background.
+namespace turboimg.sharp
+
+@derive(Copy, Eq)
+pub enum Extend { Black, Copy, Repeat, Mirror, White, Background }
+
+pub fn Extend.parse(name: str) -> Extend {
+    if name == "copy" { return .Copy }
+    if name == "repeat" { return .Repeat }
+    if name == "mirror" { return .Mirror }
+    .Background
+}
+
+/// Source index for each output index along one axis; -1 is background.
+pub fn span_of(from: i64, n: u64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity<i64>(n)
+    for i in 0..n { out.push(from + i.to_i64()) }
+    out
+}
+
+pub fn reversed(n: u64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity<i64>(n)
+    for i in 0..n { out.push((n - 1 - i).to_i64()) }
+    out
+}
+
+/// Where each of `to` output positions looks when `n` source positions start at `at`.
+pub fn embed_map(n: u64, at: i64, to: u64, how: Extend) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity<i64>(to)
+    let len = n.to_i64()
+    for i in 0..to {
+        let s = i.to_i64() - at
+        if s >= 0 && s < len {
+            out.push(s)
+            continue
+        }
+        out.push(match how {
+            .Copy => if s < 0 { 0 } else { len - 1 },
+            .Repeat => wrap_index(s, len),
+            .Mirror => {
+                let m = wrap_index(s, len * 2)
+                if m < len { m } else { len * 2 - 1 - m }
+            },
+            _ => -1,
+        })
+    }
+    out
+}
+
+pub fn wrap_index(s: i64, len: i64) -> i64 {
+    let m = s % len
+    if m < 0 { m + len } else { m }
+}
+
+/// A stretch of output columns whose sources are next to each other.
+@derive(Copy)
+priv struct Run { to: u64, from: i64, n: u64 }
+
+priv fn runs_of(xs: [i64]) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let i: u64 = 0
+    while i < xs.len() {
+        let n: u64 = 1
+        while i + n < xs.len() && xs[i] >= 0 && xs[i + n] == xs[i] + n.to_i64() { n += 1 }
+        if xs[i] < 0 { while i + n < xs.len() && xs[i + n] < 0 { n += 1 } }
+        out.push(Run { to: i, from: xs[i], n })
+        i += n
+    }
+    out
+}
+
+/// Build a picture by picking source columns `xs` and rows `ys`. `ink` fills the background, one
+/// value per band; a short `ink` repeats its last value.
+pub fn remap(im: Img, xs: [i64], ys: [i64], ink: [f32]) -> Img needs { std.tasks.Tasks } {
+    let w = xs.len()
+    let h = ys.len()
+    let bands = im.bands
+    let src_row = im.w * bands
+    let row = w * bands
+    let list = runs_of(xs)
+    let runs = list.view_of()
+    if im.is8() {
+        let src = im.b.view_of()
+        let fill: Vec<u8> = []
+        for k in 0..bands { fill.push(trunc_u8(ink_at(ink, k))) }
+        let bg = fill.view_of()
+        let out: Vec<u8> = Vec.filled(row * h, 0)
+        let step = turboimg.par.chunk_bytes(row, h, 1, std.tasks.Tasks.width())
+        std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+            for y in 0..band.len() / row {
+                let sy = ys[i * step / row + y]
+                let from = if sy < 0 { src[0..0] } else { src[sy.to_u64() * src_row..(sy.to_u64() + 1) * src_row] }
+                pick_row(from, runs, bands, bg, mut band[y * row..(y + 1) * row])
+            }
+        }
+        return Img.of_u8(w, h, bands, im.space, move out)
+    }
+    let src = im.f.view_of()
+    let fill: Vec<f32> = []
+    for k in 0..bands { fill.push(ink_at(ink, k)) }
+    let bg = fill.view_of()
+    let out: Vec<f32> = Vec.filled(row * h, 0.0)
+    let step = turboimg.par.chunk_bytes(row, h, 4, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        for y in 0..band.len() / row {
+            let sy = ys[i * step / row + y]
+            let from = if sy < 0 { src[0..0] } else { src[sy.to_u64() * src_row..(sy.to_u64() + 1) * src_row] }
+            pick_row(from, runs, bands, bg, mut band[y * row..(y + 1) * row])
+        }
+    }
+    Img.of_f32(w, h, bands, im.fmt, im.space, move out)
+}
+
+priv fn ink_at(ink: [f32], k: u64) -> f32 {
+    if ink.len() == 0 { return 0.0 }
+    ink[std.num.min(k, ink.len() - 1)]
+}
+
+priv fn pick_row<T: std.Copy>(src: [T], runs: [Run], bands: u64, bg: [T], mut out: [T]) {
+    for r in runs {
+        let at = r.to * bands
+        if src.len() == 0 || r.from < 0 {
+            for x in 0..r.n {
+                for k in 0..bands { out[at + x * bands + k] = bg[k] }
+            }
+            continue
+        }
+        let from = r.from.to_u64() * bands
+        if r.n == 1 {
+            for k in 0..bands { out[at + k] = src[from + k] }
+        } else {
+            let _ = std.slice.copy_from(mut out[at..at + r.n * bands], src[from..from + r.n * bands])
+        }
+    }
+}
+
+pub fn extract(move im: Img, x: u64, y: u64, w: u64, h: u64) -> Img needs { std.tasks.Tasks } {
+    if x == 0 && y == 0 && w == im.w && h == im.h { return im }
+    remap(im, span_of(x.to_i64(), w), span_of(y.to_i64(), h), [])
+}
+
+pub fn embed(im: Img, x: i64, y: i64, w: u64, h: u64, how: Extend, ink: [f32]) -> Img needs { std.tasks.Tasks } {
+    remap(im, embed_map(im.w, x, w, how), embed_map(im.h, y, h, how), ink)
+}
+
+pub fn flip(im: Img) -> Img needs { std.tasks.Tasks } { remap(im, span_of(0, im.w), reversed(im.h), []) }
+pub fn flop(im: Img) -> Img needs { std.tasks.Tasks } { remap(im, reversed(im.w), span_of(0, im.h), []) }
+
+/// Turn clockwise by 90, 180 or 270 degrees.
+pub fn turn(move im: Img, degrees: i64) -> Img needs { std.tasks.Tasks } {
+    let d = wrap_index(degrees, 360)
+    if d == 0 { return im }
+    if d == 180 { return remap(im, reversed(im.w), reversed(im.h), []) }
+    let w = im.h
+    let h = im.w
+    let bands = im.bands
+    let row = w * bands
+    let right = d == 90
+    let sw = im.w
+    let sh = im.h
+    if im.is8() {
+        let src = im.b.view_of()
+        let out: Vec<u8> = Vec.filled(row * h, 0)
+        let step = turboimg.par.chunk_bytes(row, h, 4, std.tasks.Tasks.width())
+        std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+            turn_rows(src, sw, sh, bands, right, i * step / row, mut band)
+        }
+        return Img.of_u8(w, h, bands, im.space, move out)
+    }
+    let src = im.f.view_of()
+    let out: Vec<f32> = Vec.filled(row * h, 0.0)
+    let step = turboimg.par.chunk_bytes(row, h, 8, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        turn_rows(src, sw, sh, bands, right, i * step / row, mut band)
+    }
+    Img.of_f32(w, h, bands, im.fmt, im.space, move out)
+}
+
+/// Walks the output in short blocks of columns so that the source rows stay in cache.
+priv fn turn_rows<T: std.Copy>(src: [T], sw: u64, sh: u64, bands: u64, right: bool, first: u64, mut out: [T]) {
+    let row = sh * bands
+    let rows = out.len() / row
+    let x0: u64 = 0
+    while x0 < sh {
+        let x1 = std.num.min(x0 + 32, sh)
+        for y in 0..rows {
+            let oy = first + y
+            for x in x0..x1 {
+                let s = if right { ((sh - 1 - x) * sw + oy) * bands } else { (x * sw + (sw - 1 - oy)) * bands }
+                let d = y * row + x * bands
+                for k in 0..bands { out[d + k] = src[s + k] }
+            }
+        }
+        x0 = x1
+    }
+}
+
+/// Stack pages on top of each other. Every page has the same size.
+pub fn stack(move pages: Vec<Img>) -> Img {
+    let h: u64 = 0
+    for p in pages { h += p.h }
+    let w = pages[0].w
+    let bands = pages[0].bands
+    let fmt = pages[0].fmt
+    let space = pages[0].space
+    if fmt == .U8 {
+        let out: Vec<u8> = Vec.with_capacity<u8>(w * h * bands)
+        for p in pages { out.push_bytes(p.b.view_of()) }
+        return Img.of_u8(w, h, bands, space, move out)
+    }
+    let out: Vec<f32> = Vec.with_capacity<f32>(w * h * bands)
+    for p in pages {
+        for v in p.f { out.push(v) }
+    }
+    Img.of_f32(w, h, bands, fmt, space, move out)
+}
+
+/// Crop every page of a tall strip of pages, returning the new page height.
+pub fn crop_pages(move im: Img, x: u64, y: u64, w: u64, h: u64, pages: u64, page_h: u64) -> (Img, u64) needs { std.tasks.Tasks } {
+    let ys: Vec<i64> = []
+    if pages <= 1 { return (extract(move im, x, y, w, h), h) }
+    for p in 0..pages {
+        for r in 0..h { ys.push((p * page_h + y + r).to_i64()) }
+    }
+    (remap(im, span_of(x.to_i64(), w), ys, []), h)
+}
+
+/// Place every page of a strip on a bigger page.
+pub fn embed_pages(im: Img, x: i64, y: i64, w: u64, h: u64, how: Extend, ink: [f32], pages: u64, page_h: u64) -> Img needs { std.tasks.Tasks } {
+    if pages <= 1 { return embed(im, x, y, w, h, how, ink) }
+    let one = embed_map(page_h, y, h, how)
+    let ys: Vec<i64> = []
+    for p in 0..pages {
+        for v in one { ys.push(if v < 0 { -1 } else { v + (p * page_h).to_i64() }) }
+    }
+    remap(im, embed_map(im.w, x, w, how), ys, ink)
+}
