@@ -1,0 +1,209 @@
+/// Floyd-Steinberg from colour to a palette, on the band machinery of `dither`.
+namespace turboimg.ops
+
+@inline(always)
+priv fn sub(a: Lanes, b: Lanes) -> Lanes { Lanes { lo: a.lo.wrapping_sub(b.lo), hi: a.hi.wrapping_sub(b.hi) } }
+
+@inline(always)
+priv fn levels(v: Lanes) -> Lanes {
+    Lanes { lo: cs_i16_of_u16(web_level(cs_u16_of_i16(v.lo))), hi: cs_i16_of_u16(web_level(cs_u16_of_i16(v.hi))) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn off_level(v: Lanes, l: Lanes) -> Lanes {
+    let k = std.simd.i16x16.splat(51)
+    Lanes { lo: v.lo - l.lo * k, hi: v.hi - l.hi * k }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn web_index(r: simd<i16, 16>, g: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let i = r + g * std.simd.i16x16.splat(6) + b * std.simd.i16x16.splat(36)
+    std.simd.i16x16.select(i == std.simd.i16x16.splat(0), i, i + std.simd.i16x16.splat(10))
+}
+
+/// Entry indices for 32 pixels, and those entries' colours.
+@inline(always)
+priv fn look_up(cells: [u8], pal: [u32; 256], r: Lanes, g: Lanes, b: Lanes) -> ([u8; 32], Lanes, Lanes, Lanes) {
+    let idx = [0u8; 32]
+    let (a0, r0, g0, b0) = look_half(cells, pal, r.lo, g.lo, b.lo)
+    let (a1, r1, g1, b1) = look_half(cells, pal, r.hi, g.hi, b.hi)
+    for k in 0..16u64 {
+        idx[k] = a0[k]
+        idx[k + 16] = a1[k]
+    }
+    (idx, Lanes { lo: r0, hi: r1 }, Lanes { lo: g0, hi: g1 }, Lanes { lo: b0, hi: b1 })
+}
+
+@inline(always)
+priv fn look_half(
+    cells: [u8], pal: [u32; 256], r: simd<i16, 16>, g: simd<i16, 16>, b: simd<i16, 16>,
+) -> ([u8; 16], simd<i16, 16>, simd<i16, 16>, simd<i16, 16>) {
+    let low = ((cs_u16_of_i16(r) >> std.simd.u16x16.splat(2)) | ((cs_u16_of_i16(g) & std.simd.u16x16.splat(0xfc)) << std.simd.u16x16.splat(4))).to_array()
+    let high = cs_u16_of_i16(b).to_array()
+    let idx = [0u8; 16]
+    let rg = [0u16; 16]
+    let bb = [0u16; 16]
+    for k in 0..16u64 {
+        let i = cells[(low[k].to_u32() | ((high[k].to_u32() & 0xfc) << 10)).to_u64()]
+        idx[k] = i
+        let c = pal[i.to_u64()]
+        rg[k] = (c & 0xffff).to_u16()
+        bb[k] = ((c >> 16) & 0xff).to_u16()
+    }
+    let two = std.simd.u16x16.from_array(rg)
+    (idx, cs_i16_of_u16(two & std.simd.u16x16.splat(0xff)), cs_i16_of_u16(two >> std.simd.u16x16.splat(8)), cs_i16_of_u16(std.simd.u16x16.from_array(bb)))
+}
+
+/// Splits 32 pixels into their red, green and blue bytes.
+@inline(always)
+priv fn planes(b: [u8]) -> (simd<u8, 32>, simd<u8, 32>, simd<u8, 32>) {
+    let order = cs_twice([0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15])
+    let v = [[0u32; 8]; 4]
+    for q in 0..4u64 { v[q] = cs_u32_of_u8(std.simd.u8x32.swizzle(std.simd.u8x32.load(b, q * 32), order)).to_array() }
+    let r = std.simd.u32x8.from_array([v[0][0], v[0][4], v[1][0], v[1][4], v[2][0], v[2][4], v[3][0], v[3][4]])
+    let g = std.simd.u32x8.from_array([v[0][1], v[0][5], v[1][1], v[1][5], v[2][1], v[2][5], v[3][1], v[3][5]])
+    let c = std.simd.u32x8.from_array([v[0][2], v[0][6], v[1][2], v[1][6], v[2][2], v[2][6], v[3][2], v[3][6]])
+    (cs_u8_of_u32(r), cs_u8_of_u32(g), cs_u8_of_u32(c))
+}
+
+@inline(always)
+priv fn fetch_planes(row: [u8], w: u64, t: u64, lag: u64) -> (simd<u8, 32>, simd<u8, 32>, simd<u8, 32>) {
+    if t >= lag && t - lag + 32 <= w { return planes(row[(t - lag) * 4..(t - lag) * 4 + 128]) }
+    let (from, x, n) = overlap(t, lag, w)
+    let b = [0u8; 128]
+    if n > 0 { let _ = std.slice.copy_bytes(mut b[from * 4..(from + n) * 4], row[x * 4..(x + n) * 4]) }
+    planes(b)
+}
+
+/// `bilevel_band` for three channels. An empty `cells` means the default 6x6x6 palette.
+@inline(always)
+priv fn palette_band(
+    s: [u8], cells: [u8], pal: [u32; 256], web: bool, mut d: [u8], w: u64,
+    up: [std.sync.Atomic<u64>], up_ready: std.sync.Atomic<u64>, down: [std.sync.Atomic<u64>], down_ready: std.sync.Atomic<u64>,
+) {
+    let rows = d.len() / w
+    let er = errors_zero()
+    let eg = errors_zero()
+    let eb = errors_zero()
+    let t: u64 = 0
+    let end = if rows == ROWS { w + 2 * ROWS } else { w + 2 * rows - 2 }
+    while t < end {
+        wait_for(up_ready, std.num.min(w, t + 32))
+        let vr = [std.simd.u8x32.splat(0); 32]
+        let vg = [std.simd.u8x32.splat(0); 32]
+        let vb = [std.simd.u8x32.splat(0); 32]
+        for k in 0..rows {
+            let (r, g, b) = fetch_planes(s[k * w * 4..(k * w + w) * 4], w, t, k * 2)
+            vr[k] = r
+            vg[k] = g
+            vb[k] = b
+        }
+        flip32(mut vr)
+        flip32(mut vg)
+        flip32(mut vb)
+        let edge = t < 2 * ROWS || t + 32 > w
+        for j in 0..32u64 {
+            let at = t + j
+            let carry = if at < w { up[at].load(std.sync.Ordering.Relaxed) } else { 0 }
+            let sr = send(er)
+            let sg = send(eg)
+            let sb = send(eb)
+            if edge && at > w {
+                // Pillow ends each row by storing three of its blue counters as the red, green and
+                // blue error of the last pixel below.
+                let m = just_ended(at, w)
+                sr = choose(m, send(Errors { a: lanes_zero(), b: eb.b, c: eb.c }), sr)
+                sg = choose(m, eb.b, sg)
+                sb = choose(m, eb.b, sb)
+            }
+            let r = receive(vr[j], er, sr, (carry & 0xffff).to_u16())
+            let g = receive(vg[j], eg, sg, ((carry >> 16) & 0xffff).to_u16())
+            let b = receive(vb[j], eb, sb, ((carry >> 32) & 0xffff).to_u16())
+            let dr = lanes_zero()
+            let dg = lanes_zero()
+            let db = lanes_zero()
+            if web {
+                let lr = levels(r)
+                let lg = levels(g)
+                let lb = levels(b)
+                dr = off_level(r, lr)
+                dg = off_level(g, lg)
+                db = off_level(b, lb)
+                vr[j] = narrow16(Lanes { lo: web_index(lr.lo, lg.lo, lb.lo), hi: web_index(lr.hi, lg.hi, lb.hi) })
+            } else {
+                let (idx, pr, pg, pb) = look_up(cells, pal, r, g, b)
+                dr = sub(r, pr)
+                dg = sub(g, pg)
+                db = sub(b, pb)
+                vr[j] = std.simd.u8x32.from_array(idx)
+            }
+            if edge {
+                let m = inside(at, w)
+                dr = only(dr, m)
+                dg = only(dg, m)
+                db = only(db, m)
+            }
+            remember(mut er, dr)
+            remember(mut eg, dg)
+            remember(mut eb, db)
+            if at >= 2 * ROWS && at - 2 * ROWS < w {
+                let all = last_lane(sr).to_u64() | (last_lane(sg).to_u64() << 16) | (last_lane(sb).to_u64() << 32)
+                down[at - 2 * ROWS].store(all, std.sync.Ordering.Relaxed)
+            }
+        }
+        flip32(mut vr)
+        for k in 0..rows { deliver(mut d[k * w..k * w + w], t, k * 2, vr[k]) }
+        t += 32
+        if t > 2 * ROWS { down_ready.store(std.num.min(w, t - 2 * ROWS), std.sync.Ordering.Release) }
+    }
+}
+
+priv fn web_band(
+    s: [u8], pal: [u32; 256], mut d: [u8], w: u64,
+    up: [std.sync.Atomic<u64>], up_ready: std.sync.Atomic<u64>, down: [std.sync.Atomic<u64>], down_ready: std.sync.Atomic<u64>,
+) { palette_band(s, s[0..0], pal, true, mut d, w, up, up_ready, down, down_ready) }
+
+priv fn cells_band(
+    s: [u8], cells: [u8], pal: [u32; 256], mut d: [u8], w: u64,
+    up: [std.sync.Atomic<u64>], up_ready: std.sync.Atomic<u64>, down: [std.sync.Atomic<u64>], down_ready: std.sync.Atomic<u64>,
+) { palette_band(s, cells, pal, false, mut d, w, up, up_ready, down, down_ready) }
+
+/// Dithers `RGBx` rows to palette indices. `cells` comes from `palette_cells`, or is empty for
+/// Pillow's default palette; `pal` holds 256 RGBx entries.
+pub fn dither_palette(s: [u8], cells: [u8], pal: [u8], mut d: [u8], w: u64) needs { std.tasks.Tasks } {
+    if d.len() == 0 || w == 0 { return }
+    let entries = [0u32; 256]
+    for i in 0..256u64 { entries[i] = std.bytes.load_u32_le(pal, i * 4) }
+    let step = ROWS * w
+    let bands = (d.len() + step - 1) / step
+    let ring = relay_new(bands, w)
+    let ready = relay_progress(bands, w)
+    let web = cells.len() == 0
+    // One chunk runs on the calling thread, so a small image takes the serial loop below.
+    if d.len() * 2 < DITHER_SERIAL || bands == 1 {
+        for i in 0..bands {
+            let up = relay_at(ring.len(), w, i)
+            let down = relay_at(ring.len(), w, i + 1)
+            let end = std.num.min(d.len(), (i + 1) * step)
+            let part = s[i * step * 4..end * 4]
+            if web {
+                web_band(part, entries, mut d[i * step..end], w, ring[up..up + w], ready[i], ring[down..down + w], ready[i + 1])
+            } else {
+                cells_band(part, cells, entries, mut d[i * step..end], w, ring[up..up + w], ready[i], ring[down..down + w], ready[i + 1])
+            }
+        }
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut d, step) { i, mut band =>
+        let up = relay_at(ring.len(), w, i)
+        let down = relay_at(ring.len(), w, i + 1)
+        let part = s[i * step * 4..(i * step + band.len()) * 4]
+        if web {
+            web_band(part, entries, mut band, w, ring[up..up + w], ready[i], ring[down..down + w], ready[i + 1])
+        } else {
+            cells_band(part, cells, entries, mut band, w, ring[up..up + w], ready[i], ring[down..down + w], ready[i + 1])
+        }
+    }
+}

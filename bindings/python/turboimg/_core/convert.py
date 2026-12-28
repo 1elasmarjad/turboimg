@@ -6,6 +6,7 @@ import ctypes
 from . import lut, quantize
 from .image import ImagingCore, Palette
 from .native import check, lib
+from .quantize import target_image
 
 # Conversion numbers of `core/ops/convert_run.blood`.
 _COLOUR = {
@@ -44,15 +45,6 @@ _FROM_PALETTE = ("1", "L", "LA", "P", "PA", "I", "F", "RGB", "RGBA", "RGBX", "CM
 _convert = lib.ti_convert
 
 
-def _new(like: ImagingCore, mode: str, out: ImagingCore | None) -> ImagingCore:
-    """The image to write into, checked the way `ImagingNew2Dirty` does."""
-    if out is None:
-        return like.like(mode)
-    if out.mode != mode or out.size != like.size:
-        raise ValueError("images do not match")
-    return out
-
-
 def _run(op: int, im: ImagingCore, out: ImagingCore) -> ImagingCore:
     n = im.xsize * im.ysize
     check(_convert(op, im.rptr, im.nbytes, n, out.wptr(), out.nbytes))
@@ -81,7 +73,7 @@ def _from_palette(im: ImagingCore, mode: str, out: ImagingCore | None) -> Imagin
         raise ValueError("no palette")
     if mode not in _FROM_PALETTE:
         raise ValueError("conversion not supported")
-    out = _new(im, mode, out)
+    out = target_image(im, mode, out)
     has_alpha = im.mode == "PA"
     if mode in ("P", "PA"):
         out.palette = im.palette.copy()
@@ -104,7 +96,7 @@ def _convert_core(im: ImagingCore, mode: str, palette: Palette | None, dither: i
     if im.mode == mode:
         if out is None:
             return im.copy()
-        _new(im, mode, out)
+        target_image(im, mode, out)
         ctypes.memmove(out.wptr(), im.rptr, im.nbytes)
         if im.palette is not None:
             out.palette = im.palette.copy()
@@ -118,7 +110,7 @@ def _convert_core(im: ImagingCore, mode: str, palette: Palette | None, dither: i
     op = OPS.get(im.mode, {}).get(mode)
     if op is None:
         raise ValueError(f"conversion from {im.mode} to {mode} not supported")
-    return _run(op, im, _new(im, mode, out))
+    return _run(op, im, target_image(im, mode, out))
 
 
 def _mode_name(mode) -> str:

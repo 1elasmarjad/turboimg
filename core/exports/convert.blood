@@ -47,3 +47,45 @@ pub fn ti_point_transform(kind: u32, src: [u8], n: u64, mut dst: [u8], scale: f6
     provide { std.tasks.PoolTasks } { turboimg.ops.point_transform(kind, px, src[0..n * px], mut dst[0..n * px], scale, offset) }
     turboimg.OK
 }
+
+/// Floyd-Steinberg from `L` (`spx` 1) or `RGB` (4) to mode `1`.
+@export("ti_dither_bilevel")
+pub fn ti_dither_bilevel(src: [u8], spx: u64, mut dst: [u8], w: u64, h: u64) -> i32 {
+    if spx != 1 && spx != 4 || w > 0xffff_ffff || h > 0xffff_ffff { return turboimg.BAD_ARG }
+    let n = w * h
+    if n > src.len() / spx || n > dst.len() { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.ops.dither_bilevel(src[0..n * spx], spx, mut dst[0..n], w) }
+    turboimg.OK
+}
+
+@export("ti_tc")
+pub fn ti_tc(op: u32, src: [u8], n: u64, mut dst: [u8], step: u64) -> i32 {
+    let (spx, dpx) = turboimg.ops.convert_sizes(op)
+    provide { std.tasks.PoolTasks } { turboimg.ops.convert_step(op, src[0..n * spx], mut dst[0..n * dpx], step) }
+    1
+}
+
+/// Fills the 262144-byte nearest-entry table of a palette with `size` RGBx entries.
+@export("ti_palette_cells")
+pub fn ti_palette_cells(pal: [u8], size: u64, mut cells: [u8]) -> i32 {
+    if size == 0 || size > 256 || pal.len() < size * 4 || cells.len() < turboimg.ops.CELLS { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.ops.palette_cells(pal, size, mut cells) }
+    turboimg.OK
+}
+
+/// `RGBx` pixels to palette indices, dithered or not. No `cells` means Pillow's default palette.
+@export("ti_to_palette")
+pub fn ti_to_palette(src: [u8], w: u64, h: u64, mut dst: [u8], cells: [u8], pal: [u8], dither: u32) -> i32 {
+    if w > 0xffff_ffff || h > 0xffff_ffff || pal.len() < 1024 { return turboimg.BAD_ARG }
+    if cells.len() != 0 && cells.len() != turboimg.ops.CELLS { return turboimg.BAD_ARG }
+    let n = w * h
+    if n > src.len() / 4 || n > dst.len() { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } {
+        if dither != 0 {
+            turboimg.ops.dither_palette(src[0..n * 4], cells, pal, mut dst[0..n], w)
+        } else {
+            turboimg.ops.palette_map(cells, src[0..n * 4], mut dst[0..n])
+        }
+    }
+    turboimg.OK
+}

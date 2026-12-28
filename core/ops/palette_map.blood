@@ -1,0 +1,126 @@
+/// Nearest palette entries. Pillow answers from a cache of 64x64x64 cells, each holding the entry
+/// closest to the cell's low corner, lowest index first on ties. That makes the answer a pure function
+/// of the palette, so the whole table is built up front, in parallel, and then only read.
+namespace turboimg.ops
+
+pub const CELLS: u64 = 262144
+const SLAB: u64 = 32768
+
+/// Entry `i`'s distance range to a box of 8x8x8 cells along one axis: `(nearest, farthest)`, squared.
+@inline(always)
+@overflow(wrap)
+priv fn axis(lo: i32, v: simd<i32, 8>) -> (simd<i32, 8>, simd<i32, 8>) {
+    let a = v - std.simd.i32x8.splat(lo)
+    let b = v - std.simd.i32x8.splat(lo + 28)
+    let near = (std.simd.i32x8.splat(0) - a).max(b).max(std.simd.i32x8.splat(0))
+    let far = a.max(std.simd.i32x8.splat(0) - b)
+    (near * near, far * far)
+}
+
+/// One slab of the table: the 8 blue cells from `slab * 8`, all green and red.
+@overflow(wrap)
+priv fn cells_slab(r: [i32], g: [i32], b: [i32], size: u64, slab: u64, mut out: [u8]) {
+    let near = [0i32; 256]
+    let b0 = (slab * 32).to_i32()
+    for box in 0..64u64 {
+        let r0 = (box % 8 * 32).to_i32()
+        let g0 = (box / 8 * 32).to_i32()
+        let worst = std.simd.i32x8.splat(std.i32.MAX)
+        for q in 0..32u64 {
+            let (rn, rf) = axis(r0, std.simd.i32x8.load_slice(r, q * 8))
+            let (gn, gf) = axis(g0, std.simd.i32x8.load_slice(g, q * 8))
+            let (bn, bf) = axis(b0, std.simd.i32x8.load_slice(b, q * 8))
+            (rn + gn + bn).store_slice(mut near, q * 8)
+            worst = worst.min(rf + gf + bf)
+        }
+        let w = worst.to_array()
+        let limit = w[0]
+        for k in 1..8u64 { limit = std.num.min(limit, w[k]) }
+        // Best so far for each cell, as `distance * 256 + index`: the smallest key is Pillow's pick.
+        let best = [std.simd.u32x8.splat(0xffff_ffff); 64]
+        for i in 0..size {
+            if near[i] > limit { continue }
+            let dr = std.simd.i32x8.from_array([0, 4, 8, 12, 16, 20, 24, 28]) + std.simd.i32x8.splat(r0 - r[i])
+            let rr = cs_u32_of_i32(dr * dr)
+            for z in 0..8u64 {
+                let db = b0 + z.to_i32() * 4 - b[i]
+                for y in 0..8u64 {
+                    let dg = g0 + y.to_i32() * 4 - g[i]
+                    let key = ((rr + std.simd.u32x8.splat((db * db + dg * dg).to_u32())) << cs_u32x8(8)) | cs_u32x8(i.to_u32())
+                    best[z * 8 + y] = best[z * 8 + y].min(key)
+                }
+            }
+        }
+        for z in 0..8u64 {
+            for y in 0..8u64 {
+                let a = best[z * 8 + y].to_array()
+                let at = z * 4096 + (box / 8 * 8 + y) * 64 + box % 8 * 8
+                for x in 0..8u64 { out[at + x] = (a[x] & 255).to_u8() }
+            }
+        }
+    }
+}
+
+/// Fills `out`, `CELLS` bytes indexed `b >> 2 << 12 | g >> 2 << 6 | r >> 2`, from RGBx entries.
+pub fn palette_cells(pal: [u8], size: u64, mut out: [u8]) needs { std.tasks.Tasks } {
+    // Entries past the end sit so far away that no box ever keeps them.
+    let r = [100000i32; 256]
+    let g = [0i32; 256]
+    let b = [0i32; 256]
+    for i in 0..std.num.min(size, 256) {
+        r[i] = pal[i * 4].to_i32()
+        g[i] = pal[i * 4 + 1].to_i32()
+        b[i] = pal[i * 4 + 2].to_i32()
+    }
+    for i in size..256 { r[i] = 10000 }
+    std.tasks.par_for_chunks_mut(mut out[0..CELLS], SLAB) { i, mut part => cells_slab(r, g, b, size, i, mut part) }
+}
+
+@inline(always)
+priv fn cell_of(p: simd<u32, 8>) -> simd<u32, 8> {
+    ((p >> cs_u32x8(2)) & cs_u32x8(0x3f)) | ((p >> cs_u32x8(4)) & cs_u32x8(0xfc0)) | ((p >> cs_u32x8(6)) & cs_u32x8(0x3f000))
+}
+
+priv fn cells_run(cells: [u8], s: [u8], mut d: [u8]) {
+    let n = std.num.min(s.len() / 4, d.len())
+    let at: u64 = 0
+    while at + 8 <= n {
+        let c = cell_of(std.simd.u32x8.load(s, at * 4)).to_array()
+        for k in 0..8u64 { d[at + k] = cells[c[k].to_u64()] }
+        at += 8
+    }
+    while at < n {
+        let p = std.bytes.load_u32_le(s, at * 4)
+        d[at] = cells[(((p >> 2) & 0x3f) | ((p >> 4) & 0xfc0) | ((p >> 6) & 0x3f000)).to_u64()]
+        at += 1
+    }
+}
+
+/// The steps of 51 nearest to the cell each byte falls in; the lanes hold two bytes, 16 bits apart.
+@inline(always)
+@overflow(wrap)
+pub fn web_level(v: simd<u16, 16>) -> simd<u16, 16> {
+    (((v & std.simd.u16x16.splat(0xfc)) + std.simd.u16x16.splat(25)) * std.simd.u16x16.splat(161)) >> std.simd.u16x16.splat(13)
+}
+
+/// Pillow's default palette is a 6x6x6 cube from entry 10 on, red fastest, so the nearest entry comes
+/// from each band alone. Entries 0 to 9 are black and win over the cube's own black.
+@inline(always)
+@overflow(wrap)
+priv fn px_web(p: simd<u32, 8>) -> simd<u32, 8> {
+    let rb = cs_u32_of_u16(web_level(cs_u16_of_u32(p & cs_u32x8(0x00ff_00ff))))
+    let g = cs_u32_of_u16(web_level(cs_u16_of_u32((p >> cs_u32x8(8)) & cs_u32x8(0xff))))
+    let i = (rb & cs_u32x8(0xff)) + g * cs_u32x8(6) + (rb >> cs_u32x8(16)) * cs_u32x8(36)
+    std.simd.u32x8.select(i == cs_u32x8(0), i, i + cs_u32x8(10))
+}
+
+/// Maps `RGBx` pixels to indices. An empty `cells` means Pillow's default palette.
+pub fn palette_map(cells: [u8], s: [u8], mut d: [u8]) needs { std.tasks.Tasks } {
+    if d.len() == 0 { return }
+    let web = cells.len() == 0
+    let step = turboimg.par.chunk_bytes(BLOCK, (d.len() + BLOCK - 1) / BLOCK, 8, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut d, step) { i, mut band =>
+        let part = s[i * step * 4..(i * step + band.len()) * 4]
+        if web { cs_lanes(part, mut band, 4, 1, { p => px_web(p) }) } else { cells_run(cells, part, mut band) }
+    }
+}

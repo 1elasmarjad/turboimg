@@ -1,0 +1,303 @@
+/// Floyd-Steinberg, exact and parallel. A pixel needs its left neighbour and three pixels above, so a
+/// row can run two pixels behind the row over it. 32 rows run that way in the lanes of one vector
+/// pair, each two pixels behind the last, and bands of 32 rows follow each other on the thread pool.
+///
+/// Time is counted in steps `t`: row `k` of a band handles pixel `t - 2k`. Input is read and output
+/// written in blocks of 32 steps, which a 32x32 byte transpose turns from rows into lanes and back.
+namespace turboimg.ops
+
+pub const ROWS: u64 = 32
+
+/// One 16-bit value for each of the 32 rows.
+@derive(Copy)
+pub struct Lanes { lo: simd<i16, 16>, hi: simd<i16, 16> }
+
+/// The last three quantisation errors of every row, newest first.
+@derive(Copy)
+pub struct Errors { a: Lanes, b: Lanes, c: Lanes }
+
+@inline(always)
+pub fn lanes_zero() -> Lanes { Lanes { lo: std.simd.i16x16.splat(0), hi: std.simd.i16x16.splat(0) } }
+
+@inline(always)
+pub fn errors_zero() -> Errors { Errors { a: lanes_zero(), b: lanes_zero(), c: lanes_zero() } }
+
+/// `r[2i], r[2i + 1]` are rows `i` and `i + 8` interleaved, within each 16-byte half. Four rounds
+/// transpose 16x16 bytes.
+@inline(always)
+priv fn weave(mut r: [simd<u8, 32>; 32], base: u64) {
+    let o = [std.simd.u8x32.splat(0); 16]
+    for i in 0..8u64 {
+        let a = r[base + i].to_array()
+        let b = r[base + i + 8].to_array()
+        o[2 * i] = std.simd.u8x32.from_array([
+            a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3], a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7],
+            a[16], b[16], a[17], b[17], a[18], b[18], a[19], b[19], a[20], b[20], a[21], b[21], a[22], b[22], a[23], b[23],
+        ])
+        o[2 * i + 1] = std.simd.u8x32.from_array([
+            a[8], b[8], a[9], b[9], a[10], b[10], a[11], b[11], a[12], b[12], a[13], b[13], a[14], b[14], a[15], b[15],
+            a[24], b[24], a[25], b[25], a[26], b[26], a[27], b[27], a[28], b[28], a[29], b[29], a[30], b[30], a[31], b[31],
+        ])
+    }
+    for i in 0..16u64 { r[base + i] = o[i] }
+}
+
+/// Transposes 32x32 bytes.
+pub fn flip32(mut r: [simd<u8, 32>; 32]) {
+    for i in 0..16u64 {
+        let a = cs_u32_of_u8(r[i]).to_array()
+        let b = cs_u32_of_u8(r[i + 16]).to_array()
+        r[i] = cs_u8_of_u32(std.simd.u32x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]))
+        r[i + 16] = cs_u8_of_u32(std.simd.u32x8.from_array([a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7]]))
+    }
+    for _ in 0..4u64 {
+        weave(mut r, 0)
+        weave(mut r, 16)
+    }
+}
+
+/// Where the 32 steps from `t` land in a row that runs `lag` pixels behind: the first step that is
+/// inside the row, its pixel, and how many follow.
+@inline(always)
+pub fn overlap(t: u64, lag: u64, w: u64) -> (u64, u64, u64) {
+    let from = if lag > t { lag - t } else { 0 }
+    let x = t + from - lag
+    if from >= 32 || x >= w { return (0, 0, 0) }
+    (from, x, std.num.min(32 - from, w - x))
+}
+
+/// How far each lane runs behind lane 0.
+@inline(always)
+priv fn lags() -> simd<u8, 32> {
+    std.simd.u8x32.from_array([
+        0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62,
+    ])
+}
+
+/// The one lane, if any, that finished its row two steps before step `t`.
+@inline(always)
+pub fn just_ended(t: u64, w: u64) -> simd<u8, 32> {
+    let gone = if t > w { std.num.min(t - w - 1, 255) } else { 255 }
+    std.simd.boolx32.select_u8(lags() == std.simd.u8x32.splat(gone.to_u8()), 255, 0)
+}
+
+/// Lanes of step `t` whose pixel is inside the row.
+@inline(always)
+pub fn inside(t: u64, w: u64) -> simd<u8, 32> {
+    let lag = lags()
+    let started = lag <= std.simd.u8x32.splat(std.num.min(t, 255).to_u8())
+    let past = if t < w { 0 } else { std.num.min(t - w + 1, 255) }
+    let going = lag >= std.simd.u8x32.splat(past.to_u8())
+    std.simd.boolx32.select_u8(started, 255, 0) & std.simd.boolx32.select_u8(going, 255, 0)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn from_above(d1: simd<i16, 16>, d2: simd<i16, 16>, d3: simd<i16, 16>) -> simd<i16, 16> {
+    d1 + d1 + d1 + (d2 << std.simd.i16x16.splat(2)) + d2 + d3
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn settle(v: simd<i16, 16>, d1: simd<i16, 16>, above: simd<i16, 16>) -> simd<i16, 16> {
+    let sum = above + (d1 << std.simd.i16x16.splat(3)) - d1
+    // Division by 16 that rounds towards zero: negative sums get 15 added first.
+    let bias = cs_i16_of_u16(cs_u16_of_i16(sum) >> std.simd.u16x16.splat(12))
+    (v + ((sum + bias) >> std.simd.i16x16.splat(4))).max(std.simd.i16x16.splat(0)).min(std.simd.i16x16.splat(255))
+}
+
+/// What each row sends to the pixel the row below handles now.
+@inline(always)
+pub fn send(e: Errors) -> Lanes { Lanes { lo: from_above(e.a.lo, e.b.lo, e.c.lo), hi: from_above(e.a.hi, e.b.hi, e.c.hi) } }
+
+/// What lane 31 sends to the band below.
+@inline(always)
+pub fn last_lane(v: Lanes) -> u16 { cs_u16_of_i16(v.hi).lane(15) }
+
+/// Adds the errors that reach each lane's pixel to its value `v`, and clips. `sent` is `send(e)`;
+/// `carry` is what the band above sends to lane 0.
+@inline(always)
+pub fn receive(v: simd<u8, 32>, e: Errors, sent: Lanes, carry: u16) -> Lanes {
+    let lo = cs_u16_of_i16(sent.lo).to_array()
+    let hi = cs_u16_of_i16(sent.hi).to_array()
+    let up_lo = cs_i16_of_u16(std.simd.u16x16.from_array([
+        carry, lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7], lo[8], lo[9], lo[10], lo[11], lo[12], lo[13], lo[14],
+    ]))
+    let up_hi = cs_i16_of_u16(std.simd.u16x16.from_array([
+        lo[15], hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7], hi[8], hi[9], hi[10], hi[11], hi[12], hi[13], hi[14],
+    ]))
+    let x = wide16(v)
+    Lanes { lo: settle(x.lo, e.a.lo, up_lo), hi: settle(x.hi, e.a.hi, up_hi) }
+}
+
+@inline(always)
+pub fn wide16(v: simd<u8, 32>) -> Lanes {
+    let a = v.to_array()
+    Lanes {
+        lo: std.simd.i16x16.widen_u8(std.simd.u8x16.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]])),
+        hi: std.simd.i16x16.widen_u8(std.simd.u8x16.from_array([a[16], a[17], a[18], a[19], a[20], a[21], a[22], a[23], a[24], a[25], a[26], a[27], a[28], a[29], a[30], a[31]])),
+    }
+}
+
+/// The low bytes of 32 lanes that are all below 256.
+@inline(always)
+pub fn narrow16(v: Lanes) -> simd<u8, 32> {
+    let a = cs_u32_of_u16(cs_u16_of_i16(v.lo))
+    let b = cs_u32_of_u16(cs_u16_of_i16(v.hi))
+    let t = cs_u32_of_u8(cs_u8_of_u32(a | (b << cs_u32x8(8)))).to_array()
+    let s = std.simd.u8x32.swizzle(cs_u8_of_u32(std.simd.u32x8.from_array(t)), cs_twice([0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15]))
+    let w = cs_u32_of_u8(s).to_array()
+    cs_u8_of_u32(std.simd.u32x8.from_array([w[0], w[1], w[4], w[5], w[2], w[3], w[6], w[7]]))
+}
+
+/// Records the errors of the step just taken.
+@inline(always)
+pub fn remember(mut e: Errors, d: Lanes) {
+    e = Errors { a: d, b: e.a, c: e.b }
+}
+
+/// A row's 32 bytes for the block at `t`, zero outside the row.
+@inline(always)
+pub fn fetch(row: [u8], t: u64, lag: u64) -> simd<u8, 32> {
+    if t >= lag && t - lag + 32 <= row.len() { return std.simd.u8x32.load(row, t - lag) }
+    let (from, x, n) = overlap(t, lag, row.len())
+    let b = [0u8; 32]
+    if n > 0 { let _ = std.slice.copy_bytes(mut b[from..from + n], row[x..x + n]) }
+    std.simd.u8x32.load(b, 0)
+}
+
+@inline(always)
+pub fn deliver(mut row: [u8], t: u64, lag: u64, v: simd<u8, 32>) {
+    if t >= lag && t - lag + 32 <= row.len() {
+        v.store(mut row, t - lag)
+        return
+    }
+    let (from, x, n) = overlap(t, lag, row.len())
+    if n == 0 { return }
+    let b = [0u8; 32]
+    v.store(mut b, 0)
+    let _ = std.slice.copy_bytes(mut row[x..x + n], b[from..from + n])
+}
+
+/// `L(rgb) / 1000` for the 32 pixels of a block.
+@inline(always)
+priv fn fetch_luma(row: [u8], w: u64, t: u64, lag: u64) -> simd<u8, 32> {
+    if t >= lag && t - lag + 32 <= w { return luma32(row[(t - lag) * 4..(t - lag) * 4 + 128]) }
+    let (from, x, n) = overlap(t, lag, w)
+    let b = [0u8; 128]
+    if n > 0 { let _ = std.slice.copy_bytes(mut b[from * 4..(from + n) * 4], row[x * 4..(x + n) * 4]) }
+    luma32(b)
+}
+
+@inline(always)
+priv fn luma32(b: [u8]) -> simd<u8, 32> {
+    let r = [cs_u32x8(0); 4]
+    for q in 0..4u64 {
+        // 1/1000 rounded up is exact for every sum up to 255000.
+        r[q] = cs_trunc((cs_to_f32(luma_1000(std.simd.u32x8.load(b, q * 32))) + cs_f32x8(0.5)) * cs_f32x8(0.001))
+    }
+    cs_narrow(r[0], r[1], r[2], r[3])
+}
+
+/// Waits until the band above has sent at least `need` errors.
+@inline(always)
+pub fn wait_for(ready: std.sync.Atomic<u64>, need: u64) {
+    while ready.load(std.sync.Ordering.Acquire) < need { pause() }
+}
+
+/// A short breather between looks at another thread's progress.
+priv fn pause() {
+    for _ in 0..16u64 { let _ = std.u64.black_box(0) }
+}
+
+/// One band to black and white. `up` holds the errors sent by the band above and `down` takes ours,
+/// one per pixel; the band at the top gets zeros and a `ready` that is already past the end.
+priv fn bilevel_band(s: [u8], spx: u64, mut d: [u8], w: u64, up: [std.sync.Atomic<u64>], up_ready: std.sync.Atomic<u64>, down: [std.sync.Atomic<u64>], down_ready: std.sync.Atomic<u64>) {
+    let rows = d.len() / w
+    let e = errors_zero()
+    let t: u64 = 0
+    let end = if rows == ROWS { w + 2 * ROWS } else { w + 2 * rows - 2 }
+    while t < end {
+        wait_for(up_ready, std.num.min(w, t + 32))
+        let v = [std.simd.u8x32.splat(0); 32]
+        for k in 0..rows {
+            v[k] = if spx == 1 { fetch(s[k * w..k * w + w], t, k * 2) } else { fetch_luma(s[k * w * 4..(k * w + w) * 4], w, t, k * 2) }
+        }
+        flip32(mut v)
+        let edge = t < 2 * ROWS || t + 32 > w
+        for j in 0..32u64 {
+            let at = t + j
+            let carry = if at < w { up[at].load(std.sync.Ordering.Relaxed).to_u16() } else { 0 }
+            let sent = send(e)
+            let l = receive(v[j], e, sent, carry)
+            let half = std.simd.i16x16.splat(128)
+            let white = std.simd.i16x16.splat(255)
+            let zero = std.simd.i16x16.splat(0)
+            let out = Lanes { lo: std.simd.i16x16.select(l.lo > half, white, zero), hi: std.simd.i16x16.select(l.hi > half, white, zero) }
+            let left = Lanes { lo: l.lo.wrapping_sub(out.lo), hi: l.hi.wrapping_sub(out.hi) }
+            remember(mut e, if edge { only(left, inside(at, w)) } else { left })
+            v[j] = narrow16(out)
+            if at >= 2 * ROWS && at - 2 * ROWS < w { down[at - 2 * ROWS].store(last_lane(sent).to_u64(), std.sync.Ordering.Relaxed) }
+        }
+        flip32(mut v)
+        for k in 0..rows { deliver(mut d[k * w..k * w + w], t, k * 2, v[k]) }
+        t += 32
+        if t > 2 * ROWS { down_ready.store(std.num.min(w, t - 2 * ROWS), std.sync.Ordering.Release) }
+    }
+}
+
+/// `a` where the mask byte is set, else `b`.
+@inline(always)
+pub fn choose(mask: simd<u8, 32>, a: Lanes, b: Lanes) -> Lanes {
+    let m = wide16(mask)
+    let zero = std.simd.i16x16.splat(0)
+    Lanes { lo: std.simd.i16x16.select(m.lo == zero, b.lo, a.lo), hi: std.simd.i16x16.select(m.hi == zero, b.hi, a.hi) }
+}
+
+@inline(always)
+pub fn only(v: Lanes, mask: simd<u8, 32>) -> Lanes { choose(mask, v, lanes_zero()) }
+
+/// Room for the errors that pass between bands. Bands start in order and none can finish before the
+/// one above it, so at most `width` of them are running, and a ring of one more error row than that
+/// never overwrites one still being read.
+pub fn relay_new(bands: u64, w: u64) -> Vec<std.sync.Atomic<u64>> needs { std.tasks.Tasks } {
+    std.Vec.zeroed_atomic_u64((std.num.min(bands, std.tasks.Tasks.width()) + 1) * w)
+}
+
+/// How far each band has got. The one above the top band is finished from the start.
+pub fn relay_progress(bands: u64, w: u64) -> Vec<std.sync.Atomic<u64>> {
+    let ready = std.Vec.zeroed_atomic_u64(bands + 1)
+    ready[0].store(w, std.sync.Ordering.Relaxed)
+    ready
+}
+
+/// Where in the ring of `len` cells band `i` reads its errors; band `i - 1` writes them there.
+@inline
+pub fn relay_at(len: u64, w: u64, i: u64) -> u64 { i % (len / w) * w }
+
+/// Below this many pixels one thread is faster than waking the pool.
+pub const DITHER_SERIAL: u64 = 60_000
+
+/// Dithers `L` (`spx` 1) or `RGB` (4) rows to mode `1`.
+pub fn dither_bilevel(s: [u8], spx: u64, mut d: [u8], w: u64) needs { std.tasks.Tasks } {
+    if d.len() == 0 || w == 0 { return }
+    let step = ROWS * w
+    let bands = (d.len() + step - 1) / step
+    let ring = relay_new(bands, w)
+    let ready = relay_progress(bands, w)
+    if d.len() < DITHER_SERIAL || bands == 1 {
+        for i in 0..bands {
+            let up = relay_at(ring.len(), w, i)
+            let down = relay_at(ring.len(), w, i + 1)
+            let end = std.num.min(d.len(), (i + 1) * step)
+            bilevel_band(s[i * step * spx..end * spx], spx, mut d[i * step..end], w, ring[up..up + w], ready[i], ring[down..down + w], ready[i + 1])
+        }
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut d, step) { i, mut band =>
+        let up = relay_at(ring.len(), w, i)
+        let down = relay_at(ring.len(), w, i + 1)
+        let from = i * step * spx
+        bilevel_band(s[from..from + band.len() * spx], spx, mut band, w, ring[up..up + w], ready[i], ring[down..down + w], ready[i + 1])
+    }
+}
