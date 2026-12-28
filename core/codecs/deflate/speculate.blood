@@ -1,0 +1,439 @@
+/// Reading one zlib stream on every thread.
+///
+/// DEFLATE has no index, and a block may copy from the 32 KiB before it. But a block with its own
+/// codes starts with a header so constrained that chance almost never makes one. So each thread takes
+/// a stretch of the stream, looks for the first bit where such a header fits, and decodes from there.
+/// It does not know the 32 KiB before its block; it writes a mark for each unknown byte, 256 plus its
+/// place, and lets copies move marks around. When the stretches before it are done the marks are
+/// looked up. A header found by chance is noticed, because no block before it ends there.
+namespace turboimg.deflate
+
+/// Bytes a block can look back.
+priv const REACH: u64 = 32_768
+
+/// What is known about one stretch. Its output goes to `spill` if it outgrows its share of scratch.
+priv struct Piece {
+    /// Where its first block starts, in bits. 0 if no block was found.
+    start: u64
+    /// The bit after the last block, and whether that was the stream's last.
+    end: u64
+    last: bool
+    good: bool
+    /// Values written, after the `REACH` marks that stand for what came before.
+    size: u64
+    spill: Vec<u8>
+}
+
+/// The sum of `128 >> length` for the four 3-bit code lengths in 12 bits, zero lengths apart.
+priv fn weights() -> [u8; 4096] {
+    let t = [0u8; 4096]
+    for i in 0..4096u64 {
+        let sum: u32 = 0
+        for k in 0..4u64 {
+            let l = ((i >> (3 * k)) & 7).to_u32()
+            // Four of the largest wrap to 0. That is no complete code either way.
+            if l != 0 { sum += 128u32 >> l }
+        }
+        t[i] = (sum & 255).to_u8()
+    }
+    t
+}
+
+priv const WEIGHTS: [u8; 4096] = weights()
+
+@inline(always)
+@overflow(wrap)
+priv fn bits_at(input: [u8], bit: u64) -> u64 { std.bytes.load_u64_le(input, bit >> 3) >> (bit & 7) }
+
+/// The first bit in `from..to` where a block with its own codes could start, or `to`.
+@overflow(wrap)
+priv fn find_block(input: [u8], from: u64, to: u64) -> u64 {
+    let lens = [0u8; 320]
+    let base = from
+    while base < to {
+        if (base >> 3) + 32 > input.len() { return to }
+        // 32 places at once: not the last block, kind 2, at most 286 and 30 codes.
+        let w = bits_at(input, base)
+        let unfit = w | (w >> 1) | ((w >> 4) & (w >> 5) & (w >> 6) & (w >> 7))
+        unfit |= (w >> 9) & (w >> 10) & (w >> 11) & (w >> 12)
+        let fit = (w >> 2) & (unfit ^ std.u64.MAX) & 0xffff_ffff
+        while fit != 0 {
+            let at = base + fit.trailing_zeros()
+            fit &= fit - 1
+            if at >= to { return to }
+            // The code lengths' own code must be complete.
+            let n = (bits_at(input, at + 13) & 15) + 4
+            let v = bits_at(input, at + 17)
+            let more = bits_at(input, at + 17 + 48) & 0x1ff
+            if n < 16 { v &= (1u64 << (3 * n)) - 1; more = 0 } else { more &= (1u64 << (3 * (n - 16))) - 1 }
+            let sum = WEIGHTS[v & 4095].to_u32() + WEIGHTS[(v >> 12) & 4095].to_u32() + WEIGHTS[(v >> 24) & 4095].to_u32()
+                + WEIGHTS[(v >> 36) & 4095].to_u32() + WEIGHTS[more].to_u32()
+            if sum != 128 { continue }
+            let b = Bits { at: at >> 3, acc: 0, n: 0 }
+            refill(input, mut b)
+            b.drop((at & 7) + 3)
+            let n_lit: u32 = 0
+            let n_dist: u32 = 0
+            if read_lengths(input, mut b, mut lens, mut n_lit, mut n_dist) != ENDED { continue }
+            if complete(lens[0..n_lit.to_u64()]) && fits(lens[n_lit.to_u64()..(n_lit + n_dist).to_u64()]) { return at }
+        }
+        base += 32
+    }
+    to
+}
+
+@overflow(wrap)
+priv fn kraft(lens: [u8]) -> u64 {
+    let sum: u64 = 0
+    for l in lens { if l != 0 { sum += 32768u64 >> (l & 15).to_u64() } }
+    sum
+}
+
+priv fn complete(lens: [u8]) -> bool { kraft(lens) == 32768 }
+priv fn fits(lens: [u8]) -> bool { kraft(lens) <= 32768 }
+
+/// Marks and bytes take 16 bits each; positions count them, and `out` is their memory.
+/// `run_fast` for such output.
+@overflow(wrap)
+priv fn run_wide(input: [u8], mut bits: Bits, t: Tables, mut out: [u8], mut pos_io: u64) -> i32 {
+    let lit = t.lit.view_of()
+    let dist = t.dist.view_of()
+    if lit.len() < LIT_SPACE || dist.len() < DIST_SPACE || input.len() < 16 || out.len() < 2 * TRIP { return BAD }
+    let b = bits
+    let pos = pos_io
+    let in_stop = input.len() - 16
+    let out_stop = out.len() / 2 - TRIP
+    while b.at <= in_stop && pos <= out_stop {
+        b.top_up(input)
+        let e = lit[b.acc & (LIT_SIZE - 1)]
+        if e & 0xc0 != 0 {
+            put_wide(mut out, pos, e)
+            pos += ((e >> 6) & 3).to_u64()
+            b.pass(e)
+            e = lit[b.acc & (LIT_SIZE - 1)]
+            if e & 0xc0 != 0 {
+                put_wide(mut out, pos, e)
+                pos += ((e >> 6) & 3).to_u64()
+                b.pass(e)
+                e = lit[b.acc & (LIT_SIZE - 1)]
+                if e & 0xc0 != 0 {
+                    put_wide(mut out, pos, e)
+                    pos += ((e >> 6) & 3).to_u64()
+                    b.pass(e)
+                    continue
+                }
+            }
+            b.top_up(input)
+        }
+        if e & RARE != 0 {
+            if kind_of(e) == IS_LINK {
+                e = lit[link_to(e, b.acc >> LIT_BITS) & 8191]
+                if e & 0xc0 != 0 {
+                    put_wide(mut out, pos, e)
+                    pos += 1
+                    b.pass(e)
+                    continue
+                }
+            }
+            if e & RARE != 0 {
+                b.pass(e)
+                b.settle()
+                bits = b
+                pos_io = pos
+                return if kind_of(e) == IS_END { ENDED } else { BAD }
+            }
+        }
+        let len = value_of(e, b.acc)
+        let rest = b.acc >> (e & 63).to_u64()
+        let d = dist[rest & (DIST_SIZE - 1)]
+        if d & RARE != 0 {
+            if kind_of(d) == IS_LINK { d = dist[link_to(d, rest >> DIST_BITS) & 2047] }
+            if d & RARE != 0 { return BAD }
+        }
+        let back = value_of(d, rest) + 1
+        b.acc = rest >> (d & 63).to_u64()
+        b.n -= ((e & 63) + (d & 63)).to_u64()
+        if back > pos { return BAD }
+        copy_match(mut out, 2 * pos, 2 * back, 2 * len)
+        pos += len
+    }
+    b.settle()
+    bits = b
+    pos_io = pos
+    NEAR
+}
+
+/// Up to three literals.
+@inline(always)
+@overflow(wrap)
+priv fn put_wide(mut out: [u8], pos: u64, e: u32) {
+    let v = e.to_u64()
+    std.bytes.store_u64_le_slice(mut out, 2 * pos, ((v >> 8) & 0xff) | ((v & 0xff_0000)) | ((v & 0xff00_0000) << 8))
+}
+
+/// Decodes blocks from bit `p.start` until one ends where the search for the next stretch could have
+/// found another: at `stop` or after. `real` is how much of `input` is the stream; at least 32 bytes
+/// more must follow.
+@overflow(wrap)
+priv fn decode_piece(input: [u8], real: u64, stop: u64, most: u64, mut share: [u8], mut p: Piece) {
+    if share.len() < 4 * REACH { return }
+    for i in 0..REACH { std.bytes.store_u16_le_slice(mut share, 2 * i, (256 + i).to_u16()) }
+    let b = Bits { at: p.start >> 3, acc: 0, n: 0 }
+    refill(input, mut b)
+    b.drop(p.start & 7)
+    let t = Tables.new()
+    let lens = [0u8; 320]
+    let pos = REACH
+    loop {
+        refill(input, mut b)
+        let last = b.acc & 1
+        let kind = (b.acc >> 1) & 3
+        b.drop(3)
+        if kind == 0 {
+            b.drop(b.n & 7)
+            let at = b.at - (b.n >> 3)
+            if at + 4 > real { return }
+            let head = std.bytes.load_u32_le(input, at)
+            if (head & 0xffff) ^ (head >> 16) != 0xffff { return }
+            let n = (head & 0xffff).to_u64()
+            at += 4
+            if at + n > real { return }
+            if p.spill.len() == 0 {
+                if 2 * (pos + n + TRIP) > share.len() { move_out(share, pos, 4 * (pos + n + TRIP), mut p.spill) }
+            } else if 2 * (pos + n + TRIP) > p.spill.len() {
+                enlarge(mut p.spill, 4 * (pos + n + TRIP))
+            }
+            if p.spill.len() == 0 {
+                for k in 0..n { std.bytes.store_u16_le_slice(mut share, 2 * (pos + k), input[at + k].to_u16()) }
+            } else {
+                let out = p.spill.view_of_mut()
+                for k in 0..n { std.bytes.store_u16_le_slice(mut out, 2 * (pos + k), input[at + k].to_u16()) }
+            }
+            pos += n
+            b = Bits { at: at + n, acc: 0, n: 0 }
+        } else {
+            let n_lit: u32 = 288
+            let n_dist: u32 = 32
+            if kind == 1 {
+                lens = FIXED_LENGTHS
+            } else if kind == 3 || read_lengths(input, mut b, mut lens, mut n_lit, mut n_dist) != ENDED {
+                return
+            }
+            if !t.build(lens, n_lit, n_dist) { return }
+            loop {
+                let room = if p.spill.len() == 0 { share.len() } else { p.spill.len() }
+                let code = if p.spill.len() == 0 {
+                    run_wide(input, mut b, t, mut share, mut pos)
+                } else {
+                    let out = p.spill.view_of_mut()
+                    run_wide(input, mut b, t, mut out, mut pos)
+                }
+                if code == BAD || b.at - (b.n >> 3) > real || pos - REACH > most { return }
+                if code == ENDED { break }
+                if 2 * (pos + TRIP) <= room { return }
+                if p.spill.len() == 0 { move_out(share, pos, 2 * room, mut p.spill) } else { enlarge(mut p.spill, 2 * room) }
+            }
+        }
+        p.end = b.at * 8 - b.n
+        p.size = pos - REACH
+        if last != 0 { p.last = true; p.good = true; return }
+        if p.end >= stop {
+            refill(input, mut b)
+            if b.acc & 7 == 4 { p.good = true; return }
+        }
+    }
+}
+
+@inline(never)
+priv fn move_out(share: [u8], pos: u64, to: u64, mut spill: Vec<u8>) {
+    let new: Vec<u8> = Vec.with_capacity_u8(to)
+    let _ = new.write_zeroed_u8(to) { mut out =>
+        let _ = std.slice.copy_bytes(mut out[0..2 * pos], share[0..2 * pos])
+        to
+    }
+    spill = move new
+}
+
+@inline(never)
+priv fn enlarge(mut spill: Vec<u8>, to: u64) {
+    let new: Vec<u8> = Vec.with_capacity_u8(to)
+    let _ = new.write_zeroed_u8(to) { mut out =>
+        let _ = std.slice.copy_bytes(mut out[0..spill.len()], spill)
+        to
+    }
+    spill = move new
+}
+
+/// What a 16-bit value stands for: 256 bytes that are themselves, then the 32 KiB before a piece.
+priv const MEANING: u64 = 256 + 32_768
+
+/// Turns 16-bit values into bytes through `meaning`. Answers whether there were any marks.
+@overflow(wrap)
+priv fn resolve(src: [u8], meaning: [u8], mut dst: [u8]) -> bool {
+    let n = std.num.min(src.len() / 2, dst.len())
+    if meaning.len() < 65_536 { return true }
+    let i: u64 = 0
+    let any = false
+    let low = std.simd.u8x16.from_array([0, 2, 4, 6, 8, 10, 12, 14, 255, 255, 255, 255, 255, 255, 255, 255])
+    while i + 32 <= n {
+        if (std.simd.u16x16.load(src, 2 * i) > std.simd.u16x16.splat(255)).bitmask() == 0 {
+            // The second store covers the first one's idle half.
+            std.simd.u8x16.load(src, 2 * i).swizzle(low).store(mut dst, i)
+            std.simd.u8x16.load(src, 2 * i + 16).swizzle(low).store(mut dst, i + 8)
+        } else {
+            any = true
+            for k in 0..4u64 {
+                // No choice between the two kinds: marks and bytes mix too freely to predict.
+                let v = std.bytes.load_u64_le(src, 2 * i + 8 * k)
+                dst[i + 4 * k] = meaning[v & 0xffff]
+                dst[i + 4 * k + 1] = meaning[(v >> 16) & 0xffff]
+                dst[i + 4 * k + 2] = meaning[(v >> 32) & 0xffff]
+                dst[i + 4 * k + 3] = meaning[v >> 48]
+            }
+        }
+        i += 16
+    }
+    while i < n {
+        let v = std.bytes.load_u16_le(src, 2 * i).to_u64()
+        if v > 255 { any = true }
+        dst[i] = meaning[v]
+        i += 1
+    }
+    any
+}
+
+/// How many stretches to cut a stream into; fewer than 3 are not worth it.
+priv fn pieces_for(real: u64, size: u64, threads: u64) -> u64 {
+    // A drawing is mostly long matches, which one thread copies faster than several pass on marks.
+    if real == 0 || size / real >= 32 || (size / real >= 8 && real < 500_000) { return 0 }
+    std.num.min(threads * 3 / 2, std.num.min(real / 6_000, size / 100_000))
+}
+
+/// Scratch bytes `inflate_parallel` needs, or 0 if it would decline.
+pub fn parallel_scratch(real: u64, size: u64) -> u64 needs { std.tasks.Tasks } {
+    let count = pieces_for(real, size, std.tasks.Tasks.width())
+    // Stretches of equal length in the file come out at different lengths.
+    if count < 3 { 0 } else { count * (2 * (REACH + size / count * 3 / 2 + 65_536) / 64 * 64) }
+}
+
+/// Decodes a whole zlib stream, `input[..real]`, that should give exactly `size` bytes. At least 32
+/// bytes must follow it in `input`. Answers false when the stream does not lend itself to this, or is
+/// broken; `out` is scratch then.
+@overflow(wrap)
+pub fn inflate_parallel(input: [u8], real: u64, mut scratch: [u8], mut out: [u8], size: u64) -> bool needs { std.tasks.Tasks } {
+    if real < 6 || real + 32 > input.len() || size > out.len() { return false }
+    let threads = std.tasks.Tasks.width()
+    let count = pieces_for(real, size, threads)
+    let need = parallel_scratch(real, size)
+    if count < 3 || need == 0 || scratch.len() < need { return false }
+    let cmf = input[0].to_u32()
+    let flg = input[1].to_u32()
+    if (cmf * 256 + flg) % 31 != 0 || cmf & 15 != 8 || cmf >> 4 > 7 || flg & 32 != 0 { return false }
+
+    let step = (real - 6) * 8 / count + 1
+    let share = need / count
+    let starts: Vec<u64> = Vec.filled(count, 0)
+    let look = starts.view_of_mut()
+    // A drawing may compress into a few long blocks. Then one thread is faster, so look before starting.
+    let drawing = size / real >= 8
+    if drawing {
+        std.tasks.par_for_chunks_mut(mut look, 1) { i, mut s =>
+            let to = std.num.min(16 + (i + 1) * step, (real - 4) * 8)
+            s[0] = if i == 0 { 16 } else { find_block(input, 16 + i * step, to) }
+            if s[0] >= to { s[0] = 0 }
+        }
+        let n: u64 = 0
+        for s in starts { if s != 0 { n += 1 } }
+        if n < 6 { return false }
+    }
+    let known = starts.view_of()
+    let slots: Vec<std.sync.Mutex<Piece>> = Vec.with_capacity(count)
+    for _ in 0..count { slots.push(std.sync.Mutex.new(Piece { start: 0, end: 0, last: false, good: false, size: 0, spill: [] })) }
+    let results = slots.view_of()
+    std.tasks.par_for_chunks_mut(mut scratch[0..need], share) { i, mut part =>
+        let to = std.num.min(16 + (i + 1) * step, (real - 4) * 8)
+        let start = if drawing { known[i] } else if i == 0 { 16 } else { find_block(input, 16 + i * step, to) }
+        if start != 0 && start < to {
+            let p = Piece { start, end: 0, last: false, good: false, size: 0, spill: [] }
+            decode_piece(input, real, to, size, mut part, mut p)
+            results[i].with { mut slot => slot = move p }
+        }
+    }
+    let pieces: Vec<Piece> = Vec.with_capacity(count)
+    for m in move slots { pieces.push(std.sync.Mutex.into_inner(move m)) }
+
+    // Follow the pieces that fit together. Only the marks of those need looking up.
+    let chain: Vec<u64> = Vec.with_capacity(count)
+    let at: Vec<u64> = Vec.with_capacity(count + 1)
+    let total: u64 = 0
+    let end: u64 = 0
+    let i: u64 = 0
+    loop {
+        if !pieces[i].good { return false }
+        chain.push(i)
+        at.push(total)
+        total += pieces[i].size
+        end = pieces[i].end
+        if pieces[i].last { break }
+        // A piece that is not the last needs to fill the window, to keep what follows simple.
+        if pieces[i].size < REACH { return false }
+        i += 1
+        while i < count && pieces[i].start != end { i += 1 }
+        if i == count { return false }
+    }
+    at.push(total)
+    let trailer = (end + 7) / 8
+    if total != size || trailer + 4 != real { return false }
+
+    // What marks mean in every piece, one after the other. Nothing comes before the first.
+    let meanings: Vec<u8> = Vec.with_capacity_u8(MEANING * chain.len() + 65_536)
+    let window = [0u8; 32768]
+    let _ = meanings.write_zeroed_u8(MEANING * chain.len() + 65_536) { mut m =>
+        for k in 0..chain.len() {
+            for v in 0..256u64 { m[k * MEANING + v] = v.to_u8() }
+            if k == 0 { continue }
+            let p = pieces[chain[k - 1]]
+            let from = 2 * p.size
+            let src = if p.spill.len() == 0 { scratch[chain[k - 1] * share..(chain[k - 1] + 1) * share] } else { p.spill.view_of() }
+            let _ = resolve(src[from..from + 2 * REACH], m[(k - 1) * MEANING..(k - 1) * MEANING + 65_536], mut window[0..REACH])
+            let _ = std.slice.copy_bytes(mut m[k * MEANING + 256..(k + 1) * MEANING], window[0..REACH])
+        }
+        m.len()
+    }
+    let done = Done { pieces: pieces.view_of(), chain: chain.view_of(), at: at.view_of(), meanings: meanings.view_of(), scratch, share }
+    let tile = std.num.clamp(size / (threads * 2) + 1, 65_536, 1_048_576)
+    let sums: Vec<std.sync.Atomic<u32>> = Vec.with_capacity(size / tile + 1)
+    for _ in 0..(size + tile - 1) / tile { sums.push(std.sync.Atomic.new(1u32)) }
+    let sums_view = sums.view_of()
+    let lost = std.sync.Atomic.new(0u32)
+    std.tasks.par_for_chunks_mut(mut out[0..size], tile) { i, mut part =>
+        if !gather(done, i * tile, mut part) { lost.store(1, .Relaxed) }
+        sums_view[i].store(std.compress.deflate.adler32(part), .Relaxed)
+    }
+    let adler: u32 = 1
+    for i in 0..sums.len() { adler = adler_join(adler, sums[i].load(.Relaxed), std.num.min(tile, size - i * tile)) }
+    lost.load(.Relaxed) == 0 && adler == std.bytes.load_u32_le(input, trailer).swap_bytes()
+}
+
+/// All pieces that count, in order: which they are, where their output goes, what came before them.
+@derive(Copy)
+priv struct Done { pieces: [Piece], chain: [u64], at: [u64], meanings: [u8], scratch: [u8], share: u64 }
+
+/// Collects output `from..from + part.len()` from the pieces. Answers false if the first piece copies
+/// from before the stream's start.
+@overflow(wrap)
+priv fn gather(d: Done, from: u64, mut part: [u8]) -> bool {
+    let end = from + part.len()
+    let good = true
+    for k in 0..d.chain.len() {
+        if d.at[k + 1] <= from || d.at[k] >= end { continue }
+        let i = d.chain[k]
+        let src = if d.pieces[i].spill.len() == 0 { d.scratch[i * d.share..(i + 1) * d.share] } else { d.pieces[i].spill.view_of() }
+        let lo = std.num.max(from, d.at[k])
+        let hi = std.num.min(end, d.at[k + 1])
+        let s = 2 * (REACH + lo - d.at[k])
+        let marks = resolve(src[s..s + 2 * (hi - lo)], d.meanings[k * MEANING..k * MEANING + 65_536], mut part[lo - from..hi - from])
+        if marks && k == 0 { good = false }
+    }
+    good
+}

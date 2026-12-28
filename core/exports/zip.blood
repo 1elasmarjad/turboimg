@@ -1,0 +1,209 @@
+/// PNG scanlines and zlib streams for `ZipDecode.c` and `ZipEncode.c`.
+namespace turboimg.exports
+
+/// The bytes `ti_zlib_compress` and `ti_png_encode` can need for `n` bytes of scanlines.
+@export("ti_zlib_bound")
+pub fn ti_zlib_bound(n: u64) -> u64 { turboimg.deflate.whole_bound(n) }
+
+/// Writes `w` x `h` pixels as the filtered, compressed scanlines of a PNG. `origin` is the byte
+/// offset of the first pixel in `im`. With `plain`, rows are not filtered. `scratch` holds the
+/// dictionary (its first `dict` bytes) and takes the scanlines after it; `prefix` as in
+/// `ti_zlib_compress`.
+@export("ti_png_encode")
+pub fn ti_png_encode(im: [u8], kind: u32, px: u64, linesize: u64, origin: u64, w: u64, h: u64, plain: u32, dict: u64, level: i32, strategy: i32, prefix: [u8], mut scratch: [u8], mut out: [u8]) -> i64 {
+    let bits = turboimg.png.pack_bits(kind, px)
+    let row = (w * bits + 7) / 8
+    if row == 0 || h == 0 || origin + linesize * (h - 1) + w * px > im.len() || scratch.len() < dict + (row + 1) * h { return -1 }
+    if level < 0 || level > 9 || prefix.len() > 64 { return -1 }
+    let bpp = std.num.max(1, bits / 8)
+    let s = turboimg.png.Source { kind, px, linesize, origin, w, h, row, bpp, plain: plain != 0 }
+    let end = dict + (row + 1) * h
+    let n = provide { std.tasks.PoolTasks } {
+        let stride = row + 1
+        let step = if stride * h < 200_000 { stride * h } else { turboimg.par.chunk_bytes(stride, h, 2, std.tasks.Tasks.width()) }
+        std.tasks.par_for_chunks_mut(mut scratch[dict..end], step) { i, mut band =>
+            turboimg.png.filter_rows(im, s, i * (step / stride), mut band)
+        }
+        // Filters have already taken away what a row shares with the one above.
+        turboimg.deflate.write_zlib(scratch[0..end], dict, level, strategy, if s.plain { stride } else { 0 }, prefix, mut out)
+    }
+    if n == 0 { return -5 }
+    n.to_i64()
+}
+
+@export("ti_zlib_compress")
+pub fn ti_zlib_compress(src: [u8], dict: u64, level: i32, strategy: i32, prefix: [u8], mut out: [u8]) -> i64 {
+    if dict > src.len() || level < 0 || level > 9 || prefix.len() > 64 { return -1 }
+    let n = provide { std.tasks.PoolTasks } { turboimg.deflate.write_zlib(src, dict, level, strategy, 0, prefix, mut out) }
+    if n == 0 { return -5 }
+    n.to_i64()
+}
+
+/// Scratch bytes that let `ti_zlib_decompress` and `ti_png_decode` read `size` bytes of stream, giving
+/// `limit`, on several threads. 0 if they would not. The stream must have 32 readable bytes after it.
+@export("ti_zlib_scratch")
+pub fn ti_zlib_scratch(size: u64, limit: u64) -> u64 { provide { std.tasks.PoolTasks } { turboimg.deflate.parallel_scratch(size, limit) } }
+
+/// Decompresses `src[..size]`, which must give exactly `limit` bytes.
+@export("ti_zlib_decompress")
+pub fn ti_zlib_decompress(src: [u8], size: u64, limit: u64, mut scratch: [u8], mut out: [u8]) -> i32 {
+    if out.len() < limit || size > src.len() { return turboimg.BAD_ARG }
+    let good = provide { std.tasks.PoolTasks } { turboimg.deflate.inflate_whole(src, size, mut scratch, mut out, limit) }
+    if good { turboimg.OK } else { turboimg.MALFORMED }
+}
+
+/// Bytes of caller memory one resumable stream needs.
+@export("ti_zlib_state_size")
+pub fn ti_zlib_state_size() -> u64 { std.mem.size_of<turboimg.deflate.Resume>() }
+
+/// Continues a stream. `consumed` counts input bytes this call is done with, `pos` all output so far.
+/// Returns `inflate_run`'s code plus 2, so that a trap (0) stays apart.
+@export("ti_zlib_resume")
+pub fn ti_zlib_resume(src: [u8], mut state: turboimg.deflate.Resume, limit: u64, mut out: [u8], mut consumed: u64, mut pos: u64) -> i32 {
+    if out.len() < limit { return -100 }
+    let t = turboimg.deflate.Tables.sized(src.len())
+    let code = turboimg.deflate.inflate_run(src, mut state, mut t, mut out, limit, mut consumed)
+    pos = state.pos
+    code + 2
+}
+
+/// The image format an export was asked for, or nothing if it makes no sense.
+priv fn format_of(kind: u32, scale: u32, bits: u64, px: u64, w: u64, h: u64, out: u64) -> Option<turboimg.png.Format> {
+    let f = turboimg.png.Format { kind, scale, bits, px }
+    if !f.valid() || w > 0x7fffffff || h > 0x7fffffff || w == 0 || h == 0 || out / (w * px) < h { return .None }
+    .Some(f)
+}
+
+/// Writes the rows that are whole within `raw[..avail]`. `raw` needs 16 bytes after them.
+@export("ti_png_unfilter")
+pub fn ti_png_unfilter(raw: [u8], avail: u64, kind: u32, scale: u32, bits: u64, px: u64, w: u64, h: u64, interlaced: u32, mut out: [u8]) -> i32 {
+    let f = match format_of(kind, scale, bits, px, w, h, out.len()) { .Some(f) => f, .None => return turboimg.BAD_ARG }
+    if avail + 16 > raw.len() { return turboimg.BAD_ARG }
+    let good = provide { std.tasks.PoolTasks } { turboimg.png.decode_image(raw, avail, f, w, h, interlaced != 0, mut out) }
+    if good { turboimg.OK } else { turboimg.MALFORMED }
+}
+
+/// Bytes `ti_png_decode` wants in `raw` when it gets no `scratch`: 0 if it needs none.
+@export("ti_png_raw_size")
+pub fn ti_png_raw_size(kind: u32, scale: u32, bits: u64, px: u64, w: u64, h: u64, interlaced: u32) -> u64 {
+    let f = match format_of(kind, scale, bits, px, w, h, 0xffff_ffff_ffff) { .Some(f) => f, .None => return 0 }
+    if interlaced == 0 && turboimg.png.flows(f, w, h) { return 0 }
+    turboimg.png.stream_size(f, w, h, interlaced != 0) + 16
+}
+
+/// Inflates a whole image's data, `data[..n]`, into `raw` and writes its pixels. Anything out of the ordinary is
+/// `MALFORMED`: the caller then goes through the stream step by step to say exactly what is wrong.
+@export("ti_png_decode")
+pub fn ti_png_decode(data: [u8], n: u64, kind: u32, scale: u32, bits: u64, px: u64, w: u64, h: u64, interlaced: u32, mut scratch: [u8], mut raw: [u8], mut out: [u8]) -> i32 {
+    let f = match format_of(kind, scale, bits, px, w, h, out.len()) { .Some(f) => f, .None => return turboimg.BAD_ARG }
+    let size = turboimg.png.stream_size(f, w, h, interlaced != 0)
+    if n > data.len() || (raw.len() < size + 16 && raw.len() != 0) { return turboimg.BAD_ARG }
+    let good = provide { std.tasks.PoolTasks } {
+        if raw.len() == 0 {
+            turboimg.png.flow(data[0..n], f, w, h, mut out)
+        } else {
+            turboimg.deflate.inflate_whole(data, n, mut scratch, mut raw, size)
+                && turboimg.png.decode_image(raw, size, f, w, h, interlaced != 0, mut out)
+        }
+    }
+    if good { turboimg.OK } else { turboimg.MALFORMED }
+}
+
+/// `ti_png_walk`, `ti_png_join` and `ti_png_decode` in one call for a small image, where calls cost
+/// more than pixels. `file[at..]` starts with the first chunk's data and nothing comes after `file`. Answers 1
+/// plus the distance from `at` to where the data ends, and the number of frame headers passed above 40 bits; or
+/// `MALFORMED` for anything out of the ordinary.
+@export("ti_png_load")
+pub fn ti_png_load(file: [u8], at: u64, first: u64, sequence: i64, kind: u32, scale: u32, bits: u64, px: u64, w: u64, h: u64, interlaced: u32, mut out: [u8]) -> i64 {
+    let f = match format_of(kind, scale, bits, px, w, h, out.len()) { .Some(f) => f, .None => return -1 }
+    if at > file.len() { return -1 }
+    let rest = file[at..file.len()]
+    let found = turboimg.png.walk(rest, first, sequence, true)
+    if found.status != 1 { return -3 }
+    let size = turboimg.png.stream_size(f, w, h, interlaced != 0)
+    let raw: Vec<u8> = Vec.with_capacity_u8(size + 16)
+    let _ = raw.write_zeroed_u8(size + 16) { mut b => b.len() }
+    let r = turboimg.deflate.Resume.new()
+    let t = turboimg.deflate.Tables.sized(found.data)
+    let used: u64 = 0
+    let code = provide { std.tasks.PoolTasks } {
+        if found.chunks == 1 {
+            turboimg.deflate.inflate_run(rest[0..first], mut r, mut t, mut raw.view_of_mut(), size, mut used)
+        } else {
+            let whole: Vec<u8> = Vec.with_capacity_u8(found.data)
+            let _ = whole.write_zeroed_u8(found.data) { mut b =>
+                let _ = turboimg.png.join(rest, first, found.chunks, mut b)
+                b.len()
+            }
+            turboimg.deflate.inflate_run(whole, mut r, mut t, mut raw.view_of_mut(), size, mut used)
+        }
+    }
+    if code != turboimg.deflate.ENDED || r.pos != size || used != found.data { return -3 }
+    if !(provide { std.tasks.PoolTasks } { turboimg.png.decode_image(raw, size, f, w, h, interlaced != 0, mut out) }) { return -3 }
+    let frames = if found.sequence > sequence { (found.sequence - sequence).to_u64() } else { 0 }
+    (found.end + 1 + (frames << 40)).to_i64()
+}
+
+/// Where the first row that ends in `raw[from..to]` and has an unknown filter starts, or `to`.
+@export("ti_png_unknown_filter")
+pub fn ti_png_unknown_filter(raw: [u8], from: u64, to: u64, kind: u32, scale: u32, bits: u64, px: u64, w: u64, h: u64, interlaced: u32) -> u64 {
+    if to > raw.len() { return to }
+    turboimg.png.unknown_filter(raw, from, to, turboimg.png.Format { kind, scale, bits, px }, w, h, interlaced != 0)
+}
+
+/// Copies `h` rows of `row` bytes to `dst`, whose rows are `stride` apart and start at `at`.
+@export("ti_png_place")
+pub fn ti_png_place(src: [u8], row: u64, h: u64, at: u64, stride: u64, mut dst: [u8]) -> i32 {
+    if h == 0 || src.len() / h < row || at + stride * (h - 1) + row > dst.len() || stride < row { return turboimg.BAD_ARG }
+    for y in 0..h {
+        let d = at + y * stride
+        let _ = std.slice.copy_bytes(mut dst[d..d + row], src[y * row..(y + 1) * row])
+    }
+    turboimg.OK
+}
+
+/// Follows the image data chunks in `file`, whose first one's data starts at 0 and is `first` bytes
+/// long. `file` may stop anywhere; `whole` says that nothing comes after it. See `turboimg.png.Walk`.
+@export("ti_png_walk")
+pub fn ti_png_walk(file: [u8], first: u64, sequence: i64, whole: u32, mut w: turboimg.png.Walk) -> i32 {
+    w = turboimg.png.walk(file, first, sequence, whole != 0)
+    turboimg.OK
+}
+
+/// Joins the data of the chunks `ti_png_walk` counted.
+@export("ti_png_join")
+pub fn ti_png_join(file: [u8], first: u64, chunks: u64, mut out: [u8]) -> i32 {
+    if provide { std.tasks.PoolTasks } { turboimg.png.join(file, first, chunks, mut out) } { turboimg.OK } else { turboimg.BAD_ARG }
+}
+
+/// Bytes of filtered scanlines an image takes.
+@export("ti_png_stream_size")
+pub fn ti_png_stream_size(kind: u32, scale: u32, bits: u64, px: u64, w: u64, h: u64, interlaced: u32) -> u64 {
+    turboimg.png.stream_size(turboimg.png.Format { kind, scale, bits, px }, w, h, interlaced != 0)
+}
+
+/// Where the first scanline ends that ends at `at` or later.
+@export("ti_png_row_end")
+pub fn ti_png_row_end(at: u64, kind: u32, scale: u32, bits: u64, px: u64, w: u64, h: u64, interlaced: u32) -> u64 {
+    let end: u64 = 0
+    for p in turboimg.png.passes(turboimg.png.Format { kind, scale, bits, px }, w, h, interlaced != 0) {
+        if p.h == 0 { continue }
+        end = p.at + p.h * (p.row + 1)
+        if at <= end { return p.at + std.num.max((std.num.max(at, p.at) - p.at + p.row) / (p.row + 1), 1) * (p.row + 1) }
+    }
+    end
+}
+
+/// The box around every pixel that differs between two pictures of the same size and layout: left, top, right,
+/// bottom. Answers 1, or 2 if none does.
+@export("ti_png_differing")
+pub fn ti_png_differing(a: [u8], b: [u8], row: u64, px: u64, mut left: u64, mut top: u64, mut right: u64, mut bottom: u64) -> i32 {
+    if px == 0 || a.len() != b.len() { return turboimg.BAD_ARG }
+    let d = provide { std.tasks.PoolTasks } { turboimg.png.differing(a, b, row) }
+    if d[2] == 0 { return 2 }
+    left = d[0] / px
+    top = d[1]
+    right = (d[2] + px - 1) / px
+    bottom = d[3]
+    turboimg.OK
+}

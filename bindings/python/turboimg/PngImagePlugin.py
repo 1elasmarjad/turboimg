@@ -1007,7 +1007,44 @@ class PngImageFile(ImageFile.ImageFile):
             self.decoderconfig = self.decoderconfig + (1,)
 
         self.__idat = self.__prepare_idat  # used by load_read()
+        self.__blank = self._im is None and hasattr(Image.core, "zip_blank")
+        if self.__blank:
+            # turboimg: no use clearing memory that load_at_once() will write anyway
+            self.im = Image.core.zip_blank(self.mode, self.size)
         ImageFile.ImageFile.load_prepare(self)
+
+    def load_at_once(self) -> bool:
+        """internal: read and decode every chunk of this image's data together"""
+        if self.__load_whole():
+            return True
+        if self.__blank:
+            self.im.clear()
+        return False
+
+    def __load_whole(self) -> bool:
+        load = getattr(Image.core, "zip_load", None)
+        if load is None or self.png is None or self.fp is None or len(self.tile) != 1:
+            return False
+        if type(self).load_read is not PngImageFile.load_read or "zip" in Image.DECODERS:
+            return False
+        if self.png.queue:
+            return False
+        if self.__blank and self.tile[0][1] != (0, 0, *self.size):
+            self.im.clear()
+        done = load(
+            self.im,
+            self.fp,
+            self.tile[0],
+            self.__idat,
+            self.png._seq_num,
+            bool(self.info.get("interlace")),
+        )
+        if done is None:
+            return False
+        end, self.png._seq_num = done
+        self.fp.seek(end)
+        self.__idat = 0
+        return True
 
     def load_read(self, read_bytes: int) -> bytes:
         """internal: read more image data"""
@@ -1178,6 +1215,28 @@ class _fdat:
         self.seq_num += 1
 
 
+def _save_data(
+    im: Image.Image, fp: IO[bytes], chunk: Callable[..., None], rawmode: str, seq_num: int = -1
+) -> int:
+    """turboimg: writes an image's data as one chunk where Pillow writes one for every 64 KB. A
+    `seq_num` makes it an animation frame. Returns the next one."""
+    tile = ImageFile._Tile("zip", (0, 0, *im.size), 0, rawmode)
+    compress = getattr(Image.core, "zip_save", None)
+    if chunk is putchunk and compress is not None and "zip" not in Image.ENCODERS:
+        im.load()
+        cid = b"IDAT" if seq_num < 0 else b"fdAT" + o32(seq_num)
+        data = compress(im.im, im.mode, rawmode, im.encoderconfig, cid)
+        if data is not None:
+            fp.write(data)
+            return seq_num + 1
+    if seq_num < 0:
+        ImageFile._save(im, cast("IO[bytes]", _idat(fp, chunk)), [tile])
+        return seq_num
+    fdat_chunks = _fdat(fp, chunk, seq_num)
+    ImageFile._save(im, cast("IO[bytes]", fdat_chunks), [tile])
+    return fdat_chunks.seq_num
+
+
 def _apply_encoderinfo(im: Image.Image, encoderinfo: dict[str, Any]) -> None:
     im.encoderconfig = (
         encoderinfo.get("optimize", False),
@@ -1185,6 +1244,27 @@ def _apply_encoderinfo(im: Image.Image, encoderinfo: dict[str, Any]) -> None:
         encoderinfo.get("compress_type", -1),
         encoderinfo.get("dictionary", b""),
     )
+
+
+def _differing(
+    a: Image.Image, b: Image.Image
+) -> tuple[int, int, int, int] | None:
+    """turboimg: the box of the difference, without making RGBA copies where a pixel's value
+    decides its colour"""
+    direct = {"L", "LA", "RGB", "RGBA"}
+    if (
+        a.mode == b.mode
+        and a.mode in direct
+        and a.size == b.size
+        and "transparency" not in a.info
+        and "transparency" not in b.info
+        and hasattr(Image.core, "zip_differing")
+    ):
+        a.load()
+        b.load()
+        return Image.core.zip_differing(a.im, b.im)
+    delta = ImageChops.subtract_modulo(a.convert("RGBA"), b.convert("RGBA"))
+    return delta.getbbox(alpha_only=False)
 
 
 class _Frame(NamedTuple):
@@ -1251,10 +1331,7 @@ def _write_multiple_frames(
                     base_im = im_frames[-2].im
                 else:
                     base_im = previous.im
-                delta = ImageChops.subtract_modulo(
-                    im_frame.convert("RGBA"), base_im.convert("RGBA")
-                )
-                bbox = delta.getbbox(alpha_only=False)
+                bbox = _differing(im_frame, base_im)
                 if (
                     not bbox
                     and prev_disposal == encoderinfo.get("disposal")
@@ -1287,11 +1364,7 @@ def _write_multiple_frames(
     if default_image:
         default_im = im if im.mode == mode else im.convert(mode)
         _apply_encoderinfo(default_im, im.encoderinfo)
-        ImageFile._save(
-            default_im,
-            cast("IO[bytes]", _idat(fp, chunk)),
-            [ImageFile._Tile("zip", (0, 0, *im.size), 0, rawmode)],
-        )
+        _save_data(default_im, fp, chunk, rawmode)
 
     seq_num = 0
     for frame, frame_data in enumerate(im_frames):
@@ -1329,19 +1402,9 @@ def _write_multiple_frames(
         _apply_encoderinfo(im_frame, im.encoderinfo)
         if frame == 0 and not default_image:
             # first frame must be in IDAT chunks for backwards compatibility
-            ImageFile._save(
-                im_frame,
-                cast("IO[bytes]", _idat(fp, chunk)),
-                [ImageFile._Tile("zip", (0, 0, *im_frame.size), 0, rawmode)],
-            )
+            _save_data(im_frame, fp, chunk, rawmode)
         else:
-            fdat_chunks = _fdat(fp, chunk, seq_num)
-            ImageFile._save(
-                im_frame,
-                cast("IO[bytes]", fdat_chunks),
-                [ImageFile._Tile("zip", (0, 0, *im_frame.size), 0, rawmode)],
-            )
-            seq_num = fdat_chunks.seq_num
+            seq_num = _save_data(im_frame, fp, chunk, rawmode, seq_num)
     return None
 
 
@@ -1557,11 +1620,7 @@ def _save(
         )
     if single_im:
         _apply_encoderinfo(single_im, im.encoderinfo)
-        ImageFile._save(
-            single_im,
-            cast("IO[bytes]", _idat(fp, chunk)),
-            [ImageFile._Tile("zip", (0, 0, *single_im.size), 0, rawmode)],
-        )
+        _save_data(single_im, fp, chunk, rawmode)
 
     if info:
         for info_chunk in info.chunks:

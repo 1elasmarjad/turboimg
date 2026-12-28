@@ -94,9 +94,20 @@ class Buffer:
         cls = getattr(self, "_cls", 0)
         if cls > _MIN_POOLED and self._raw is not None and _lock is not None:
             # `with` could deadlock if the collector ran this while we hold the lock.
-            if _held + cls <= _LIMIT and _lock.acquire(blocking=False):
+            if cls <= _LIMIT and _lock.acquire(blocking=False):
                 try:
-                    _free.setdefault(cls, []).append((self._raw, self.ptr))
+                    # Sizes nobody asked for in a while make room. Otherwise a program that moves on to
+                    # other pictures would never get to reuse memory again.
+                    while _held + cls > _LIMIT:
+                        old = next(iter(_free))
+                        if _free[old]:
+                            _free[old].pop()
+                            _held -= old
+                        if not _free[old]:
+                            del _free[old]
+                    bucket = _free.pop(cls, [])
+                    bucket.append((self._raw, self.ptr))
+                    _free[cls] = bucket  # last again
                     _held += cls
                 finally:
                     _lock.release()

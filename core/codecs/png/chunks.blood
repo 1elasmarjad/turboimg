@@ -1,0 +1,93 @@
+/// Gathering an image's data, which a PNG may spread over any number of chunks.
+namespace turboimg.png
+
+/// What following the chunks found.
+@repr(C)
+@derive(Copy)
+pub struct Walk {
+    /// 1: all of them; 0: `file` ends too soon, at least `need` bytes are wanted; -1: a frame
+    /// number is out of order.
+    pub status: i64
+    pub need: u64
+    pub chunks: u64
+    /// Bytes of image data in them.
+    pub data: u64
+    /// Where the last one's data ends.
+    pub end: u64
+    /// The last frame number seen, or what `walk` was given.
+    pub sequence: i64
+}
+
+priv const IDAT: u32 = 0x54414449
+priv const DDAT: u32 = 0x54414444
+priv const FDAT: u32 = 0x54416466
+
+@inline
+@overflow(wrap)
+priv fn big_u32(b: [u8], at: u64) -> u32 { std.bytes.load_u32_le(b, at).swap_bytes() }
+
+/// See `ti_png_walk`. Stops at the first chunk that holds no image data.
+@overflow(wrap)
+pub fn walk(file: [u8], first: u64, sequence: i64, whole: bool) -> Walk {
+    let w = Walk { status: 0, need: first + 12, chunks: 1, data: first, end: first, sequence }
+    if first > file.len() { return w }
+    loop {
+        // CRC, then the next chunk's length and name.
+        if file.len() - w.end < 12 {
+            w.need = w.end + 12
+            if whole { w.status = 1 }
+            return w
+        }
+        let len = big_u32(file, w.end + 4).to_u64()
+        let name = std.bytes.load_u32_le(file, w.end + 8)
+        if name != IDAT && name != DDAT && name != FDAT { w.status = 1; return w }
+        let at = w.end + 12
+        let skip: u64 = if name == FDAT { 4 } else { 0 }
+        if len < skip { w.status = -1; return w }
+        if len > file.len() - at { w.need = at + len + 12; return w }
+        if name == FDAT {
+            let s = big_u32(file, at).to_i64()
+            if s != w.sequence + 1 { w.status = -1; return w }
+            w.sequence = s
+        }
+        w.chunks += 1
+        w.data += len - skip
+        w.end = at + len
+    }
+}
+
+/// Joins the data of `chunks` chunks, which must fill `out`. Threads each fill a part of `out`, and
+/// hop along the chunks to find where theirs begins.
+pub fn join(file: [u8], first: u64, chunks: u64, mut out: [u8]) -> bool needs { std.tasks.Tasks } {
+    let bad = std.sync.Atomic.new(0u32)
+    let whole = out.len()
+    let step = if whole < 1 << 19 { std.num.max(1, whole) } else { 1 << 18 }
+    std.tasks.par_for_chunks_mut(mut out, step) { i, mut part =>
+        if !join_part(file, first, chunks, i * step, whole, mut part) { bad.store(1, .Relaxed) }
+    }
+    bad.load(.Relaxed) == 0
+}
+
+/// Fills `out`, which starts `from` bytes into the joined data and is part of `whole` bytes.
+@overflow(wrap)
+priv fn join_part(file: [u8], first: u64, chunks: u64, from: u64, whole: u64, mut out: [u8]) -> bool {
+    let at: u64 = 0
+    let len = first
+    let to: u64 = 0
+    let end = from + out.len()
+    for k in 0..chunks {
+        if len > file.len() || at > file.len() - len || len > whole - to { return false }
+        let a = std.num.max(to, from)
+        let b = std.num.min(to + len, end)
+        if a < b { let _ = std.slice.copy_bytes(mut out[a - from..b - from], file[at + (a - to)..at + (b - to)]) }
+        to += len
+        if to >= end && to < whole { return true }
+        if k + 1 == chunks { break }
+        let next = at + len
+        if next + 16 > file.len() { return false }
+        let skip: u64 = if std.bytes.load_u32_le(file, next + 8) == FDAT { 4 } else { 0 }
+        at = next + 12 + skip
+        len = big_u32(file, next + 4).to_u64() - skip
+    }
+    to == whole
+}

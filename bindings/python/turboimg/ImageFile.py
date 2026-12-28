@@ -369,7 +369,9 @@ class ImageFile(Image.Image, metaclass=abc.ABCMeta):
 
         self.load_prepare()
         err_code = -3  # initialize to unknown error
-        if not self.map:
+        if not self.map and self.load_at_once():
+            err_code = 0
+        elif not self.map:
             # sort tiles in file order
             self.tile.sort(key=_tilesort)
 
@@ -452,6 +454,12 @@ class ImageFile(Image.Image, metaclass=abc.ABCMeta):
         # create palette (optional)
         if self.mode == "P":
             Image.Image.load(self)
+
+    def load_at_once(self) -> bool:
+        """turboimg: a format may decode a file that is in order here, in one step. Answering
+        False must leave everything as it was; the loop in `load` then does the work, and finds
+        out what is wrong."""
+        return False
 
     def load_end(self) -> None:
         # may be overridden
