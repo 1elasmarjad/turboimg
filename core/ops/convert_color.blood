@@ -1,0 +1,133 @@
+/// Conversions between the four-byte colour modes, one `u32` lane per pixel, except YCbCr which has
+/// its own file. Each formula was checked against Pillow over its whole input space.
+namespace turboimg.ops
+
+/// `MULDIV255` on sixteen products: `x * y / 255` rounded to nearest.
+@inline(always)
+@overflow(wrap)
+pub fn cs_muldiv255(x: simd<u32, 8>, y: simd<u32, 8>) -> simd<u32, 8> {
+    let eight = std.simd.u16x16.splat(8)
+    let t = cs_u16_of_u32(x) * cs_u16_of_u32(y) + std.simd.u16x16.splat(128)
+    cs_u32_of_u16(((t >> eight) + t) >> eight)
+}
+
+const DITHER_EVEN: u32 = 0x00ff_00ff
+
+/// Colour times alpha.
+@inline(always)
+pub fn px_premultiply(p: simd<u32, 8>) -> simd<u32, 8> {
+    let a = p >> cs_u32x8(24)
+    let a2 = a | (a << cs_u32x8(16))
+    let rb = cs_muldiv255(p & cs_u32x8(DITHER_EVEN), a2)
+    let g = cs_muldiv255((p >> cs_u32x8(8)) & cs_u32x8(0xff), a)
+    rb | (g << cs_u32x8(8)) | px_alpha(p)
+}
+
+/// `255 * c / a`, truncated and clipped. Half a unit is added before the division, so the float
+/// quotient can't land under an exact integer; alpha 0 keeps its colour.
+@inline(always)
+pub fn px_unpremultiply(p: simd<u32, 8>) -> simd<u32, 8> {
+    let a = p >> cs_u32x8(24)
+    let k = cs_f32x8(1.0) / cs_to_f32(a)
+    let r = unmul(px_low(p), k)
+    let g = unmul(px_low(p >> cs_u32x8(8)), k)
+    let b = unmul(px_low(p >> cs_u32x8(16)), k)
+    std.simd.u32x8.select(a == cs_u32x8(0), p, r | (g << cs_u32x8(8)) | (b << cs_u32x8(16)) | px_alpha(p))
+}
+
+@inline(always)
+priv fn unmul(c: simd<u32, 8>, k: simd<f32, 8>) -> simd<u32, 8> {
+    let x = std.simd.f32x8.fma(cs_to_f32(c), cs_f32x8(255.0), cs_f32x8(0.5)) * k
+    cs_trunc(x.min(cs_f32x8(255.0)))
+}
+
+@inline(always)
+pub fn px_rgb_cmyk(p: simd<u32, 8>) -> simd<u32, 8> { (p ^ cs_u32x8(0x00ff_ffff)) & cs_u32x8(0x00ff_ffff) }
+
+@inline(always)
+@overflow(wrap)
+pub fn px_cmyk_rgb(p: simd<u32, 8>) -> simd<u32, 8> {
+    let nk = (p >> cs_u32x8(24)) ^ cs_u32x8(0xff)
+    let nk2 = nk | (nk << cs_u32x8(16))
+    let rb = nk2 - cs_muldiv255(p & cs_u32x8(DITHER_EVEN), nk2)
+    let g = nk - cs_muldiv255((p >> cs_u32x8(8)) & cs_u32x8(0xff), nk)
+    rb | (g << cs_u32x8(8)) | cs_u32x8(ALPHA)
+}
+
+/// Pillow does this in a mix of `float` and `double`. The same bytes come out of single precision
+/// when the hue is written as `k ± (max - mid) / chroma`, where `k` depends on the sextant.
+@inline(always)
+@overflow(wrap)
+pub fn px_rgb_hsv(p: simd<u32, 8>) -> simd<u32, 8> {
+    let r = px_low(p)
+    let g = px_low(p >> cs_u32x8(8))
+    let b = px_low(p >> cs_u32x8(16))
+    let hi = r.max(g).max(b)
+    let lo = r.min(g).min(b)
+    let c = hi - lo
+    let one = cs_u32x8(1)
+    let m = cs_to_f32(hi - (r + g + b - hi - lo)) / cs_to_f32(c.max(one))
+    let is_r = r == hi
+    let is_g = g == hi
+    let b_low = b == lo
+    let r_low = r == lo
+    let k = std.simd.f32x8.select(is_r, std.simd.f32x8.select(b_low, cs_f32x8(1.0), cs_f32x8(-1.0)),
+        std.simd.f32x8.select(is_g, std.simd.f32x8.select(b_low, cs_f32x8(1.0), cs_f32x8(3.0)), std.simd.f32x8.select(r_low, cs_f32x8(3.0), cs_f32x8(5.0))))
+    let plus = cs_u32x8(0)
+    let minus = cs_u32x8(0x8000_0000)
+    let sign = std.simd.u32x8.select(is_r, std.simd.u32x8.select(b_low, minus, plus),
+        std.simd.u32x8.select(is_g, std.simd.u32x8.select(b_low, plus, minus), std.simd.u32x8.select(r_low, plus, minus)))
+    let h = (k + cs_f32_of_u32(cs_u32_of_f32(m) ^ sign)) / cs_f32x8(6.0)
+    let turn = std.simd.f32x8.select(h < cs_f32x8(0.0), h + cs_f32x8(1.0), h)
+    let hue = std.simd.u32x8.select(c == cs_u32x8(0), c, cs_trunc(turn * cs_f32x8(255.0)))
+    let sat = cs_trunc(cs_to_f32(c * cs_u32x8(255)) / cs_to_f32(hi.max(one)))
+    hue | (sat << cs_u32x8(8)) | (hi << cs_u32x8(16)) | px_alpha(p)
+}
+
+/// The products stay under 2^24, so single precision holds them exactly.
+@inline(always)
+@overflow(wrap)
+pub fn px_hsv_rgb(p: simd<u32, 8>) -> simd<u32, 8> {
+    let s = px_low(p >> cs_u32x8(8))
+    let v = px_low(p >> cs_u32x8(16))
+    let full = cs_u32x8(255)
+    let h6 = px_low(p) * cs_u32x8(6)
+    let turn = ((h6 + cs_u32x8(1)) * cs_u32x8(257)) >> cs_u32x8(16)
+    let rem = h6 - turn * full
+    let i = std.simd.u32x8.select(turn == cs_u32x8(6), cs_u32x8(0), turn)
+    let one = cs_u32x8(65025)
+    let lo = cs_muldiv255(v, full - s)
+    let down = over_65025(v * (one - s * rem))
+    let up = over_65025(v * (one - s * (full - rem)))
+    // v, down, lo and up sit in bytes 0 to 3; each sextant picks three of them. Five bits a sextant.
+    let four = v | (down << cs_u32x8(8)) | (lo << cs_u32x8(16)) | (up << cs_u32x8(24))
+    let at = i * cs_u32x8(5)
+    let red = dither_pick(four, at, sextants(0, 8, 16, 16, 24, 0))
+    let green = dither_pick(four, at, sextants(24, 0, 0, 8, 16, 16))
+    let blue = dither_pick(four, at, sextants(16, 16, 24, 0, 0, 8))
+    red | (green << cs_u32x8(8)) | (blue << cs_u32x8(16)) | px_alpha(p)
+}
+
+@inline(always)
+priv fn sextants(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32) -> u32 { a | (b << 5) | (c << 10) | (d << 15) | (e << 20) | (f << 25) }
+
+@inline(always)
+priv fn dither_pick(four: simd<u32, 8>, at: simd<u32, 8>, table: u32) -> simd<u32, 8> {
+    px_low(four >> ((cs_u32x8(table) >> at) & cs_u32x8(31)))
+}
+
+@inline(always)
+priv fn over_65025(n: simd<u32, 8>) -> simd<u32, 8> {
+    let k: f32 = 1.0 / 65025.0
+    cs_trunc(cs_to_f32(n) * cs_f32x8(k) + cs_f32x8(0.5))
+}
+
+/// One output band of `convert_matrix`. Pillow adds in this order without fused steps.
+@inline(always)
+pub fn px_matrix(p: simd<u32, 8>, m: [f32]) -> simd<u32, 8> {
+    let r = cs_to_f32(px_low(p))
+    let g = cs_to_f32(px_low(p >> cs_u32x8(8)))
+    let b = cs_to_f32(px_low(p >> cs_u32x8(16)))
+    let v = cs_f32x8(m[0]) * r + cs_f32x8(m[1]) * g + cs_f32x8(m[2]) * b + cs_f32x8(m[3]) + cs_f32x8(0.5)
+    cs_u32_of_i32(v.to_i32().clamp(0, 255))
+}
