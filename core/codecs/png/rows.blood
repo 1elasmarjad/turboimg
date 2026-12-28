@@ -1,0 +1,256 @@
+/// From filtered scanlines to an image, on every thread at once.
+///
+/// A filtered row needs the row above it, which looks serial. But a pixel only needs its left, upper
+/// and upper left neighbours. So the rows are dealt out in bands, each band is worked through in
+/// columns of tiles from left to right, and a band may start a tile as soon as the band above has
+/// finished the same one. A band whose first row does not look up need not wait at all.
+namespace turboimg.png
+
+/// Copies `row[from..to]` to words another band may read. `from` is a multiple of 8.
+@overflow(wrap)
+priv fn publish(row: [u8], from: u64, to: u64, words: [std.sync.Atomic<u64>], base: u64) {
+    if to > row.len() || base + (to + 7) / 8 > words.len() { return }
+    let i = from
+    while i + 8 <= to {
+        words[base + i / 8].store(std.bytes.load_u64_le(row, i), .Relaxed)
+        i += 8
+    }
+    if i < to {
+        let v: u64 = 0
+        for k in i..to { v |= row[k].to_u64() << (8 * (k - i)) }
+        words[base + i / 8].store(v, .Relaxed)
+    }
+}
+
+/// The other end of `publish`.
+@overflow(wrap)
+priv fn collect(words: [std.sync.Atomic<u64>], base: u64, mut row: [u8], from: u64, to: u64) {
+    if to > row.len() || base + (to + 7) / 8 > words.len() { return }
+    let i = from
+    while i < to {
+        let v = words[base + i / 8].load(.Relaxed)
+        if i + 8 <= to {
+            std.bytes.store_u64_le_slice(mut row, i, v)
+        } else {
+            for k in i..to { row[k] = (v >> (8 * (k - i))).to_u8() }
+        }
+        i += 8
+    }
+}
+
+/// What every band needs to know. `raw[at..]` holds `h` scanlines of 1 + `row` bytes.
+@derive(Copy)
+priv struct Job { at: u64, f: Format, w: u64, row: u64, bpp: u64, px: u64 }
+
+/// Undoes the filters of the `h` scanlines at `raw[at..]`, each a filter byte and the samples of `w`
+/// pixels, and writes the pixels to `out` without gaps. `raw` needs 16 bytes after the last row.
+/// Answers false if a row names no known filter; `out` is then partly written.
+pub fn decode_rows(raw: [u8], at: u64, f: Format, w: u64, h: u64, mut out: [u8]) -> bool needs { std.tasks.Tasks } {
+    if w == 0 || h == 0 { return true }
+    let row = (w * f.bits + 7) / 8
+    let stride = w * f.px
+    if raw.len() < at + (row + 1) * h + 16 || out.len() < stride * h { return false }
+    // Filters work on whole bytes when a pixel is smaller than one.
+    let bpp = std.num.max(1, f.bits / 8)
+    let job = Job { at, f, w, row, bpp, px: if f.direct() { f.px } else { bpp } }
+
+    let threads = std.tasks.Tasks.width()
+    let work = (row + 1) * h
+    let most = if work < 32_768 || threads < 2 { 1u64 } else { std.num.min(threads, std.num.min(work / 16_384 + 1, h)) }
+    let rows = (h + most - 1) / most
+    let bands = (h + rows - 1) / rows
+    // Narrow tiles let the next band start sooner; too narrow, and restarting the rows costs more.
+    let tile = if bands == 1 { w } else { (w / 48 + 63) / 64 * 64 }
+    let words = (row * 2 + 7) / 8 + 1
+    let progress: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(bands * 8)
+    let edges: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(bands * words)
+    if bands > 1 {
+        for _ in 0..bands * 8 { progress.push(std.sync.Atomic.new(0u64)) }
+        for _ in 0..bands * words { edges.push(std.sync.Atomic.new(0u64)) }
+    }
+    let done = progress.view_of()
+    let last_rows = edges.view_of()
+    let bad = std.sync.Atomic.new(0u32)
+    std.tasks.par_for_chunks_mut(mut out[0..stride * h], rows * stride) { band, mut part =>
+        let y0 = band * rows
+        let y1 = y0 + part.len() / stride
+        let wait = band > 0 && raw[at + y0 * (row + 1)] > 1
+        // Row 0 is the last row of the band above. Pixels that need unpacking gather here whole;
+        // others only pass through on the first row, and then go straight to `part`.
+        let line = job.w * job.px + if f.direct() { 0 } else { 16 }
+        let own: Vec<u8> = Vec.filled(line * (if f.direct() { 2 } else { y1 - y0 + 1 }) + 16, 0)
+        let side = own.view_of_mut()
+        let x: u64 = 0
+        let count: u64 = 0
+        while x < w {
+            let n = std.num.min(tile, w - x)
+            let from = if f.direct() { x * job.px } else { x * f.bits / 8 }
+            let to = if f.direct() { (x + n) * job.px } else { ((x + n) * f.bits + 7) / 8 }
+            if wait {
+                while done[(band - 1) * 8].load(.Acquire) <= count { }
+                collect(last_rows, (band - 1) * words, mut side, from, to)
+            }
+            let good = if f.direct() {
+                tile_direct(raw, job, y0, y1, x, n, mut side, mut part)
+            } else {
+                tile_unpacked(raw, job, y0, y1, x, n, line, mut side, mut part)
+            }
+            if !good { bad.store(1, .Relaxed) }
+            if band + 1 < bands {
+                if f.direct() {
+                    publish(part[part.len() - stride..part.len()], from, to, last_rows, band * words)
+                } else {
+                    publish(side[(y1 - y0) * line..(y1 - y0 + 1) * line], from, to, last_rows, band * words)
+                }
+                done[band * 8].store(count + 1, .Release)
+            }
+            x += n
+            count += 1
+        }
+    }
+    bad.load(.Relaxed) == 0
+}
+
+@inline
+@overflow(wrap)
+priv fn tile_direct(raw: [u8], j: Job, y0: u64, y1: u64, x: u64, n: u64, mut top: [u8], mut part: [u8]) -> bool {
+    let stride = j.w * j.px
+    let line = j.at + y0 * (j.row + 1)
+    let from = x * j.px
+    let a = Span { s: line + 1 + x * j.bpp, d: stride + from, up: from, n, has_up: y0 > 0, first: x == 0 }
+    let good = unfilter(raw, mut top, a, j.bpp, j.px, raw[line])
+    let _ = std.slice.copy_bytes(mut part[from..from + n * j.px], top[a.d..a.d + n * j.px])
+    for y in y0 + 1..y1 {
+        line += j.row + 1
+        let d = (y - y0) * stride + from
+        let b = Span { s: line + 1 + x * j.bpp, d, up: d - stride, n, has_up: true, first: x == 0 }
+        if !unfilter(raw, mut part, b, j.bpp, j.px, raw[line]) { good = false }
+    }
+    good
+}
+
+@inline
+@overflow(wrap)
+priv fn tile_unpacked(raw: [u8], j: Job, y0: u64, y1: u64, x: u64, n: u64, line: u64, mut flat: [u8], mut part: [u8]) -> bool {
+    let from = x * j.f.bits / 8
+    let bytes = (n * j.f.bits + 7) / 8
+    let good = true
+    for y in y0..y1 {
+        let at = j.at + y * (j.row + 1)
+        let d = (y - y0 + 1) * line + from
+        let a = Span { s: at + 1 + from, d, up: d - line, n: bytes / j.bpp, has_up: y > 0, first: x == 0 }
+        if !unfilter(raw, mut flat, a, j.bpp, j.bpp, raw[at]) { good = false }
+        let to = ((y - y0) * j.w + x) * j.f.px
+        unpack(j.f, flat[d..d + bytes], mut part[to..to + n * j.f.px], n)
+    }
+    good
+}
+
+/// Adam7: where each pass starts and how far apart its pixels are.
+priv const PASS_X: [u64; 7] = [0, 4, 0, 2, 0, 1, 0]
+priv const PASS_Y: [u64; 7] = [0, 0, 4, 0, 2, 0, 1]
+priv const STEP_X: [u64; 7] = [8, 8, 4, 4, 2, 2, 1]
+priv const STEP_Y: [u64; 7] = [8, 8, 8, 4, 4, 2, 2]
+
+/// One group of equal scanlines: the whole image, or a pass of an interlaced one.
+@derive(Copy)
+pub struct Pass { pub at: u64, pub w: u64, pub h: u64, pub row: u64 }
+
+/// Where pass `p` lies in the stream. Without interlacing pass 0 is everything and the rest empty.
+pub fn passes(f: Format, w: u64, h: u64, interlaced: bool) -> [Pass; 7] {
+    let all = [Pass { at: 0, w: 0, h: 0, row: 0 }; 7]
+    if !interlaced {
+        all[0] = Pass { at: 0, w, h, row: (w * f.bits + 7) / 8 }
+        return all
+    }
+    let at: u64 = 0
+    for p in 0..7u64 {
+        let pw = if w > PASS_X[p] { (w - PASS_X[p] + STEP_X[p] - 1) / STEP_X[p] } else { 0 }
+        let ph = if h > PASS_Y[p] && pw > 0 { (h - PASS_Y[p] + STEP_Y[p] - 1) / STEP_Y[p] } else { 0 }
+        let row = (pw * f.bits + 7) / 8
+        all[p] = Pass { at, w: pw, h: ph, row }
+        at += ph * (row + 1)
+    }
+    all
+}
+
+/// Bytes of filtered scanlines in the whole stream.
+pub fn stream_size(f: Format, w: u64, h: u64, interlaced: bool) -> u64 {
+    let total: u64 = 0
+    for p in passes(f, w, h, interlaced) { total += p.h * (p.row + 1) }
+    total
+}
+
+/// The offset of the first row that ends in `raw[from..to]` and names an unknown filter, or `to`.
+pub fn unknown_filter(raw: [u8], from: u64, to: u64, f: Format, w: u64, h: u64, interlaced: bool) -> u64 {
+    for p in passes(f, w, h, interlaced) {
+        if p.h == 0 { continue }
+        let y = if from > p.at { (from - p.at) / (p.row + 1) } else { 0 }
+        while y < p.h {
+            let line = p.at + y * (p.row + 1)
+            if line + p.row + 1 > to { return to }
+            if raw[line] > 4 { return line }
+            y += 1
+        }
+    }
+    to
+}
+
+/// Writes every row that is whole within `raw[..avail]` to `out`, and nothing else.
+pub fn decode_image(raw: [u8], avail: u64, f: Format, w: u64, h: u64, interlaced: bool, mut out: [u8]) -> bool needs { std.tasks.Tasks } {
+    let all = passes(f, w, h, interlaced)
+    if !interlaced { return decode_rows(raw, 0, f, w, std.num.min(h, avail / (all[0].row + 1)), mut out) }
+    let done = [0u64; 7]
+    let at = [0u64; 7]
+    let room: u64 = 0
+    for p in 0..7u64 {
+        let a = all[p]
+        done[p] = if avail > a.at && a.w > 0 { std.num.min(a.h, (avail - a.at) / (a.row + 1)) } else { 0 }
+        at[p] = room
+        room += a.w * a.h * f.px
+    }
+    // Each pass becomes a small picture of its own; then every output row collects from them.
+    let small: Vec<u8> = Vec.with_capacity_u8(room)
+    let _ = small.write_zeroed_u8(room) { mut b => b.len() }
+    let parts = small.view_of_mut()
+    let good = true
+    for p in 0..7u64 {
+        let a = all[p]
+        if done[p] > 0 && !decode_rows(raw, a.at, f, a.w, done[p], mut parts[at[p]..at[p] + a.w * a.h * f.px]) { good = false }
+    }
+    let from: [u8] = small.view_of()
+    let stride = w * f.px
+    let step = turboimg.par.chunk_bytes(stride, h, 4, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[0..stride * h], step) { i, mut band =>
+        let first = i * (step / stride)
+        for k in 0..band.len() / stride {
+            let y = first + k
+            for p in 0..7u64 {
+                if y < PASS_Y[p] || (y - PASS_Y[p]) % STEP_Y[p] != 0 { continue }
+                let r = (y - PASS_Y[p]) / STEP_Y[p]
+                if r >= done[p] { continue }
+                let n = all[p].w * f.px
+                scatter(from[at[p] + r * n..at[p] + (r + 1) * n], mut band[k * stride..(k + 1) * stride], PASS_X[p], STEP_X[p], f.px)
+            }
+        }
+    }
+    good
+}
+
+/// Puts the pixels of `src` at every `step`th place of `dst`, starting at `first`.
+@overflow(wrap)
+priv fn scatter(src: [u8], mut dst: [u8], first: u64, step: u64, px: u64) {
+    if step == 1 { let _ = std.slice.copy_bytes(mut dst, src); return }
+    let n = src.len() / px
+    if n == 0 || (first + (n - 1) * step + 1) * px > dst.len() { return }
+    if px == 4 {
+        for i in 0..n { std.bytes.store_u32_le_slice(mut dst, (first + i * step) * 4, std.bytes.load_u32_le(src, i * 4)) }
+    } else if px == 2 {
+        for i in 0..n {
+            dst[(first + i * step) * 2] = src[i * 2]
+            dst[(first + i * step) * 2 + 1] = src[i * 2 + 1]
+        }
+    } else {
+        for i in 0..n { dst[first + i * step] = src[i] }
+    }
+}

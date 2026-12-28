@@ -42,3 +42,39 @@ pub fn ti_zlib_resume(src: [u8], mut state: turboimg.deflate.Resume, limit: u64,
     let t = turboimg.deflate.Tables.new()
     turboimg.deflate.inflate_run(src, mut state, mut t, mut out, limit, mut consumed) + 2
 }
+
+/// The image format an export was asked for, or nothing if it makes no sense.
+priv fn format_of(kind: u32, scale: u32, bits: u64, px: u64, w: u64, h: u64, out: u64) -> Option<turboimg.png.Format> {
+    let f = turboimg.png.Format { kind, scale, bits, px }
+    if !f.valid() || w > 0x7fffffff || h > 0x7fffffff || w == 0 || h == 0 || out / (w * px) < h { return .None }
+    .Some(f)
+}
+
+/// Writes the rows that are whole within `raw[..avail]`. `raw` needs 16 bytes after them.
+@export("ti_png_unfilter")
+pub fn ti_png_unfilter(raw: [u8], avail: u64, kind: u32, scale: u32, bits: u64, px: u64, w: u64, h: u64, interlaced: u32, mut out: [u8]) -> i32 {
+    let f = match format_of(kind, scale, bits, px, w, h, out.len()) { .Some(f) => f, .None => return turboimg.BAD_ARG }
+    if avail + 16 > raw.len() { return turboimg.BAD_ARG }
+    let good = provide { std.tasks.PoolTasks } { turboimg.png.decode_image(raw, avail, f, w, h, interlaced != 0, mut out) }
+    if good { turboimg.OK } else { turboimg.MALFORMED }
+}
+
+/// Inflates a whole image's data into `raw` and writes its pixels. Anything out of the ordinary is
+/// `MALFORMED`: the caller then goes through the stream step by step to say exactly what is wrong.
+@export("ti_png_decode")
+pub fn ti_png_decode(data: [u8], kind: u32, scale: u32, bits: u64, px: u64, w: u64, h: u64, interlaced: u32, mut raw: [u8], mut out: [u8]) -> i32 {
+    let f = match format_of(kind, scale, bits, px, w, h, out.len()) { .Some(f) => f, .None => return turboimg.BAD_ARG }
+    let size = turboimg.png.stream_size(f, w, h, interlaced != 0)
+    if raw.len() < size + 16 { return turboimg.BAD_ARG }
+    let good = provide { std.tasks.PoolTasks } {
+        turboimg.deflate.inflate_whole(data, mut raw, size) && turboimg.png.decode_image(raw, size, f, w, h, interlaced != 0, mut out)
+    }
+    if good { turboimg.OK } else { turboimg.MALFORMED }
+}
+
+/// Where the first row that ends in `raw[from..to]` and has an unknown filter starts, or `to`.
+@export("ti_png_unknown_filter")
+pub fn ti_png_unknown_filter(raw: [u8], from: u64, to: u64, kind: u32, scale: u32, bits: u64, px: u64, w: u64, h: u64, interlaced: u32) -> u64 {
+    if to > raw.len() { return to }
+    turboimg.png.unknown_filter(raw, from, to, turboimg.png.Format { kind, scale, bits, px }, w, h, interlaced != 0)
+}
