@@ -1,0 +1,197 @@
+/// Box passes down the columns of a strip, all of them at once: whenever a pass has the rows for one more
+/// row of output it hands that row to the next pass. The strip streams through, and only the last
+/// `2 * radius + 3` rows of each pass are kept, so nothing but the image itself goes to main memory.
+/// Running sums are kept per column, 32 bytes of a row side by side, as in `box_line`.
+namespace turboimg.ops
+
+/// Which arithmetic a radius needs; see `box_line`.
+@derive(Copy, Eq)
+priv enum BoxSums { Narrow, Biased, Wide }
+
+priv fn box_sums(w: BoxWeights) -> BoxSums {
+    if w.fw > 1 << 24 || w.radius > BOX_NARROW_RADIUS { .Wide } else if w.radius <= 63 { .Narrow } else { .Biased }
+}
+
+/// `passes` passes over a stream of `n` rows. Rows are numbered from 0 in every pass, and row `y` of a
+/// pass needs the rows `y - radius - 1 ..= y + radius + 1` of the pass before.
+///
+/// `top` and `bottom` say whether the stream begins and ends where the image does. Past those ends the
+/// last row repeats. At a cut the first `radius + 1` rows of each pass can't be known and are skipped.
+pub struct Cascade {
+    w: BoxWeights
+    split: SplitWeights
+    kind: BoxSums
+    n: u64
+    top: bool
+    bottom: bool
+    passes: u64
+    /// Bytes per row, a multiple of 32.
+    width: u64
+    /// Rows kept of each pass, and the bytes they take. Pass `j` reads one of the two buffers and writes
+    /// the other: `a` when `j` is odd. Pass 0 reads the caller's rows.
+    cap: u64
+    ring: u64
+    a: Vec<u8>
+    b: Vec<u8>
+    sums: Vec<u8>
+    /// The next input row of each pass. Counts on past `n` while the last row repeats.
+    next: Vec<u64>
+    /// The newest row of the last pass.
+    line: Vec<u8>
+}
+
+pub fn Cascade.new(w: BoxWeights, n: u64, top: bool, bottom: bool, passes: u64, width: u64) -> Cascade {
+    let cap = std.num.min(w.radius * 2 + 3, n)
+    // Rows of two passes that share their low 12 address bits would stall each other.
+    let ring = (cap * width + 4095) / 4096 * 4096 + 1024
+    let next = std.Vec.with_capacity(passes)
+    for j in 0..passes { next.push(if top { 0 } else { j * (w.radius + 1) }) }
+    Cascade {
+        w, split: split_weights(w), kind: box_sums(w), n, top, bottom, passes, width, cap, ring,
+        a: std.Vec.zeroed_u8(ring * (passes / 2)), b: std.Vec.zeroed_u8(ring * ((passes - 1) / 2)),
+        sums: std.Vec.zeroed_u8(passes * width * 4), next, line: std.Vec.zeroed_u8(width),
+    }
+}
+
+/// Input rows of pass `j` that exist so far, repeated ones included.
+@inline
+priv fn Cascade.ready(c: Cascade, j: u64, fed: u64) -> u64 {
+    let r = c.w.radius
+    let have = if j == 0 { fed } else {
+        let first = if c.top { r + 1 } else { (r + 1) * (j + 1) }
+        if c.next[j - 1] > first { c.next[j - 1] - r - 1 } else { 0 }
+    }
+    if have >= c.n && c.bottom { c.n + r + 1 } else { std.num.min(have, c.n) }
+}
+
+/// Moves every pass on by up to one row, given that the rows `0..fed` are in `feed`, where row `i` starts at
+/// `(i % feed_rows) * step + at`. Returns the number of the row now in `line`, if the last pass made one.
+pub fn Cascade.turn(mut c: Cascade, feed: [u8], at: u64, step: u64, feed_rows: u64, fed: u64) -> Option<u64> {
+    let r = c.w.radius
+    let width = c.width
+    let made: Option<u64> = .None
+    for j in 0..c.passes {
+        let i = c.next[j]
+        if i >= c.ready(j, fed) { continue }
+        c.next[j] = i + 1
+        let start = if c.top { 0 } else { j * (r + 1) }
+        let row = std.num.min(i, c.n - 1)
+        let sums = j * width * 4
+        let from = j.saturating_sub(1) / 2 * c.ring
+        // Until a pass has seen a whole window it only adds up.
+        if i <= start + (if c.top { r } else { r * 2 + 1 }) {
+            let times: u64 = if c.top && i == 0 { r + 2 } else { 1 }
+            if c.top && row == c.n - 1 && r > row {
+                times += r - row
+                c.next[j] = r + 1
+            }
+            let lead = if j == 0 { row % feed_rows * step + at } else { from + row % c.cap * width }
+            let v = if j == 0 { feed[lead..lead + width] } else if j % 2 == 1 { c.a[lead..lead + width] } else { c.b[lead..lead + width] }
+            column_add(v, times, c.kind, i == start, mut c.sums[sums..sums + width * 4])
+            continue
+        }
+        let y = i - r - 1
+        let old = y.saturating_sub(r + 1)
+        let last = j + 1 == c.passes
+        let to = j / 2 * c.ring + y % c.cap * width
+        if j == 0 {
+            let lead = row % feed_rows * step + at
+            let tail = old % feed_rows * step + at
+            if last { column_step(feed[lead..lead + width], feed[tail..tail + width], c.w, c.split, c.kind, mut c.sums[sums..sums + width * 4], mut c.line) }
+            else { column_step(feed[lead..lead + width], feed[tail..tail + width], c.w, c.split, c.kind, mut c.sums[sums..sums + width * 4], mut c.a[to..to + width]) }
+        } else {
+            let lead = from + row % c.cap * width
+            let tail = from + old % c.cap * width
+            if j % 2 == 1 {
+                if last { column_step(c.a[lead..lead + width], c.a[tail..tail + width], c.w, c.split, c.kind, mut c.sums[sums..sums + width * 4], mut c.line) }
+                else { column_step(c.a[lead..lead + width], c.a[tail..tail + width], c.w, c.split, c.kind, mut c.sums[sums..sums + width * 4], mut c.b[to..to + width]) }
+            } else if last { column_step(c.b[lead..lead + width], c.b[tail..tail + width], c.w, c.split, c.kind, mut c.sums[sums..sums + width * 4], mut c.line) }
+            else { column_step(c.b[lead..lead + width], c.b[tail..tail + width], c.w, c.split, c.kind, mut c.sums[sums..sums + width * 4], mut c.a[to..to + width]) }
+        }
+        if last { made = .Some(y) }
+    }
+    made
+}
+
+/// Adds `times` copies of `row` to the sums; `fresh` sums start at zero.
+@overflow(wrap)
+priv fn column_add(row: [u8], times: u64, kind: BoxSums, fresh: bool, mut sums: [u8]) {
+    let n = row.len() / 32
+    if sums.len() < n * 128 { return }
+    if kind == .Wide {
+        let byte = std.simd.u32x8.splat(255)
+        let k = std.simd.u32x8.splat(times.to_u32())
+        for x in 0..n {
+            let v = std.simd.u32x8.load(row, x * 32)
+            for c in 0..4u32 {
+                let at = x * 128 + c.to_u64() * 32
+                let old = if fresh { std.simd.u32x8.splat(0) } else { std.simd.u32x8.load(sums, at) }
+                add8(old, mul8((v >> std.simd.u32x8.splat(c * 8)) & byte, k)).store(mut sums, at)
+            }
+        }
+        return
+    }
+    let k = std.simd.i16x16.splat(times.to_i16())
+    let keep = std.simd.i16x16.splat(if fresh { 0 } else { -1 })
+    for x in 0..n {
+        let v = std.simd.u16x16.load(row, x * 32)
+        add16(std.simd.i16x16.load(sums, x * 64) & keep, mul16(even_bytes(v), k)).store(mut sums, x * 64)
+        add16(std.simd.i16x16.load(sums, x * 64 + 32) & keep, mul16(odd_bytes(v), k)).store(mut sums, x * 64 + 32)
+    }
+}
+
+/// One output row: `tail` leaves the window, the row is written, `lead` enters.
+priv fn column_step(lead: [u8], tail: [u8], w: BoxWeights, sw: SplitWeights, kind: BoxSums, mut sums: [u8], mut out: [u8]) {
+    match kind {
+        .Narrow => column_narrow(lead, tail, sw, false, mut sums, mut out)
+        .Biased => column_narrow(lead, tail, sw, true, mut sums, mut out)
+        .Wide => column_wide(lead, tail, w, mut sums, mut out)
+    }
+}
+
+@inline(always)
+priv fn column_narrow(lead: [u8], tail: [u8], w: SplitWeights, biased: bool, mut sums: [u8], mut out: [u8]) {
+    let n = out.len() / 32
+    if lead.len() < n * 32 || tail.len() < n * 32 || sums.len() < n * 64 { return }
+    for x in 0..n {
+        let l = std.simd.u16x16.load(lead, x * 32)
+        let t = std.simd.u16x16.load(tail, x * 32)
+        let le = even_bytes(l)
+        let lo = odd_bytes(l)
+        let te = even_bytes(t)
+        let to = odd_bytes(t)
+        let se = sub16(std.simd.i16x16.load(sums, x * 64), te)
+        let so = sub16(std.simd.i16x16.load(sums, x * 64 + 32), to)
+        add16(se, le).store(mut sums, x * 64)
+        add16(so, lo).store(mut sums, x * 64 + 32)
+        let e = weigh(se, add16(le, te), w, biased)
+        let o = weigh(so, add16(lo, to), w, biased)
+        ((e >> std.simd.u16x16.splat(8)) | (o & std.simd.u16x16.splat(0xff00))).store(mut out, x * 32)
+    }
+}
+
+/// Any radius below `2^31`, with 32-bit sums that wrap as Pillow's do.
+@overflow(wrap)
+priv fn column_wide(lead: [u8], tail: [u8], w: BoxWeights, mut sums: [u8], mut out: [u8]) {
+    let n = out.len() / 32
+    if lead.len() < n * 32 || tail.len() < n * 32 || sums.len() < n * 128 { return }
+    let byte = std.simd.u32x8.splat(255)
+    let ww = std.simd.u32x8.splat(w.ww)
+    let fw = std.simd.u32x8.splat(w.fw)
+    let round = std.simd.u32x8.splat(1 << 23)
+    for x in 0..n {
+        let l = std.simd.u32x8.load(lead, x * 32)
+        let t = std.simd.u32x8.load(tail, x * 32)
+        let packed = std.simd.u32x8.splat(0)
+        for c in 0..4u32 {
+            let at = x * 128 + c.to_u64() * 32
+            let shift = std.simd.u32x8.splat(c * 8)
+            let a = (l >> shift) & byte
+            let b = (t >> shift) & byte
+            let s = sub8(std.simd.u32x8.load(sums, at), b)
+            add8(s, a).store(mut sums, at)
+            packed = packed | ((add8(add8(mul8(s, ww), mul8(add8(a, b), fw)), round) >> std.simd.u32x8.splat(24)) << shift)
+        }
+        packed.store(mut out, x * 32)
+    }
+}

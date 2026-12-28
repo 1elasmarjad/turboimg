@@ -50,10 +50,11 @@ def _blur(self, fn, *args):
     n, stride, h, px = (self.nbytes, self.linesize, self.ysize, self.pixelsize) if usable else (0, 0, 0, 1)
     scratch = self.like() if n > _SCRATCH_MIN else None
     status = fn(
-        self.buf.ptr, n, stride, h, px, *args, out.buf.ptr, n, scratch.buf.ptr if scratch else 0, n if scratch else 0)
+        self.buf.ptr, n, stride, h, px, *args, out.buf.ptr, out.buf.ptr, n, scratch.buf.ptr if scratch else 0, n if scratch else 0)
     if status in _BLUR_ERRORS:
         raise ValueError(_BLUR_ERRORS[status])
-    return scratch if check(status if usable else BAD_MODE) == 2 else out
+    check(status if usable else BAD_MODE)
+    return out
 
 
 def gaussian_blur(self, radius, passes=3):

@@ -6,7 +6,7 @@ Package {
     caps: [.Scheduler, .Fs]
     deps: [Dep { name: "image", source: .Blood }]
     ffi: Ffi {
-        symbols: ["ti_*", "tiasm_*", "sin", "cos"]
+        symbols: ["ti_*", "tiasm_*", "memcpy", "sin", "cos"]
         common: Link {
             c_sources: ["asm/jpeg_idct.S", "asm/jpeg_color.S", "asm/jpeg_fdct.S", "asm/jpeg_split.S", "asm/jpeg_refine.S", "asm/resample_vnni.S"]
             include_dirs: ["asm"]
