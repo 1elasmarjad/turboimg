@@ -1,0 +1,258 @@
+/// The table of conversions. `_core/convert.py` picks a number from the mode pair and keeps the same
+/// list; the tests go through every pair.
+namespace turboimg.ops
+
+/// Bytes per pixel of the source and target of conversion `op`, or 0 for an unknown number.
+pub fn convert_sizes(op: u32) -> (u64, u64) {
+    if op < 40 { return (4, 4) }
+    if op < 60 { return (4, 1) }
+    if op < 80 { return (1, 4) }
+    if op < 100 { return (2, 4) }
+    if op < 110 { return (4, 2) }
+    if op < 120 { return (2, 1) }
+    if op < 130 { return (1, 2) }
+    if op < 140 { return (1, 1) }
+    (0, 0)
+}
+
+/// Whether `op` computes enough per pixel to use every thread: `YCbCr` and `HSV`. The rest wait on
+/// memory, and run best under `turboimg.par.LightTasks`.
+pub fn convert_is_heavy(op: u32) -> bool { op >= 8 && op <= 12 }
+
+/// Converts whole pixels from `s` to `d`. Returns false when `op` isn't a conversion.
+pub fn convert_run(op: u32, s: [u8], mut d: [u8]) -> bool {
+    match op / 20 {
+        0 => run_color(op, s, mut d),
+        1 => run_wide(op, s, mut d),
+        2 => run_to_byte(op, s, mut d),
+        3 => run_from_byte(op, s, mut d),
+        _ => run_16(op, s, mut d),
+    }
+}
+
+priv fn run_color(op: u32, s: [u8], mut d: [u8]) -> bool {
+    match op {
+        0 => cs_lanes(s, mut d, 4, 4, { p => px_opaque(p) }),
+        1 => cs_lanes(s, mut d, 4, 4, { p => px_opaque(px_rgb_la(p)) }),
+        2 => cs_lanes(s, mut d, 4, 4, { p => px_rgb_la(p) }),
+        3 => cs_lanes(s, mut d, 4, 4, { p => px_premultiply(p) }),
+        4 => cs_lanes(s, mut d, 4, 4, { p => px_unpremultiply(p) }),
+        5 => cs_lanes(s, mut d, 4, 4, { p => px_opaque(px_unpremultiply(p)) }),
+        6 => cs_lanes(s, mut d, 4, 4, { p => px_rgb_cmyk(p) }),
+        7 => cs_lanes(s, mut d, 4, 4, { p => px_cmyk_rgb(p) }),
+        8 => run_rgb_ycc(s, mut d),
+        9 => run_ycc_rgb(s, mut d),
+        10 => cs_lanes(s, mut d, 4, 4, { p => px_rgb_hsv(p) }),
+        11 => cs_lanes(s, mut d, 4, 4, { p => px_hsv_rgb(p) }),
+        12 => cs_lanes(s, mut d, 4, 4, { p => px_rgb_hsv(px_cmyk_rgb(p)) }),
+        _ => { return false },
+    }
+    true
+}
+
+/// `LA`, `I` and `F` sources and targets, and the grey of `YCbCr`.
+priv fn run_wide(op: u32, s: [u8], mut d: [u8]) -> bool {
+    match op {
+        20 => cs_lanes(s, mut d, 4, 4, { p => px_la(p) }),
+        21 => cs_lanes(s, mut d, 4, 4, { p => px_premultiply(px_la(p)) }),
+        22 => cs_lanes(s, mut d, 4, 4, { p => px_unpremultiply(px_la(p)) }),
+        23 => cs_lanes(s, mut d, 4, 4, { p => px_gray_cmyk(px_low(p)) }),
+        24 => cs_lanes(s, mut d, 4, 4, { p => px_gray_ycc(px_low(p), cs_u32x8(ALPHA)) }),
+        25 => cs_lanes(s, mut d, 4, 4, { p => px_gray_hsv(px_low(p), px_alpha(p)) }),
+        26 => cs_lanes(s, mut d, 4, 4, { p => px_opaque(px_la(p)) }),
+        27 => cs_lanes(s, mut d, 4, 4, { p => px_luma(p) }),
+        28 => cs_lanes(s, mut d, 4, 4, { p => px_rgb_f(p) }),
+        29 => cs_lanes(s, mut d, 4, 4, { p => px_f_of(p) }),
+        30 => cs_lanes(s, mut d, 4, 4, { p => px_f_i(p) }),
+        31 => cs_lanes(s, mut d, 4, 4, { p => px_gray(px_i_clamp(p, 255), cs_u32x8(ALPHA)) }),
+        32 => cs_lanes(s, mut d, 4, 4, { p => px_gray_hsv(px_i_clamp(p, 255), cs_u32x8(ALPHA)) }),
+        _ => { return false },
+    }
+    true
+}
+
+priv fn run_to_byte(op: u32, s: [u8], mut d: [u8]) -> bool {
+    match op {
+        40 => cs_lanes(s, mut d, 4, 1, { p => px_luma(p) }),
+        41 => cs_lanes(s, mut d, 4, 1, { p => px_at_least(luma_1000(p), 128000) }),
+        42 => cs_lanes(s, mut d, 4, 1, { p => px_low(p) }),
+        43 => cs_lanes(s, mut d, 4, 1, { p => px_i_clamp(p, 255) }),
+        44 => cs_lanes(s, mut d, 4, 1, { p => px_f_l(p) }),
+        _ => { return false },
+    }
+    true
+}
+
+/// From `L`, then the same list ten later from `1`.
+priv fn run_from_byte(op: u32, s: [u8], mut d: [u8]) -> bool {
+    match op {
+        60 => cs_lanes(s, mut d, 1, 4, { v => px_gray(v, cs_u32x8(ALPHA)) }),
+        61 => cs_lanes(s, mut d, 1, 4, { v => v }),
+        62 => cs_lanes(s, mut d, 1, 4, { v => px_f_of(v) }),
+        63 => cs_lanes(s, mut d, 1, 4, { v => px_gray_cmyk(v) }),
+        64 => cs_lanes(s, mut d, 1, 4, { v => px_gray_ycc(v, cs_u32x8(ALPHA)) }),
+        65 => cs_lanes(s, mut d, 1, 4, { v => px_gray_hsv(v, cs_u32x8(ALPHA)) }),
+        70 => cs_lanes(s, mut d, 1, 4, { v => px_gray(px_bit(v), cs_u32x8(ALPHA)) }),
+        71 => cs_lanes(s, mut d, 1, 4, { v => px_bit(v) }),
+        72 => cs_lanes(s, mut d, 1, 4, { v => px_f_of(px_bit(v)) }),
+        73 => cs_lanes(s, mut d, 1, 4, { v => px_gray_cmyk(px_bit(v)) }),
+        74 => cs_lanes(s, mut d, 1, 4, { v => px_gray_ycc(px_bit(v), cs_u32x8(ALPHA)) }),
+        75 => cs_lanes(s, mut d, 1, 4, { v => px_gray_hsv(px_bit(v), cs_u32x8(ALPHA)) }),
+        _ => { return false },
+    }
+    true
+}
+
+/// The 16-bit modes and byte to byte. Big-endian versions are five later.
+priv fn run_16(op: u32, s: [u8], mut d: [u8]) -> bool {
+    match op {
+        80 => cs_lanes(s, mut d, 2, 4, { v => v }),
+        81 => cs_lanes(s, mut d, 2, 4, { v => px_f_of(v) }),
+        82 => cs_lanes(s, mut d, 2, 4, { v => px_gray(px_16_l(v), cs_u32x8(ALPHA)) }),
+        85 => cs_lanes(s, mut d, 2, 4, { v => px_swap16(v) }),
+        86 => cs_lanes(s, mut d, 2, 4, { v => px_f_of(px_swap16(v)) }),
+        100 => cs_lanes(s, mut d, 4, 2, { p => px_i_clamp(p, 65535) }),
+        101 => cs_lanes(s, mut d, 4, 2, { p => px_luma(p) }),
+        105 => cs_lanes(s, mut d, 4, 2, { p => px_swap16(px_i_clamp(p, 65535)) }),
+        106 => cs_lanes(s, mut d, 4, 2, { p => px_swap16(px_luma(p)) }),
+        110 => cs_lanes(s, mut d, 2, 1, { v => px_16_l(v) }),
+        115 => cs_lanes(s, mut d, 2, 1, { v => px_16_l(px_swap16(v)) }),
+        120 => bytes_to_words(s, mut d, 0),
+        125 => bytes_to_words(s, mut d, 1),
+        130 => cs_lanes(s, mut d, 1, 1, { v => px_bit(v) }),
+        131 => bytes_to_bits(s, mut d),
+        _ => { return false },
+    }
+    true
+}
+
+/// Grey to black or white at 128. Straight on the bytes: `cs_lanes` would widen each to 32 bits first.
+priv fn bytes_to_bits(s: [u8], mut d: [u8]) {
+    let half = std.simd.u8x32.splat(128)
+    let i: u64 = 0
+    while i + 32 <= d.len() && i + 32 <= s.len() {
+        let v = std.simd.u8x32.load(s, i)
+        std.simd.u8x32.select(v >= half, std.simd.u8x32.splat(255), std.simd.u8x32.splat(0)).store(mut d, i)
+        i += 32
+    }
+    while i < d.len() && i < s.len() {
+        d[i] = if s[i] >= 128 { 255 } else { 0 }
+        i += 1
+    }
+}
+
+/// Grey to 16 bits, the value in byte `low` of each pair and zero in the other.
+priv fn bytes_to_words(s: [u8], mut d: [u8], low: u64) {
+    let shift = std.simd.u16x16.splat((low * 8).to_u16())
+    let i: u64 = 0
+    while i + 16 <= s.len() && i * 2 + 32 <= d.len() {
+        let a = std.simd.u8x16.load(s, i).to_array()
+        let v = std.simd.u16x16.from_array([
+            a[0].to_u16(), a[1].to_u16(), a[2].to_u16(), a[3].to_u16(), a[4].to_u16(), a[5].to_u16(), a[6].to_u16(), a[7].to_u16(),
+            a[8].to_u16(), a[9].to_u16(), a[10].to_u16(), a[11].to_u16(), a[12].to_u16(), a[13].to_u16(), a[14].to_u16(), a[15].to_u16(),
+        ])
+        (v << shift).store(mut d, i * 2)
+        i += 16
+    }
+    while i < s.len() && i * 2 + 2 <= d.len() {
+        d[i * 2 + low] = s[i]
+        d[i * 2 + 1 - low] = 0
+        i += 1
+    }
+}
+
+/// Pixels per step between the conversion and the transparency test, so both stay in L1.
+const KEYED_STEP: u64 = 2048
+
+/// `convert_run`, then every pixel equal to `key` becomes `with`. `on_source` compares the source
+/// colour, for targets that no longer hold it.
+pub fn convert_keyed(op: u32, s: [u8], mut d: [u8], key: u32, with: u32, on_source: bool) -> bool {
+    let (spx, dpx) = convert_sizes(op)
+    let n = d.len() / 4
+    let at: u64 = 0
+    while at < n {
+        let end = std.num.min(n, at + KEYED_STEP)
+        let from = s[at * spx..end * spx]
+        if !convert_run(op, from, mut d[at * dpx..end * dpx]) { return false }
+        if on_source { replace_by(from, mut d[at * 4..end * 4], key, with) } else { convert_replace(mut d[at * 4..end * 4], key, with) }
+        at = end
+    }
+    true
+}
+
+priv fn convert_replace(mut d: [u8], key: u32, with: u32) {
+    let i: u64 = 0
+    while i + 32 <= d.len() {
+        let v = std.simd.u32x8.load(d, i)
+        std.simd.u32x8.select(v == cs_u32x8(key), cs_u32x8(with), v).store(mut d, i)
+        i += 32
+    }
+    while i + 4 <= d.len() {
+        if std.bytes.load_u32_le(d, i) == key { std.bytes.store_u32_le_slice(mut d, i, with) }
+        i += 4
+    }
+}
+
+priv fn replace_by(s: [u8], mut d: [u8], key: u32, with: u32) {
+    let i: u64 = 0
+    while i + 32 <= d.len() && i + 32 <= s.len() {
+        let v = std.simd.u32x8.load(d, i)
+        let m = px_opaque(std.simd.u32x8.load(s, i)) == cs_u32x8(key)
+        std.simd.u32x8.select(m, cs_u32x8(with), v).store(mut d, i)
+        i += 32
+    }
+    while i + 4 <= d.len() && i + 4 <= s.len() {
+        if (std.bytes.load_u32_le(s, i) | ALPHA) == key { std.bytes.store_u32_le_slice(mut d, i, with) }
+        i += 4
+    }
+}
+
+/// Bytes per chunk: a multiple of the 32-pixel block, so only the last chunk has a tail. `cost` is
+/// how much longer the work takes than a copy; most conversions are as fast as one.
+@inline
+pub fn px_chunk(n: u64, spx: u64, dpx: u64, cost: u64) -> u64 needs { std.tasks.Tasks } {
+    let blocks = (n + 31) / 32
+    turboimg.par.chunk_bytes((spx + dpx) * 32, blocks, cost, std.tasks.Tasks.width()) / (spx + dpx) * dpx
+}
+
+pub fn convert(op: u32, s: [u8], mut d: [u8]) -> bool needs { std.tasks.Tasks } {
+    let (spx, dpx) = convert_sizes(op)
+    if d.len() == 0 { return true }
+    if !convert_run(op, s[0..0], mut d[0..0]) { return false }
+    let step = px_chunk(d.len() / dpx, spx, dpx, if op >= 10 && op <= 12 { 3 } else { 1 })
+    std.tasks.par_for_chunks_mut(mut d, step) { i, mut band =>
+        let from = i * step / dpx * spx
+        let _ = convert_run(op, s[from..from + band.len() / dpx * spx], mut band)
+    }
+    true
+}
+
+pub fn convert_with_key(op: u32, s: [u8], mut d: [u8], key: u32, with: u32, on_source: bool) -> bool needs { std.tasks.Tasks } {
+    let (spx, dpx) = convert_sizes(op)
+    if d.len() == 0 { return true }
+    if !convert_run(op, s[0..0], mut d[0..0]) { return false }
+    let step = px_chunk(d.len() / dpx, spx, dpx, 1)
+    std.tasks.par_for_chunks_mut(mut d, step) { i, mut band =>
+        let from = i * step / dpx * spx
+        let _ = convert_keyed(op, s[from..from + band.len() / dpx * spx], mut band, key, with, on_source)
+    }
+    true
+}
+
+/// `convert_matrix`: four weights to `L`, or twelve to three bands. `m` holds twelve either way.
+pub fn convert_matrix(s: [u8], mut d: [u8], m: [f32], to_l: bool) needs { std.tasks.Tasks } {
+    let dpx: u64 = if to_l { 1 } else { 4 }
+    if d.len() == 0 { return }
+    let step = px_chunk(d.len() / dpx, 4, dpx, 2)
+    std.tasks.par_for_chunks_mut(mut d, step) { i, mut band =>
+        let from = i * step / dpx * 4
+        let part = s[from..from + band.len() / dpx * 4]
+        if to_l {
+            cs_lanes(part, mut band, 4, 1, { p => px_matrix(p, m[0..4]) })
+        } else {
+            cs_lanes(part, mut band, 4, 4, { p =>
+                px_matrix(p, m[0..4]) | (px_matrix(p, m[4..8]) << cs_u32x8(8)) | (px_matrix(p, m[8..12]) << cs_u32x8(16)) | cs_u32x8(ALPHA)
+            })
+        }
+    }
+}

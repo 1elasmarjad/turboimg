@@ -1,0 +1,64 @@
+/// `value * scale + offset` on the modes without lookup tables, in double precision as Pillow does.
+namespace turboimg.ops
+
+@inline(always)
+priv fn point_affine(a: [f64; 8], at: u64, scale: f64, offset: f64) -> simd<f64, 4> {
+    std.simd.f64x4.from_array([a[at], a[at + 1], a[at + 2], a[at + 3]]) * std.simd.f64x4.splat(scale) + std.simd.f64x4.splat(offset)
+}
+
+/// C's cast on x86: towards zero, and what doesn't fit, NaN included, becomes `INT_MIN`. Blood's own
+/// cast compiles to one lane at a time. Adding 1.5 * 2^52 instead leaves the nearest whole number in
+/// the low 32 bits; it is moved back by one first where that went away from zero.
+@inline(always)
+priv fn point_c_int(v: simd<f64, 4>) -> [u32; 8] {
+    let zero = std.simd.f64x4.splat(0.0)
+    let one = std.simd.f64x4.splat(1.0)
+    let shift = std.simd.f64x4.splat(6755399441055744.0)
+    let near = (v + shift) - shift
+    let down = std.simd.f64x4.select(v >= zero, std.simd.f64x4.select(near > v, one, zero), zero)
+    let up = std.simd.f64x4.select(v < zero, std.simd.f64x4.select(near < v, one, zero), zero)
+    let whole = near - down + up
+    let fits = std.simd.f64x4.select(v < std.simd.f64x4.splat(2147483648.0), whole, std.simd.f64x4.splat(-2147483648.0))
+    let b = [0u8; 32]
+    (std.simd.f64x4.select(v > std.simd.f64x4.splat(-2147483649.0), fits, std.simd.f64x4.splat(-2147483648.0)) + shift).store(mut b, 0)
+    std.simd.u32x8.load(b, 0).to_array()
+}
+
+@inline(always)
+priv fn point_affine_i(v: simd<i32, 8>, scale: f64, offset: f64) -> simd<i32, 8> {
+    let x = v.to_array()
+    let w = [x[0].to_f64(), x[1].to_f64(), x[2].to_f64(), x[3].to_f64(), x[4].to_f64(), x[5].to_f64(), x[6].to_f64(), x[7].to_f64()]
+    let a = point_c_int(point_affine(w, 0, scale, offset))
+    let b = point_c_int(point_affine(w, 4, scale, offset))
+    cs_i32_of_u32(std.simd.u32x8.from_array([a[0], a[2], a[4], a[6], b[0], b[2], b[4], b[6]]))
+}
+
+@inline(always)
+priv fn point_affine_f(v: simd<f32, 8>, scale: f64, offset: f64) -> simd<f32, 8> {
+    let x = v.to_array()
+    let w = [x[0].to_f64(), x[1].to_f64(), x[2].to_f64(), x[3].to_f64(), x[4].to_f64(), x[5].to_f64(), x[6].to_f64(), x[7].to_f64()]
+    let a = point_affine(w, 0, scale, offset).to_array()
+    let b = point_affine(w, 4, scale, offset).to_array()
+    std.simd.f32x8.from_array([
+        a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32(), b[0].to_f32(), b[1].to_f32(), b[2].to_f32(), b[3].to_f32(),
+    ])
+}
+
+priv fn point_affine_run(kind: u32, s: [u8], mut d: [u8], scale: f64, offset: f64) {
+    match kind {
+        0 => cs_lanes(s, mut d, 4, 4, { p => cs_u32_of_i32(point_affine_i(cs_i32_of_u32(p), scale, offset)) }),
+        1 => cs_lanes(s, mut d, 4, 4, { p => cs_u32_of_f32(point_affine_f(cs_f32_of_u32(p), scale, offset)) }),
+        // 16-bit results wrap: the low half of the int is what Pillow stores.
+        _ => cs_lanes(s, mut d, 2, 2, { p => cs_u32_of_i32(point_affine_i(cs_i32_of_u32(p), scale, offset)) & cs_u32x8(0xffff) }),
+    }
+}
+
+/// `kind` is 0 for `I`, 1 for `F` and 2 for `I;16`; `px` is that mode's pixel size.
+pub fn point_transform(kind: u32, px: u64, s: [u8], mut d: [u8], scale: f64, offset: f64) needs { std.tasks.Tasks } {
+    if d.len() == 0 { return }
+    let step = px_chunk(d.len() / px, px, px, if kind == 1 { 1 } else { 3 })
+    std.tasks.par_for_chunks_mut(mut d, step) { i, mut band =>
+        let from = i * step
+        point_affine_run(kind, s[from..from + band.len()], mut band, scale, offset)
+    }
+}

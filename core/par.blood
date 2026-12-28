@@ -1,18 +1,22 @@
 /// Splitting work over rows. Every kernel goes through these, so the serial cutoff lives in one place.
 namespace turboimg.par
 
-/// Below this much estimated work (in bytes touched) a kernel stays on the calling thread.
-pub const SERIAL_BYTES: u64 = 65_536
+/// Below this much estimated work (in bytes a plain copy would move) a kernel stays on the calling
+/// thread. Python leaves gaps between calls, so workers are asleep: the first wake costs about 40 us
+/// and each further one a few more. One thread copies 1 MB in that time.
+pub const SERIAL_BYTES: u64 = 1_048_576
 
-/// Rows per chunk for `h` rows of `stride` bytes. `cost` scales the work per byte: 1 for a copy,
-/// 8 or more for a filter. The answer is `h` when the job is too small to share.
+/// Work that pays for one more thread once some are awake.
+pub const GRAIN_BYTES: u64 = 524_288
+
+/// Rows per chunk for `h` rows of `stride` bytes. `cost` scales the work per byte: 1 for a copy (about
+/// 25 GB/s on one thread), 8 or more for a filter. The answer is `h` when the job is too small to share.
 pub fn rows_per_chunk(stride: u64, h: u64, cost: u64, width: u64) -> u64 {
     if h == 0 || stride == 0 { return 1 }
     let work = stride.saturating_mul(h).saturating_mul(cost)
     if work <= SERIAL_BYTES || width <= 1 { return h }
-    let by_threads = (h + width * 3 - 1) / (width * 3)
-    let by_size = (SERIAL_BYTES / 2) / (stride.saturating_mul(cost)) + 1
-    std.num.min(h, std.num.max(by_threads, by_size))
+    let chunks = std.num.min(width * 3, 4 + work / GRAIN_BYTES)
+    (h - 1) / chunks + 1
 }
 
 /// Bytes per chunk to hand `std.tasks.par_for_chunks_mut` for `h` rows of `stride` bytes. One chunk
@@ -27,4 +31,15 @@ pub fn rows_per_chunk(stride: u64, h: u64, cost: u64, width: u64) -> u64 {
 /// only take shareable captures, so each kernel makes this call itself.
 pub fn chunk_bytes(stride: u64, h: u64, cost: u64, width: u64) -> u64 {
     std.num.max(1, stride * rows_per_chunk(stride, h, cost, width))
+}
+
+/// Tasks on at most 8 threads, for kernels that do little more than move memory. Those 8 already use
+/// all the bandwidth there is; the other 16 of this machine's threads only cost wakes.
+///
+/// ```blood
+/// provide { std.tasks.PoolTasks } { provide { turboimg.par.LightTasks } { .. } }
+/// ```
+pub layer LightTasks: std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.num.min(std.tasks.Tasks.width(), 8) }
+    ..
 }

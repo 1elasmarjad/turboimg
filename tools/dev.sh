@@ -22,6 +22,9 @@ case "$cmd" in
     mkdir -p build
     blood build turboimg --emit cdylib --emit-header build/turboimg.h -o build/libturboimg.so "$@"
     python3 tools/genabi.py build/turboimg.h bindings/python/turboimg/_abi.py bindings/node/lib/abi.json
+    "${CC:-clang}" -O2 -Wall -Wextra -shared -fPIC -fvisibility=hidden -fno-strict-aliasing \
+      bindings/python/src/connector.c -o build/_connector.abi3.so
+    mv build/_connector.abi3.so bindings/python/turboimg/_connector.abi3.so
     cp build/libturboimg.so bindings/python/turboimg/libturboimg.so.new
     mv bindings/python/turboimg/libturboimg.so.new bindings/python/turboimg/libturboimg.so ;;
   check) blood check "$@"; ;;

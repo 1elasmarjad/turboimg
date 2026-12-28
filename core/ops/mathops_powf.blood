@@ -1,0 +1,157 @@
+/// `powf`, bit for bit as glibc computes it, because ImageMath's float `**` calls it.
+///
+/// glibc's version is Arm's (optimized-routines, `math/powf.c` and its two tables, Copyright 2017-2019
+/// Arm Limited, MIT). Its result is within 0.82 ulp but not always the nearest float, so the steps here
+/// follow it one by one, with a fused multiply-add wherever the FMA build of glibc uses one.
+namespace turboimg.ops
+
+/// `1/c` and `log2(c)` for a `c` near the middle of each sixteenth of [0.699, 1.398), as f64 bits.
+const INV_C: [u64; 16] = [
+    0x3ff661ec79f8f3be, 0x3ff571ed4aaf883d, 0x3ff49539f0f010b0, 0x3ff3c995b0b80385, 0x3ff30d190c8864a5, 0x3ff25e227b0b8ea0,
+    0x3ff1bb4a4a1a343f, 0x3ff12358f08ae5ba, 0x3ff0953f419900a7, 0x3ff0000000000000, 0x3fee608cfd9a47ac, 0x3feca4b31f026aa0,
+    0x3feb2036576afce6, 0x3fe9c2d163a1aa2d, 0x3fe886e6037841ed, 0x3fe767dcf5534862,
+]
+const LOG_C: [u64; 16] = [
+    0xbfdefec65b963019, 0xbfdb0b6832d4fca4, 0xbfd7418b0a1fb77b, 0xbfd39de91a6dcf7b, 0xbfd01d9bf3f2b631, 0xbfc97c1d1b3b7af0,
+    0xbfc2f9e393af3c9f, 0xbfb960cbbf788d5c, 0xbfaa6f9db6475fce, 0x0000000000000000, 0x3fb338ca9f24f53d, 0x3fc476a9543891ba,
+    0x3fce840b4ac4e4d2, 0x3fd40645f0c6651c, 0x3fd88e9c2c1b9ff8, 0x3fdce0a44eb17bcc,
+]
+/// The bits of `2^(i/32)`, minus `i << 47`.
+const EXP2: [u64; 32] = [
+    0x3ff0000000000000, 0x3fefd9b0d3158574, 0x3fefb5586cf9890f, 0x3fef9301d0125b51, 0x3fef72b83c7d517b, 0x3fef54873168b9aa,
+    0x3fef387a6e756238, 0x3fef1e9df51fdee1, 0x3fef06fe0a31b715, 0x3feef1a7373aa9cb, 0x3feedea64c123422, 0x3feece086061892d,
+    0x3feebfdad5362a27, 0x3feeb42b569d4f82, 0x3feeab07dd485429, 0x3feea47eb03a5585, 0x3feea09e667f3bcd, 0x3fee9f75e8ec5f74,
+    0x3feea11473eb0187, 0x3feea589994cce13, 0x3feeace5422aa0db, 0x3feeb737b0cdc5e5, 0x3feec49182a3f090, 0x3feed503b23e255d,
+    0x3feee89f995ad3ad, 0x3feeff76f2fb5e47, 0x3fef199bdd85529c, 0x3fef3720dcef9069, 0x3fef5818dcfba487, 0x3fef7c97337b9b5f,
+    0x3fefa4afa2a490da, 0x3fefd0765b6e4540,
+]
+
+@inline(always)
+priv fn f64bits(v: u64) -> simd<f64, 4> { f64s(std.f64.from_bits(v)) }
+
+@inline(always)
+priv fn fma4(a: simd<f64, 4>, b: simd<f64, 4>, c: simd<f64, 4>) -> simd<f64, 4> { std.simd.f64x4.fma(a, b, c) }
+
+@inline(always)
+priv fn from_bits4(a: u64, b: u64, c: u64, d: u64) -> simd<f64, 4> {
+    std.simd.f64x4.from_array([std.f64.from_bits(a), std.f64.from_bits(b), std.f64.from_bits(c), std.f64.from_bits(d)])
+}
+
+/// `log2` of four positive normal floats, given as bits. A subnormal has been scaled first, which
+/// leaves an exponent below zero.
+@inline(always) @overflow(wrap)
+priv fn log2x4(ix: [u32; 4]) -> simd<f64, 4> {
+    let t = [ix[0] - 0x3f330000, ix[1] - 0x3f330000, ix[2] - 0x3f330000, ix[3] - 0x3f330000]
+    let i = [(t[0] >> 19) & 15, (t[1] >> 19) & 15, (t[2] >> 19) & 15, (t[3] >> 19) & 15]
+    let z = std.simd.f64x4.from_array([
+        std.f32.from_bits(ix[0] - (t[0] & 0xff800000)).to_f64(), std.f32.from_bits(ix[1] - (t[1] & 0xff800000)).to_f64(),
+        std.f32.from_bits(ix[2] - (t[2] & 0xff800000)).to_f64(), std.f32.from_bits(ix[3] - (t[3] & 0xff800000)).to_f64(),
+    ])
+    let k = std.simd.f64x4.from_array([
+        (t[0].to_i32() >> 23).to_f64(), (t[1].to_i32() >> 23).to_f64(), (t[2].to_i32() >> 23).to_f64(), (t[3].to_i32() >> 23).to_f64(),
+    ])
+    let r = fma4(z, from_bits4(INV_C[i[0]], INV_C[i[1]], INV_C[i[2]], INV_C[i[3]]), f64s(-1.0))
+    let y0 = from_bits4(LOG_C[i[0]], LOG_C[i[1]], LOG_C[i[2]], LOG_C[i[3]]) + k
+    let r2 = r * r
+    let y = fma4(f64bits(0x3fd27616c9496e0b), r, f64bits(0xbfd71969a075c67a))
+    let p = fma4(f64bits(0x3fdec70a6ca7badd), r, f64bits(0xbfe7154748bef6c8))
+    let q = fma4(p, r2, fma4(f64bits(0x3ff71547652ab82b), r, y0))
+    fma4(y, r2 * r2, q)
+}
+
+/// `2^x` for `|x| < 150`.
+@inline(always) @overflow(wrap)
+priv fn exp2x4(x: simd<f64, 4>) -> simd<f64, 4> {
+    let shift = f64bits(0x42e8000000000000)
+    let kd = x + shift
+    let b = kd.to_array()
+    let k = [b[0].to_bits(), b[1].to_bits(), b[2].to_bits(), b[3].to_bits()]
+    let r = x - (kd - shift)
+    let s = from_bits4(
+        EXP2[k[0] & 31] + (k[0] << 47), EXP2[k[1] & 31] + (k[1] << 47),
+        EXP2[k[2] & 31] + (k[2] << 47), EXP2[k[3] & 31] + (k[3] << 47),
+    )
+    let z = fma4(f64bits(0x3fac6af84b912394), r, f64bits(0x3fcebfce50fac4f3))
+    let y = fma4(z, r * r, fma4(f64bits(0x3fe62e42ff0c52d6), r, f64s(1.0)))
+    y * s
+}
+
+@inline(always)
+priv fn pow_f(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    // Normal positive bases and finite exponents that stay in range are all but every real pixel.
+    let plain = (x >= f32s(1.1754944e-38)) & (x < f32s(std.f32.from_bits(0x7f800000)))
+    let xs = x.to_array()
+    let lo = low4_f(y) * log2x4([xs[0].to_bits(), xs[1].to_bits(), xs[2].to_bits(), xs[3].to_bits()])
+    let hi = high4_f(y) * log2x4([xs[4].to_bits(), xs[5].to_bits(), xs[6].to_bits(), xs[7].to_bits()])
+    let limit = f64s(126.0)
+    // A NaN fails every comparison, so it ends up on the slow path too.
+    let tame = (lo < limit) & (lo > -limit) & (hi < limit) & (hi > -limit)
+    if !(plain.all() && tame.all()) { return pow8_slow(x, y) }
+    let a = exp2x4(lo).to_array()
+    let b = exp2x4(hi).to_array()
+    std.simd.f32x8.from_array([
+        a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32(), b[0].to_f32(), b[1].to_f32(), b[2].to_f32(), b[3].to_f32(),
+    ])
+}
+
+@inline(never)
+priv fn pow8_slow(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let a = x.to_array()
+    let b = y.to_array()
+    let out: [f32; 8] = [0.0; 8]
+    for i in 0..8 { out[i] = powf1(a[i], b[i]) }
+    std.simd.f32x8.from_array(out)
+}
+
+/// 0 when `y` isn't whole, 1 when it is odd, 2 when it is even.
+@overflow(wrap)
+priv fn whole_power(iy: u32) -> u32 {
+    let e = (iy >> 23) & 255
+    if e < 0x7f { return 0 }
+    if e > 0x7f + 23 { return 2 }
+    let unit: u32 = 1 << (0x7f + 23 - e)
+    if iy & (unit - 1) != 0 { return 0 }
+    if iy & unit != 0 { 1 } else { 2 }
+}
+
+/// Zero, infinite or NaN.
+@inline(always) @overflow(wrap)
+priv fn not_plain(ix: u32) -> bool { 2 * ix - 1 >= 2 * 0x7f800000 - 1 }
+
+/// One pair of any floats.
+@overflow(wrap)
+priv fn powf1(x: f32, y: f32) -> f32 {
+    let ix = x.to_bits()
+    let iy = y.to_bits()
+    let inf: u32 = 0x7f800000
+    let flip: u32 = 0
+    if not_plain(iy) {
+        if 2 * iy == 0 || ix == 0x3f800000 { return 1.0 }
+        if 2 * ix > 2 * inf || 2 * iy > 2 * inf { return x + y }
+        if 2 * ix == 2 * 0x3f800000 { return 1.0 }
+        if (2 * ix < 2 * 0x3f800000) == (iy >> 31 == 0) { return 0.0 }
+        return y * y
+    }
+    if not_plain(ix) {
+        let x2 = x * x
+        if ix >> 31 != 0 && whole_power(iy) == 1 { x2 = -x2 }
+        return if iy >> 31 != 0 { 1.0 / x2 } else { x2 }
+    }
+    if ix >> 31 != 0 {
+        match whole_power(iy) {
+            0 => return std.f32.from_bits(NAN_BITS)
+            1 => flip = 0x80000000
+            _ => {}
+        }
+        ix &= 0x7fffffff
+    }
+    if ix < 0x00800000 {
+        ix = ((std.f32.from_bits(ix) * 8388608.0).to_bits() & 0x7fffffff) - (23 << 23)
+    }
+    let e = f64s(y.to_f64()) * log2x4([ix, ix, ix, ix])
+    let v = e.lane(0)
+    // Past these ends the f32 is infinite or zero.
+    if v > std.f64.from_bits(0x405fffffffd1d571) { return std.f32.from_bits(inf | flip) }
+    if v <= -150.0 { return std.f32.from_bits(flip) }
+    std.f32.from_bits(exp2x4(e).lane(0).to_f32().to_bits() | flip)
+}

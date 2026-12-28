@@ -46,7 +46,7 @@ jobs:
         run: |
           Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile install.ps1
           ./install.ps1 -Version $env:BLOOD_VERSION
-          pip install "pillow==$env:PILLOW_VERSION" numpy pytest pytest-xdist
+          pip install "pillow==$env:PILLOW_VERSION" numpy pytest pytest-xdist pytest-timeout packaging
       - run: powershell -ExecutionPolicy Bypass -File tools\windows\build.ps1
       - shell: pwsh
         run: |
