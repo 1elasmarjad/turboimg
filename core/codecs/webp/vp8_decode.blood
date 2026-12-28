@@ -55,6 +55,22 @@ priv fn vp8_band(across: u64) -> Vp8Band {
 pub fn vp8_decode(data: [u8], w: u64, h: u64, alpha: [u8], mut out: [u8]) -> bool needs { std.tasks.Tasks } {
     let start = Vp8Bool {}
     let .Some(head) = vp8_head(data, mut start) else { return false }
+    vp8_start(data, start, head, w, h, alpha, mut out)
+}
+
+/// The same, but `out` gets the planes: each line of `4 w` bytes holds the `w` samples of Y, and an
+/// even line `2 i` then has the `(w + 1) / 2` samples of line `i` of U, and those of V. Without
+/// `smooth` the filter that hides block edges is left out, as libwebp does before it shrinks a picture.
+pub fn vp8_planes(data: [u8], w: u64, h: u64, smooth: bool, mut out: [u8]) -> bool needs { std.tasks.Tasks } {
+    let start = Vp8Bool {}
+    let .Some(head) = vp8_head(data, mut start) else { return false }
+    head.planes = true
+    if !smooth { head.filter = 0 }
+    vp8_start(data, start, head, w, h, [], mut out)
+}
+
+@overflow(wrap)
+priv fn vp8_start(data: [u8], start: Vp8Bool, head: Vp8Head, w: u64, h: u64, alpha: [u8], mut out: [u8]) -> bool needs { std.tasks.Tasks } {
     if head.width != w || head.height != h || out.len() < (h + VP8_HEADROOM) * w * 4 { return false }
     if w * h < VP8_SERIAL { provide { Vp8Alone } { vp8_run(data, start, head, alpha, mut out) } } else { provide { Vp8Tasks } { vp8_run(data, start, head, alpha, mut out) } }
 }
@@ -204,6 +220,18 @@ priv fn vp8_receive(from: [std.sync.Atomic<u64>], mut b: Vp8Band, x: u64) {
     }
 }
 
+/// Picture line `line`, which row `r` finished, as `vp8_planes` describes it.
+@overflow(wrap)
+priv fn vp8_lay_planes(b: Vp8Band, r: u64, line: u64, w: u64, mut dst: [u8]) {
+    let y0 = (line + 8 - 16 * r) * b.ys + VP8_MARGIN
+    std.slice.copy_bytes(mut dst[0..w], b.y[y0..y0 + w])
+    if line & 1 == 1 { return }
+    let cw = (w + 1) >> 1
+    let c0 = ((line >> 1) + VP8_UP_C - 8 * r) * b.cs + VP8_MARGIN
+    std.slice.copy_bytes(mut dst[w..w + cw], b.uv[c0..c0 + cw])
+    let _ = std.slice.copy_bytes(mut dst[w + cw..w + 2 * cw], b.uv[c0 + b.v..c0 + b.v + cw])
+}
+
 /// Converts the lines row `r` finished. `dst` starts at the picture's line `16 r - 7`.
 @overflow(wrap)
 priv fn vp8_convert(head: Vp8Head, mut b: Vp8Band, r: u64, alpha: [u8], mut dst: [u8]) {
@@ -223,6 +251,10 @@ priv fn vp8_convert(head: Vp8Head, mut b: Vp8Band, r: u64, alpha: [u8], mut dst:
     for j in 0..lines {
         if 16 * r + j < 7 { continue }
         let line = 16 * r + j - 7
+        if head.planes {
+            vp8_lay_planes(b, r, line, w, mut dst[j * w * 4..(j + 1) * w * 4])
+            continue
+        }
         let up = if line == 0 { 0 } else { (line - 1) >> 1 }
         let down = std.num.min((line + 1) >> 1, most - 1)
         let first = 8 * r - VP8_UP_C

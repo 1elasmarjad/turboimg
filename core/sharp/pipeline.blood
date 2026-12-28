@@ -91,7 +91,7 @@ pub fn to_space(move im: Img, o: Opts) -> Img needs { std.tasks.Tasks } {
 
 pub fn extra_input(o: Opts, main: [u8], aux: [u8], table: [u64]) -> (Img, Head) needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
     let l = look(o, main, aux, table)?
-    let im = load(o, l, 1, main, aux, table)?
+    let im = load(o, l, 1.0, main, aux, table)?
     (move im, move l.head)
 }
 
@@ -130,15 +130,19 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.task
     let (rw, rh) = if sideways { (th, tw) } else { (tw, th) }
     let cmyk_pipe = o.text("colourspacePipeline", "last")
 
-    // A JPEG can be decoded at a fraction of its size when nothing needs its full detail.
-    let shrink: u64 = 1
+    // A JPEG or WebP can be decoded at a fraction of its size when nothing needs its full detail.
+    let shrink: f64 = 1.0
     let early = (tw > 0 || th > 0) && gamma_in == 0.0 && !cut_first && trim_at < 0.0 && cmyk_pipe == "last" && !orient_first && !before
-    if early && l.head.kind == .Jpeg {
+    if early && (l.head.kind == .Jpeg || l.head.kind == .Webp) {
         let (hs, vs) = fit_shrink(l.head.w, l.head.h, rw, rh, fit, no_grow, no_shrink)
         let s = std.num.min(hs, vs)
         let k = if o.on("fastShrinkOnLoad", true) { 1.0 } else { 2.0 }
-        shrink = if s >= 8.0 * k { 8 } else if s >= 4.0 * k { 4 } else if s >= 2.0 * k { 2 } else { 1 }
-        if shrink > 1 && s.to_u64() == shrink { shrink /= 2 }
+        if l.head.kind == .Jpeg {
+            shrink = if s >= 8.0 * k { 8.0 } else if s >= 4.0 * k { 4.0 } else if s >= 2.0 * k { 2.0 } else { 1.0 }
+            if shrink > 1.0 && s.trunc() == shrink { shrink /= 2.0 }
+        } else if k == 1.0 && s > 1.0 {
+            shrink = s
+        }
     }
     let im = match move ready {
         .Some(done) => move done,
@@ -292,7 +296,7 @@ pub fn cut(move j: Job, x: i64, y: i64, w: i64, h: i64) -> Job needs { std.tasks
 }
 
 /// Crop or pad to the size asked for, now that the picture is at its final scale.
-pub fn fit_canvas(move j: Job, o: Opts, fit: Fit, page_h: u64, shrink: u64) -> Job needs { std.tasks.Tasks } fails { Fault } {
+pub fn fit_canvas(move j: Job, o: Opts, fit: Fit, page_h: u64, shrink: f64) -> Job needs { std.tasks.Tasks } fails { Fault } {
     j.page_h = page_h
     let w = j.im.w.to_i64()
     let h = page_h.to_i64()
@@ -326,8 +330,8 @@ pub fn fit_canvas(move j: Job, o: Opts, fit: Fit, page_h: u64, shrink: u64) -> J
             let (x, y, ax, ay) = attention(j.im, cw.to_u64(), ch.to_u64(), j.premultiplied)?
             j.info.int("cropOffsetLeft", -x.to_i64())
             j.info.int("cropOffsetTop", -y.to_i64())
-            j.info.int("attentionX", (ax * shrink).to_i64())
-            j.info.int("attentionY", (ay * shrink).to_i64())
+            j.info.int("attentionX", (ax.to_f64() * shrink).to_i64())
+            j.info.int("attentionY", (ay.to_f64() * shrink).to_i64())
             j.im = extract(move j.im, x, y, cw.to_u64(), ch.to_u64())
         }
         j.page_h = j.im.h

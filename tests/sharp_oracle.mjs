@@ -127,6 +127,21 @@ add('extract resize extract', (s) => s(JPG).extract({ left: 300, top: 200, width
 add('rotate resize sharpen', (s) => s(JPG).rotate(90).resize(300).sharpen());
 add('gif animated resize', (s) => s(GIF, { animated: true }).resize(41));
 add('webp animated resize', (s) => s(WEBPA, { animated: true }).resize(41));
+// The real sharp makes these files, so both packages read the same ones.
+const webp = (from, how, options) => real(from, options).webp(how).toBuffer();
+for (const w of [301, 150, 77, 20]) {
+  add(`webp alpha ${w}`, (s) => s(at('5_webp_a.webp')).resize(w));
+  add(`webp alpha made ${w}`, async (s) => s(await webp(RGBA, { quality: 60 })).resize(w));
+  add(`webp lossless ${w}`, async (s) => s(await webp(LAND, { lossless: true })).resize(w));
+  add(`webp lossless alpha ${w}`, async (s) => s(await webp(RGBA, { lossless: true })).resize(w));
+  add(`webp stretched ${w}`, (s) => s(WEBP).resize(w, 700, { fit: 'fill' }));
+  add(`webp stretched wide ${w}`, (s) => s(WEBP).resize(900, w, { fit: 'fill' }));
+  add(`webp attention ${w}`, (s) => s(WEBP).resize(w, 200, { position: 'attention' }));
+  add(`webp animated ${w}`, async (s) => s(await webp(GIF, { quality: 70 }, { animated: true }), { animated: true }).resize(w));
+}
+add('webp animated partial', (s) => s(at('animated-loop-3.webp'), { animated: true }));
+add('webp animated partial resize', (s) => s(at('animated-loop-3.webp'), { animated: true }).resize(100));
+add('webp whole', async (s) => s(await webp(RGBA, { quality: 60 })));
 add('gif animated extend', (s) => s(GIF, { animated: true }).extend({ top: 5, left: 6, background: 'red' }));
 add('joined', (s) => s([LAND, SMALL, OVER], { join: { across: 2, shim: 10, background: 'blue', halign: 'centre' } }));
 add('p3 keep', (s) => s(P3).withIccProfile('p3'));
@@ -146,7 +161,7 @@ const all = words.includes('--all') && words.splice(words.indexOf('--all'), 1);
 const views = { char: Int8Array, uchar: Uint8Array, short: Int16Array, ushort: Uint16Array, int: Int32Array, uint: Uint32Array, float: Float32Array, double: Float64Array };
 const run = async (s, make) => {
   try {
-    const im = make(s);
+    const im = await make(s);
     if (im.options.formatOut !== 'raw') im.raw();
     const { data, info } = await im.toBuffer({ resolveWithObject: true });
     return { data: new views[info.depth](new Uint8Array(data).buffer), info };

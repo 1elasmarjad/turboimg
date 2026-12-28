@@ -51,9 +51,6 @@ gain-map.js: other metadata can be retained when keeping gain map
 ## Looks for sharp's own prebuilt packages, which we don't ship
 libvips.js: yarn locator hash > known platform
 
-## libwebp's scaler, used while loading, is not written
-resize-cover.js: Attention strategy > WebP
-
 ## The blur it expects to run out of time finishes well within the second
 timeout.js: Will timeout after 1s when performing slow blur operation
 
