@@ -1,9 +1,10 @@
 /// C entry points of the JPEG codec.
 namespace turboimg
 
-/// Reads a JPEG header up to its first scan. `info` gets width, height, components, whether it needs full
-/// coefficient blocks from the start, 32-bit words of scratch for the parallel decoder, and 16-bit values
-/// of scratch for the careful one, and the offset of the first scan's data.
+/// Reads a JPEG header up to its first scan. `info` gets width, height, components, whether the image comes
+/// in several scans, 32-bit words of scratch for the parallel decoder (0 if the file isn't one for it), 16-bit
+/// values of scratch for the careful one, the offset of the first scan's data, and 64-bit words of scratch
+/// that the parallel decoder also wants.
 @export("ti_jpeg_header")
 pub fn ti_jpeg_header(src: [u8], mut info: [u64]) -> i32 {
     if info.len() < 8 { return turboimg.BAD_ARG }
@@ -14,9 +15,16 @@ pub fn ti_jpeg_header(src: [u8], mut info: [u64]) -> i32 {
     info[1] = h.h
     info[2] = h.n.to_u64()
     info[3] = if h.many { 1 } else { 0 }
-    info[4] = provide { std.tasks.PoolTasks } { turboimg.jpeg.scratch_words(h, src.len() - h.pos, std.tasks.Tasks.width()) }
     info[5] = h.blocks * 64
     info[6] = h.pos
+    info[7] = 0
+    if h.many {
+        let (a, b) = turboimg.jpeg.layers_need(src, mut h)
+        info[4] = a
+        info[7] = b
+    } else {
+        info[4] = provide { std.tasks.PoolTasks } { turboimg.jpeg.scratch_words(h, src.len() - h.pos, std.tasks.Tasks.width()) }
+    }
     turboimg.OK
 }
 
@@ -26,14 +34,14 @@ pub fn ti_jpeg_end(src: [u8], from: u64) -> u64 { turboimg.jpeg.find_pair(src, f
 
 /// Decodes `src` into `dst`, whose rows are `stride` bytes apart. `w` and `rows` say what the caller
 /// expects; a file that gives something else is refused as libjpeg's caller would. Scratch comes as either
-/// `words`, for the parallel decoder, or `coefs`, for the careful one. TOO_SMALL asks for the latter.
+/// `words` and `layers`, for the parallel decoder, or `coefs`, for the careful one. TOO_SMALL asks for the latter.
 /// With `clear` set, rows the file doesn't reach become zeros; otherwise they keep what they had.
 @export("ti_jpeg_decode")
 pub fn ti_jpeg_decode(src: [u8], space: u32, out: u32, scale: u32, fancy: u32, clear: u32, w: u64, rows: u64, stride: u64,
-    mut words: [u32], mut coefs: [i16], mut dst: [u8]) -> i32 {
+    mut words: [u32], mut layers: [u64], mut coefs: [i16], mut dst: [u8]) -> i32 {
     if stride > 1 << 20 || rows > 1 << 17 || out < 1 || out > 7 || space > 6 || rows == 0 || w > stride || dst.len() < stride * (rows - 1) + w { return turboimg.BAD_ARG }
     let (st, done) = provide { std.tasks.PoolTasks, turboimg.asm.Kernels } {
-        turboimg.jpeg.decode_image(src, space, out, scale, fancy != 0, w, rows, stride, mut words, mut coefs, mut dst)
+        turboimg.jpeg.decode_image(src, space, out, scale, fancy != 0, w, rows, stride, mut words, mut layers, mut coefs, mut dst)
     }
     if clear != 0 && done < rows && st != turboimg.TOO_SMALL {
         let end = dst.len()

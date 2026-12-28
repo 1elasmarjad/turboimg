@@ -77,16 +77,20 @@ fn spread(words: [u32], at: u64, n: u64, dc: i16, q: [i32; 128], mut blk: [i16])
     seen
 }
 
+/// A block that is all one value.
+@inline(always)
+@overflow(wrap)
+fn add_flat(dc: i16, to: u64, stride: u64, mut planes: [u8]) {
+    if stride <= 0xffff_ffff && planes.len() >= stride * 7 + 8 && to <= planes.len() - (stride * 7 + 8) {
+        same_rows(clamp_sample(((dc << 2i16).to_i32() + 16) >> 5).to_u64() * 0x0101_0101_0101_0101, mut planes, to, stride)
+    }
+}
+
 /// Queues the block whose words start at `at`, or paints it now if it is flat.
 @inline(always)
 @overflow(wrap)
 fn add_block(words: [u32], at: u64, n: u64, dc: i16, q: [i32; 128], to: u64, stride: u64, mut b: Batch, mut planes: [u8]) needs { turboimg.asm.Kernels } {
-    if n == 0 {
-        if stride <= 0xffff_ffff && planes.len() >= stride * 7 + 8 && to <= planes.len() - (stride * 7 + 8) {
-            same_rows(clamp_sample(((dc << 2i16).to_i32() + 16) >> 5).to_u64() * 0x0101_0101_0101_0101, mut planes, to, stride)
-        }
-        return
-    }
+    if n == 0 { add_flat(dc, to, stride, mut planes); return }
     if b.n >= BATCH { flush(mut b, mut planes) }
     let from = b.n * 64
     b.n += 1
