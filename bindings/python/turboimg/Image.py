@@ -1455,6 +1455,8 @@ class Image:
             raise TypeError(msg)
 
         multiband = isinstance(filter, ImageFilter.MultibandFilter)
+        if getattr(type(filter), "filter", None) in (ImageFilter.RankFilter.filter, ImageFilter.ModeFilter.filter):
+            multiband = self.mode != "PA"  # the engine takes the bands together
         if self.im.bands == 1 or multiband:
             return self._new(filter.filter(self.im))
 

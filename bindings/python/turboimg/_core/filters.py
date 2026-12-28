@@ -4,7 +4,7 @@ from __future__ import annotations
 import ctypes
 import operator
 
-from .image import FLOAT32, UINT8
+from .image import FLOAT32, INT32, UINT8
 from .native import BAD_MODE, check, lib
 
 _INT_MAX, _INT_MIN = 2**31 - 1, -(2**31)
@@ -95,8 +95,103 @@ def filter(self, size, divisor, offset, kernel):
     return out
 
 
+# -- rank and mode -----------------------------------------------------------------
+_RANK_KINDS = {UINT8: 0, INT32: 1, FLOAT32: 2}
+
+
+def _window(self, size: int) -> None:
+    """RankFilter.c allocates `size * size` floats and refuses what an int can't hold."""
+    if self.type not in _RANK_KINDS:
+        raise ValueError("image has wrong mode")
+    if not size & 1:
+        raise ValueError("bad filter size")
+    if size < 0 or size * size * 4 > _INT_MAX:
+        raise ValueError("filter size too large")
+
+
+def _rank(self, size: int, rank: int, edges: bool, out):
+    if out.xsize and out.ysize:
+        n = self.nbytes
+        check(lib.ti_rank(
+            self.buf.ptr, n, self.xsize, self.ysize, self.pixelsize, _RANK_KINDS[self.type], self.bands, size, rank, edges,
+            out.buf.ptr, out.nbytes))
+    if self.palette is not None:
+        out.palette = self.palette.copy()
+    return out
+
+
+def expand(self, margin):
+    m = _int(margin)
+    if m == 0:
+        return self.copy()
+    if m < 0:
+        raise ValueError("bad kernel size")
+    if m * m * 4 > _INT_MAX:
+        raise ValueError("filter size too large")
+    size = self.xsize + 2 * m, self.ysize + 2 * m
+    if self.xsize and self.ysize:
+        out = self.like(size=size)
+        check(lib.ti_expand(self.buf.ptr, self.nbytes, self.xsize, self.ysize, self.pixelsize, m, out.buf.ptr, out.nbytes))
+    else:
+        out = type(self)(self.mode, size)
+    if self.palette is not None:
+        out.palette = self.palette.copy()
+    return out
+
+
+def rankfilter(self, size, rank):
+    size, rank = _int(size), _int(rank)
+    if self.bands != 1:
+        raise ValueError("image has wrong mode")
+    _window(self, size)
+    if rank < 0 or rank >= size * size:
+        raise ValueError("bad rank value")
+    return _rank(self, size, rank, False, self.like(size=(self.xsize - size + 1, self.ysize - size + 1)))
+
+
+def rank_all_bands(self, size, rank):
+    """`expand(size // 2)` and `rankfilter` in one step, for every band at once."""
+    m = _int(size // 2)
+    if m < 0:
+        raise ValueError("bad kernel size")
+    if m * m * 4 > _INT_MAX:
+        raise ValueError("filter size too large")
+    size, rank = _int(size), _int(rank)
+    _window(self, size)
+    if rank < 0 or rank >= size * size:
+        raise ValueError("bad rank value")
+    if not self.xsize or not self.ysize:
+        return self.copy()
+    return _rank(self, size, rank, True, self.like())
+
+
+def modefilter(self, size):
+    if self.bands != 1:
+        _int(size)
+        raise ValueError("image has wrong mode")
+    return mode_all_bands(self, size)
+
+
+def mode_all_bands(self, size):
+    size = _int(size)
+    if self.type != UINT8:
+        raise ValueError("image has wrong mode")
+    out = self.like()
+    n = self.nbytes
+    radius = max(0, size // 2)
+    check(lib.ti_mode(self.buf.ptr, n, self.xsize, self.ysize, self.pixelsize, self.bands, radius, out.buf.ptr, n))
+    if self.palette is not None:
+        out.palette = self.palette.copy()
+    return out
+
+
 def install(cls, module) -> None:
     cls.gaussian_blur = gaussian_blur
     cls.box_blur = box_blur
     cls.unsharp_mask = unsharp_mask
     cls.filter = filter
+    cls.expand = expand
+    cls.modefilter = modefilter
+    cls.mode_all_bands = mode_all_bands
+    cls.rankfilter = rankfilter
+    cls.rank_all_bands = rank_all_bands

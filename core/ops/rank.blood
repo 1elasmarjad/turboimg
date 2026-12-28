@@ -1,0 +1,561 @@
+/// Minimum, maximum, median and any other rank over a square window, `RankFilter.c`. Each byte of an
+/// 8-bit pixel is its own channel, so colour images need no splitting into bands. This file covers the
+/// extremes at any size and every rank of 3x3 and 5x5; `rank_hist.blood` has the large windows.
+///
+/// Both work on columns first: a column's minimum, or its sorted values, serves every window that
+/// contains the column. Only then are neighbouring columns combined.
+namespace turboimg.ops
+
+/// A vector of channels that can be compared.
+pub trait Lanes {
+    fn load(b: [u8], at: u64) -> Self from {}
+    fn store(v: Self, mut b: [u8], at: u64)
+    fn lower(a: Self, b: Self) -> Self from {}
+    fn upper(a: Self, b: Self) -> Self from {}
+}
+
+@derive(Copy)
+pub struct ByteLanes { v: simd<u8, 32> }
+
+@derive(Copy)
+pub struct IntLanes { v: simd<i32, 8> }
+
+/// Floats as integers in the same order: negative numbers have all bits but the sign inverted. Only
+/// for rows without NaN and `-0.0`; see `float_order`.
+@derive(Copy)
+pub struct FloatLanes { v: simd<i32, 8> }
+
+pub impl Lanes for ByteLanes {
+    @inline(always) fn load(b: [u8], at: u64) -> ByteLanes { ByteLanes { v: std.simd.u8x32.load(b, at) } }
+    @inline(always) fn store(v: ByteLanes, mut b: [u8], at: u64) { v.v.store(mut b, at) }
+    @inline(always) fn lower(a: ByteLanes, b: ByteLanes) -> ByteLanes { ByteLanes { v: std.simd.u8x32.select(a.v < b.v, a.v, b.v) } }
+    @inline(always) fn upper(a: ByteLanes, b: ByteLanes) -> ByteLanes { ByteLanes { v: std.simd.u8x32.select(a.v > b.v, a.v, b.v) } }
+}
+
+pub impl Lanes for IntLanes {
+    @inline(always) fn load(b: [u8], at: u64) -> IntLanes { IntLanes { v: std.simd.i32x8.load(b, at) } }
+    @inline(always) fn store(v: IntLanes, mut b: [u8], at: u64) { v.v.store(mut b, at) }
+    @inline(always) fn lower(a: IntLanes, b: IntLanes) -> IntLanes { IntLanes { v: std.simd.i32x8.select(a.v < b.v, a.v, b.v) } }
+    @inline(always) fn upper(a: IntLanes, b: IntLanes) -> IntLanes { IntLanes { v: std.simd.i32x8.select(a.v > b.v, a.v, b.v) } }
+}
+
+/// Its own inverse.
+@inline(always)
+priv fn order_bits(v: simd<i32, 8>) -> simd<i32, 8> {
+    v ^ ((v >> std.simd.i32x8.splat(31)) & std.simd.i32x8.splat(0x7fff_ffff))
+}
+
+pub impl Lanes for FloatLanes {
+    @inline(always) fn load(b: [u8], at: u64) -> FloatLanes { FloatLanes { v: order_bits(std.simd.i32x8.load(b, at)) } }
+    @inline(always) fn store(v: FloatLanes, mut b: [u8], at: u64) { order_bits(v.v).store(mut b, at) }
+    @inline(always) fn lower(a: FloatLanes, b: FloatLanes) -> FloatLanes { FloatLanes { v: std.simd.i32x8.select(a.v < b.v, a.v, b.v) } }
+    @inline(always) fn upper(a: FloatLanes, b: FloatLanes) -> FloatLanes { FloatLanes { v: std.simd.i32x8.select(a.v > b.v, a.v, b.v) } }
+}
+
+/// The opposite order: what is a minimum in `T` is a maximum here.
+@derive(Copy)
+pub struct Down<T> { v: T }
+
+pub impl<T: std.Copy + Lanes> Lanes for Down<T> {
+    @inline(always) fn load(b: [u8], at: u64) -> Down<T> { Down { v: Lanes.load<T>(b, at) } }
+    @inline(always) fn store(v: Down<T>, mut b: [u8], at: u64) { Lanes.store(v.v, mut b, at) }
+    @inline(always) fn lower(a: Down<T>, b: Down<T>) -> Down<T> { Down { v: Lanes.upper(a.v, b.v) } }
+    @inline(always) fn upper(a: Down<T>, b: Down<T>) -> Down<T> { Down { v: Lanes.lower(a.v, b.v) } }
+}
+
+/// The windows to rank: `size` pixels square, over `w` by `h` pixels of `px` bytes. With `edges` there is
+/// one per pixel and the border repeats outwards; otherwise only those that fit inside.
+/// Rows must have at least 32 readable bytes.
+@derive(Copy)
+pub struct Windows {
+    stride: u64
+    w: u64
+    h: u64
+    px: u64
+    size: u64
+    edges: bool
+}
+
+pub fn Windows.out_width(v: Windows) -> u64 { if v.edges { v.w } else { v.w - v.size + 1 } }
+pub fn Windows.out_height(v: Windows) -> u64 { if v.edges { v.h } else { v.h - v.size + 1 } }
+
+/// The source row for line `i` of the first output row's window, counting on through later windows.
+@inline
+pub fn Windows.row(v: Windows, i: u64) -> u64 {
+    if !v.edges { return i }
+    std.num.min(i.saturating_sub(v.size / 2), v.h - 1)
+}
+
+/// Bytes a row of columns takes, border included, and where its real pixels start.
+pub fn Windows.lead(v: Windows) -> u64 { if v.edges { v.size / 2 * v.px } else { 0 } }
+pub fn Windows.line(v: Windows) -> u64 { v.w * v.px + v.lead() * 2 }
+
+/// Repeats the outermost pixels of a line into its borders.
+priv fn repeat_edges(mut line: [u8], v: Windows) {
+    let lead = v.lead()
+    let end = lead + v.w * v.px
+    if v.px == 1 {
+        let a = line[lead]
+        let b = line[end - 1]
+        std.slice.fill(mut line[0..lead], a)
+        std.slice.fill(mut line[end..end + lead], b)
+        return
+    }
+    let a = std.bytes.load_u32_le(line, lead)
+    let b = std.bytes.load_u32_le(line, end - 4)
+    for i in 0..lead / 4 {
+        std.bytes.store_u32_le_slice(mut line, i * 4, a)
+        std.bytes.store_u32_le_slice(mut line, end + i * 4, b)
+    }
+}
+
+/// The lower of two lines, byte by byte over whole vectors. `n` is at least 32.
+@inline(always)
+priv fn pair_lines<T: std.Copy + Lanes>(a: [u8], b: [u8], mut out: [u8]) {
+    let n = a.len()
+    if n < 32 || b.len() < n || out.len() < n { return }
+    for g in 0..n / 32 { Lanes.store(Lanes.lower(Lanes.load<T>(a, g * 32), Lanes.load<T>(b, g * 32)), mut out, g * 32) }
+    if n % 32 != 0 { Lanes.store(Lanes.lower(Lanes.load<T>(a, n - 32), Lanes.load<T>(b, n - 32)), mut out, n - 32) }
+}
+
+/// The lowest of four lines.
+@inline(always)
+priv fn best_of_lines<T: std.Copy + Lanes>(a: [u8], b: [u8], c: [u8], d: [u8], mut out: [u8]) {
+    let n = a.len()
+    if n < 32 || b.len() < n || c.len() < n || d.len() < n || out.len() < n { return }
+    for g in 0..(n + 31) / 32 {
+        let at = std.num.min(g * 32, n - 32)
+        let x = Lanes.lower(Lanes.load<T>(a, at), Lanes.load<T>(b, at))
+        Lanes.store(Lanes.lower(Lanes.lower(x, Lanes.load<T>(c, at)), Lanes.load<T>(d, at)), mut out, at)
+    }
+}
+
+/// `line[x] = lower(line[x], line[x + by])` in place, reading `by` bytes past the end.
+@inline(always)
+priv fn widen_line<T: std.Copy + Lanes>(mut line: [u8], by: u64) {
+    if line.len() < by { return }
+    for g in 0..(line.len() - by) / 32 {
+        let at = g * 32
+        Lanes.store(Lanes.lower(Lanes.load<T>(line, at), Lanes.load<T>(line, at + by)), mut line, at)
+    }
+}
+
+/// Half the largest power of two that fits in the window. A window is covered by four runs that long,
+/// or by its three pixels when it has three.
+priv fn quarter(size: u64) -> u64 {
+    let q: u64 = 1
+    while q * 4 <= size { q *= 2 }
+    q
+}
+
+/// Rows `y0..` of the minimum filter. Run lengths double from line to line, so a window costs
+/// a few comparisons whatever its size.
+priv fn extreme_band<T: std.Copy + Lanes>(src: [u8], v: Windows, y0: u64, mut band: [u8]) {
+    let bytes = v.out_width() * v.px
+    let rows = band.len() / bytes
+    let n = std.num.max(32, v.w * v.px)
+    // A window that covers the image from every pixel need not be larger.
+    let tall = Windows { size: if v.edges { std.num.min(v.size, v.h * 2 - 1) } else { v.size }, ..v }
+    let wide = Windows { size: if v.edges { std.num.min(v.size, v.w * 2 - 1) } else { v.size }, ..v }
+    let line = std.Vec.zeroed_u8(wide.line() + wide.size * v.px + 96)
+    let lead = wide.lead()
+    let q = quarter(tall.size)
+    let lines = std.Vec.zeroed_u8(if q > 1 { (rows + tall.size) * n } else { 0 })
+    if q > 1 { column_runs<T>(src, tall, q, y0, rows, n, mut lines) }
+    for y in 0..rows {
+        if q > 1 {
+            let far = tall.size - q
+            best_of_lines<T>(
+                lines[y * n..(y + 1) * n], lines[(y + q) * n..(y + q + 1) * n], lines[(y + far - q) * n..(y + far - q + 1) * n],
+                lines[(y + far) * n..(y + far + 1) * n], mut line[lead..lead + n],
+            )
+        } else {
+            let a = tall.row(y0 + y) * v.stride
+            let b = tall.row(y0 + y + 1) * v.stride
+            let c = tall.row(y0 + y + 2) * v.stride
+            best_of_lines<T>(src[a..a + n], src[b..b + n], src[c..c + n], src[c..c + n], mut line[lead..lead + n])
+        }
+        if v.edges { repeat_edges(mut line, wide) }
+        let run = v.px
+        let across = if wide.size == 1 { 0 } else { quarter(wide.size) }
+        while run < across * v.px {
+            widen_line<T>(mut line, run)
+            run *= 2
+        }
+        extreme_row<T>(line, across * v.px, (wide.size - 1).saturating_sub(across.saturating_sub(1)) * v.px, mut band[y * bytes..(y + 1) * bytes])
+    }
+}
+
+/// Fills `lines` with the lowest of `q` source rows from each row of the band's windows on. It has one
+/// spare row, so that the shifted lines stay inside it.
+@inline(always)
+priv fn column_runs<T: std.Copy + Lanes>(src: [u8], v: Windows, q: u64, y0: u64, rows: u64, n: u64, mut lines: [u8]) {
+    let count = rows + v.size - 1
+    for i in 0..count {
+        let a = v.row(y0 + i) * v.stride
+        let b = v.row(y0 + std.num.min(i + 1, count - 1)) * v.stride
+        pair_lines<T>(src[a..a + n], src[b..b + n], mut lines[i * n..(i + 1) * n])
+    }
+    let run: u64 = 2
+    while run < q {
+        for i in 0..count.saturating_sub(run) { widen_lines<T>(mut lines[i * n..(i + run + 1) * n], n) }
+        run *= 2
+    }
+}
+
+/// The first `n` bytes of `lines` take the lower of themselves and the last `n`.
+@inline(always)
+priv fn widen_lines<T: std.Copy + Lanes>(mut lines: [u8], n: u64) {
+    let far = lines.len() - n
+    if n < 32 || far < n { return }
+    for g in 0..(n + 31) / 32 {
+        // The last vector overlaps the one before; taking the lower value twice changes nothing.
+        let at = std.num.min(g * 32, n - 32)
+        Lanes.store(Lanes.lower(Lanes.load<T>(lines, at), Lanes.load<T>(lines, far + at)), mut lines, at)
+    }
+}
+
+/// Combines runs of `q` bytes into windows whose last run starts at `far`.
+@inline(always)
+priv fn extreme_row<T: std.Copy + Lanes>(line: [u8], q: u64, far: u64, mut out: [u8]) {
+    let n = out.len()
+    let need = (n + 31) / 32 * 32 + far
+    if line.len() < need || far < q { return }
+    let a = line[0..need]
+    let b = line[q..need]
+    let c = line[far - q..need]
+    let d = line[far..need]
+    let whole = n / 32
+    if b.len() < whole * 32 || c.len() < whole * 32 || d.len() < whole * 32 { return }
+    for g in 0..whole { Lanes.store(extreme_at<T>(a, b, c, d, g * 32), mut out, g * 32) }
+    if whole * 32 < n {
+        let last = [0u8; 32]
+        Lanes.store(extreme_at<T>(a, b, c, d, whole * 32), mut last, 0)
+        let _ = std.slice.copy_bytes(mut out[whole * 32..n], last[0..n - whole * 32])
+    }
+}
+
+@inline(always)
+priv fn extreme_at<T: std.Copy + Lanes>(a: [u8], b: [u8], c: [u8], d: [u8], at: u64) -> T {
+    let x = Lanes.lower(Lanes.load<T>(a, at), Lanes.load<T>(b, at))
+    Lanes.lower(Lanes.lower(x, Lanes.load<T>(c, at)), Lanes.load<T>(d, at))
+}
+
+// -- 3x3 and 5x5 -----------------------------------------------------------------
+
+/// Column `x` of line `i` holds the `i`-th smallest of the window's pixels in that column.
+priv struct SortedColumns {
+    c0: Vec<u8>
+    c1: Vec<u8>
+    c2: Vec<u8>
+    c3: Vec<u8>
+    c4: Vec<u8>
+}
+
+@inline(always)
+priv fn sort3<T: std.Copy + Lanes>(r: Rows, at: u64, mut c0: [u8], mut c1: [u8], mut c2: [u8]) {
+    let a = Lanes.load<T>(r.r0, at)
+    let b = Lanes.load<T>(r.r1, at)
+    let c = Lanes.load<T>(r.r2, at)
+    let d = Lanes.lower(a, b)
+    let e = Lanes.upper(a, b)
+    let f = Lanes.lower(e, c)
+    Lanes.store(Lanes.lower(d, f), mut c0, at)
+    Lanes.store(Lanes.upper(d, f), mut c1, at)
+    Lanes.store(Lanes.upper(e, c), mut c2, at)
+}
+
+priv fn sort_columns3<T: std.Copy + Lanes>(r: Rows, mut c0: [u8], mut c1: [u8], mut c2: [u8]) {
+    let n = c0.len()
+    if n < 32 || !rows_hold(r, 3, n) || c1.len() < n || c2.len() < n { return }
+    for g in 0..n / 32 { sort3<T>(r, g * 32, mut c0, mut c1, mut c2) }
+    if n % 32 != 0 { sort3<T>(r, n - 32, mut c0, mut c1, mut c2) }
+}
+
+@inline(always)
+priv fn sort5<T: std.Copy + Lanes>(r: Rows, at: u64, mut c0: [u8], mut c1: [u8], mut c2: [u8], mut c3: [u8], mut c4: [u8]) {
+    let v0 = Lanes.load<T>(r.r0, at)
+    let v1 = Lanes.load<T>(r.r1, at)
+    let v2 = Lanes.load<T>(r.r2, at)
+    let v3 = Lanes.load<T>(r.r3, at)
+    let v4 = Lanes.load<T>(r.r4, at)
+    let a0 = Lanes.lower(v0, v3)
+    let a3 = Lanes.upper(v0, v3)
+    let a1 = Lanes.lower(v1, v4)
+    let a4 = Lanes.upper(v1, v4)
+    let b0 = Lanes.lower(a0, v2)
+    let b2 = Lanes.upper(a0, v2)
+    let b1 = Lanes.lower(a1, a3)
+    let b3 = Lanes.upper(a1, a3)
+    let d2 = Lanes.lower(b2, a4)
+    let d4 = Lanes.upper(b2, a4)
+    let d1 = Lanes.upper(b0, b1)
+    let e2 = Lanes.upper(d1, d2)
+    let e3 = Lanes.lower(b3, d4)
+    Lanes.store(Lanes.lower(b0, b1), mut c0, at)
+    Lanes.store(Lanes.lower(d1, d2), mut c1, at)
+    Lanes.store(Lanes.lower(e2, e3), mut c2, at)
+    Lanes.store(Lanes.upper(e2, e3), mut c3, at)
+    Lanes.store(Lanes.upper(b3, d4), mut c4, at)
+}
+
+priv fn sort_columns5<T: std.Copy + Lanes>(r: Rows, mut c0: [u8], mut c1: [u8], mut c2: [u8], mut c3: [u8], mut c4: [u8]) {
+    let n = c0.len()
+    if n < 32 || !rows_hold(r, 5, n) || c1.len() < n || c2.len() < n || c3.len() < n || c4.len() < n { return }
+    for g in 0..n / 32 { sort5<T>(r, g * 32, mut c0, mut c1, mut c2, mut c3, mut c4) }
+    if n % 32 != 0 { sort5<T>(r, n - 32, mut c0, mut c1, mut c2, mut c3, mut c4) }
+}
+
+@inline(always)
+priv fn window3<T: std.Copy + Lanes>(c: Rows, at: u64, step: u64) -> [T; 9] {
+    [
+        Lanes.load<T>(c.r0, at), Lanes.load<T>(c.r0, at + step), Lanes.load<T>(c.r0, at + step * 2),
+        Lanes.load<T>(c.r1, at), Lanes.load<T>(c.r1, at + step), Lanes.load<T>(c.r1, at + step * 2),
+        Lanes.load<T>(c.r2, at), Lanes.load<T>(c.r2, at + step), Lanes.load<T>(c.r2, at + step * 2),
+    ]
+}
+
+@inline(always)
+priv fn window5<T: std.Copy + Lanes>(c: Rows, at: u64, step: u64) -> [T; 25] {
+    let b = at + step
+    let d = at + step * 2
+    let e = at + step * 3
+    let f = at + step * 4
+    [
+        Lanes.load<T>(c.r0, at), Lanes.load<T>(c.r0, b), Lanes.load<T>(c.r0, d), Lanes.load<T>(c.r0, e), Lanes.load<T>(c.r0, f),
+        Lanes.load<T>(c.r1, at), Lanes.load<T>(c.r1, b), Lanes.load<T>(c.r1, d), Lanes.load<T>(c.r1, e), Lanes.load<T>(c.r1, f),
+        Lanes.load<T>(c.r2, at), Lanes.load<T>(c.r2, b), Lanes.load<T>(c.r2, d), Lanes.load<T>(c.r2, e), Lanes.load<T>(c.r2, f),
+        Lanes.load<T>(c.r3, at), Lanes.load<T>(c.r3, b), Lanes.load<T>(c.r3, d), Lanes.load<T>(c.r3, e), Lanes.load<T>(c.r3, f),
+        Lanes.load<T>(c.r4, at), Lanes.load<T>(c.r4, b), Lanes.load<T>(c.r4, d), Lanes.load<T>(c.r4, e), Lanes.load<T>(c.r4, f),
+    ]
+}
+
+/// One output row from sorted columns; `pick` ranks the windows that start at a byte offset.
+@inline(always)
+priv fn row_of<T: std.Copy + Lanes>(c: Rows, step: u64, size: u64, mut out: [u8], pick: |u64| -> T from {}) {
+    let n = out.len()
+    if !rows_hold(c, size, (n + 31) / 32 * 32 + (size - 1) * step) { return }
+    let whole = n / 32
+    for g in 0..(n + 31) / 32 {
+        let v = pick(g * 32)
+        if g < whole {
+            Lanes.store(v, mut out, g * 32)
+        } else {
+            let last = [0u8; 32]
+            Lanes.store(v, mut last, 0)
+            let _ = std.slice.copy_bytes(mut out[whole * 32..n], last[0..n - whole * 32])
+        }
+    }
+}
+
+@inline(always)
+priv fn select_row<T: std.Copy + Lanes>(c: Rows, step: u64, size: u64, rank: u64, mut out: [u8]) {
+    if size == 3 { select_row3<T>(c, step, rank, mut out) } else { select_row5<T>(c, step, rank, mut out) }
+}
+
+/// Rows `y0..` of rank `rank` for 3x3 and 5x5 windows, above the lowest and up to the middle.
+priv fn network_band<T: std.Copy + Lanes>(src: [u8], v: Windows, rank: u64, y0: u64, mut band: [u8]) {
+    let bytes = v.out_width() * v.px
+    let n = std.num.max(32, v.w * v.px)
+    let lead = v.lead()
+    let size = v.line() + 64 + v.size * v.px
+    let more = if v.size == 5 { size } else { 0 }
+    let c = SortedColumns {
+        c0: std.Vec.zeroed_u8(size), c1: std.Vec.zeroed_u8(size), c2: std.Vec.zeroed_u8(size),
+        c3: std.Vec.zeroed_u8(more), c4: std.Vec.zeroed_u8(more),
+    }
+    for y in 0..band.len() / bytes {
+        let r = [0u64; 5]
+        for i in 0..v.size { r[i] = v.row(y0 + y + i) * v.stride }
+        let rows = Rows {
+            r0: src[r[0]..r[0] + n], r1: src[r[1]..r[1] + n], r2: src[r[2]..r[2] + n], r3: src[r[3]..r[3] + n], r4: src[r[4]..r[4] + n],
+        }
+        let to = lead + n
+        if v.size == 3 { sort_columns3<T>(rows, mut c.c0[lead..to], mut c.c1[lead..to], mut c.c2[lead..to]) }
+        else { sort_columns5<T>(rows, mut c.c0[lead..to], mut c.c1[lead..to], mut c.c2[lead..to], mut c.c3[lead..to], mut c.c4[lead..to]) }
+        if v.edges {
+            repeat_edges(mut c.c0, v)
+            repeat_edges(mut c.c1, v)
+            repeat_edges(mut c.c2, v)
+            if v.size == 5 {
+                repeat_edges(mut c.c3, v)
+                repeat_edges(mut c.c4, v)
+            }
+        }
+        let sorted = Rows { r0: c.c0[0..], r1: c.c1[0..], r2: c.c2[0..], r3: c.c3[0..], r4: c.c4[0..] }
+        let out = y * bytes
+        if v.px == 1 { select_row<T>(sorted, 1, v.size, rank, mut band[out..out + bytes]) }
+        else { select_row<T>(sorted, 4, v.size, rank, mut band[out..out + bytes]) }
+    }
+}
+
+// -- whole images ----------------------------------------------------------------
+
+/// What a pixel holds: bytes that are ranked separately, or one 32-bit number.
+@derive(Copy, Eq)
+pub enum RankOf { Bytes, Ints, Floats }
+
+/// Ranks every window of `src` into `dst`. `channels` counts the bytes of a 4-byte pixel that mean
+/// something, and `size` is odd.
+pub fn rank_filter(src: [u8], v: Windows, of: RankOf, channels: u64, rank: u64, mut dst: [u8]) needs { std.tasks.Tasks } {
+    let row = v.w * v.px
+    if row >= 32 || v.size == 1 { return rank_rows(src, v, of, channels, rank, mut dst) }
+    let wide = std.Vec.zeroed_u8(v.h * 32)
+    for y in 0..v.h { let _ = std.slice.copy_bytes(mut wide[y * 32..y * 32 + row], src[y * v.stride..y * v.stride + row]) }
+    rank_rows(wide, Windows { stride: 32, ..v }, of, channels, rank, mut dst)
+}
+
+priv fn rank_rows(src: [u8], v: Windows, of: RankOf, channels: u64, rank: u64, mut dst: [u8]) needs { std.tasks.Tasks } {
+    let bytes = v.out_width() * v.px
+    let h = v.out_height()
+    if v.size == 1 {
+        let _ = std.slice.copy_bytes(mut dst[0..bytes * h], src[0..bytes * h])
+        if of == .Bytes && v.px == 4 { settle_padding(mut dst[0..bytes * h], channels) }
+        return
+    }
+    let threads = std.tasks.Tasks.width()
+    let last = v.size * v.size - 1
+    let easy = rank == 0 || rank == last || v.size <= 5
+    let rows = turboimg.par.rows_per_chunk(bytes, h, if easy { 8 } else { 400 }, threads)
+    // Bands share `size` rows of work with their neighbours, so larger windows want thicker bands.
+    let rows = if rows < h { std.num.min(h, std.num.max(rows, std.num.min(v.size, (h + threads - 1) / threads))) } else { rows }
+    std.tasks.par_for_chunks_mut(mut dst[0..bytes * h], rows * bytes) { i, mut band =>
+        let y0 = i * rows
+        match of {
+            .Bytes => {
+                if easy { easy_band<ByteLanes>(src, v, rank, y0, mut band) } else { histogram_band(src, v, channels, rank, y0, mut band) }
+                if v.px == 4 { settle_padding(mut band, channels) }
+            }
+            .Ints => { if easy { easy_band<IntLanes>(src, v, rank, y0, mut band) } else { sifted_band<i32>(src, v, rank, y0, mut band) } }
+            .Floats => {
+                if easy && float_order(src, v, y0, band.len() / bytes) { easy_band<FloatLanes>(src, v, rank, y0, mut band) }
+                else { sifted_band<f32>(src, v, rank, y0, mut band) }
+            }
+        }
+    }
+}
+
+priv fn easy_band<T: std.Copy + Lanes>(src: [u8], v: Windows, rank: u64, y0: u64, mut band: [u8]) {
+    let last = v.size * v.size - 1
+    if rank == 0 { extreme_band<T>(src, v, y0, mut band) }
+    else if rank == last { extreme_band<Down<T>>(src, v, y0, mut band) }
+    else if rank * 2 <= last { network_band<T>(src, v, rank, y0, mut band) }
+    else { network_band<Down<T>>(src, v, last - rank, y0, mut band) }
+}
+
+/// Zeroes the bytes that carry no channel, as `merge` does.
+priv fn settle_padding(mut band: [u8], channels: u64) {
+    if channels == 4 { return }
+    let mask: u32 = if channels == 3 { 0x00ff_ffff } else { 0xff00_00ff }
+    let wide = std.simd.u32x8.splat(mask)
+    let n = band.len() / 32
+    for g in 0..n { (std.simd.u32x8.load(band, g * 32) & wide).store(mut band, g * 32) }
+    for i in n * 8..band.len() / 4 { std.bytes.store_u32_le_slice(mut band, i * 4, std.bytes.load_u32_le(band, i * 4) & mask) }
+}
+
+/// Whether the rows a band reads hold no NaN and no `-0.0`, so that a value's place in the order also
+/// decides its bits.
+priv fn float_order(src: [u8], v: Windows, y0: u64, rows: u64) -> bool {
+    let first = v.row(y0)
+    let end = v.row(y0 + rows + v.size - 2) + 1
+    let words = v.w
+    for y in first..end {
+        let row = src[y * v.stride..y * v.stride + words * 4]
+        let bad: u32 = 0
+        for i in 0..words {
+            let b = std.bytes.load_u32_le(row, i * 4)
+            bad = bad | (if (b & 0x7fff_ffff) > 0x7f80_0000 { 1 } else { 0 }) | (if b == 0x8000_0000 { 1 } else { 0 })
+        }
+        if bad != 0 { return false }
+    }
+    true
+}
+
+/// Any rank of 32-bit pixels, one window at a time, as the C code does it. Where values tie or do not
+/// compare, its steps decide which one comes out.
+priv fn sifted_band<T: std.Copy + Word>(src: [u8], v: Windows, rank: u64, y0: u64, mut band: [u8]) {
+    let w = v.out_width()
+    let area = v.size * v.size
+    let window: Vec<T> = []
+    for _ in 0..area { window.push(Word.read<T>(src, 0)) }
+    for y in 0..band.len() / (w * 4) {
+        for x in 0..w {
+            for i in 0..v.size {
+                let row = v.row(y0 + y + i) * v.stride
+                for j in 0..v.size {
+                    let c = if v.edges { std.num.min((x + j).saturating_sub(v.size / 2), v.w - 1) } else { x + j }
+                    window[i * v.size + j] = Word.read<T>(src, row + c * 4)
+                }
+            }
+            Word.write(quick_select<T>(mut window, rank), mut band, (y * w + x) * 4)
+        }
+    }
+}
+
+/// A 32-bit pixel.
+pub trait Word {
+    fn read(b: [u8], at: u64) -> Self from {}
+    fn write(v: Self, mut b: [u8], at: u64)
+    fn before(a: Self, b: Self) -> bool from {}
+}
+
+pub impl Word for i32 {
+    @inline(always) fn read(b: [u8], at: u64) -> i32 { std.bytes.load_i32_le(b, at) }
+    @inline(always) fn write(v: i32, mut b: [u8], at: u64) { std.bytes.store_u32_le_slice(mut b, at, v.cast_unsigned()) }
+    @inline(always) fn before(a: i32, b: i32) -> bool { a < b }
+}
+
+pub impl Word for f32 {
+    @inline(always) fn read(b: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(b, at)) }
+    @inline(always) fn write(v: f32, mut b: [u8], at: u64) { std.bytes.store_u32_le_slice(mut b, at, v.to_bits()) }
+    @inline(always) fn before(a: f32, b: f32) -> bool { a < b }
+}
+
+/// Wirth's selection, step for step. NaN stops no scan early here because the pivot stops both.
+priv fn quick_select<T: std.Copy + Word>(mut a: [T], k: u64) -> T {
+    let l: u64 = 0
+    let m = a.len() - 1
+    while l < m {
+        let x = a[k]
+        let i = l
+        let j = m
+        let below = false
+        while true {
+            while Word.before(a[i], x) { i += 1 }
+            while Word.before(x, a[j]) { j -= 1 }
+            if i <= j {
+                let t = a[i]
+                a[i] = a[j]
+                a[j] = t
+                i += 1
+                if j == 0 { below = true } else { j -= 1 }
+            }
+            if below || i > j { break }
+        }
+        if below || j < k { l = i }
+        if k < i {
+            if below { return a[k] }
+            m = j
+        }
+    }
+    a[k]
+}
+
+/// See `ti_expand`.
+pub fn expand(src: [u8], w: u64, h: u64, px: u64, margin: u64, mut dst: [u8]) needs { std.tasks.Tasks } {
+    let bytes = (w + margin * 2) * px
+    let rows = turboimg.par.rows_per_chunk(bytes, h + margin * 2, 1, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst[0..bytes * (h + margin * 2)], rows * bytes) { i, mut band =>
+        for j in 0..band.len() / bytes {
+            let y = std.num.min((i * rows + j).saturating_sub(margin), h - 1)
+            let from = src[y * w * px..(y + 1) * w * px]
+            let to = j * bytes
+            for x in 0..margin {
+                let _ = std.slice.copy_bytes(mut band[to + x * px..to + (x + 1) * px], from[0..px])
+                let right = to + (margin + w + x) * px
+                let _ = std.slice.copy_bytes(mut band[right..right + px], from[(w - 1) * px..w * px])
+            }
+            let _ = std.slice.copy_bytes(mut band[to + margin * px..to + (margin + w) * px], from)
+        }
+    }
+}

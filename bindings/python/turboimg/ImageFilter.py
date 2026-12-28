@@ -112,8 +112,7 @@ class RankFilter(Filter):
         if image.mode == "P":
             msg = "cannot filter palette images"
             raise ValueError(msg)
-        image = image.expand(self.size // 2)
-        return image.rankfilter(self.size, self.rank)
+        return image.rank_all_bands(self.size, self.rank)
 
 
 class MedianFilter(RankFilter):
@@ -176,7 +175,7 @@ class ModeFilter(Filter):
         self.size = size
 
     def filter(self, image: _imaging.ImagingCore) -> _imaging.ImagingCore:
-        return image.modefilter(self.size)
+        return image.mode_all_bands(self.size)
 
 
 class GaussianBlur(MultibandFilter):

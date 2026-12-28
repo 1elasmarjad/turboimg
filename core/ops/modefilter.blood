@@ -1,0 +1,211 @@
+/// The most frequent value of a square window, `ModeFilter.c`: the lowest such value if it occurs more
+/// than twice, else the pixel itself. The window ends at the border instead of repeating it.
+///
+/// 3x3 and 5x5 windows are sorted, 32 at a time, and scanned for the longest run. Other sizes and the
+/// border slide a histogram, which costs the same at every size.
+namespace turboimg.ops
+
+@inline(always) @overflow(wrap)
+priv fn add_u8(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> { a + b }
+
+/// The first longest run of equal values in `v`, if longer than two; else `old`.
+@inline(always)
+priv fn longest_run(v: [ByteLanes; 25], n: u64, old: simd<u8, 32>) -> simd<u8, 32> {
+    let zero = std.simd.u8x32.splat(0)
+    let one = std.simd.u8x32.splat(1)
+    let all = std.simd.u8x32.splat(255)
+    let best = std.simd.u8x32.splat(2)
+    let value = old
+    let run = one
+    for i in 1..n {
+        let same = std.simd.u8x32.select(v[i].v == v[i - 1].v, all, zero)
+        run = add_u8(run & same, one)
+        value = std.simd.u8x32.select(run > best, v[i].v, value)
+        best = std.simd.u8x32.select(run > best, run, best)
+    }
+    value
+}
+
+@inline(always)
+priv fn mode3(c: Rows, at: u64, step: u64, old: simd<u8, 32>) -> simd<u8, 32> {
+    let s = sorted3<ByteLanes>(window3<ByteLanes>(c, at, step))
+    let v = [s[0]; 25]
+    for i in 0..9 { v[i] = s[i] }
+    longest_run(v, 9, old)
+}
+
+@inline(always)
+priv fn mode5(c: Rows, at: u64, step: u64, old: simd<u8, 32>) -> simd<u8, 32> {
+    longest_run(sorted5<ByteLanes>(window5<ByteLanes>(c, at, step)), 25, old)
+}
+
+/// One row of 3x3 or 5x5 windows over sorted columns. `old` and `out` start at the first full window and
+/// hold at least 32 bytes.
+@inline(always)
+priv fn sorted_row(c: Rows, step: u64, size: u64, old: [u8], mut out: [u8]) {
+    let n = out.len()
+    if n < 32 || old.len() < n || !rows_hold(c, size, n + (size - 1) * step) { return }
+    for g in 0..(n + 31) / 32 {
+        let at = std.num.min(g * 32, n - 32)
+        let o = std.simd.u8x32.load(old, at)
+        (if size == 3 { mode3(c, at, step, o) } else { mode5(c, at, step, o) }).store(mut out, at)
+    }
+}
+
+/// Rows `y0..y1` of columns `x0..x0 + n`, any radius. `band` starts at row `top`.
+priv fn mode_strip(src: [u8], v: Windows, channel: u64, r: u64, y0: u64, y1: u64, x0: u64, n: u64, top: u64, mut band: [u8]) {
+    if n == 0 || y0 >= y1 { return }
+    let first = x0.saturating_sub(r)
+    let end = std.num.min(v.w, x0 + n + r)
+    let packed = (r * 2 + 1) <= 15
+    let unit: u16 = if packed { 256 } else { 1 }
+    let columns = std.Vec.zeroed_u8((end - first) * 512)
+    for y in y0.saturating_sub(r)..std.num.min(v.h, y0 + r + 1) { mode_count(mut columns, src[y * v.stride..], v, channel, first, end, unit) }
+    for y in y0..y1 {
+        if y > y0 {
+            if y > r { mode_count(mut columns, src[(y - r - 1) * v.stride..], v, channel, first, end, 0u16.wrapping_sub(unit)) }
+            if y + r < v.h { mode_count(mut columns, src[(y + r) * v.stride..], v, channel, first, end, unit) }
+        }
+        let old = src[y * v.stride + x0 * v.px + channel..]
+        let to = (y - top) * v.w * v.px + x0 * v.px + channel
+        if packed { mode_row_packed(columns, v, r, first, x0, n, old, mut band[to..]) }
+        else { mode_row_wide(columns, v, r, first, x0, n, old, mut band[to..]) }
+    }
+}
+
+priv fn mode_count(mut columns: [u8], row: [u8], v: Windows, channel: u64, first: u64, end: u64, by: u16) {
+    for x in first..end { bump(mut columns, (x - first) * 512 + row[x * v.px + channel].to_u64() * 2, by) }
+}
+
+/// Windows of up to 15x15. A count and its value, inverted, share 16 bits, so that the largest lane is the
+/// lowest of the most frequent values.
+priv fn mode_row_packed(columns: [u8], v: Windows, r: u64, first: u64, x0: u64, n: u64, old: [u8], mut out: [u8]) {
+    let sum = [std.simd.u16x16.splat(0); 16]
+    let base = [0u16; 256]
+    for i in 0..256 { base[i] = (255 - i).to_u16() }
+    for k in 0..16 { sum[k] = std.simd.u16x16.load_slice(base, k * 16) }
+    for x in first..std.num.min(v.w, x0 + r + 1) {
+        for k in 0..16 { sum[k] = add_u16(sum[k], std.simd.u16x16.load(columns, (x - first) * 512 + k * 32)) }
+    }
+    let nothing = [0u8; 512]
+    for i in 0..n {
+        let x = x0 + i
+        if i > 0 {
+            let enter = if x + r < v.w { columns[(x + r - first) * 512..(x + r - first + 1) * 512] } else { nothing[0..] }
+            let leave = if x > r { columns[(x - r - 1 - first) * 512..(x - r - first) * 512] } else { nothing[0..] }
+            slide_all(mut sum, enter, leave)
+        }
+        let top = std.simd.u16x16.splat(0)
+        for k in 0..16 { top = std.simd.u16x16.select(top > sum[k], top, sum[k]) }
+        let best = highest(top)
+        out[i * v.px] = if best >= 3 * 256 { (255 - (best & 255)).to_u8() } else { old[i * v.px] }
+    }
+}
+
+@inline(always)
+priv fn slide_all(mut sum: [simd<u16, 16>; 16], enter: [u8], leave: [u8]) {
+    if enter.len() < 512 || leave.len() < 512 { return }
+    for k in 0..16 { sum[k] = sub_u16(add_u16(sum[k], std.simd.u16x16.load(enter, k * 32)), std.simd.u16x16.load(leave, k * 32)) }
+}
+
+@inline(always)
+priv fn highest(v: simd<u16, 16>) -> u16 {
+    let a = v.to_array()
+    let b = std.simd.u16x16.from_array([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]])
+    let c = std.simd.u16x16.select(v > b, v, b).to_array()
+    let m = c[0]
+    for i in 1..8 { m = std.num.max(m, c[i]) }
+    m
+}
+
+/// Windows of any size, with 32-bit counts.
+priv fn mode_row_wide(columns: [u8], v: Windows, r: u64, first: u64, x0: u64, n: u64, old: [u8], mut out: [u8]) {
+    let sum = [0u32; 256]
+    for x in first..std.num.min(v.w, x0 + r + 1) { add_counts(mut sum, columns[(x - first) * 512..(x - first + 1) * 512], true) }
+    for i in 0..n {
+        let x = x0 + i
+        if i > 0 && x + r < v.w { add_counts(mut sum, columns[(x + r - first) * 512..(x + r - first + 1) * 512], true) }
+        if i > 0 && x > r { add_counts(mut sum, columns[(x - r - 1 - first) * 512..(x - r - first) * 512], false) }
+        let most: u32 = 0
+        for k in 0..256 { most = std.num.max(most, sum[k]) }
+        let value: u64 = 0
+        while value < 255 && sum[value] != most { value += 1 }
+        out[i * v.px] = if most > 2 { value.to_u8() } else { old[i * v.px] }
+    }
+}
+
+@overflow(wrap)
+priv fn add_counts(mut sum: [u32; 256], column: [u8], up: bool) {
+    if column.len() < 512 { return }
+    for k in 0..256 {
+        let c = std.bytes.load_u16_le(column, k * 2).to_u32()
+        sum[k] = if up { sum[k] + c } else { sum[k] - c }
+    }
+}
+
+/// The 3x3 or 5x5 windows of row `y` that lie inside the image.
+priv fn mode_inner(src: [u8], v: Windows, y: u64, mut c: SortedColumns, mut out: [u8]) {
+    let r = v.size / 2
+    let n = v.w * v.px
+    let at = [0u64; 5]
+    for i in 0..v.size { at[i] = (y - r + i) * v.stride }
+    let rows = Rows {
+        r0: src[at[0]..at[0] + n], r1: src[at[1]..at[1] + n], r2: src[at[2]..at[2] + n], r3: src[at[3]..at[3] + n], r4: src[at[4]..at[4] + n],
+    }
+    if v.size == 3 { sort_columns3<ByteLanes>(rows, mut c.c0[0..n], mut c.c1[0..n], mut c.c2[0..n]) }
+    else { sort_columns5<ByteLanes>(rows, mut c.c0[0..n], mut c.c1[0..n], mut c.c2[0..n], mut c.c3[0..n], mut c.c4[0..n]) }
+    let sorted = Rows { r0: c.c0[0..], r1: c.c1[0..], r2: c.c2[0..], r3: c.c3[0..], r4: c.c4[0..] }
+    let edge = r * v.px
+    let old = src[y * v.stride + edge..y * v.stride + n - edge]
+    if v.size == 3 {
+        if v.px == 1 { sorted_row(sorted, 1, 3, old, mut out[edge..n - edge]) } else { sorted_row(sorted, 4, 3, old, mut out[edge..n - edge]) }
+    } else {
+        if v.px == 1 { sorted_row(sorted, 1, 5, old, mut out[edge..n - edge]) } else { sorted_row(sorted, 4, 5, old, mut out[edge..n - edge]) }
+    }
+}
+
+/// Columns per strip: 512 bytes of histogram each.
+priv const MODE_STRIP: u64 = 256
+
+priv fn mode_strips(src: [u8], v: Windows, channels: u64, r: u64, y0: u64, y1: u64, x0: u64, x1: u64, top: u64, mut band: [u8]) {
+    for channel in 0..v.px {
+        if channel < channels || (channel == 3 && channels == 2) {
+            let x = x0
+            while x < x1 {
+                let n = std.num.min(MODE_STRIP, x1 - x)
+                mode_strip(src, v, channel, r, y0, y1, x, n, top, mut band)
+                x += n
+            }
+        }
+    }
+}
+
+priv fn mode_band(src: [u8], v: Windows, channels: u64, y0: u64, mut band: [u8]) {
+    let r = v.size / 2
+    let bytes = v.w * v.px
+    let y1 = y0 + band.len() / bytes
+    if v.size > 5 || bytes < 32 + r * v.px * 2 || v.h <= r * 2 { return mode_strips(src, v, channels, r, y0, y1, 0, v.w, y0, mut band) }
+    let a = std.num.clamp(r, y0, y1)
+    let b = std.num.clamp(v.h - r, a, y1)
+    mode_strips(src, v, channels, r, y0, a, 0, v.w, y0, mut band)
+    mode_strips(src, v, channels, r, a, b, 0, r, y0, mut band)
+    mode_strips(src, v, channels, r, a, b, v.w - r, v.w, y0, mut band)
+    mode_strips(src, v, channels, r, b, y1, 0, v.w, y0, mut band)
+    let size = bytes + 64
+    let more = if v.size == 5 { size } else { 0 }
+    let c = SortedColumns {
+        c0: std.Vec.zeroed_u8(size), c1: std.Vec.zeroed_u8(size), c2: std.Vec.zeroed_u8(size),
+        c3: std.Vec.zeroed_u8(more), c4: std.Vec.zeroed_u8(more),
+    }
+    for y in a..b { mode_inner(src, v, y, mut c, mut band[(y - y0) * bytes..(y - y0 + 1) * bytes]) }
+}
+
+/// `v.size` is odd. `channels` counts the bytes of a 4-byte pixel that mean something.
+pub fn mode_filter(src: [u8], v: Windows, channels: u64, mut dst: [u8]) needs { std.tasks.Tasks } {
+    let bytes = v.w * v.px
+    let rows = turboimg.par.rows_per_chunk(bytes, v.h, if v.size <= 5 { 30 } else { 200 }, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst[0..bytes * v.h], rows * bytes) { i, mut band =>
+        mode_band(src, v, channels, i * rows, mut band)
+        if v.px == 4 { settle_padding(mut band, channels) }
+    }
+}

@@ -82,3 +82,53 @@ pub fn ti_convolve(
     }
     turboimg.OK
 }
+
+/// The `rank`-th smallest pixel of every `size * size` window. `kind`: 0 for 8-bit channels, `channels` of
+/// them in each pixel, 1 for int32, 2 for float32. With `edges` there is a window around every pixel and
+/// the border repeats; otherwise `dst` is `size - 1` pixels smaller each way.
+@export("ti_rank")
+pub fn ti_rank(
+    src: [u8], w: u64, h: u64, px: u64, kind: u32, channels: u64, size: u64, rank: u64, edges: bool, mut dst: [u8],
+) -> i32 {
+    let of: turboimg.ops.RankOf = match (kind, px, channels) {
+        (0, 1, 1) => .Bytes
+        (0, 4, 2) => .Bytes
+        (0, 4, 3) => .Bytes
+        (0, 4, 4) => .Bytes
+        (1, 4, 1) => .Ints
+        (2, 4, 1) => .Floats
+        _ => { return turboimg.BAD_ARG }
+    }
+    if size % 2 == 0 || size > 46340 || rank >= size * size || w > 0xffff_ffff || h > 0xffff_ffff { return turboimg.BAD_ARG }
+    if !fits(w * px, h, src.len()) { return turboimg.BAD_ARG }
+    if w == 0 || h == 0 || (!edges && (w < size || h < size)) { return turboimg.OK }
+    let v = turboimg.ops.Windows { stride: w * px, w, h, px, size, edges }
+    if !fits(v.out_width() * px, v.out_height(), dst.len()) { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.ops.rank_filter(src, v, of, channels, rank, mut dst) }
+    turboimg.OK
+}
+
+/// The most frequent value within `radius` of every pixel, for 8-bit channels, `channels` in each pixel.
+@export("ti_mode")
+pub fn ti_mode(src: [u8], w: u64, h: u64, px: u64, channels: u64, radius: u64, mut dst: [u8]) -> i32 {
+    if !(px == 1 && channels == 1) && !(px == 4 && channels >= 2 && channels <= 4) { return turboimg.BAD_ARG }
+    if w > 0xffff_ffff || h > 0xffff_ffff || !fits(w * px, h, src.len()) || !fits(w * px, h, dst.len()) { return turboimg.BAD_ARG }
+    if w == 0 || h == 0 { return turboimg.OK }
+    // A window that reaches past every edge need not be larger.
+    let size = std.num.min(radius, std.num.max(w, h)) * 2 + 1
+    let v = turboimg.ops.Windows { stride: w * px, w, h, px, size, edges: true }
+    provide { std.tasks.PoolTasks } {
+        if size == 1 { turboimg.ops.rank_filter(src, v, .Bytes, channels, 0, mut dst) } else { turboimg.ops.mode_filter(src, v, channels, mut dst) }
+    }
+    turboimg.OK
+}
+
+/// Copies an image into the middle of one that is `margin` pixels larger on every side, repeating the
+/// border.
+@export("ti_expand")
+pub fn ti_expand(src: [u8], w: u64, h: u64, px: u64, margin: u64, mut dst: [u8]) -> i32 {
+    if px == 0 || px > 4 || w == 0 || h == 0 || w > 0xffff_ffff || h > 0xffff_ffff || margin > 0x7fff_ffff { return turboimg.BAD_ARG }
+    if !fits(w * px, h, src.len()) || !fits((w + margin * 2) * px, h + margin * 2, dst.len()) { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.ops.expand(src, w, h, px, margin, mut dst) }
+    turboimg.OK
+}
