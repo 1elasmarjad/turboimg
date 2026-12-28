@@ -19,10 +19,18 @@ pub fn Prices.from_counts(c: Counts) -> Prices {
     let sum: u64 = 0
     for i in 0..286u64 { sum += c.lit[i].to_u64() }
     let whole = log2_256(sum + 1)
-    for i in 0..256u64 { p.lit[i] = price_of(whole, c.lit[i], 14) }
+    let each = [0u16; 288]
+    for i in 0..288u64 { each[i] = price_of(whole, c.lit[i], 14) }
+    let lens = [0u8; 288]
+    let freq = c.lit
+    freq[256] = 1
+    if few_lengths(freq, mut lens) {
+        for i in 0..288u64 { if lens[i] != 0 { each[i] = lens[i].to_u16() * 16 } }
+    }
+    for i in 0..256u64 { p.lit[i] = each[i] }
     for l in 0..256u64 {
         let s = LEN_SYMBOL[l].to_u64()
-        p.len[l] = price_of(whole, c.lit[(257 + s) & 287], 14) + LEN_EXTRA[s].to_u16() * 16
+        p.len[l] = each[(257 + s) & 287] + LEN_EXTRA[s].to_u16() * 16
     }
     let dsum: u64 = 0
     for i in 0..30u64 { dsum += c.dist[i].to_u64() }
@@ -174,4 +182,117 @@ pub fn parse_lazy(src: [u8], from: u64, to: u64, p: Prices, e: Effort, mut steps
         }
     }
     if anchor < to { steps.push(step_of(to - anchor, 0, 1)) }
+}
+
+/// The cheapest way to spell the bytes at these prices, found by working out the cost of reaching
+/// every position. The only choices left out are matches the search did not see, and shorter forms
+/// of a match that is already `nice`.
+@overflow(wrap)
+pub fn parse_optimal(src: [u8], from: u64, to: u64, p: Prices, e: Effort, mut steps: Vec<u64>) {
+    let base = from.saturating_sub(WINDOW)
+    let chains = Chains.new(base)
+    let head = chains.head.view_of_mut()
+    let prev = chains.prev.view_of_mut()
+    let head3 = chains.head3.view_of_mut()
+    let q = base
+    while q < from && q + 4 <= to {
+        insert(mut head, mut prev, mut head3, std.bytes.load_u32_le(src, q), (q - base).to_u32() + 1)
+        q += 1
+    }
+    let n = to - from
+    // Per position: the cost of getting there in the high half, and how the last step got there in
+    // the low half, as length (0 for a literal) and distance minus 1.
+    let reached: Vec<u64> = Vec.filled(n + 1 + MAX_MATCH, std.u64.MAX)
+    let best = reached.view_of_mut()
+    best[0] = 0
+    let at: u64 = 0
+    while at < n {
+        let pos = from + at
+        let cost = best[at] >> 32
+        let next = (cost + p.lit[src[pos].to_u64()].to_u64()) << 32
+        if next < best[at + 1] { best[at + 1] = next }
+        if pos + 8 > to {
+            at += 1
+            continue
+        }
+        let v = std.bytes.load_u32_le(src, pos)
+        let here = (pos - base).to_u32() + 1
+        let max = std.num.min(MAX_MATCH, to - pos)
+        let known: u64 = 2
+        let near = head3[hash4(v << 8, SHORT_BITS)]
+        if near != 0 && here - near <= 8192 {
+            let c = base + near.to_u64() - 1
+            if (std.bytes.load_u32_le(src, c) ^ v) & 0xff_ffff == 0 {
+                offer(mut best, at, 3, 3, here - near, cost, p)
+                known = 3
+            }
+        }
+        let c = head[hash4(v, CHAIN_BITS)]
+        let left = e.depth
+        while c != 0 && left > 0 && here - c <= 32768 {
+            let q = base + c.to_u64() - 1
+            if std.bytes.load_u32_le(src, q) == v && (known >= max || src[q + known] == src[pos + known]) {
+                let len = 4 + same_bytes(src, q + 4, pos + 4, max - 4)
+                if len > known {
+                    offer(mut best, at, if len >= e.nice { len } else { known + 1 }, len, here - c, cost, p)
+                    known = len
+                    if len >= e.nice || len == max { break }
+                }
+            }
+            c = prev[(c & 32767).to_u64()]
+            left -= 1
+        }
+        insert(mut head, mut prev, mut head3, v, here)
+        at += 1
+        if known >= e.nice {
+            // Take it, and look again only near its end.
+            let end = at - 1 + known
+            let skip = std.num.min(end, n)
+            while at < skip {
+                let k = from + at
+                if k + 4 <= to && at + 32 > skip { insert(mut head, mut prev, mut head3, std.bytes.load_u32_le(src, k), (k - base).to_u32() + 1) }
+                at += 1
+            }
+        }
+    }
+    // Walk back from the end, then turn the steps around.
+    let first = steps.len()
+    let pos = n
+    let literals: u64 = 0
+    let len: u64 = 0
+    let dist: u64 = 1
+    while pos > 0 {
+        let how = best[pos] & 0xffff_ffff
+        if how == 0 {
+            literals += 1
+            pos -= 1
+            continue
+        }
+        if literals > 0 || len > 0 { steps.push(step_of(literals, len, dist)) }
+        literals = 0
+        len = how >> 16
+        dist = (how & 0xffff) + 1
+        pos -= len
+    }
+    if literals > 0 || len > 0 { steps.push(step_of(literals, len, dist)) }
+    let a = first
+    let b = steps.len()
+    while a + 1 < b {
+        b -= 1
+        let t = steps[a]
+        steps[a] = steps[b]
+        steps[b] = t
+        a += 1
+    }
+}
+
+/// Records what matches of `least..=most` bytes at `dist` from position `at` would cost.
+@inline(always)
+@overflow(wrap)
+priv fn offer(mut best: [u64], at: u64, least: u64, most: u64, dist: u32, cost: u64, p: Prices) {
+    let base = cost + p.dist[(dist_symbol(dist) & 31).to_u64()].to_u64()
+    for l in least..=most {
+        let c = ((base + p.len[(l - 3) & 255].to_u64()) << 32) | (l << 16) | (dist - 1).to_u64()
+        if c < best[at + l] { best[at + l] = c }
+    }
 }

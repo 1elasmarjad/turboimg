@@ -87,6 +87,23 @@ pub fn count_bytes(src: [u8], mut lit: [u32; 288]) {
     for k in 0..256u64 { lit[k] += t[k] + t[256 | k] + t[512 | k] + t[768 | k] }
 }
 
+/// Adds the bytes of `src` to `lit`, but not those of a word that repeats the one before it. In flat
+/// areas nearly everything ends up in matches, so counting it all would make literals look cheap.
+@overflow(wrap)
+pub fn count_fresh(src: [u8], mut lit: [u32; 288]) {
+    let i: u64 = 0
+    let before: u64 = 0x0102_0408_1020_4080
+    while i + 8 <= src.len() {
+        let x = std.bytes.load_u64_le(src, i)
+        if x != before {
+            for k in 0..8u64 { lit[(x >> (k * 8)) & 255] += 1 }
+        }
+        before = x
+        i += 8
+    }
+    for k in i..src.len() { lit[src[k].to_u64()] += 1 }
+}
+
 /// Counts the symbols of `steps`, which start at `src[at]`. Returns where they end.
 @overflow(wrap)
 pub fn count_steps(src: [u8], at: u64, steps: [u64], mut c: Counts) -> u64 {

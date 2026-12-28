@@ -60,7 +60,9 @@ pub fn decode_rows(raw: [u8], at: u64, f: Format, w: u64, h: u64, mut out: [u8])
     let rows = (h + most - 1) / most
     let bands = (h + rows - 1) / rows
     // Narrow tiles let the next band start sooner; too narrow, and restarting the rows costs more.
-    let tile = if bands == 1 { w } else { (w / 48 + 63) / 64 * 64 }
+    // Tiles have whole words of samples at either end.
+    let grain: u64 = if f.bits < 8 { 64 } else { 32 }
+    let tile = if bands == 1 { w } else { (w / 64 + grain - 1) / grain * grain }
     let words = (row * 2 + 7) / 8 + 1
     let progress: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(bands * 8)
     let edges: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(bands * words)
@@ -71,6 +73,7 @@ pub fn decode_rows(raw: [u8], at: u64, f: Format, w: u64, h: u64, mut out: [u8])
     let done = progress.view_of()
     let last_rows = edges.view_of()
     let bad = std.sync.Atomic.new(0u32)
+    let never = std.sync.WaitFlag.new()
     std.tasks.par_for_chunks_mut(mut out[0..stride * h], rows * stride) { band, mut part =>
         let y0 = band * rows
         let y1 = y0 + part.len() / stride
@@ -87,7 +90,12 @@ pub fn decode_rows(raw: [u8], at: u64, f: Format, w: u64, h: u64, mut out: [u8])
             let from = if f.direct() { x * job.px } else { x * f.bits / 8 }
             let to = if f.direct() { (x + n) * job.px } else { ((x + n) * f.bits + 7) / 8 }
             if wait {
-                while done[(band - 1) * 8].load(.Acquire) <= count { }
+                let turns: u32 = 0
+                while done[(band - 1) * 8].load(.Acquire) <= count {
+                    // A wait this long means the other thread lost its core. Give up ours for a while.
+                    turns += 1
+                    if turns > 50_000 { let _ = never.wait_timeout(20_000) }
+                }
                 collect(last_rows, (band - 1) * words, mut side, from, to)
             }
             let good = if f.direct() {
