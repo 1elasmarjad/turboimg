@@ -63,6 +63,17 @@ pub fn u64_as_u32(v: simd<u64, 4>) -> simd<u32, 8> {
     std.simd.u32x8.load(t, 0)
 }
 
+/// [[floor_byte]] for values that can't leave 0..=255. The larger constant keeps results just below
+/// zero on whole numbers.
+@inline(always)
+priv fn floor_mix(v: simd<f32, 8>) -> (simd<u32, 8>, simd<f32, 8>) {
+    let w = v + std.simd.f32x8.splat(UNSURE - 0.5)
+    let m = w + std.simd.f32x8.splat(12582912.0)
+    let t = [0u8; 32]
+    m.store(mut t, 0)
+    (std.simd.u32x8.load(t, 0), m - std.simd.f32x8.splat(12582912.0) - w)
+}
+
 /// A copy to pass to a function that isn't inlined. Such arguments go by address, and taking the address
 /// of a value the loop works on would keep that value in memory for good.
 @inline(always)
@@ -81,7 +92,7 @@ priv fn bilinear4(a: [u8], b: [u8], at: [u64; 8], fx: simd<f32, 8>, fy: simd<f32
         let s: u32 = c * 8
         let top = mix(byte_lane(tl, s), byte_lane(tr, s), fx)
         let bottom = mix(byte_lane(bl, s), byte_lane(br, s), fx)
-        let (w, m) = floor_byte(mix(top, bottom, fy))
+        let (w, m) = floor_mix(mix(top, bottom, fy))
         v = v | ((w & std.simd.u32x8.splat(255)) << std.simd.u32x8.splat(s))
         moved[c.to_u64()] = m
         most = std.simd.f32x8.max(most, m)
@@ -105,7 +116,7 @@ priv fn bilinear1(a: [u8], b: [u8], at: [u64; 8], fx: simd<f32, 8>, fy: simd<f32
     let v = u64_as_u32(std.simd.u64x4.from_array([
         two_corners(a, b, at[0], at[1]), two_corners(a, b, at[2], at[3]), two_corners(a, b, at[4], at[5]), two_corners(a, b, at[6], at[7]),
     ]))
-    let (r, m) = floor_byte(mix(mix(byte_lane(v, 0), byte_lane(v, 8), fx), mix(byte_lane(v, 16), byte_lane(v, 24), fx), fy))
+    let (r, m) = floor_mix(mix(mix(byte_lane(v, 0), byte_lane(v, 8), fx), mix(byte_lane(v, 16), byte_lane(v, 24), fx), fy))
     if !(m > std.simd.f32x8.splat(limit)).any() { return (r, 0) }
     (r, doubt_bilinear1(own(m), v | std.simd.u32x8.splat(0), own(fx), own(fy)))
 }
