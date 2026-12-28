@@ -1,0 +1,127 @@
+/// AVX2 building blocks for the geometry kernels.
+///
+/// Reinterpreting a vector goes through a 32-byte array: LLVM turns the store and load into a plain
+/// register move. Two-input shuffles stay at 8 or 16 lanes, because a 32-lane `from_array` over two
+/// vectors compiles to a long insert chain instead of one `vpunpck`.
+namespace turboimg.geo
+
+@inline(always)
+pub fn i32_as_i16(v: simd<i32, 8>) -> simd<i16, 16> {
+    let b = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.i16x16.load(b, 0)
+}
+
+@inline(always)
+pub fn u16_as_i16(v: simd<u16, 16>) -> simd<i16, 16> {
+    let b = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.i16x16.load(b, 0)
+}
+
+@inline(always)
+pub fn u8_as_i16(v: simd<u8, 32>) -> simd<i16, 16> {
+    let b = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.i16x16.load(b, 0)
+}
+
+@inline(always)
+pub fn i16_as_u8(v: simd<i16, 16>) -> simd<u8, 32> {
+    let b = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.u8x32.load(b, 0)
+}
+
+@inline(always)
+pub fn i32_as_u8(v: simd<i32, 8>) -> simd<u8, 32> {
+    let b = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.u8x32.load(b, 0)
+}
+
+/// `vpunpcklwd`: words 0-3 of each half of `a` and `b`, interleaved.
+@inline(always)
+pub fn zip_lo16(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array(); let y = b.to_array()
+    std.simd.i16x16.from_array([
+        x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3], x[8], y[8], x[9], y[9], x[10], y[10], x[11], y[11],
+    ])
+}
+
+/// `vpunpckhwd`: words 4-7 of each half.
+@inline(always)
+pub fn zip_hi16(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array(); let y = b.to_array()
+    std.simd.i16x16.from_array([
+        x[4], y[4], x[5], y[5], x[6], y[6], x[7], y[7], x[12], y[12], x[13], y[13], x[14], y[14], x[15], y[15],
+    ])
+}
+
+@inline(always)
+pub fn zip_lo32(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> {
+    let x = a.to_array(); let y = b.to_array()
+    std.simd.i32x8.from_array([x[0], y[0], x[1], y[1], x[4], y[4], x[5], y[5]])
+}
+
+@inline(always)
+pub fn zip_hi32(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> {
+    let x = a.to_array(); let y = b.to_array()
+    std.simd.i32x8.from_array([x[2], y[2], x[3], y[3], x[6], y[6], x[7], y[7]])
+}
+
+@inline(always)
+pub fn zip_lo64(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> {
+    let x = a.to_array(); let y = b.to_array()
+    std.simd.i32x8.from_array([x[0], x[1], y[0], y[1], x[4], x[5], y[4], y[5]])
+}
+
+@inline(always)
+pub fn zip_hi64(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> {
+    let x = a.to_array(); let y = b.to_array()
+    std.simd.i32x8.from_array([x[2], x[3], y[2], y[3], x[6], x[7], y[6], y[7]])
+}
+
+/// `a` in the low half, `b` in the high half.
+@inline(always)
+pub fn join16(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 32> {
+    let t = [0u8; 32]
+    a.store(mut t, 0)
+    b.store(mut t, 16)
+    std.simd.u8x32.load(t, 0)
+}
+
+/// Stores the low half of `v` in `a` and the high half in `b`.
+@inline(always)
+pub fn split_store(v: simd<u8, 32>, mut a: [u8], mut b: [u8], at: u64) {
+    let t = [0u8; 32]
+    v.store(mut t, 0)
+    std.simd.u8x16.load(t, 0).store(mut a, at)
+    std.simd.u8x16.load(t, 16).store(mut b, at)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn add32(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { a + b }
+
+/// One packed pair of 16-bit weights in every 32-bit lane.
+@inline(always)
+pub fn pair(w: i32) -> simd<i16, 16> { i32_as_i16(std.simd.i32x8.splat(w)) }
+
+/// Finishes sums of `pixel * weight` whose weight was split as `high * 256 + low`: joins the parts,
+/// drops the 22 fraction bits (the caller already added one half) and clips to a byte.
+/// Lanes come out as `a0 b0 a1 b1 ..`, words.
+@inline(always)
+@overflow(wrap)
+pub fn finish2(ha: simd<i32, 8>, la: simd<i32, 8>, hb: simd<i32, 8>, lb: simd<i32, 8>) -> simd<i16, 16> {
+    let e = std.simd.i32x8.splat(8)
+    let s = std.simd.i32x8.splat(22)
+    let a = ((ha << e) + la) >> s
+    let b = ((hb << e) + lb) >> s
+    clip16(i32_as_i16((a & std.simd.i32x8.splat(0xffff)) | (b << std.simd.i32x8.splat(16))))
+}
+
+@inline(always)
+pub fn clip16(v: simd<i16, 16>) -> simd<i16, 16> {
+    std.simd.i16x16.min(std.simd.i16x16.max(v, std.simd.i16x16.splat(0)), std.simd.i16x16.splat(255))
+}

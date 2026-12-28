@@ -1,6 +1,74 @@
-"""resize, reduce, transpose, transform."""
+"""resize, reduce, transpose, transform. Argument checks follow `_imaging.c`, in its order."""
 from __future__ import annotations
+
+from operator import index
+from struct import Struct
+
+from .buffers import Buffer
+from .image import FLOAT32, I16, INT32
+from .native import check, lib
+
+_floats = Struct("4f")
+_INT_MAX = 2**31 - 1
+_NEAREST = 0
+# filter -> how far it reaches, for Pillow's own size limit
+_REACH = {4: 0.5, 2: 1.0, 5: 1.0, 3: 2.0, 1: 3.0, 6: 2.5, 7: 4.5}
+# Which channels a kernel writes, by number of bands. The others come out as zero.
+_KEEP = {1: 0xFFFFFFFF, 2: 0xFF0000FF, 3: 0x00FFFFFF, 4: 0xFFFFFFFF}
+
+
+def _kind(im) -> int:
+    """How the engine should read the pixels: bytes, 16-bit, big-endian 16-bit, int32 or float32."""
+    if im.type == I16:
+        return 2 if im.mode == "I;16N" else 1
+    return {INT32: 3, FLOAT32: 4}.get(im.type, 0)
+
+
+def _cropped(im, box):
+    return im.copy() if box == (0, 0, im.xsize, im.ysize) else im.crop(box)
+
+
+def _too_big(lo: float, hi: float, out: int, reach: float) -> bool:
+    """Whether Pillow would refuse to allocate the weights."""
+    support = reach * max((hi - lo) / out, 1.0)
+    return out > _INT_MAX // ((-int(-support // 1)) * 2 + 1) // 8
+
+
+def resize(self, size, resample=_NEAREST, box=None):
+    xsize, ysize = map(index, size)
+    x0, y0, x1, y1 = _floats.unpack(_floats.pack(*((0, 0, *self.size) if box is None else box)))
+    resample = index(resample)
+    if xsize < 1 or ysize < 1:
+        raise ValueError("height and width must be > 0")
+    if x0 < 0 or y0 < 0:
+        raise ValueError("box offset can't be negative")
+    if x1 > self.xsize or y1 > self.ysize:
+        raise ValueError("box can't exceed original image size")
+    if x1 - x0 < 0 or y1 - y0 < 0:
+        raise ValueError("box can't be empty")
+    if x0 == int(x0) and y0 == int(y0) and x1 - x0 == xsize and y1 - y0 == ysize:
+        return _cropped(self, (int(x0), int(y0), int(x1), int(y1)))
+    if resample == _NEAREST:
+        out = self.like(size=(xsize, ysize))
+        matrix = ((x1 - x0) / xsize, 0, x0, 0, (y1 - y0) / ysize, y0)
+        out.transform((0, 0, xsize, ysize), self, 0, matrix, _NEAREST, 1)
+        return out
+    if self.mode in ("P", "1"):
+        raise ValueError("image has wrong mode")
+    reach = _REACH.get(resample)
+    if reach is None:
+        raise ValueError("unsupported resampling filter")
+    if _too_big(x0, x1, xsize, reach) or _too_big(y0, y1, ysize, reach):
+        raise MemoryError
+    out = self.like(size=(xsize, ysize))
+    # Only strong downscales of large images use the scratch rows.
+    room = out.linesize * self.ysize if ysize * 2 < self.ysize and self.ysize > 64 else 0
+    scratch = Buffer(room)
+    check(lib.ti_resample(
+        self.buf.ptr, self.nbytes, self.xsize, self.ysize, self.pixelsize, _kind(self), _KEEP[self.bands], resample,
+        x0, y0, x1, y1, scratch.ptr, room, out.buf.ptr, out.nbytes, xsize, ysize))
+    return out
 
 
 def install(cls, module) -> None:
-    pass
+    cls.resize = resize

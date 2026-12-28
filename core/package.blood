@@ -5,5 +5,5 @@ Package {
     version: "0.1.0"
     caps: [.Scheduler, .Fs]
     deps: [Dep { name: "image", source: .Blood }]
-    ffi: Ffi { symbols: ["ti_*"] }
+    ffi: Ffi { symbols: ["ti_*", "sin", "cos"] }
 }

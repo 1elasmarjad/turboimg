@@ -1,0 +1,75 @@
+/// The vertical byte pass: each output row is a weighted sum of whole source rows.
+namespace turboimg.geo
+
+/// `rows[t]` is the offset in `src` of the row for tap `t`. `keep` is ANDed over every 4 output
+/// bytes, which clears the channels Pillow writes as zero.
+@inline(always)
+@overflow(wrap)
+priv fn column_block(src: [u8], rows: [u64], words: [i32], low: bool, x: u64) -> simd<u8, 32> {
+    let half = std.simd.i32x8.splat(1 << 21)
+    let h0 = std.simd.i32x8.splat(0); let h1 = h0; let h2 = h0; let h3 = h0
+    let l0 = half; let l1 = half; let l2 = half; let l3 = half
+    let m = std.simd.u16x16.splat(255)
+    let e = std.simd.u16x16.splat(8)
+    let pairs = std.num.min(rows.len(), words.len()) / 2
+    for p in 0..pairs {
+        let a = std.simd.u16x16.load(src, rows[p * 2] + x)
+        let b = std.simd.u16x16.load(src, rows[p * 2 + 1] + x)
+        let wh = pair(words[p * 2])
+        let ae = u16_as_i16(a & m); let be = u16_as_i16(b & m)
+        let ao = u16_as_i16(a >> e); let bo = u16_as_i16(b >> e)
+        let p0 = zip_lo16(ae, be); let p1 = zip_hi16(ae, be)
+        let p2 = zip_lo16(ao, bo); let p3 = zip_hi16(ao, bo)
+        h0 = h0 + p0.madd(wh); h1 = h1 + p1.madd(wh)
+        h2 = h2 + p2.madd(wh); h3 = h3 + p3.madd(wh)
+        if low {
+            let wl = pair(words[p * 2 + 1])
+            l0 = l0 + p0.madd(wl); l1 = l1 + p1.madd(wl)
+            l2 = l2 + p2.madd(wl); l3 = l3 + p3.madd(wl)
+        }
+    }
+    let even = finish2(h0, l0, h1, l1)
+    let odd = finish2(h2, l2, h3, l3)
+    std.simd.u8x32.swizzle(i16_as_u8(even | (odd << std.simd.i16x16.splat(8))), std.simd.u8x32.from_array([
+        0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15, 0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15,
+    ]))
+}
+
+@inline(always)
+priv fn blend_all(src: [u8], rows: [u64], words: [i32], low: bool, mask: simd<u8, 32>, mut dst: [u8]) {
+    let n = dst.len()
+    let blocks = n / 32
+    for i in 0..blocks { (column_block(src, rows, words, low, i * 32) & mask).store(mut dst, i * 32) }
+    if blocks * 32 < n { (column_block(src, rows, words, low, n - 32) & mask).store(mut dst, n - 32) }
+}
+
+@inline
+@overflow(wrap)
+pub fn clip8(sum: i32) -> u8 {
+    let v = sum >> 22
+    if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() }
+}
+
+pub fn blend_rows(src: [u8], rows: [u64], words: [i32], low: bool, keep: u32, mut dst: [u8]) {
+    if dst.len() >= 32 {
+        let mask = i32_as_u8(std.simd.i32x8.splat(keep.to_i32()))
+        if low { blend_all(src, rows, words, true, mask, mut dst) } else { blend_all(src, rows, words, false, mask, mut dst) }
+        return
+    }
+    blend_few(src, rows, words, keep, mut dst)
+}
+
+@overflow(wrap)
+priv fn blend_few(src: [u8], rows: [u64], words: [i32], keep: u32, mut dst: [u8]) {
+    for x in 0..dst.len() {
+        let sum: i32 = 1 << 21
+        for t in 0..rows.len() {
+            let sh: i32 = if t % 2 == 0 { 16 } else { 0 }
+            let h = (words[t / 2 * 2] << sh) >> 16
+            let l = (words[t / 2 * 2 + 1] << sh) >> 16
+            sum += src[rows[t] + x].to_i32() * (h * 256 + l)
+        }
+        let shift: u32 = (x % 4).to_u32() * 8
+        dst[x] = clip8(sum) & (keep >> shift).to_u8()
+    }
+}
