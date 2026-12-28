@@ -103,6 +103,21 @@ priv fn across(w: [u8], at: [u64; 4], d: simd<f64, 4>, float: bool, cubic: bool)
     if float { across_floats(w, at, d, cubic) } else { across_ints(w, at, d, cubic) }
 }
 
+/// The source starting at each of the four rows of a window, all cut to one length. An offset checked
+/// against one is good for the others, which leaves one bounds check a window.
+@inline(always)
+priv fn window_rows(src: [u8], stride: u64) -> [[u8]; 4] {
+    let n = src.len() - stride * 3
+    [src[0..n], src[stride..stride + n], src[stride * 2..stride * 2 + n], src[stride * 3..stride * 3 + n]]
+}
+
+/// [[window_rows]] for the two rows of a bilinear window. The others are left empty.
+@inline(always)
+priv fn window_pairs(src: [u8], stride: u64) -> [[u8]; 4] {
+    let n = src.len() - stride
+    [src[0..n], src[stride..stride + n], src[0..0], src[0..0]]
+}
+
 /// Pixels `lo..hi` of row `j` of an int or float image. Windows that cross an edge go one at a time.
 @inline(always)
 priv fn wide_run(src: [u8], t: Warp, method: u32, j: u64, lo: u64, hi: u64, float: bool, cubic: bool, mut row: [u8]) {
@@ -212,8 +227,8 @@ priv fn linear_row(row: [u8], at: u64, d: simd<f64, 4>) -> simd<f64, 4> {
     a + (pixel_at(v, 1) - a) * d
 }
 
-/// One pixel of a byte image in doubles, for windows known to lie inside the source. `src` comes from
-/// `window_rows` or `window_pairs`.
+/// One pixel of a byte image in doubles, for windows known to lie inside the source. `src` holds the
+/// source from each row of a window on.
 pub fn redo_one(src: [[u8]; 4], t: Warp, j: u64, i: u64, cubic: bool, mut row: [u8]) {
     let (xin, yin) = locate(t.method, t.a, i.to_u32().to_i32().to_f64(), j.to_u32().to_i32().to_f64())
     let (u, v) = (xin - 0.5, yin - 0.5)
