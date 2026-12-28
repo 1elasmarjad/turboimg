@@ -35,7 +35,8 @@ priv fn pack_rgb_row(src: [u8], mut dst: [u8]) {
 }
 
 /// Decode at 1/`shrink` size. libjpeg rounds a shrunk size up and fills the part-pixel edge with
-/// guesses, so the last row and column are dropped as libvips does. `bands` is 1, 3, or 4 for CMYK.
+/// guesses, so the last row and column are dropped as libvips does. `bands` is 1, 3, or 4 for CMYK, whose
+/// inks files store upside down whether or not they say so.
 pub fn jpeg_pixels(d: [u8], shrink: u64, bands: u64, care: Care) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
     let h = turboimg.jpeg.new_header()
     if turboimg.jpeg.open_image(d, mut h) != turboimg.OK {
@@ -45,7 +46,7 @@ pub fn jpeg_pixels(d: [u8], shrink: u64, bands: u64, care: Care) -> Img needs { 
     let ph = (h.h + shrink - 1) / shrink
     let w = std.num.max(1, h.w / shrink)
     let rows = std.num.max(1, h.h / shrink)
-    let out: u32 = if bands == 1 { turboimg.jpeg.OUT_L } else if bands == 4 { if h.adobe { turboimg.jpeg.OUT_CMYK_INV } else { turboimg.jpeg.OUT_CMYK } } else { turboimg.jpeg.OUT_RGBX }
+    let out: u32 = if bands == 1 { turboimg.jpeg.OUT_L } else if bands == 4 { turboimg.jpeg.OUT_CMYK_INV } else { turboimg.jpeg.OUT_RGBX }
     let px: u64 = if bands == 1 { 1 } else { 4 }
     let dst: Vec<u8> = Vec.filled(pw * px * ph, 0)
     let n = if h.many { 0u64 } else { turboimg.jpeg.scratch_words(h, d.len() - h.pos, std.tasks.Tasks.width()) }

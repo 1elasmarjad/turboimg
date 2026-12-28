@@ -496,7 +496,7 @@ priv fn tiff_palette(p: TiffPage, raw: [f32], bands: u64, space: Space) -> Img {
 priv fn tiff_jpeg(d: [u8], p: TiffPage, care: Care) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
     let across = (p.w + p.bw - 1) / p.bw
     let down = (p.h + p.bh - 1) / p.bh
-    let bands: u64 = if p.samples == 1 { 1 } else { 3 }
+    let bands: u64 = if p.samples == 1 || p.samples == 4 { p.samples } else { 3 }
     let out: Vec<u8> = Vec.filled(p.w * p.h * bands, 0)
     for ty in 0..down {
         for tx in 0..across {
@@ -523,5 +523,7 @@ priv fn tiff_jpeg(d: [u8], p: TiffPage, care: Care) -> Img needs { std.tasks.Tas
             }
         }
     }
-    Img.of_u8(p.w, p.h, bands, if bands == 1 { .Bw } else { .Srgb }, move out)
+    // Inside a TIFF, inks are stored the right way up.
+    if bands == 4 { for i in 0..out.len() { out[i] = 255 - out[i] } }
+    Img.of_u8(p.w, p.h, bands, if bands == 1 { .Bw } else if bands == 4 { .Cmyk } else { .Srgb }, move out)
 }
