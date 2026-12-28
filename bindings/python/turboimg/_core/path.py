@@ -74,10 +74,18 @@ class _Coordinates:
                 raise ValueError("incorrect coordinate type") from None
 
 
-def flatten(data) -> array:
-    """Any coordinate argument as x, y doubles, with Pillow's rules, quirks and errors."""
+def failed(pending: Exception) -> SystemError:
+    """What Python makes of a C call that finished although a coordinate had failed in it."""
+    e = SystemError("the call returned a result with an exception set")
+    e.__cause__ = pending
+    return e
+
+
+def flatten(data) -> tuple[array, Exception | None]:
+    """Any coordinate argument as x, y doubles, with Pillow's rules, quirks and errors. The second
+    value is an error C goes on from, with -1 for the number: raise `failed(it)` when done."""
     if isinstance(data, Path):
-        return data._xy[:]
+        return data._xy[:], None
     try:
         view = memoryview(data)
     except (TypeError, BufferError):
@@ -86,11 +94,9 @@ def flatten(data) -> array:
         if not view.c_contiguous:
             raise ValueError("ndarray is not C-contiguous")
         raw = bytes(view)
-        return array("d", array("f", raw[: len(raw) // 8 * 8]))
+        return array("d", array("f", raw[: len(raw) // 8 * 8])), None
     c = _Coordinates(data)
-    if c.pending is not None:
-        raise SystemError("a coordinate returned a result with an exception set") from c.pending
-    return c.xy
+    return c.xy, c.pending
 
 
 def _address(a: array) -> int:
@@ -112,7 +118,9 @@ class Path:
                 raise MemoryError
             self._xy = array("d", bytes(16)) * count
         else:
-            self._xy = flatten(data)
+            self._xy, pending = flatten(data)
+            if pending is not None:
+                raise failed(pending)
 
     def __len__(self) -> int:
         return len(self._xy) // 2
@@ -144,22 +152,24 @@ class Path:
         new._xy = xy[2 * start : 2 * stop]
         return new
 
-    def __setitem__(self, i, op) -> None:
+    def _target(self, i) -> int:
+        """The index an assignment means."""
         if not hasattr(type(i), "__index__"):
             raise TypeError(f"sequence index must be integer, not '{type(i).__name__}'")
-        i = operator.index(i)
-        n = len(self._xy) // 2
-        if i < 0:
-            i += n
-        if i < 0 or i >= n:
-            raise IndexError("path assignment index out of range")
-        self._xy[2 * i], self._xy[2 * i + 1] = parse(op, "dd")
-
-    def __delitem__(self, i) -> None:
-        i = operator.index(i)
+        kind, i = type(i).__name__, operator.index(i)
+        if not -(2**63) <= i < 2**63:
+            raise IndexError(f"cannot fit '{kind}' into an index-sized integer")
         n = len(self._xy) // 2
         if not -n <= i < n:
             raise IndexError("path assignment index out of range")
+        return i % n
+
+    def __setitem__(self, i, op) -> None:
+        i = self._target(i)
+        self._xy[2 * i], self._xy[2 * i + 1] = parse(op, "dd")
+
+    def __delitem__(self, i) -> None:
+        self._target(i)
         raise TypeError("cannot delete from path")
 
     @property
@@ -218,7 +228,8 @@ class Path:
         xy = self._xy
         if not xy:
             return
-        check(lib.ti_path_transform(_address(xy), len(xy), _address(array("d", m)), 6))
+        matrix = array("d", m)
+        check(lib.ti_path_transform(_address(xy), len(xy), _address(matrix), 6))
         if wrap != 0.0:
             for i in range(0, len(xy), 2):
                 xy[i] = _fmod(xy[i], wrap)
@@ -260,7 +271,7 @@ class Outline:
         points = array("f", (*self._at, *parse(args, "ffffff")))
         sides, end = (ctypes.c_int32 * 128)(), (ctypes.c_float * 2)()
         check(lib.ti_outline_curve(_address(points), 8, ctypes.addressof(sides), 128, ctypes.addressof(end), 2))
-        self.sides.frombytes(sides)
+        self.sides.frombytes(bytes(sides))
         self._at = tuple(end)
 
     def close(self) -> None:
@@ -270,6 +281,8 @@ class Outline:
     def transform(self, *args) -> None:
         # Pillow transforms the edges into a buffer it then frees, so what is left is no edges.
         parse(args, "(dddddd)")
+        if not self.sides:  # and it takes an empty buffer for a failed allocation
+            raise failed(MemoryError())
         del self.sides[:]
 
 

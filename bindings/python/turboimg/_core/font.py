@@ -69,7 +69,7 @@ class ImagingFont:
 
     def getmask(self, text, mode="", /):
         if type(mode) is not str:
-            parse((mode,), "s")
+            parse((text, mode), "O|s:getmask", b"")
         raw = _bytes(text)
         src = self.bitmap
         im = type(src)(src.mode, (self._width(raw), self.ysize))

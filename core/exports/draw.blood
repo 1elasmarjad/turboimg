@@ -14,10 +14,10 @@ pub struct DrawShape {
     size: u64
     /// The ink's four bytes, as Pillow's `getink` leaves them.
     ink: u32
-    /// Operation, pixel kind, fill flag and exact flag, a byte each.
+    /// Operation, pixel kind, nothing and exact flag, a byte each.
     what: u32
     width: i32
-    spare: i32
+    fill: i32
 }
 
 const OP_LINE: u32 = 0
@@ -118,7 +118,7 @@ pub fn ti_draw_shape(mut px: [u8], s: DrawShape) -> i32 {
     }
     let st = corners_status(s)
     if st != turboimg.OK { return st }
-    let fill = ((s.what >> 16) & 255) != 0
+    let fill = s.fill != 0
     if op == OP_RECT {
         let b = turboimg.ops.draw.block_of(x0, y0, x1, y1)
         if fill {
@@ -164,7 +164,7 @@ pub fn ti_draw_arc(mut px: [u8], s: DrawShape, t: [f64]) -> i32 {
     let x1 = turboimg.ops.draw.c_int(s.x1)
     let y1 = turboimg.ops.draw.c_int(s.y1)
     let op = s.what & 255
-    let fill = ((s.what >> 16) & 255) != 0
+    let fill = s.fill != 0
     let jobs: [turboimg.ops.draw.Job; 4] = [turboimg.ops.draw.NO_JOB; 4]
     let n = if op == OP_ARC {
         turboimg.ops.draw.arc_jobs(x0, y0, x1, y1, s.width, t, mut jobs)
@@ -215,7 +215,7 @@ pub fn ti_draw_path(mut px: [u8], s: DrawShape, xy: [f64], mask: [u8]) -> i32 {
         }
         return turboimg.OK
     }
-    if op == OP_POLYGON && ((s.what >> 16) & 255) != 0 {
+    if op == OP_POLYGON && s.fill != 0 {
         if n <= 2 * turboimg.ops.draw.FEW {
             let e: [turboimg.ops.draw.Edge; 16] = [turboimg.ops.draw.NO_EDGE; 16]
             let k = turboimg.ops.draw.polygon_edges(ints, mut e)
