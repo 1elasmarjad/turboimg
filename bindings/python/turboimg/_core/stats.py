@@ -3,6 +3,8 @@ effects, gradients."""
 from __future__ import annotations
 
 import ctypes
+import functools
+import itertools
 import math
 import mmap
 import operator
@@ -270,6 +272,67 @@ def getcolors(self, maxcolors):
     return list(zip(counts, zip(*(raw[b::8] for b in bands))))
 
 
+# -- effects and gradients -----------------------------------------------------------------------
+_draws = itertools.count(1)  # C's rand() is unseeded too: each call differs, each process repeats
+
+
+def effect_mandelbrot(size=(512, 512), extent=(-3.0, -2.5, 2.0, 2.5), quality=100):
+    w, h = map(_int, size)
+    x0, y0, x1, y1 = map(float, extent)
+    quality = _int(quality)
+    width, height = x1 - x0, y1 - y0
+    if width < 0 or height < 0 or quality < 2:
+        raise ValueError("unrecognized argument value")
+    out = ImagingCore("L", (w, h), zero=False)
+
+    def step(length, n):  # C divides by zero for a single row or column
+        return length / n if n else math.copysign(math.inf, length) if length else math.nan
+
+    check(lib.ti_mandelbrot(w, h, x0, y0, step(width, w - 1), step(height, h - 1), quality, out.buf.ptr, out.nbytes))
+    return out
+
+
+def effect_noise(size, sigma=128.0):
+    w, h = map(_int, size)
+    out = ImagingCore("L", (w, h), zero=False)
+    check(lib.ti_noise(w, h, sigma, next(_draws), out.buf.ptr, out.nbytes))
+    return out
+
+
+def effect_spread(self, distance):
+    distance = _int(distance)
+    if distance == 0 or not self.nbytes:
+        return self.copy()
+    out, n = self.like(), self.nbytes
+    check(lib.ti_spread(self.buf.ptr, n, self.xsize, self.ysize, self.pixelsize, distance, next(_draws), out.buf.ptr, n))
+    if self.palette is not None:
+        out.palette = self.palette.copy()
+    return out
+
+
+@functools.cache
+def _gradient(radial, mode):
+    out = ImagingCore(mode, (256, 256), zero=False)
+    check(lib.ti_gradient(radial, {UINT8: 0, INT32: 1, FLOAT32: 2}[out.type], out.buf.ptr, out.nbytes))
+    return out
+
+
+def _fresh_gradient(radial, mode):
+    if not isinstance(mode, str):
+        raise TypeError(f"argument 1 must be str, not {type(mode).__name__}")
+    if mode not in ("1", "F", "I", "L", "P"):
+        raise _wrong_mode()
+    return _gradient(radial, mode).copy()
+
+
+def linear_gradient(mode):
+    return _fresh_gradient(0, mode)
+
+
+def radial_gradient(mode):
+    return _fresh_gradient(1, mode)
+
+
 def install(cls, module) -> None:
     cls.chop_invert = chop_invert
     cls.chop_add, cls.chop_subtract = chop_add, chop_subtract
@@ -277,6 +340,7 @@ def install(cls, module) -> None:
         setattr(cls, "chop_" + name, _binary_chop(name, op))
     for name, op in (("and", 7), ("or", 8), ("xor", 9)):
         setattr(cls, "chop_" + name, _binary_chop(name, op, bilevel=True))
-    for f in (histogram, entropy, getbbox, getprojection, getextrema, band_extrema, getcolors):
+    for f in (histogram, entropy, getbbox, getprojection, getextrema, band_extrema, getcolors, effect_spread):
         setattr(cls, f.__name__, f)
-    module.blend, module.alpha_composite = blend, alpha_composite
+    for f in (blend, alpha_composite, effect_mandelbrot, effect_noise, linear_gradient, radial_gradient):
+        setattr(module, f.__name__, f)

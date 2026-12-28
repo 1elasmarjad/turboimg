@@ -109,3 +109,28 @@ method("getcolors", "RGB", 1 << 24, label="getcolors all")
 def _(P, im):
     s = P.ImageStat.Stat(im)
     return s.mean, s.stddev
+
+
+# -- generated images -----------------------------------------------------------------------------
+@case("stats", "effect_mandelbrot", lambda P, size: size)
+def _(P, size):
+    return P.Image.effect_mandelbrot(size, (-3, -2.5, 2, 2.5), 100)
+
+
+@case("stats", "effect_noise", lambda P, size: size)
+def _(P, size):
+    return P.Image.effect_noise(size, 50)
+
+
+method("effect_spread", "RGB", 20)
+method("effect_spread", "L", 20)
+
+
+@case("stats", "linear_gradient L", lambda P, size: None)
+def _(P, _none):
+    return P.Image.linear_gradient("L")
+
+
+@case("stats", "radial_gradient L", lambda P, size: None)
+def _(P, _none):
+    return P.Image.radial_gradient("L")

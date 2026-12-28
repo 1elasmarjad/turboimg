@@ -118,3 +118,37 @@ pub fn ti_getcolors(src: [u8], mask: u32, limit: u64, mut table: [u64], mut out:
     out[0] = provide { std.tasks.PoolTasks } { turboimg.ops.get_colors(src, mask, limit, mut table) }
     turboimg.OK
 }
+
+/// `quality` below 2 or a negative extent is the caller's error to report.
+@export("ti_mandelbrot")
+pub fn ti_mandelbrot(w: u64, h: u64, x0: f64, y0: f64, dx: f64, dy: f64, quality: i32, mut dst: [u8]) -> i32 {
+    if quality < 2 || !rows_fit(dst.len(), w, w, h) { return turboimg.BAD_ARG }
+    if w == 0 || h == 0 { return turboimg.OK }
+    provide { std.tasks.PoolTasks } { turboimg.ops.mandelbrot(turboimg.ops.Plane { x0, y0, dx, dy, quality }, w, h, mut dst) }
+    turboimg.OK
+}
+
+@export("ti_noise")
+pub fn ti_noise(w: u64, h: u64, sigma: f32, seed: u64, mut dst: [u8]) -> i32 {
+    if !rows_fit(dst.len(), w, w, h) { return turboimg.BAD_ARG }
+    if w == 0 || h == 0 { return turboimg.OK }
+    provide { std.tasks.PoolTasks } { turboimg.ops.noise(sigma, seed, w, h, mut dst) }
+    turboimg.OK
+}
+
+@export("ti_spread")
+pub fn ti_spread(src: [u8], w: u64, h: u64, px: u64, distance: i32, seed: u64, mut dst: [u8]) -> i32 {
+    if px != 1 && px != 2 && px != 4 || w > 0x3fff_ffff { return turboimg.BAD_ARG }
+    if !rows_fit(src.len(), w * px, w * px, h) || !rows_fit(dst.len(), w * px, w * px, h) { return turboimg.BAD_ARG }
+    if w == 0 || h == 0 { return turboimg.OK }
+    provide { std.tasks.PoolTasks } { turboimg.ops.spread(distance.to_i64(), seed, w, h, px, src, mut dst) }
+    turboimg.OK
+}
+
+/// A 256x256 gradient of bytes (0), i32 (1) or f32 (2).
+@export("ti_gradient")
+pub fn ti_gradient(radial: u32, kind: u32, mut dst: [u8]) -> i32 {
+    if kind > 2 || dst.len() < (if kind == 0 { 65536 } else { 262144 }) { return turboimg.BAD_ARG }
+    turboimg.ops.gradient(radial != 0, kind, mut dst)
+    turboimg.OK
+}
