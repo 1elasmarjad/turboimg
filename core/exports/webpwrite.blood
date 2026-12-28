@@ -1,0 +1,110 @@
+/// WebP encoding entry points. Each writes a chunk's contents and says how long they are.
+namespace turboimg.exports
+
+/// libwebp's limit, for each side.
+priv const WEBP_WIDEST: u64 = 16383
+
+priv fn webp_deliver(body: [u8], mut out: [u8], mut len: [u64], which: u64) -> i32 {
+    len[which] = body.len()
+    if body.len() > out.len() { return turboimg.TOO_SMALL }
+    std.slice.copy_bytes(mut out[0..body.len()], body)
+    turboimg.OK
+}
+
+priv fn webp_input_ok(px: [u8], w: u64, h: u64) -> bool {
+    w > 0 && h > 0 && w <= WEBP_WIDEST && h <= WEBP_WIDEST && px.len() >= w * h * 4
+}
+
+/// The `VP8L` chunk for `px`, in `out`, its length in `len[0]`. `alpha` 0 ignores the fourth byte. When
+/// `out` is too small the length is still right.
+@export("ti_webp_lossless_encode")
+pub fn ti_webp_lossless_encode(px: [u8], w: u64, h: u64, alpha: i32, exact: i32, mut out: [u8], mut len: [u64]) -> i32 {
+    if !webp_input_ok(px, w, h) || len.len() < 1 { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } {
+        let src = std.Vec.zeroed_u8(w * h * 4)
+        turboimg.webp.webp_source(px, w, h, alpha != 0, exact != 0, mut src)
+        let body = turboimg.webp.webp_lossless(move src, w, h) ?? return turboimg.UNSUPPORTED
+        webp_deliver(body, mut out, mut len, 0)
+    }
+}
+
+/// The `ALPH` chunk for `px` in the start of `out`, if any pixel is clear, then the `VP8 ` chunk. `len`
+/// gets both lengths; the first is 0 without alpha.
+@export("ti_webp_lossy_encode")
+pub fn ti_webp_lossy_encode(
+    px: [u8], w: u64, h: u64, alpha: i32, exact: i32, quality: f64, alpha_quality: i32, method: u32, smooth: i32,
+    mut out: [u8], mut len: [u64],
+) -> i32 {
+    if !webp_input_ok(px, w, h) || len.len() < 2 { return turboimg.BAD_ARG }
+    if !(quality >= 0.0 && quality <= 100.0) || alpha_quality < 0 || alpha_quality > 100 || method > 6 { return turboimg.BAD_ARG }
+    if smooth < 0 || smooth > 100 { return turboimg.BAD_ARG }
+    let how = turboimg.webp.WebpHow { quality, alpha: alpha_quality.to_i64(), method: method.to_u64(), smooth }
+    provide { std.tasks.PoolTasks } {
+        let src = px[0..w * h * 4]
+        let clear = alpha != 0 && turboimg.webp.webp_any_clear(src)
+        let packed: Vec<u8> = Vec.new()
+        if clear { packed = turboimg.webp.webp_alpha(src, w, h, how.alpha) ?? return turboimg.UNSUPPORTED }
+        // Without alpha the colours are averaged as they are, so the fourth byte has to be 255.
+        let full: Vec<u8> = Vec.new()
+        if !clear && turboimg.webp.webp_any_clear(src) {
+            full = std.Vec.zeroed_u8(w * h * 4)
+            turboimg.webp.webp_source(src, w, h, false, true, mut full)
+        }
+        let body = turboimg.webp.webp_lossy(if full.len() > 0 { full.view_of() } else { src }, w, h, clear, exact != 0, how)
+        if body.len() == 0 { return turboimg.UNSUPPORTED }
+        len[0] = packed.len()
+        len[1] = body.len()
+        if packed.len() + body.len() > out.len() { return turboimg.TOO_SMALL }
+        std.slice.copy_bytes(mut out[0..packed.len()], packed)
+        std.slice.copy_bytes(mut out[packed.len()..packed.len() + body.len()], body)
+        turboimg.OK
+    }
+}
+
+/// A copy of `px` for the animation encoder to keep, with the fourth byte 255 when `alpha` is 0.
+@export("ti_webp_canvas")
+pub fn ti_webp_canvas(px: [u8], w: u64, h: u64, alpha: i32, mut out: [u8]) -> i32 {
+    if !webp_input_ok(px, w, h) || out.len() < w * h * 4 { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.webp.webp_source(px, w, h, alpha != 0, true, mut out) }
+    turboimg.OK
+}
+
+/// The part of a frame that changed, for the animation encoder. `rect` (x, y, width, height) is where to
+/// look, and shrinks to what differs. Colours up to `slack` / alpha apart count as the same; `slack` 0
+/// asks for equal pixels.
+@export("ti_webp_changed")
+pub fn ti_webp_changed(prev: [u8], now: [u8], w: u64, h: u64, slack: u32, mut rect: [u64]) -> i32 {
+    if !webp_input_ok(prev, w, h) || !webp_input_ok(now, w, h) || rect.len() < 4 || slack > 65025 { return turboimg.BAD_ARG }
+    let r = turboimg.webp.WebpRect { x: rect[0], y: rect[1], w: rect[2], h: rect[3] }
+    if !turboimg.webp.webp_rect_fits(r, w, h) { return turboimg.BAD_ARG }
+    let c = provide { std.tasks.PoolTasks } { turboimg.webp.webp_changed(prev, now, w, r, slack) }
+    rect[0] = c.x
+    rect[1] = c.y
+    rect[2] = c.w
+    rect[3] = c.h
+    turboimg.OK
+}
+
+/// Cuts rectangle (`x`, `y`, `rw`, `rh`) out of `now` for a frame shown over `prev`. When what is new
+/// can be blended over what is there, parts that stay the same are made clear, which packs better:
+/// single equal pixels when `slack` is 0, else whole 8x8 blocks of similar ones. Returns 2 if the
+/// frame needs blending and 1 if not. With `prev` empty it is a plain cut.
+@export("ti_webp_cut")
+pub fn ti_webp_cut(prev: [u8], now: [u8], w: u64, h: u64, x: u64, y: u64, rw: u64, rh: u64, slack: u32, mut out: [u8]) -> i32 {
+    if !webp_input_ok(now, w, h) || (prev.len() > 0 && !webp_input_ok(prev, w, h)) || slack > 65025 { return turboimg.BAD_ARG }
+    let r = turboimg.webp.WebpRect { x, y, w: rw, h: rh }
+    if !turboimg.webp.webp_rect_fits(r, w, h) || out.len() < rw * rh * 4 { return turboimg.BAD_ARG }
+    for j in 0..rh { std.slice.copy_bytes(mut out[j * rw * 4..(j + 1) * rw * 4], now[((y + j) * w + x) * 4..((y + j) * w + x + rw) * 4]) }
+    if prev.len() == 0 || !turboimg.webp.webp_blendable(prev, now, w, r, slack) { return turboimg.OK }
+    if slack == 0 { turboimg.webp.webp_clear_same(prev, w, r, mut out) } else { turboimg.webp.webp_clear_blocks(prev, now, w, r, slack, mut out) }
+    2
+}
+
+/// How many colours rectangle (`x`, `y`, `rw`, `rh`) has, in `count[0]`: up to 256, or 257 for more.
+@export("ti_webp_colors")
+pub fn ti_webp_colors(px: [u8], w: u64, h: u64, x: u64, y: u64, rw: u64, rh: u64, mut count: [u64]) -> i32 {
+    let r = turboimg.webp.WebpRect { x, y, w: rw, h: rh }
+    if !webp_input_ok(px, w, h) || !turboimg.webp.webp_rect_fits(r, w, h) || count.len() < 1 { return turboimg.BAD_ARG }
+    count[0] = turboimg.webp.webp_colors(px, w, r)
+    turboimg.OK
+}

@@ -1,0 +1,156 @@
+/// Codecs that carry bytes as hex digits: XBM, EPS image data and the plain hex decoder.
+namespace turboimg.hextext
+
+const DIGITS: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+const NO: u8 = 255
+
+/// Value of a hex digit, or `NO`.
+@inline
+@overflow(wrap)
+priv fn hex(c: u8) -> u8 {
+    let d = c - 48
+    let l = (c | 32) - 97
+    if d < 10 { d } else if l < 6 { l + 10 } else { NO }
+}
+
+/// Pairs of digits; a character that doesn't start a pair is skipped. Returns the new `pos` and the
+/// input used.
+@overflow(wrap)
+pub fn hex_decode(src: [u8], total: u64, start: u64, mut out: [u8]) -> (u64, u64) {
+    let pos = start
+    let at: u64 = 0
+    while pos < total && at + 2 <= src.len() {
+        let a = hex(src[at])
+        let b = hex(src[at + 1])
+        if a == NO || b == NO {
+            at += 1
+            continue
+        }
+        out[pos] = a << 4 | b
+        pos += 1
+        at += 2
+    }
+    (pos, at)
+}
+
+/// The two characters after each `x`. `seen` says an `x` was found at the end of the last call and its
+/// digits had not arrived. Anything that isn't a digit counts as zero.
+@overflow(wrap)
+pub fn xbm_decode(src: [u8], total: u64, start: u64, seen: bool, mut out: [u8]) -> (u64, u64, bool) {
+    let pos = start
+    let at: u64 = 0
+    let have = seen
+    while pos < total {
+        if !have {
+            while at < src.len() && src[at] != 120 { at += 1 }
+            if at == src.len() { return (pos, at, false) }
+            have = true
+        }
+        if at + 3 > src.len() { return (pos, at, true) }
+        let a = hex(src[at + 1])
+        let b = hex(src[at + 2])
+        out[pos] = (if a == NO { 0 } else { a << 4 }) | (if b == NO { 0 } else { b })
+        pos += 1
+        at += 3
+        have = false
+    }
+    (pos, at, false)
+}
+
+const XBM_LINE: u64 = 15 // bytes per line of an XBM
+const XBM_WIDE: u64 = 15 * 5 + 1
+
+pub fn xbm_size(n: u64) -> u64 { if n == 0 { 0 } else { n * 5 + (n - 1) / XBM_LINE } }
+
+/// Writes `0xHH,` for every byte, 15 to a line. Every line has the same length, so they fill in parallel.
+@overflow(wrap)
+pub fn xbm_encode(src: [u8], mut out: [u8]) needs { std.tasks.Tasks } {
+    let n = src.len()
+    let step = turboimg.par.chunk_bytes(XBM_WIDE, n / XBM_LINE + 1, 2, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[0..xbm_size(n)], step) { i, mut band =>
+        let from = i * (step / XBM_WIDE) * XBM_LINE
+        let left = std.num.min(n - from, step / XBM_WIDE * XBM_LINE)
+        let to: u64 = 0
+        for k in 0..left {
+            let v = src[from + k]
+            band[to] = 48
+            band[to + 1] = 120
+            band[to + 2] = DIGITS[v >> 4]
+            band[to + 3] = DIGITS[v & 15]
+            to += 4
+            if to < band.len() { band[to] = 44 }
+            to += 1
+            if k % XBM_LINE == XBM_LINE - 1 {
+                if to < band.len() { band[to] = 10 }
+                to += 1
+            }
+        }
+    }
+    out[xbm_size(n) - 1] = 10
+}
+
+const EPS_LINE: u64 = 39 // bytes per line of an EPS image
+const EPS_WIDE: u64 = 79
+
+pub fn eps_size(n: u64) -> u64 { if n == 0 { 0 } else { n * 2 + (n - 1) / EPS_LINE } }
+
+/// Writes the bytes of `h` rows as hex, 39 to a line. `skip` leaves out every fourth byte, which is
+/// padding in a three-channel image.
+@overflow(wrap)
+pub fn eps_encode(src: [u8], stride: u64, row: u64, h: u64, skip: bool, mut out: [u8]) needs { std.tasks.Tasks } {
+    let kept = if skip { row / 4 * 3 } else { row }
+    let n = kept * h
+    let step = turboimg.par.chunk_bytes(EPS_WIDE, n / EPS_LINE + 1, 2, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[0..eps_size(n)], step) { i, mut band =>
+        let first = i * (step / EPS_WIDE) * EPS_LINE
+        let left = std.num.min(n - first, step / EPS_WIDE * EPS_LINE)
+        let y = first / kept
+        let x = first % kept
+        let to: u64 = 0
+        let column: u64 = 0
+        while left > 0 {
+            let run = std.num.min(std.num.min(kept - x, EPS_LINE - column), left)
+            let base = y * stride
+            if skip {
+                let p = x / 3
+                let c = x % 3
+                for k in 0..run {
+                    put_hex(mut band, to + k * 2, src[base + p * 4 + c])
+                    c += 1
+                    if c == 3 {
+                        c = 0
+                        p += 1
+                    }
+                }
+            } else {
+                put_hexes(mut band, to, src, base + x, run)
+            }
+            to += run * 2
+            x += run
+            column += run
+            left -= run
+            if x == kept {
+                x = 0
+                y += 1
+            }
+            if column == EPS_LINE {
+                column = 0
+                if to < band.len() { band[to] = 10 }
+                to += 1
+            }
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn put_hex(mut out: [u8], at: u64, v: u8) {
+    out[at] = DIGITS[v >> 4]
+    out[at + 1] = DIGITS[v & 15]
+}
+
+@inline
+@overflow(wrap)
+priv fn put_hexes(mut out: [u8], at: u64, src: [u8], from: u64, n: u64) {
+    for k in 0..n { put_hex(mut out, at + k * 2, src[from + k]) }
+}

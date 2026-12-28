@@ -1,0 +1,74 @@
+/// BC1 to BC5: a palette of a few interpolated values per 4x4 block, and an index per pixel.
+///
+/// Every `block` function here and beside it returns the 16 pixels of one block, R in the low byte.
+namespace turboimg.bcn
+
+pub const OPAQUE: u32 = 0xff00_0000
+
+/// 5-6-5 colour to 8 bits a channel, the top bits repeated below.
+@inline
+@overflow(wrap)
+priv fn wide(c: u32) -> u32 {
+    let r = c >> 11 << 3
+    let g = (c >> 5 & 63) << 2
+    let b = (c & 31) << 3
+    (r | r >> 5) | (g | g >> 6) << 8 | (b | b >> 5) << 16
+}
+
+/// `(a * i + b * j) / (i + j)` for each colour channel.
+@inline
+@overflow(wrap)
+priv fn mix(a: u32, b: u32, i: u32, j: u32) -> u32 {
+    let d = i + j
+    let r = ((a & 255) * i + (b & 255) * j) / d
+    let g = ((a >> 8 & 255) * i + (b >> 8 & 255) * j) / d
+    let u = ((a >> 16 & 255) * i + (b >> 16 & 255) * j) / d
+    r | g << 8 | u << 16
+}
+
+/// The colour half of BC1, BC2 and BC3. With `alpha` the block always has four colours.
+@inline
+@overflow(wrap)
+pub fn colour_block(v: u64, alpha: bool) -> [u32; 16] {
+    let c0 = (v & 0xffff).to_u32()
+    let c1 = (v >> 16 & 0xffff).to_u32()
+    let a = wide(c0)
+    let b = wide(c1)
+    let p = if c0 > c1 || alpha {
+        [a | OPAQUE, b | OPAQUE, mix(a, b, 2, 1) | OPAQUE, mix(a, b, 1, 2) | OPAQUE]
+    } else {
+        [a | OPAQUE, b | OPAQUE, mix(a, b, 1, 1) | OPAQUE, 0]
+    }
+    let out = [0u32; 16]
+    let bits = v >> 32
+    for i in 0..16 {
+        out[i] = p[bits & 3]
+        bits = bits >> 2
+    }
+    out
+}
+
+/// The 8-byte block BC3 uses for alpha, and BC4 and BC5 for each channel, as 16 values.
+@inline
+@overflow(wrap)
+pub fn ramp_block(v: u64, signed: bool) -> [u8; 16] {
+    let flip: u32 = if signed { 128 } else { 0 }
+    let a0 = (v & 255).to_u32() ^ flip
+    let a1 = (v >> 8 & 255).to_u32() ^ flip
+    let p = [0u8; 8]
+    p[0] = a0.to_u8()
+    p[1] = a1.to_u8()
+    if a0 > a1 {
+        for i in 1u32..7 { p[i + 1] = (((7 - i) * a0 + i * a1) / 7).to_u8() }
+    } else {
+        for i in 1u32..5 { p[i + 1] = (((5 - i) * a0 + i * a1) / 5).to_u8() }
+        p[7] = 255
+    }
+    let out = [0u8; 16]
+    let bits = v >> 16
+    for i in 0..16 {
+        out[i] = p[bits & 7]
+        bits = bits >> 3
+    }
+    out
+}

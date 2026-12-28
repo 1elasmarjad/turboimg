@@ -1,0 +1,217 @@
+/// BC1, BC2, BC3 and BC5 encoding. Pillow takes the smallest and largest 5-6-5 values of a block as its
+/// end colours and picks each index by thresholds on a sum of ratios, in single precision. The ratios
+/// are kept as they are so the bytes stay the same.
+namespace turboimg.bcn
+
+/// Pixels to encode: `w` by `h`, `pixel` bytes each. `alpha` says byte 3 of a pixel is transparency.
+@derive(Copy)
+pub struct Source { w: u64, h: u64, stride: u64, pixel: u64, alpha: bool }
+
+/// A block's 16 pixels as RGBA, zero where the block hangs over the edge, and which of them exist.
+@derive(Copy)
+priv struct Cell { px: [u32; 16], real: u32 }
+
+@inline
+@overflow(wrap)
+priv fn read_cell(im: [u8], s: Source, bx: u64, by: u64) -> Cell {
+    let px = [0u32; 16]
+    let cols = std.num.min(4, s.w - bx * 4)
+    let rows = std.num.min(4, s.h - by * 4)
+    for j in 0..rows {
+        let at = (by * 4 + j) * s.stride + bx * 4 * s.pixel
+        for i in 0..cols {
+            px[j * 4 + i] = if s.pixel == 4 { std.bytes.load_u32_le(im, at + i * 4) } else {
+                // One byte per pixel: the colour is grey, and "channel 1" is the next byte along.
+                let v = im[at + i].to_u32()
+                v * 0x10101
+            }
+        }
+    }
+    let line = (1u32 << cols.to_u32()) - 1
+    let real = line | line << 4 | line << 8 | line << 12
+    Cell { px, real: if rows == 4 { real } else { real & ((1 << (rows * 4).to_u32()) - 1) } }
+}
+
+@inline
+@overflow(wrap)
+priv fn narrow565(p: u32) -> u32 { (p >> 3 & 31) << 11 | (p >> 10 & 63) << 5 | p >> 19 & 31 }
+
+/// Spreads 16 bits to the even bits of 32.
+@inline
+@overflow(wrap)
+priv fn spread(m: u32) -> u32 {
+    let x = (m | m << 8) & 0x00ff_00ff
+    x = (x | x << 4) & 0x0f0f_0f0f
+    x = (x | x << 2) & 0x3333_3333
+    (x | x << 1) & 0x5555_5555
+}
+
+/// Adds `|channel - low| / |high - low|` for eight pixels, or nothing when the ends agree.
+@inline
+@overflow(wrap)
+priv fn add_ratio(sum: simd<f32, 8>, px: simd<u32, 8>, shift: u32, low: u32, high: u32) -> simd<f32, 8> {
+    let a = low >> shift & 255
+    let b = high >> shift & 255
+    if a == b { return sum }
+    let c = std.simd.u32x8.to_f32((px >> std.simd.u32x8.splat(shift)) & std.simd.u32x8.splat(255))
+    let d = std.simd.f32x8.abs(c - std.simd.f32x8.splat(a.to_f32()))
+    sum + d / std.simd.f32x8.splat(if a > b { a - b } else { b - a }.to_f32())
+}
+
+/// The colour block. `hidden` marks fully transparent pixels, which force the three-colour form.
+@overflow(wrap)
+priv fn encode_colour(c: Cell, hidden: u32) -> u64 {
+    let low: u32 = 0xffff
+    let high: u32 = 0
+    let seen = c.real & ~hidden
+    for i in 0..16 {
+        if seen >> i.to_u32() & 1 != 0 {
+            let v = narrow565(c.px[i])
+            low = std.num.min(low, v)
+            high = std.num.max(high, v)
+        }
+    }
+    if seen == 0 { low = 0 }
+    let ends = if hidden != 0 { low | high << 16 } else { high | low << 16 }
+    let a = wide(low)
+    let b = wide(high)
+    let index: u32 = 0
+    if a != b {
+        let parts: u32 = 0
+        for k in 0u32..3 { if (a ^ b) >> (k * 8) & 255 != 0 { parts += 1 } }
+        let scale = std.simd.f32x8.splat((if hidden != 0 { 4 } else { 6 } / parts).to_f32())
+        let below1: u32 = 0
+        let below3: u32 = 0
+        let below5: u32 = 0
+        for half in 0..2 {
+            let px = std.simd.u32x8.load_slice(c.px, half * 8)
+            let sum = add_ratio(std.simd.f32x8.splat(0.0), px, 0, a, b)
+            sum = add_ratio(sum, px, 8, a, b)
+            sum = add_ratio(sum, px, 16, a, b) * scale
+            let sh = (half * 8).to_u32()
+            below1 = below1 | (sum < std.simd.f32x8.splat(1.0)).bitmask() << sh
+            below3 = below3 | (sum < std.simd.f32x8.splat(3.0)).bitmask() << sh
+            below5 = below5 | (sum < std.simd.f32x8.splat(5.0)).bitmask() << sh
+        }
+        index = if hidden != 0 { spread(~below3 & 0xffff) | spread(below3 & ~below1) << 1 }
+            else { spread(below3) | spread(below5 & ~below1) << 1 }
+    }
+    if hidden != 0 {
+        let h = spread(hidden)
+        index = index | h | h << 1
+    }
+    ends.to_u64() | index.to_u64() << 32
+}
+
+/// A channel as BC3 stores alpha. Values 0 and 255 have indices of their own.
+@overflow(wrap)
+priv fn encode_ramp(v: [u32; 16], real: u32) -> u64 {
+    let low: u32 = 255
+    let high: u32 = 0
+    for i in 0..16 {
+        if real >> i.to_u32() & 1 != 0 {
+            low = std.num.min(low, v[i])
+            high = std.num.max(high, v[i])
+        }
+    }
+    let gap = (high - low).to_f32()
+    let bits: u64 = 0
+    for i in 0..16 {
+        let x = v[i]
+        let k: u64 = if x == 0 { 6 } else if x == 255 { 7 } else if high == low { 2 } else {
+            let d = (x - low).to_f32() / gap * 10.0
+            if d < 3.0 { 2 } else if d < 5.0 { 3 } else if d < 7.0 { 4 } else { 5 }
+        }
+        bits = bits | k << (i * 3)
+    }
+    low.to_u64() | high.to_u64() << 8 | bits << 16
+}
+
+/// Pillow ORs whole alpha bytes into 4-bit places, so neighbours overlap. Kept for the same bytes.
+@overflow(wrap)
+priv fn encode_alpha4(px: [u32; 16]) -> u64 {
+    let out: u64 = 0
+    for r in 0..4 {
+        let l: u32 = 0
+        for j in 0..4 { l = l | px[r * 4 + j] >> 24 << (j * 4).to_u32() }
+        out = out | (l & 0xffff).to_u64() << (r * 16)
+    }
+    out
+}
+
+@inline
+@overflow(wrap)
+priv fn channel(im: [u8], s: Source, c: Cell, bx: u64, by: u64, o: u64) -> [u32; 16] {
+    let v = [0u32; 16]
+    if s.pixel == 4 {
+        for i in 0..16 { v[i] = c.px[i] >> (o * 8).to_u32() & 255 }
+        return v
+    }
+    for i in 0..16 {
+        if c.real >> i.to_u32() & 1 != 0 {
+            let at = (by * 4 + i / 4) * s.stride + bx * 4 + i % 4 + o
+            v[i] = if at < im.len() { im[at].to_u32() } else { 0 }
+        }
+    }
+    v
+}
+
+/// For pixels past the edge Pillow never sets the "transparent" flag, so it sees the one the last block
+/// that had a pixel there left behind. Returns those flags for the pixels missing from `real`.
+@overflow(wrap)
+priv fn leftover(im: [u8], s: Source, bx: u64, by: u64, real: u32) -> u32 {
+    let across = (s.w + 3) / 4
+    let flags: u32 = 0
+    for p in 0..16 {
+        if real >> p.to_u32() & 1 != 0 { continue }
+        let i = p % 4
+        let y = by * 4 + p / 4
+        let from = bx // one past the block to look at
+        if y >= s.h {
+            if by == 0 { continue }
+            y -= 4
+            from = across
+        }
+        while from > 0 && (from - 1) * 4 + i >= s.w { from -= 1 }
+        if from > 0 && im[y * s.stride + ((from - 1) * 4 + i) * 4 + 3] == 0 { flags = flags | 1 << p.to_u32() }
+    }
+    flags
+}
+
+pub fn encoded_bytes(n: u32) -> u64 { if n == 2 || n == 3 || n == 5 { 16 } else { 8 } }
+
+/// Encodes the image as format `n`: 1, 2, 3 or 5.
+@overflow(wrap)
+pub fn encode(im: [u8], s: Source, n: u32, mut out: [u8]) needs { std.tasks.Tasks } {
+    let size = encoded_bytes(n)
+    let across = (s.w + 3) / 4
+    let down = (s.h + 3) / 4
+    let step = turboimg.par.chunk_bytes(across * size, down, 16, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[0..across * down * size], step) { i, mut band =>
+        let first = i * (step / size)
+        for k in 0..band.len() / size {
+            let bx = (first + k) % across
+            let by = (first + k) / across
+            let c = read_cell(im, s, bx, by)
+            let at = k * size
+            if n == 5 {
+                std.bytes.store_u64_le_slice(mut band, at, encode_ramp(channel(im, s, c, bx, by, 0), c.real))
+                std.bytes.store_u64_le_slice(mut band, at + 8, encode_ramp(channel(im, s, c, bx, by, 1), c.real))
+                continue
+            }
+            let hidden: u32 = 0
+            if n == 1 && s.alpha {
+                for p in 0..16 { if c.px[p] >> 24 == 0 { hidden = hidden | 1 << p.to_u32() } }
+                hidden = hidden & c.real
+                if hidden != 0 && c.real != 0xffff { hidden = hidden | leftover(im, s, bx, by, c.real) }
+            }
+            if size == 16 {
+                let v = if !s.alpha { ~0u64 }
+                    else if n == 2 { encode_alpha4(c.px) }
+                    else { encode_ramp(channel(im, s, c, bx, by, 3), c.real) }
+                std.bytes.store_u64_le_slice(mut band, at, v)
+            }
+            std.bytes.store_u64_le_slice(mut band, at + size - 8, encode_colour(c, hidden))
+        }
+    }
+}

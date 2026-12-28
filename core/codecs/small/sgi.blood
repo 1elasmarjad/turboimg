@@ -1,0 +1,117 @@
+/// SGI RLE: every row of every channel is its own chunk, found through a table, so rows decode in parallel.
+namespace turboimg.rle
+
+const HEADER: u64 = 512
+
+/// Bytes after each row in the output where the decoder notes how the row went: pixels filled for each
+/// of up to four channels, then the status.
+pub const SGI_NOTE: u64 = 20
+
+const FINE: u8 = 0
+const STOP: u8 = 1
+const BAD: u8 = 2
+
+@inline
+@overflow(wrap)
+priv fn be32(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() << 24 | b[at + 1].to_u64() << 16 | b[at + 2].to_u64() << 8 | b[at + 3].to_u64()
+}
+
+/// One channel of one row. `bpc` is bytes per sample, `gap` the bytes from one pixel to the next, `to`
+/// where the channel starts. Returns the pixels written and the status. The end checks are Pillow's,
+/// which stop one byte early.
+@overflow(wrap)
+priv fn expand(src: [u8], from: u64, chunks: u64, bpc: u64, gap: u64, to: u64, w: u64, mut row: [u8]) -> (u64, u8) {
+    let last = src.len() - 1
+    let at = from
+    let x: u64 = 0
+    let n = chunks
+    while n > 0 {
+        if at + bpc - 1 > last { return (x, BAD) }
+        let c = src[at + bpc - 1]
+        at += bpc
+        if n == 1 && c != 0 { return (x, STOP) }
+        let count = (c & 0x7f).to_u64()
+        if count == 0 { return (x, FINE) }
+        if x + count > w { return (x, BAD) }
+        let d = to + x * gap
+        if c >= 0x80 {
+            if at + count * bpc > last { return (x, BAD) }
+            if gap == 1 {
+                put_copy(mut row, d, src, at, count)
+            } else if bpc == 1 {
+                for i in 0..count { row[d + i * gap] = src[at + i] }
+            } else {
+                for i in 0..count {
+                    row[d + i * gap] = src[at + i * 2]
+                    row[d + i * gap + 1] = src[at + i * 2 + 1]
+                }
+            }
+            at += count * bpc
+        } else {
+            if at + (bpc - 1) * 2 > last { return (x, BAD) }
+            if gap == 1 {
+                put_run(mut row, d, count, src[at])
+            } else {
+                let lo = src[at]
+                for i in 0..count { row[d + i * gap] = lo }
+                if bpc == 2 {
+                    let hi = src[at + 1]
+                    for i in 0..count { row[d + i * gap + 1] = hi }
+                }
+            }
+            at += bpc
+        }
+        x += count
+        n -= 1
+    }
+    (x, FINE)
+}
+
+/// Decodes a file without its 512-byte header. Each row of `out` takes `slot` bytes, the last
+/// `SGI_NOTE` of them its note. Returns the rows finished, and whether the file is damaged there.
+@overflow(wrap)
+pub fn sgi(src: [u8], w: u64, h: u64, bands: u64, bpc: u64, slot: u64, mut out: [u8]) -> (u64, bool) needs { std.tasks.Tasks } {
+    let per = turboimg.par.chunk_bytes(slot, h, 4, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[0..slot * h], per) { i, mut band =>
+        for k in 0..band.len() / slot {
+            let y = i * (per / slot) + k
+            let status = FINE
+            let note = k * slot + slot - SGI_NOTE
+            for c in 0..bands {
+                let entry = (y + c * h) * 4
+                let from = be32(src, entry)
+                let n = be32(src, entry + bands * h * 4)
+                let got: (u64, u8) = if from < HEADER { (0, BAD) } else {
+                    // A length past 2^31 is negative to Pillow, which then reads nothing.
+                    let chunks = if n >= 1 << 31 { 0 } else { n }
+                    expand(src, from - HEADER, chunks, bpc, bands * bpc, c * bpc, w, mut band[k * slot..note])
+                }
+                std.bytes.store_u32_le_slice(mut band, note + c * 4, got.0.to_u32())
+                if got.1 != FINE {
+                    status = got.1
+                    break
+                }
+            }
+            band[note + 16] = status
+        }
+    }
+    for y in 0..h {
+        let note = y * slot + slot - SGI_NOTE
+        if out[note + 16] != FINE { return (y, out[note + 16] == BAD) }
+        for c in 0..bands { carry(mut out, y, c, slot, w, bands, bpc) }
+    }
+    (h, false)
+}
+
+/// Pillow decodes every row into the same buffer, so where a channel ends early the row above shows.
+@overflow(wrap)
+priv fn carry(mut out: [u8], y: u64, c: u64, slot: u64, w: u64, bands: u64, bpc: u64) {
+    let filled = std.bytes.load_u32_le(out, y * slot + slot - SGI_NOTE + c * 4).to_u64()
+    for x in filled..w {
+        for b in 0..bpc {
+            let at = y * slot + (x * bands + c) * bpc + b
+            out[at] = if y == 0 { 0 } else { out[at - slot] }
+        }
+    }
+}

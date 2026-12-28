@@ -1,0 +1,43 @@
+/// Drawing a decoded GIF frame onto the canvas the frames before it left.
+namespace turboimg.animation
+
+@inline
+@overflow(wrap)
+priv fn draw_row(mut dst: [u8], src: [u8], lut: [u32; 256], clear: u32) {
+    let n = src.len()
+    let i: u64 = 0
+    if clear > 255 {
+        while i < n {
+            std.bytes.store_u32_le_slice(mut dst, i * 4, lut[src[i]])
+            i += 1
+        }
+        return
+    }
+    let skip = std.simd.u8x32.splat(clear.to_u8())
+    while i < n {
+        // Frames that only carry changes are mostly clear pixels.
+        while i + 32 <= n && (std.simd.u8x32.load(src, i) == skip).bitmask() == 0xffff_ffff { i += 32 }
+        let to = std.num.min(i + 32, n)
+        while i < to {
+            let p = src[i]
+            if p.to_u32() != clear { std.bytes.store_u32_le_slice(mut dst, i * 4, lut[p]) }
+            i += 1
+        }
+    }
+}
+
+/// Paints box `r` of the index image `src` (`w` wide) over the 4-byte-a-pixel `canvas`, same width.
+/// Pixels equal to `clear` keep the canvas; pass 256 for none.
+@overflow(wrap)
+pub fn draw_frame(src: [u8], w: u64, r: Box, lut: [u32; 256], clear: u32, mut canvas: [u8]) needs { std.tasks.Tasks } {
+    let rows = r.y1 - r.y0
+    let step = turboimg.par.chunk_bytes(w * 4, rows, 2, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut canvas[r.y0 * w * 4..r.y1 * w * 4], step) { n, mut band =>
+        let y0 = r.y0 + n * (step / (w * 4))
+        for k in 0..band.len() / (w * 4) {
+            let at = (y0 + k) * w
+            let to = k * w * 4
+            draw_row(mut band[to + r.x0 * 4..to + r.x1 * 4], src[at + r.x0..at + r.x1], lut, clear)
+        }
+    }
+}

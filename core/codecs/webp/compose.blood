@@ -1,0 +1,87 @@
+/// Putting an animation's frames together: the previous canvas, with this frame laid over it.
+namespace turboimg.webp
+
+/// Where a frame sits on the canvas, in pixels.
+pub struct WebpRect { x: u64, y: u64, w: u64, h: u64 }
+
+pub fn webp_rect_fits(r: WebpRect, w: u64, h: u64) -> bool {
+    r.x <= w && r.y <= h && r.w <= w - r.x && r.h <= h - r.y
+}
+
+/// One pixel over another with libwebp's rounding. Neither side is premultiplied.
+@overflow(wrap)
+priv fn webp_over(s: u32, d: u32, scale: [u32]) -> u32 {
+    let a = s >> 24
+    if a == 255 { return s }
+    if a == 0 { return d }
+    let under = ((d >> 24) * (256 - a)) >> 8
+    let sum = a + under
+    let k = scale[(sum & 255).to_u64()]
+    let r = (((s & 255) * a + (d & 255) * under) * k) >> 24
+    let g = ((((s >> 8) & 255) * a + ((d >> 8) & 255) * under) * k) >> 24
+    let b = ((((s >> 16) & 255) * a + ((d >> 16) & 255) * under) * k) >> 24
+    r | (g << 8) | (b << 16) | (sum << 24)
+}
+
+/// Lays `src` over `row` in place. Runs that are all opaque or all clear, which most are, go 8 pixels
+/// at a time.
+@overflow(wrap)
+priv fn webp_over_row(mut row: [u8], src: [u8], scale: [u32]) {
+    let n = std.num.min(row.len(), src.len()) / 4
+    let x: u64 = 0
+    while x < n {
+        if x + 8 <= n {
+            let s = std.simd.u8x32.load(src, x * 4)
+            let opaque = (s == std.simd.u8x32.splat(255)).bitmask() & 0x88888888
+            if opaque == 0x88888888 {
+                s.store(mut row, x * 4)
+                x += 8
+                continue
+            }
+            if (s == std.simd.u8x32.splat(0)).bitmask() & 0x88888888 == 0x88888888 {
+                x += 8
+                continue
+            }
+        }
+        let to = std.num.min(n, x + 8)
+        while x < to {
+            let o = webp_over(std.bytes.load_u32_le(src, x * 4), std.bytes.load_u32_le(row, x * 4), scale)
+            std.bytes.store_u32_le_slice(mut row, x * 4, o)
+            x += 1
+        }
+    }
+}
+
+/// The canvas after a frame, in `out`. `prev` is the canvas before it (empty means blank), whose
+/// rectangle `old` was to be cleared first if `clear`. Pixels in a cleared part are the frame's own:
+/// blending them with nothing could round.
+pub fn webp_compose(prev: [u8], old: WebpRect, clear: bool, frame: [u8], at: WebpRect, blend: bool, w: u64, h: u64, mut out: [u8]) needs { std.tasks.Tasks } {
+    let scale: [u32; 256] = [0; 256]
+    for i in 1..256u64 { scale[i] = (1u32 << 24) / i.to_u32() }
+    let stride = w * 4
+    let step = turboimg.par.chunk_bytes(stride, h, 1, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[0..stride * h], step) { i, mut band =>
+        let first = i * (step / stride)
+        for j in 0..band.len() / stride {
+            let y = first + j
+            let hole = clear && y >= old.y && y - old.y < old.h
+            let base = j * stride
+            if prev.len() == 0 {
+                std.slice.fill(mut band[base..base + stride], 0)
+            } else {
+                std.slice.copy_from(mut band[base..base + stride], prev[y * stride..(y + 1) * stride])
+                if hole { std.slice.fill(mut band[base + old.x * 4..base + (old.x + old.w) * 4], 0) }
+            }
+            if y < at.y || y - at.y >= at.h { continue }
+            let src = frame[(y - at.y) * at.w * 4..(y - at.y + 1) * at.w * 4]
+            let l = at.x
+            let r = at.x + at.w
+            // Between these two the frame is copied; outside them it is blended.
+            let c0 = if !blend { l } else if hole { std.num.clamp(old.x, l, r) } else { r }
+            let c1 = if !blend { r } else if hole { std.num.clamp(old.x + old.w, c0, r) } else { r }
+            webp_over_row(mut band[base + l * 4..base + c0 * 4], src[0..(c0 - l) * 4], scale)
+            std.slice.copy_from(mut band[base + c0 * 4..base + c1 * 4], src[(c0 - l) * 4..(c1 - l) * 4])
+            webp_over_row(mut band[base + c1 * 4..base + r * 4], src[(c1 - l) * 4..], scale)
+        }
+    }
+}

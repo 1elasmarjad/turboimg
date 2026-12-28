@@ -1,0 +1,262 @@
+/// Rebuilding a VP8 macroblock: prediction from its neighbours, plus the inverse transform.
+///
+/// A macroblock is worked on in a small buffer with its border around it, `VP8_BPS` bytes a line. The
+/// line above comes first, and the first pixel is at `VP8_AT`. U and V sit side by side, 16 apart.
+namespace turboimg.webp
+
+pub const VP8_BPS: u64 = 32
+pub const VP8_AT: u64 = 40
+
+/// The ten 4x4 modes, as picks from a block's 16 edge pixels smoothed by three (rows 0 and on) and by
+/// two. The edge runs up the left side and along the top: L L K J I X A B C D E F G H H H.
+priv const VP8_PICK3: [u8; 160] = [
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    6, 7, 8, 9, 6, 7, 8, 9, 6, 7, 8, 9, 6, 7, 8, 9,
+    4, 4, 4, 4, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1,
+    5, 6, 7, 8, 4, 5, 6, 7, 3, 4, 5, 6, 2, 3, 4, 5,
+    128, 128, 128, 128, 5, 6, 7, 8, 4, 128, 128, 128, 3, 5, 6, 7,
+    7, 8, 9, 10, 8, 9, 10, 11, 9, 10, 11, 12, 10, 11, 12, 13,
+    128, 128, 128, 128, 7, 8, 9, 10, 128, 128, 128, 11, 8, 9, 10, 12,
+    128, 5, 6, 7, 128, 4, 128, 5, 128, 3, 128, 4, 128, 2, 128, 3,
+    128, 3, 128, 2, 128, 2, 128, 1, 128, 1, 128, 128, 128, 128, 128, 128,
+]
+priv const VP8_PICK2: [u8; 160] = [
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    5, 6, 7, 8, 128, 128, 128, 128, 128, 5, 6, 7, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    6, 7, 8, 9, 128, 128, 128, 128, 7, 8, 9, 128, 128, 128, 128, 128,
+    4, 128, 128, 128, 3, 128, 4, 128, 2, 128, 3, 128, 1, 128, 2, 128,
+    3, 128, 2, 128, 2, 128, 1, 128, 1, 128, 0, 0, 0, 0, 0, 0,
+]
+
+/// The 16 edge pixels around the 4x4 block whose first pixel is at `at`.
+@inline(always)
+@overflow(wrap)
+pub fn vp8_edge16(m: [u8; 1040], at: u64) -> simd<u8, 16> {
+    let e = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut e, 6, std.bytes.load_u64_le(m, (at - 32) & 1023))
+    let l = m[(at + 95) & 1023]
+    e[0] = l
+    e[1] = l
+    e[2] = m[(at + 63) & 1023]
+    e[3] = m[(at + 31) & 1023]
+    e[4] = m[(at - 1) & 1023]
+    e[5] = m[(at - 33) & 1023]
+    e[14] = e[13]
+    e[15] = e[13]
+    std.simd.u8x16.load(e, 0)
+}
+
+/// A 4x4 prediction, row after row.
+@inline(always)
+@overflow(wrap)
+pub fn vp8_pred4(mode: u64, edge: simd<u8, 16>) -> simd<u8, 16> {
+    if mode >= 2 {
+        let up = edge.swizzle(std.simd.u8x16.from_array([1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15]))
+        let down = edge.swizzle(std.simd.u8x16.from_array([0u8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]))
+        let e = std.simd.i16x16.widen_u8(edge)
+        let u = std.simd.i16x16.widen_u8(up)
+        let two = (e + u + std.simd.i16x16.splat(1)) >> 1i16
+        let three = (std.simd.i16x16.widen_u8(down) + e + e + u + std.simd.i16x16.splat(2)) >> 2i16
+        let at = (mode & 15) * 16
+        if at > 144 { return edge }
+        return wl_pack16(three).swizzle(std.simd.u8x16.load(VP8_PICK3, at)) | wl_pack16(two).swizzle(std.simd.u8x16.load(VP8_PICK2, at))
+    }
+    let e = edge.to_array()
+    if mode == 0 {
+        let sum: u32 = 4
+        for i in 1..5u64 { sum += e[i].to_u32() + e[i + 5].to_u32() }
+        return std.simd.u8x16.splat((sum >> 3).to_u8())
+    }
+    let top = std.simd.i16x16.widen_u8(edge.swizzle(std.simd.u8x16.from_array([6u8, 7, 8, 9, 6, 7, 8, 9, 6, 7, 8, 9, 6, 7, 8, 9])))
+    let left = std.simd.i16x16.widen_u8(edge.swizzle(std.simd.u8x16.from_array([4u8, 4, 4, 4, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1])))
+    wl_pack16(top + left - std.simd.i16x16.splat(e[5].to_i16()))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vp8_mul(v: simd<i32, 4>, k: i32) -> simd<i32, 4> { (v * std.simd.i32x4.splat(k)) >> 16i32 }
+
+@inline(always)
+priv fn vp8_turn4(m: [simd<i32, 4>; 4]) -> [simd<i32, 4>; 4] {
+    let a = m[0].to_array()
+    let b = m[1].to_array()
+    let c = m[2].to_array()
+    let d = m[3].to_array()
+    [
+        std.simd.i32x4.from_array([a[0], b[0], c[0], d[0]]),
+        std.simd.i32x4.from_array([a[1], b[1], c[1], d[1]]),
+        std.simd.i32x4.from_array([a[2], b[2], c[2], d[2]]),
+        std.simd.i32x4.from_array([a[3], b[3], c[3], d[3]]),
+    ]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vp8_half(r: [simd<i32, 4>; 4], round: i32) -> [simd<i32, 4>; 4] {
+    let dc = r[0] + std.simd.i32x4.splat(round)
+    let a = dc + r[2]
+    let b = dc - r[2]
+    let c = vp8_mul(r[1], 35468) - vp8_mul(r[3], 20091) - r[3]
+    let d = vp8_mul(r[1], 20091) + r[1] + vp8_mul(r[3], 35468)
+    // Sums that don't fit 16 bits wrap, as they do in libwebp's SIMD. Only damaged files have any.
+    let keep = 16i32
+    [((a + d) << keep) >> keep, ((b + c) << keep) >> keep, ((b - c) << keep) >> keep, ((a - d) << keep) >> keep]
+}
+
+/// The inverse transform of a block: 16 differences, row after row.
+@inline(always)
+@overflow(wrap)
+pub fn vp8_idct(c: [i16; 16]) -> simd<i16, 16> {
+    let r = [std.simd.i32x4.splat(0); 4]
+    for i in 0..4u64 { r[i] = std.simd.i32x4.from_array([c[i * 4].to_i32(), c[i * 4 + 1].to_i32(), c[i * 4 + 2].to_i32(), c[i * 4 + 3].to_i32()]) }
+    let t = vp8_turn4(vp8_half(vp8_turn4(vp8_half(r, 0)), 4))
+    let out = [0i16; 16]
+    for i in 0..4u64 {
+        let v = (t[i] >> 3i32).to_array()
+        for j in 0..4u64 { out[i * 4 + j] = v[j].to_i16() }
+    }
+    std.simd.i16x16.from_array(out)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn vp8_put4(v: simd<u8, 16>, mut m: [u8; 1040], at: u64) {
+    let b = v.to_array()
+    for i in 0..4u64 { std.bytes.store_u32_le_slice(mut m, (at + i * VP8_BPS) & 1023, std.bytes.load_u32_le(b, i * 4)) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vp8_huge(c: [i16; 16]) -> bool {
+    let a = c[0].to_i32()
+    let b = c[1].to_i32()
+    let d = c[4].to_i32()
+    (a ^ (a >> 31)) | (b ^ (b >> 31)) | (d ^ (d >> 31)) >= 8192
+}
+
+/// `vp8_idct` for a luma block with levels in its first three places only. libwebp works these out in 32
+/// bits, which shows when a damaged file has huge ones.
+@inline(never)
+@overflow(wrap)
+priv fn vp8_idct3(c: [i16; 16]) -> simd<i16, 16> {
+    let down = c[4].to_i32()
+    let along = c[1].to_i32()
+    let d = [((down * 20091) >> 16) + down, (down * 35468) >> 16]
+    let e = [((along * 20091) >> 16) + along, (along * 35468) >> 16]
+    let rows = [d[0], d[1], -d[1], -d[0]]
+    let cols = [e[0], e[1], -e[1], -e[0]]
+    let out = [0i16; 16]
+    for i in 0..16u64 {
+        let v = (c[0].to_i32() + 4 + rows[i >> 2] + cols[i & 3]) >> 3
+        out[i] = std.num.min(std.num.max(v, -256), 256).to_i16()
+    }
+    std.simd.i16x16.from_array(out)
+}
+
+/// Adds differences to the 4x4 block already at `at`.
+@inline(always)
+@overflow(wrap)
+pub fn vp8_add4(diff: simd<i16, 16>, mut m: [u8; 1040], at: u64) {
+    let b = [0u8; 16]
+    for i in 0..4u64 { std.bytes.store_u32_le_slice(mut b, i * 4, std.bytes.load_u32_le(m, (at + i * VP8_BPS) & 1023)) }
+    vp8_put4(wl_pack16(std.simd.i16x16.widen_u8(std.simd.u8x16.load(b, 0)) + diff), mut m, at)
+}
+
+/// Predicts `size` by `size` pixels at `at`, for luma (16) or chroma (8). `left` and `up` say whether
+/// that side is inside the picture, which only the DC mode asks.
+@inline(always)
+@overflow(wrap)
+priv fn vp8_pred_square(mode: u64, size: u64, mut m: [u8; 1040], at: u64, left: bool, up: bool) {
+    let top = std.simd.u8x16.load(m, (at - VP8_BPS) & 1023)
+    let line = top
+    let corner = m[(at - VP8_BPS - 1) & 1023].to_i16()
+    let wide = std.simd.i16x16.widen_u8(top)
+    if mode == 0 {
+        let sum: u32 = 0
+        let shift: u32 = if size == 16 { 3 } else { 2 }
+        if left { for y in 0..size { sum += m[(at - 1 + y * VP8_BPS) & 1023].to_u32() } }
+        if up { for x in 0..size { sum += m[(at - VP8_BPS + x) & 1023].to_u32() } }
+        if left && up { shift += 1 }
+        let dc = if left || up { (sum + (1u32 << shift)) >> (shift + 1) } else { 128 }
+        line = std.simd.u8x16.splat(dc.to_u8())
+    }
+    for y in 0..size {
+        let to = at + y * VP8_BPS
+        let beside = m[(to - 1) & 1023]
+        let v = if mode == 3 { std.simd.u8x16.splat(beside) } else if mode == 1 { wl_pack16(wide + std.simd.i16x16.splat(beside.to_i16() - corner)) } else { line }
+        if size == 16 { std.simd.u8x16.store(v, mut m, to & 1023) } else {
+            let b = [0u8; 16]
+            std.simd.u8x16.store(v, mut b, 0)
+            std.bytes.store_u64_le_slice(mut m, to & 1023, std.bytes.load_u64_le(b, 0))
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8_take(blocks: [std.sync.Atomic<u64>], mut at: u64) -> [i16; 16] {
+    let bytes = [0u8; 32]
+    for k in 0..4u64 { std.bytes.store_u64_le_slice(mut bytes, k * 8, blocks[at + k].load(std.sync.Ordering.Relaxed)) }
+    at += 4
+    std.simd.i16x16.load(bytes, 0).to_array()
+}
+
+/// Rebuilds one macroblock in `y` and `uv`, whose borders are filled in.
+@overflow(wrap)
+pub fn vp8_rebuild(s: Vp8Shared, mb: u64, left: bool, up: bool, mut y: [u8; 1040], mut uv: [u8; 1040]) {
+    let modes = s.mbs[mb].load(std.sync.Ordering.Relaxed)
+    let info = s.mbs[mb + 1].load(std.sync.Ordering.Relaxed)
+    let kinds = s.mbs[mb + 2].load(std.sync.Ordering.Relaxed)
+    let at = s.mbs[mb + 3].load(std.sync.Ordering.Relaxed) & (VP8_FAILED - 1)
+    let blocks: [std.sync.Atomic<u64>] = s.blocks
+    if info & VP8_IS4 != 0 {
+        // The pixels right of the macroblock's lower rows aren't there yet: the top row's stand in.
+        let right = std.bytes.load_u32_le(y, VP8_AT - VP8_BPS + 16)
+        for i in 1..4u64 { std.bytes.store_u32_le_slice(mut y, VP8_AT - VP8_BPS + 16 + i * 4 * VP8_BPS, right) }
+        for i in 0..16u64 {
+            let to = VP8_AT + (i >> 2) * 4 * VP8_BPS + (i & 3) * 4
+            let p = vp8_pred4((modes >> (i * 4)) & 15, vp8_edge16(y, to))
+            let k = (kinds >> (2 * i)) & 3
+            if k == 0 { vp8_put4(p, mut y, to) } else {
+                let c = vp8_take(blocks, mut at)
+                let diff = if k == 1 { std.simd.i16x16.splat(((c[0].to_i32() + 4) >> 3).to_i16()) } else if k == 2 && vp8_huge(c) { vp8_idct3(c) } else { vp8_idct(c) }
+                vp8_put4(wl_pack16(std.simd.i16x16.widen_u8(p) + diff), mut y, to)
+            }
+        }
+    } else {
+        vp8_pred_square(modes & 15, 16, mut y, VP8_AT, left, up)
+        if info & VP8_SKIP == 0 {
+            let dcs = vp8_take(blocks, mut at)
+            if kinds & 0xffff_ffff != 0 {
+                for i in 0..16u64 {
+                    let k = (kinds >> (2 * i)) & 3
+                    if k == 0 { continue }
+                    let diff = std.simd.i16x16.splat(((dcs[i].to_i32() + 4) >> 3).to_i16())
+                    if k > 1 {
+                        let c = vp8_take(blocks, mut at)
+                        diff = if k == 2 && vp8_huge(c) { vp8_idct3(c) } else { vp8_idct(c) }
+                    }
+                    vp8_add4(diff, mut y, VP8_AT + (i >> 2) * 4 * VP8_BPS + (i & 3) * 4)
+                }
+            }
+        }
+    }
+    let mode = info & 3
+    vp8_pred_square(mode, 8, mut uv, VP8_AT, left, up)
+    vp8_pred_square(mode, 8, mut uv, VP8_AT + 16, left, up)
+    if kinds >> 32 != 0 {
+        for i in 0..8u64 {
+            let k = (kinds >> (32 + 2 * i)) & 3
+            if k == 0 { continue }
+            let c = vp8_take(blocks, mut at)
+            let diff = if k == 1 { std.simd.i16x16.splat(((c[0].to_i32() + 4) >> 3).to_i16()) } else { vp8_idct(c) }
+            vp8_add4(diff, mut uv, VP8_AT + (i >> 2) * 16 + ((i >> 1) & 1) * 4 * VP8_BPS + (i & 1) * 4)
+        }
+    }
+}

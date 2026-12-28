@@ -1,0 +1,54 @@
+/// WebP entry points. Python takes the container apart, so these get the chunks' contents.
+namespace turboimg.exports
+
+priv const WEBP_MOST: u64 = 16384
+
+priv fn webp_size_ok(w: u64, h: u64) -> bool { w > 0 && h > 0 && w <= WEBP_MOST && h <= WEBP_MOST }
+
+/// Decodes a `VP8L` chunk to RGBA rows, or RGBX when `opaque`.
+@export("ti_webp_lossless_decode")
+pub fn ti_webp_lossless_decode(chunk: [u8], w: u64, h: u64, opaque: i32, mut dst: [u8]) -> i32 {
+    if !webp_size_ok(w, h) || dst.len() < w * h * 4 { return turboimg.BAD_ARG }
+    let kind = if opaque != 0 { turboimg.webp.VP8L_RGBX } else { turboimg.webp.VP8L_RGBA }
+    let ok = provide { std.tasks.PoolTasks } { turboimg.webp.vp8l_decode(chunk, w, h, kind, mut dst) }
+    if ok { turboimg.OK } else { turboimg.MALFORMED }
+}
+
+/// Lines of room `ti_webp_lossy_decode` needs above the picture.
+@export("ti_webp_headroom")
+pub fn ti_webp_headroom() -> u64 { turboimg.webp.VP8_HEADROOM }
+
+/// Decodes a `VP8 ` chunk to RGBA rows, with the alpha of `alph` unless that is empty. The picture
+/// starts `ti_webp_headroom()` lines into `out`; what is above it is scratch.
+@export("ti_webp_lossy_decode")
+pub fn ti_webp_lossy_decode(chunk: [u8], alph: [u8], w: u64, h: u64, mut out: [u8]) -> i32 {
+    if !webp_size_ok(w, h) || out.len() < (h + turboimg.webp.VP8_HEADROOM) * w * 4 { return turboimg.BAD_ARG }
+    let ok = provide { std.tasks.PoolTasks } {
+        let alpha: Vec<u8> = Vec.new()
+        let fine = true
+        if alph.len() > 0 {
+            alpha = std.Vec.zeroed_u8(w * h)
+            fine = turboimg.webp.alph_decode(alph, w, h, mut alpha)
+        }
+        fine && turboimg.webp.vp8_decode(chunk, w, h, alpha, mut out)
+    }
+    if ok { turboimg.OK } else { turboimg.MALFORMED }
+}
+
+/// The canvas of a `w` x `h` animation after a frame of `fw` x `fh` at (`fx`, `fy`). `prev` is the canvas
+/// before it, empty for a blank one; its rectangle at (`ox`, `oy`) is cleared first if `clear`.
+@export("ti_webp_compose")
+pub fn ti_webp_compose(
+    prev: [u8], ox: u64, oy: u64, ow: u64, oh: u64, clear: i32, frame: [u8], fx: u64, fy: u64, fw: u64, fh: u64,
+    blend: i32, w: u64, h: u64, mut out: [u8],
+) -> i32 {
+    let most: u64 = 1 << 24
+    if w == 0 || h == 0 || w > most || h > most || out.len() < w * h * 4 { return turboimg.BAD_ARG }
+    if prev.len() != 0 && prev.len() < w * h * 4 { return turboimg.BAD_ARG }
+    let old = turboimg.webp.WebpRect { x: ox, y: oy, w: ow, h: oh }
+    let at = turboimg.webp.WebpRect { x: fx, y: fy, w: fw, h: fh }
+    if !turboimg.webp.webp_rect_fits(old, w, h) || !turboimg.webp.webp_rect_fits(at, w, h) { return turboimg.BAD_ARG }
+    if frame.len() < fw * fh * 4 { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.webp.webp_compose(prev, old, clear != 0, frame, at, blend != 0, w, h, mut out) }
+    turboimg.OK
+}

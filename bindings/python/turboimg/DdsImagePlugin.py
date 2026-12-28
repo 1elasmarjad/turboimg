@@ -22,6 +22,7 @@ from . import Image, ImageFile, ImagePalette
 from ._binary import i32le as i32
 from ._binary import o8
 from ._binary import o32le as o32
+from ._core.codec import READ_BLOCK
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -337,6 +338,7 @@ class DdsImageFile(ImageFile.ImageFile):
     format_description = "DirectDraw Surface"
 
     def _open(self) -> None:
+        self.decodermaxblock = READ_BLOCK
         assert self.fp is not None
         if not _accept(self.fp.read(4)):
             msg = "not a DDS file"

@@ -1,0 +1,102 @@
+/// Animation entry points.
+namespace turboimg.exports
+
+priv fn tables(before: [u32], after: [u32]) -> turboimg.animation.Tables {
+    let t = turboimg.animation.Tables { before: [0u32; 256], after: [0u32; 256], used: before.len() == 256 && after.len() == 256 }
+    if t.used {
+        for i in 0..256 {
+            t.before[i] = before[i]
+            t.after[i] = after[i]
+        }
+    }
+    t
+}
+
+/// The box where frames `a` and `b` differ, as x0, y0, x1, y1 in `out`; all zero when they match.
+/// `before` and `after` are the frames' colours, or empty when the palettes are equal.
+@export("ti_frame_box")
+pub fn ti_frame_box(a: [u8], b: [u8], w: u64, h: u64, before: [u32], after: [u32], mut out: [u32]) -> i32 {
+    if w == 0 || h == 0 || w > 1 << 31 || h > 1 << 31 || out.len() < 4 { return turboimg.BAD_ARG }
+    if a.len() < w * h || b.len() < w * h { return turboimg.BAD_ARG }
+    let t = tables(before, after)
+    let r = provide { std.tasks.PoolTasks } { turboimg.animation.changed_box(a, b, w, h, t) }
+    let some = r.x0 < r.x1
+    out[0] = if some { r.x0.to_u32() } else { 0 }
+    out[1] = if some { r.y0.to_u32() } else { 0 }
+    out[2] = if some { r.x1.to_u32() } else { 0 }
+    out[3] = if some { r.y1.to_u32() } else { 0 }
+    turboimg.OK
+}
+
+/// Packs a box of frame `b` into `dst`. Pixels that match frame `a` become `clear` unless it is -1.
+@export("ti_frame_pack")
+pub fn ti_frame_pack(
+    a: [u8], b: [u8], w: u64, x0: u64, y0: u64, x1: u64, y1: u64, before: [u32], after: [u32], clear: i32, mut dst: [u8],
+) -> i32 {
+    let most: u64 = 1 << 31
+    if x0 >= x1 || y0 >= y1 || x1 > w || w > most || y1 > most || clear > 255 { return turboimg.BAD_ARG }
+    if b.len() < w * y1 || (clear >= 0 && a.len() < w * y1) || dst.len() < (x1 - x0) * (y1 - y0) { return turboimg.BAD_ARG }
+    let t = tables(before, after)
+    let c: Option<u8> = if clear >= 0 { .Some(clear.to_u8()) } else { .None }
+    provide { std.tasks.PoolTasks } {
+        turboimg.animation.pack_changes(a, b, w, turboimg.animation.Box { x0, y0, x1, y1 }, t, c, mut dst)
+    }
+    turboimg.OK
+}
+
+/// Encodes `n` packed frames to GIF image data in parallel. `jobs` holds from, width, height and buffer
+/// size for each. `ends[i]` gets the end of frame `i` in `out`. TOO_SMALL when `out` can't hold them:
+/// `ends[n - 1]` then says how much is needed.
+@export("ti_gif_encode_batch")
+pub fn ti_gif_encode_batch(src: [u8], jobs: [u64], mut out: [u8], mut ends: [u64]) -> i32 {
+    let n = jobs.len() / 4
+    if n == 0 || ends.len() < n { return turboimg.BAD_ARG }
+    let list: Vec<turboimg.gif.Job> = Vec.with_capacity<turboimg.gif.Job>(n)
+    for i in 0..n {
+        let from = jobs[i * 4]
+        let w = jobs[i * 4 + 1]
+        let h = jobs[i * 4 + 2]
+        let bufsize = jobs[i * 4 + 3]
+        if w == 0 || h == 0 || w > 65_535 || h > 65_535 || from > src.len() || src.len() - from < w * h || bufsize < 5 {
+            return turboimg.BAD_ARG
+        }
+        list.push(turboimg.gif.Job { from, w, h, bufsize, out: [] })
+    }
+    provide { std.tasks.PoolTasks } { turboimg.gif.encode_batch(src, mut list) }
+    let at: u64 = 0
+    for i in 0..n {
+        let from = at
+        at += list[i].out.len()
+        ends[i] = at
+        if at <= out.len() { let _ = std.slice.copy_bytes(mut out[from..at], list[i].out.view_of()) }
+    }
+    if at <= out.len() { turboimg.OK } else { turboimg.TOO_SMALL }
+}
+
+/// Draws a box of an index image over a 4-byte-a-pixel canvas of the same size. `clear` pixels keep the
+/// canvas; 256 means there is none.
+@export("ti_frame_draw")
+pub fn ti_frame_draw(src: [u8], w: u64, h: u64, x0: u64, y0: u64, x1: u64, y1: u64, lut: [u32], clear: u32, mut canvas: [u8]) -> i32 {
+    if x0 >= x1 || y0 >= y1 || x1 > w || y1 > h || w > 1 << 29 || h > 1 << 31 || lut.len() < 256 { return turboimg.BAD_ARG }
+    if src.len() < w * h || canvas.len() < w * h * 4 { return turboimg.BAD_ARG }
+    let table = [0u32; 256]
+    for i in 0..256 { table[i] = lut[i] }
+    provide { std.tasks.PoolTasks } {
+        turboimg.animation.draw_frame(src, w, turboimg.animation.Box { x0, y0, x1, y1 }, table, clear, mut canvas)
+    }
+    turboimg.OK
+}
+
+/// Walks GIF sub-blocks from the start of `data`. Returns the offset just past the empty block that ends
+/// them, or minus one minus the offset of the first block that isn't all there.
+@export("ti_gif_skip")
+pub fn ti_gif_skip(data: [u8]) -> i64 {
+    let at: u64 = 0
+    while at < data.len() {
+        let n = data[at].to_u64()
+        if n == 0 { return (at + 1).to_i64() }
+        if at + 1 + n > data.len() { break }
+        at += n + 1
+    }
+    -1 - at.to_i64()
+}
