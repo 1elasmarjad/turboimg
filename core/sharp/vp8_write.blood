@@ -14,6 +14,10 @@ pub struct VpHow {
     pub smooth: i32,
     pub sharpness: i32,
     pub segments: u64,
+    /// Fit chroma so that thin coloured lines stay sharp.
+    pub crisp: bool,
+    /// Free to change colours under clear pixels.
+    pub hush: bool,
 }
 
 priv struct VPlan { segs: Vec<VSeg>, map: Vec<u8>, dq_uv_dc: i32, dq_uv_ac: i32 }
@@ -318,7 +322,8 @@ priv fn mode_bits(mut w: VWriter, m: VMb) {
 
 /// The frame, ready to go in a `VP8 ` chunk. `px` has 3 or 4 bands; the fourth only weighs colours.
 pub fn write_vp8(px: [u8], w: u64, h: u64, bands: u64, how: VpHow) -> Vec<u8> needs { std.tasks.Tasks } {
-    let p = vp8_planes(px, w, h, bands)
+    let p = if how.crisp { crisp_planes(px, w, h, bands) } else { vp8_planes(px, w, h, bands) }
+    if bands == 4 && how.hush { hush_planes(mut p, px, w, h) }
     let (ease, ease_uv) = survey(p)
     let pl = plan(ease.view_of(), ease_uv, how)
     let costs = VCosts.new(VP_DEFAULT)

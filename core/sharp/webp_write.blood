@@ -2,10 +2,10 @@
 /// lossless frames.
 namespace turboimg.sharp
 
-priv struct WebpHow { vp: VpHow, lossless: bool, near: u64, alpha: i64, exact: bool, sharp_chroma: bool }
+priv struct WebpHow { vp: VpHow, lossless: bool, near: u64, alpha: i64, exact: bool }
 
 priv fn webp_how(o: Opts) -> WebpHow {
-    let vp = VpHow { quality: o.num("webpQuality", 80.0), effort: o.int("webpEffort", 4).to_u64(), shift: 50.0, smooth: 60, sharpness: 0, segments: 4 }
+    let vp = VpHow { quality: o.num("webpQuality", 80.0), effort: o.int("webpEffort", 4).to_u64(), shift: 50.0, smooth: 60, sharpness: 0, segments: 4, crisp: o.on("webpSmartSubsample", false), hush: !o.on("webpExact", false) }
     match o.text("webpPreset", "default") {
         "picture" => { vp.shift = 80.0; vp.sharpness = 4; vp.smooth = 35 },
         "photo" => { vp.shift = 80.0; vp.sharpness = 3; vp.smooth = 30 },
@@ -21,7 +21,6 @@ priv fn webp_how(o: Opts) -> WebpHow {
         near: if near { steps } else { 0 },
         alpha: o.int("webpAlphaQuality", 100),
         exact: o.on("webpExact", false),
-        sharp_chroma: o.on("webpSmartSubsample", false),
         vp,
     }
 }
@@ -52,34 +51,6 @@ priv fn coarse_alpha(mut a: Vec<u8>, quality: i64) {
     let levels = if quality <= 70 { 2 + quality / 5 } else { 16 + (quality - 70) * 8 }
     let n = std.num.max(std.num.min(levels, 256), 2).to_u32() - 1
     for i in 0..a.len() { a[i] = ((a[i].to_u32() * n + 127) / 255 * 255 / n).to_u8() }
-}
-
-/// Give fully clear 8x8 blocks one colour: nobody sees it, and it costs almost nothing.
-priv fn hush(mut px: Vec<u8>, w: u64, h: u64) {
-    let by: u64 = 0
-    while by < h {
-        let held: Option<[u8; 3]> = .None
-        let bx: u64 = 0
-        while bx < w {
-            let clear = true
-            for y in by..std.num.min(by + 8, h) {
-                for x in bx..std.num.min(bx + 8, w) { if px[(y * w + x) * 4 + 3] != 0 { clear = false } }
-                if !clear { break }
-            }
-            if clear {
-                let at = (by * w + bx) * 4
-                let c = held ?? [px[at], px[at + 1], px[at + 2]]
-                held = .Some(c)
-                for y in by..std.num.min(by + 8, h) {
-                    for x in bx..std.num.min(bx + 8, w) { for k in 0..3 { px[(y * w + x) * 4 + k] = c[k] } }
-                }
-            } else {
-                held = .None
-            }
-            bx += 8
-        }
-        by += 8
-    }
 }
 
 /// Round busy pixels to coarser values, coarsest first, leaving smooth areas exact.
@@ -129,7 +100,6 @@ priv fn frame_chunks(move px: Vec<u8>, w: u64, h: u64, bands: u64, how: WebpHow)
         return (move out, clear)
     }
     if clear {
-        if !how.exact { hush(mut px, w, h) }
         let a: Vec<u8> = Vec.with_capacity<u8>(w * h)
         for i in 0..w * h { a.push(px[i * 4 + 3]) }
         coarse_alpha(mut a, how.alpha)
@@ -151,7 +121,9 @@ priv fn frame_chunks(move px: Vec<u8>, w: u64, h: u64, bands: u64, how: WebpHow)
         }
         riff(mut out, b"ALPH", body.view_of())
     }
-    riff(mut out, b"VP8 ", write_vp8(px.view_of(), w, h, bands, how.vp).view_of())
+    let vp = how.vp
+    vp.hush = vp.hush && clear
+    riff(mut out, b"VP8 ", write_vp8(px.view_of(), w, h, bands, vp).view_of())
     (move out, clear)
 }
 
