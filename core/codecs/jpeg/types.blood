@@ -73,6 +73,8 @@ pub struct Header {
     soi: bool,
     sof: bool,
     progressive: bool,
+    /// Samples stored one by one instead of as blocks; a "block" is then one sample.
+    lossless: bool,
     unsupported: bool,
     /// The image arrives in more than one scan, so all of them must be read before any output.
     many: bool,
@@ -116,7 +118,7 @@ pub fn new_header() -> Header {
         latched: false, q: [0; 64], bits: [-1; 64], prev_bits: [-1; 64],
     }
     Header {
-        pos: 0, marker: 0, soi: false, sof: false, progressive: false, unsupported: false, many: false,
+        pos: 0, marker: 0, soi: false, sof: false, progressive: false, lossless: false, unsupported: false, many: false,
         precision: 0, w: 0, h: 0, n: 0, max_h: 1, max_v: 1, mcu_w: 0, mcu_h: 0, blocks: 0,
         jfif: false, adobe: false, transform: 0, restart: 0, next_restart: 0,
         scans: 0, good: 0, full: 0, scan_n: 0, scan: [0; 4], ss: 0, se: 0, ah: 0, al: 0,
@@ -135,7 +137,7 @@ pub fn guess_space(h: Header) -> u32 {
         3 => {
             if h.jfif { return CS_YCC }
             if h.adobe { return if h.transform == 0 { CS_RGB } else { CS_YCC } }
-            if h.comps[0].id == 82 && h.comps[1].id == 71 && h.comps[2].id == 66 { CS_RGB } else { CS_YCC }
+            if h.lossless || (h.comps[0].id == 82 && h.comps[1].id == 71 && h.comps[2].id == 66) { CS_RGB } else { CS_YCC }
         },
         4 => if h.adobe && h.transform != 0 { CS_YCCK } else { CS_CMYK },
         _ => CS_RAW,

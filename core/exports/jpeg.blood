@@ -15,10 +15,12 @@ pub fn ti_jpeg_header(src: [u8], mut info: [u64]) -> i32 {
     info[1] = h.h
     info[2] = h.n.to_u64()
     info[3] = if h.many { 1 } else { 0 }
-    info[5] = h.blocks * 64
+    info[5] = if h.lossless { h.blocks } else { h.blocks * 64 }
     info[6] = h.pos
     info[7] = 0
-    if h.many {
+    if h.lossless {
+        info[4] = 0
+    } else if h.many {
         let (a, b) = turboimg.jpeg.layers_need(src, mut h)
         info[4] = a
         info[7] = b

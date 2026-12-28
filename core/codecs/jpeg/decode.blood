@@ -7,6 +7,7 @@ pub fn decode_image(src: [u8], space: u32, out: u32, scale: u32, fancy: bool, w:
     let h = new_header()
     let st = open_image(src, mut h)
     if st != turboimg.OK { return (st, 0) }
+    if h.lossless { return decode_lossless(src, mut h, space, out, w, rows, stride, mut coefs, mut dst) }
     if words.len() > 0 {
         let s = new_sparse()
         let l = no_layers()

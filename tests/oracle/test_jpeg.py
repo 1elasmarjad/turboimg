@@ -142,6 +142,33 @@ def test_damaged(kw, truncated):
         check(_damage(data, seed), f"seed {seed}", truncated=truncated)
 
 
+def _lossless(w, h, sampling, **kw):
+    import jpeg_lossless
+    mh, mv = max(s[0] for s in sampling), max(s[1] for s in sampling)
+    a = np.asarray(picture(w, h, "CMYK" if len(sampling) == 4 else "RGB"))
+    planes = [a[:: mv // v, :: mh // hh, i][: -(-h * v // mv), : -(-w * hh // mh)].tolist() for i, (hh, v) in enumerate(sampling)]
+    return jpeg_lossless.write(planes, w, h, sampling, **kw)
+
+
+@pytest.mark.parametrize("predictor", range(9))
+@pytest.mark.parametrize("drop", (0, 2))
+@pytest.mark.parametrize("sampling", (((1, 1),), ((1, 1),) * 3, ((2, 2), (1, 1), (1, 1)), ((2, 1), (1, 1), (1, 1)), ((1, 1),) * 4), ids=str)
+def test_lossless(predictor, drop, sampling):
+    for w, h in ((1, 1), (17, 9), (40, 33)):
+        for kw in ({}, {"restart_rows": 2}, {"interleaved": False}, {"adobe": 0}, {"adobe": 1}, {"jfif": True}):
+            data = _lossless(w, h, sampling, predictor=predictor, drop=drop, **kw)
+            check(data, f"{w}x{h} {kw}")
+    check(data, "draft", draft=(None, (5, 5)))
+
+
+@pytest.mark.parametrize("truncated", (False, True))
+def test_lossless_damaged(truncated):
+    for restart_rows in (0, 3):
+        data = _lossless(60, 40, ((1, 1),) * 3, predictor=4, restart_rows=restart_rows)
+        for seed in range(60):
+            check(_damage(data, seed), f"seed {seed}", truncated=truncated)
+
+
 def check_encoded(im, what="", **kw):
     """The same file from both, byte for byte."""
     a = encoded(im, **kw)
