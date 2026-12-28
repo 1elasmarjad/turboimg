@@ -14,6 +14,7 @@ import importlib.util
 import json
 import os
 import sys
+import types
 
 used: collections.Counter = collections.Counter()
 _RAW = {"RGB": "RGBX", "YCbCr": "YCbCrX"}
@@ -104,6 +105,8 @@ def install() -> None:
             for im, r in self.pairs:
                 if im.readonly:
                     continue
+                if r.mode != im.mode:  # putpalette turns L into P in place
+                    im.mode, im.palette = r.mode, Core(r.mode, (0, 0)).palette
                 if im.xsize and im.ysize:
                     _copy(im, r, to_real=False)
                 if im.palette is not None:
@@ -175,8 +178,10 @@ def install() -> None:
     for name in dir(RealCore):
         if not name.startswith("__") and not hasattr(Core, name):
             setattr(Core, name, method(name))
+    if not hasattr(Core, "__iter__"):
+        Core.__iter__ = lambda self: iter(rows(self))
     for name in dir(real):
-        if not name.startswith("__") and not hasattr(ours, name):
+        if not name.startswith("__") and (not hasattr(ours, name) or isinstance(getattr(ours, name), types.ModuleType)):
             v = getattr(real, name)
             setattr(ours, name, function(name) if callable(v) else v)
 

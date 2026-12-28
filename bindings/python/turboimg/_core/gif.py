@@ -4,11 +4,13 @@ from __future__ import annotations
 import ctypes
 
 from .buffers import Buffer
-from .codec import Decoder, address
+from .codec import CONFIG, Decoder, WholeEncoder, address, packed_rows
 from .native import check, lib
 
 _WORDS = lib.ti_gif_state_words()
 _PAD = 4200
+_TABLE = 1 << 20
+_tables: list = []  # LZW dictionaries. The encoder leaves them zeroed, so they are ready for the next call.
 
 
 class GifDecoder(Decoder):
@@ -35,5 +37,39 @@ class GifDecoder(Decoder):
         return ctypes.c_int64(self._words[13]).value, ctypes.c_int64(self._words[12]).value
 
 
+class GifEncoder(WholeEncoder):
+    core = None  # the `_imaging` module, for modes that need packing first
+
+    def __init__(self, mode, rawmode, bits=8, interlace=0):
+        if (mode, rawmode) not in _DIRECT:
+            self.core.raw_encoder(mode, rawmode)  # raises for a pair that has no packer
+        self.rawmode, self.bits, self.interlace = rawmode, bits, interlace
+
+    def piece(self, bufsize):
+        return bufsize - (bufsize % 256 == 1)  # one byte can't hold a block
+
+    def produce(self, bufsize):
+        if bufsize < 5:
+            self.errcode = CONFIG
+            return b""
+        w, h = self.xsize, self.ysize
+        ptr, stride, _, keep = packed_rows(self, self.core, self.rawmode)
+        need = (ctypes.c_uint64 * 2)()
+        check(lib.ti_gif_encode_bounds(w, h, bufsize, need, 2))
+        work, out = Buffer(need[0]), Buffer(need[1])
+        table = _tables.pop() if _tables else (ctypes.c_uint16 * _TABLE)()
+        check(lib.ti_gif_encode(
+            ptr, stride * (h - 1) + w, stride, w, h, self.bits, 1 if self.interlace else 0, bufsize,
+            ctypes.addressof(table), _TABLE, work.ptr, need[0], out.ptr, need[1], need, 1))
+        _tables.append(table)
+        self._keep = out
+        return (ctypes.c_char * need[0]).from_address(out.ptr)
+
+
+_DIRECT = {("L", "L"), ("P", "P"), ("P", "L")}
+
+
 def install(cls, module) -> None:
     module.gif_decoder = GifDecoder
+    module.gif_encoder = GifEncoder
+    GifEncoder.core = module

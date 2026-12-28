@@ -80,16 +80,19 @@ class WholeEncoder(Encoder):
     _out = None
     _at = 0
 
-    def produce(self):
-        """All the output, as something `memoryview` takes. May set `errcode`."""
+    def produce(self, bufsize: int):
+        """All the output, as something `memoryview` takes. May set a negative `errcode`."""
         raise NotImplementedError
+
+    def piece(self, bufsize: int) -> int:
+        return bufsize
 
     def encode(self, bufsize: int = 16384):
         if self._out is None:
-            self._out = memoryview(self.produce())
+            self._out = memoryview(self.produce(bufsize))
             if self.errcode < 0:
                 return 0, self.errcode, b""
-        piece = self._out[self._at:self._at + bufsize]
+        piece = self._out[self._at:self._at + self.piece(bufsize)]
         self._at += len(piece)
         if self._at >= len(self._out):
             self.errcode = END
@@ -97,7 +100,7 @@ class WholeEncoder(Encoder):
 
     def encode_to_file(self, fh: int, bufsize: int = 16384) -> int:
         if self._out is None:
-            self._out = memoryview(self.produce())
+            self._out = memoryview(self.produce(bufsize))
             if self.errcode < 0:
                 return self.errcode
         view = self._out[self._at:]
@@ -105,6 +108,34 @@ class WholeEncoder(Encoder):
             view = view[os.write(fh, view):]
         self.errcode = END
         return END
+
+
+def packed_rows(codec, core, rawmode: str):
+    """The codec's part of its image as packed rows: address, bytes from one row to the next, bytes per
+    row, and an object to keep alive. Modes that store what the file wants need no copy."""
+    im = codec.im
+    if im.mode in ("L", "P") and rawmode in ("L", "P"):
+        return im.buf.ptr + codec.yoff * im.linesize + codec.xoff, im.linesize, codec.xsize, im.buf
+    import ctypes
+
+    from .buffers import Buffer
+
+    raw = core.raw_encoder(im.mode, rawmode, 0, 1)
+    raw.setimage(im, (codec.xoff, codec.yoff, codec.xoff + codec.xsize, codec.yoff + codec.ysize))
+    data = _drain(raw)
+    row = len(data) // codec.ysize
+    out = Buffer(len(data))
+    ctypes.memmove(out.ptr, data, len(data))
+    return out.ptr, row, row, out
+
+
+def _drain(encoder) -> bytes:
+    pieces = []
+    while True:
+        _, err, data = encoder.encode(1 << 24)
+        pieces.append(data)
+        if err:
+            return b"".join(pieces)
 
 
 def address(data) -> tuple[int, int, object]:

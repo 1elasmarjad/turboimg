@@ -93,3 +93,41 @@ def test_damaged(seed):
             args = (bits, seed & 1, -1)
             # `end` codes and short data leave Pillow asking for more; stop where the data stops.
             assert decode(real, data, size, args, chunk) == decode(ours, data, size, args, chunk), (bits, chunk)
+
+
+def encode(core, mode, size, px, bufsize, args, extents=None):
+    im = core.new(mode, size)
+    if core is real:
+        d = core.raw_decoder(mode, mode, 0, 1)
+        d.setimage(im, (0, 0, *size))
+        d.decode(px)
+    else:
+        import ctypes
+
+        ctypes.memmove(im.wptr(), px, len(px))
+    e = core.gif_encoder(mode, "L" if mode == "1" else mode, *args)
+    e.setimage(im, extents or (0, 0, *size))
+    out = []
+    while True:
+        out.append(e.encode(bufsize))
+        if out[-1][1]:
+            return out
+
+
+@pytest.mark.parametrize("size", [(1, 1), (1, 40), (3, 2), (17, 33), (300, 200), (900, 700)])
+@pytest.mark.parametrize("colours", [1, 3, 256])
+def test_encoder_bytes(size, colours):
+    rng = random.Random(size[0] + colours)
+    w, h = size
+    px = bytes(rng.randrange(colours) if rng.random() < 0.3 else (i // 9) % colours for i in range(w * h))
+    for bufsize in (65536, 5, 100, 513, 70001):
+        for interlace in (0, 1):
+            args = (8, interlace)
+            assert encode(real, "L", size, px, bufsize, args) == encode(ours, "L", size, px, bufsize, args)
+
+
+def test_encoder_part_of_an_image():
+    px = bytes((x * y) & 255 for y in range(90) for x in range(120))
+    box = (7, 9, 101, 80)
+    assert encode(real, "P", (120, 90), px, 65536, (8, 1), box) == encode(ours, "P", (120, 90), px, 65536, (8, 1), box)
+    assert encode(real, "P", (120, 90), px, 4, (8, 1), box) == encode(ours, "P", (120, 90), px, 4, (8, 1), box)
