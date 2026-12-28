@@ -65,6 +65,11 @@ pub fn composite(move base: Img, move layers: Vec<Layer>) -> Img needs { std.tas
     let spots: Vec<Spot> = []
     let small: Vec<u8> = []
     let wide: Vec<f32> = []
+    if all8 && layers.len() == 1 {
+        let l = layers.pop() ?? Layer { im: Img.of_u8(0, 0, n, .Srgb, []), x: 0, y: 0, mode: .Over }
+        spots.push(Spot { at: 0, w: l.im.w.to_i64(), h: l.im.h.to_i64(), x: l.x, y: l.y, mode: l.mode })
+        small = move l.im.b
+    }
     for l in layers {
         spots.push(Spot { at: if all8 { small.len() } else { wide.len() }, w: l.im.w.to_i64(), h: l.im.h.to_i64(), x: l.x, y: l.y, mode: l.mode })
         if all8 {

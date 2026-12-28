@@ -80,6 +80,85 @@ pub fn unpremultiply(move im: Img) -> Img needs { std.tasks.Tasks } {
     Img.of_f32(w, h, n, fmt, space, move f)
 }
 
+/// `premultiply` then cut back to bytes, in place. The product is `colour * alpha / 255` rounded down,
+/// which one multiply and a shift give exactly for every pair of bytes.
+pub fn premultiply_bytes(move im: Img) -> Img needs { std.tasks.Tasks } {
+    let n = im.bands
+    if n == 1 { return im }
+    let step = turboimg.par.chunk_bytes(im.w * n, im.h, 3, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut im.b[..], step) { i, mut band =>
+        let _ = i
+        let p: u64 = 0
+        if n == 4 { p = premultiply_quads(mut band) }
+        while p + n <= band.len() {
+            let a = band[p + n - 1].to_u32() * 257 + 1
+            for k in 0..n - 1 { band[p + k] = ((band[p + k].to_u32() * a) >> 16).to_u8() }
+            p += n
+        }
+    }
+    im
+}
+
+@overflow(wrap)
+priv fn premultiply_quads(mut b: [u8]) -> u64 {
+    let low = std.simd.u32x8.splat(255)
+    let p: u64 = 0
+    while p + 32 <= b.len() {
+        let v = std.simd.u32x8.load(b, p)
+        let top = v >> std.simd.u32x8.splat(24)
+        let a = top * std.simd.u32x8.splat(257) + std.simd.u32x8.splat(1)
+        let r = ((v & low) * a) >> std.simd.u32x8.splat(16)
+        let g = ((v >> std.simd.u32x8.splat(8)) & low) * a >> std.simd.u32x8.splat(16)
+        let u = ((v >> std.simd.u32x8.splat(16)) & low) * a >> std.simd.u32x8.splat(16)
+        std.simd.u32x8.store(r | (g << std.simd.u32x8.splat(8)) | (u << std.simd.u32x8.splat(16)) | (top << std.simd.u32x8.splat(24)), mut b, p)
+        p += 32
+    }
+    p
+}
+
+/// `unpremultiply` then cut back to bytes, in place.
+pub fn unpremultiply_bytes(move im: Img) -> Img needs { std.tasks.Tasks } {
+    let n = im.bands
+    if n == 1 { return im }
+    let step = turboimg.par.chunk_bytes(im.w * n, im.h, 4, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut im.b[..], step) { i, mut band =>
+        let _ = i
+        let p: u64 = 0
+        if n == 4 { p = unpremultiply_quads(mut band) }
+        while p + n <= band.len() {
+            let a = band[p + n - 1].to_f32()
+            let k = if a == 0.0 { 0.0 } else { 255.0 / a }
+            for j in 0..n - 1 { band[p + j] = trunc_u8(band[p + j].to_f32() * k) }
+            p += n
+        }
+    }
+    im
+}
+
+@inline(always)
+priv fn shown(v: simd<u32, 8>, k: simd<f32, 8>) -> simd<u32, 8> {
+    let c = std.simd.u32x8.to_f32(v & std.simd.u32x8.splat(255)) * k
+    std.simd.f32x8.to_u32(std.simd.f32x8.min(c, std.simd.f32x8.splat(255.0)))
+}
+
+@overflow(wrap)
+priv fn unpremultiply_quads(mut b: [u8]) -> u64 {
+    let none = std.simd.f32x8.splat(0.0)
+    let p: u64 = 0
+    while p + 32 <= b.len() {
+        let v = std.simd.u32x8.load(b, p)
+        let top = v >> std.simd.u32x8.splat(24)
+        let a = std.simd.u32x8.to_f32(top)
+        let k = std.simd.f32x8.select(a == none, none, std.simd.f32x8.splat(255.0) / a)
+        let r = shown(v, k)
+        let g = shown(v >> std.simd.u32x8.splat(8), k)
+        let u = shown(v >> std.simd.u32x8.splat(16), k)
+        std.simd.u32x8.store(r | (g << std.simd.u32x8.splat(8)) | (u << std.simd.u32x8.splat(16)) | (top << std.simd.u32x8.splat(24)), mut b, p)
+        p += 32
+    }
+    p
+}
+
 /// Drop the last band by blending on to `ink`, one value per colour band.
 pub fn flatten(move im: Img, ink: [f32]) -> Img needs { std.tasks.Tasks } {
     let n = im.bands

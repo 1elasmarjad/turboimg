@@ -31,6 +31,16 @@ const defaults = {
 // Options for formats and features this build does not have.
 const unused = /^(heif|jxl|jp2|tile[A-Z]|pdf|openSlide|svg[A-Z]|debuglog|queueListener|streamOut|typedArrayOut|resolveWithObject|booleanBufferIn)/;
 
+// What each key's value may be without being sent: its default, and `false` where there is none.
+const quiet = new Map(Object.entries(defaults));
+const never = Symbol('never sent');
+for (const key of ['buffer', 'file', 'withExif', 'withIccProfile']) quiet.set(key, never);
+const quietValue = (key) => {
+  let value = quiet.get(key);
+  if (value === undefined) quiet.set(key, value = unused.test(key) ? never : false);
+  return value;
+};
+
 let bytes = Buffer.allocUnsafe(8192);
 let at = 0;
 
@@ -104,9 +114,9 @@ const object = (o, inputs) => {
   }
   for (const key in o) {
     const value = o[key];
-    if (value === undefined || value === null || value === defaults[key] || key === 'buffer' || key === 'file') continue;
-    if (value === false && defaults[key] === undefined) continue;
-    if (unused.test(key)) continue;
+    if (value === undefined || value === null) continue;
+    const usual = quietValue(key);
+    if (value === usual || usual === never) continue;
     entry(key, value, inputs);
   }
 };
@@ -120,8 +130,8 @@ const exifKey = /^exif-ifd([0-9]+)-(.+)$/;
 export default (options) => {
   at = 0;
   const inputs = [];
-  const { withExif, withIccProfile, ...rest } = options;
-  object(rest, inputs);
+  const { withExif, withIccProfile } = options;
+  object(options, inputs);
   if (withExif) {
     const tags = [];
     for (const [key, text] of Object.entries(withExif)) {

@@ -47,7 +47,7 @@ pub fn jpeg_pixels(d: [u8], shrink: u64, bands: u64, care: Care) -> Img needs { 
     let rows = std.num.max(1, h.h / shrink)
     let out: u32 = if bands == 1 { turboimg.jpeg.OUT_L } else if bands == 4 { if h.adobe { turboimg.jpeg.OUT_CMYK_INV } else { turboimg.jpeg.OUT_CMYK } } else { turboimg.jpeg.OUT_RGBX }
     let px: u64 = if bands == 1 { 1 } else { 4 }
-    let dst: Vec<u8> = Vec.filled(pw * px * ph, 128)
+    let dst: Vec<u8> = Vec.filled(pw * px * ph, 0)
     let n = if h.many { 0u64 } else { turboimg.jpeg.scratch_words(h, d.len() - h.pos, std.tasks.Tasks.width()) }
     let words: Vec<u32> = Vec.filled(n, 0)
     let coefs: Vec<i16> = []

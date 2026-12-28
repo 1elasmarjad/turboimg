@@ -56,7 +56,19 @@ const pipeline = (options, callback) => {
   options.queueListener(addon.counters().queue);
 };
 
-const metadata = (options, callback) => job(kinds.metadata, { input: options.input }, callback);
+// Reading the header of a file already in memory takes a few microseconds, far less than handing the
+// work to another thread and back, so that is done at once. The answer still comes later, as always.
+const QUICK_BYTES = 1 << 20;
+const metadata = (options, callback) => {
+  const { buffer } = options.input;
+  if (!ArrayBuffer.isView(buffer) || buffer.byteLength > QUICK_BYTES) {
+    return job(kinds.metadata, { input: options.input }, callback);
+  }
+  const { blob: opts, inputs } = blob({ input: options.input });
+  const [error, json, blobs] = addon.run(kinds.metadata, opts, inputs, null, null);
+  const info = error ? { error } : parse(json, blobs);
+  process.nextTick(info.error === undefined ? () => callback(null, info) : () => callback(new Error(info.error)));
+};
 const stats = (options, callback) => job(kinds.stats, { input: options.input }, callback);
 
 /** The largest colour difference between two files of the same shape. Used by tests. */

@@ -59,7 +59,14 @@ pub fn ti_sharp_run(kind: u32, opts: [u8], main: [u8], aux: [u8], table: [u64], 
 pub fn ti_sharp_take(handle: u64, mut data: [u8], mut json: [u8], mut blobs: [u8]) -> i32 {
     let .Some(r) = std.hot.try_box_into_inner<turboimg.sharp.Reply>(handle) else { return turboimg.BAD_ARG }
     if data.len() != r.data.len() || json.len() != r.json.len() || blobs.len() != r.blobs.len() { return turboimg.BAD_ARG }
-    let _ = std.slice.copy_bytes(mut data, r.data.view_of())
+    // Raw pictures are big, and this copy is the first touch of the buffer handed to JavaScript.
+    let from = r.data.view_of()
+    provide { std.tasks.PoolTasks } {
+        let step = turboimg.par.chunk_bytes(4096, from.len() / 4096 + 1, 1, std.tasks.Tasks.width())
+        std.tasks.par_for_chunks_mut(mut data, step) { i, mut part =>
+            let _ = std.slice.copy_bytes(mut part, from[i * step..i * step + part.len()])
+        }
+    }
     let _ = std.slice.copy_bytes(mut json, r.json.view_of())
     let _ = std.slice.copy_bytes(mut blobs, r.blobs.view_of())
     turboimg.OK

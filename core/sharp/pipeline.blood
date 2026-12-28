@@ -205,10 +205,13 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.task
     let kernel = o.child("convKernel")
     let sharp = o.num("sharpenSigma", 0.0)
     let layers = o.children("composite")
-    if layers.len() > 0 { j.im = ensure_alpha(move j.im, 1.0) }
+    // Layers need an alpha band. One that would be solid can wait until they are laid.
+    let joins = o.children("joinChannelIn")
+    let late = layers.len() > 0 && !j.im.has_alpha() && j.im.is8() && joins.len() == 0
+    if layers.len() > 0 && !late { j.im = ensure_alpha(move j.im, 1.0) }
     let was = j.im.fmt
-    j.premultiplied = j.im.has_alpha() && (resizing || soft != 0.0 || kernel.is_some() || sharp != 0.0)
-    if j.premultiplied { j.im = cast(premultiply(move j.im), was) }
+    j.premultiplied = (late || j.im.has_alpha()) && (resizing || soft != 0.0 || kernel.is_some() || sharp != 0.0)
+    if j.premultiplied && !late { j.im = if j.im.is8() { premultiply_bytes(move j.im) } else { cast(premultiply(move j.im), was) } }
     if resizing { j.im = resize(move j.im, 1.0 / hs, 1.0 / vs, Kernel.parse(o.text("kernel", "lanczos3")))? }
     if turn_by != 0 {
         if turn_by != 180 { one_page(pages, "Rotate")? }
@@ -220,7 +223,7 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.task
         if quarter_by != 180 { one_page(pages, "Rotate")? }
         j.im = turn(move j.im, quarter_by)
     }
-    for extra in o.children("joinChannelIn") {
+    for extra in joins {
         let (more, _) = extra_input(extra, main, aux, table)?
         let space = Space.parse(o.text("colourspace", "srgb")) ?? .Srgb
         let b = to_space(move more, o)
@@ -241,7 +244,9 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.task
         j = cut(move j, o.int("leftOffsetPost", 0), o.int("topOffsetPost", 0), o.int("widthPost", 0), o.int("heightPost", 0))?
     }
     j = filters(move j, o, soft, kernel, sharp)?
-    if j.premultiplied { j.im = cast(unpremultiply(move j.im), was) }
+    // Turning or padding with a clear colour may have brought an alpha band after all.
+    if j.premultiplied && j.im.has_alpha() { j.im = if j.im.is8() { unpremultiply_bytes(move j.im) } else { cast(unpremultiply(move j.im), was) } }
+    if late { j.im = ensure_alpha(move j.im, 1.0) }
     if layers.len() > 0 { j.im = lay(move j.im, layers, o, main, aux, table)? }
     finish(move j, o, main, aux, table)?
 }
