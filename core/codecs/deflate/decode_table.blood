@@ -24,6 +24,20 @@ pub const IS_BAD: u32 = 0x8000_0200
 @inline(always)
 pub fn kind_of(e: u32) -> u32 { e & KIND }
 
+/// Where the second-level entry for `more`, the bits after the first level's, is.
+@inline(always)
+@overflow(wrap)
+pub fn link_to(e: u32, more: u64) -> u64 {
+    ((e >> 10) & 0x3fff).to_u64() + (more & ((1u64 << ((e >> 24) & 15).to_u64()) - 1))
+}
+
+/// The base of a length or distance plus its extra bits. `bits` starts with the code.
+@inline(always)
+@overflow(wrap)
+pub fn value_of(e: u32, bits: u64) -> u64 {
+    ((e >> 8) & 0x7fff).to_u64() + ((bits & ((1u64 << (e & 63).to_u64()) - 1)) >> ((e >> 23) & 15).to_u64())
+}
+
 /// Which alphabet a table is for.
 @derive(Copy, Eq)
 pub enum Alphabet { Literals, Distances }

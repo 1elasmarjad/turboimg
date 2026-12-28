@@ -14,6 +14,8 @@ pub const FULL: i32 = 2
 /// The stream asks for a preset dictionary.
 pub const WANT_DICTIONARY: i32 = 3
 pub const BAD: i32 = -1
+/// `run_fast` came too close to the end of the input or the room.
+pub const NEAR: i32 = 4
 
 pub const AT_HEADER: u32 = 0
 pub const AT_BLOCK: u32 = 1
@@ -70,6 +72,28 @@ pub fn refill(input: [u8], mut b: Bits) {
 pub fn Bits.drop(mut b: Bits, n: u64) {
     b.acc >>= n & 63
     b.n -= n
+}
+
+/// Drops the bits a table entry stands for. Leaves rubbish above the low 6 bits of `n`, which spares
+/// the chain from one lookup to the next an instruction; `settle` or `top_up` clears it.
+@inline(always)
+@overflow(wrap)
+pub fn Bits.pass(mut b: Bits, e: u32) {
+    b.acc >>= (e & 63).to_u64()
+    b.n -= e.to_u64()
+}
+
+@inline(always)
+pub fn Bits.settle(mut b: Bits) { b.n &= 63 }
+
+/// `refill` where 8 bytes can be read.
+@inline(always)
+@overflow(wrap)
+pub fn Bits.top_up(mut b: Bits, input: [u8]) {
+    let n = b.n & 63
+    b.acc |= std.bytes.load_u64_le(input, b.at) << n
+    b.at += (n ^ 63) >> 3
+    b.n = n | 56
 }
 
 @inline(always)
@@ -198,7 +222,7 @@ pub const FIXED_LENGTHS: [u8; 320] = fixed_code_lengths()
 /// Copies a match that may overlap itself. Writes up to 32 bytes too many.
 @inline(always)
 @overflow(wrap)
-priv fn copy_match(mut out: [u8], pos: u64, dist: u64, len: u64) {
+pub fn copy_match(mut out: [u8], pos: u64, dist: u64, len: u64) {
     let end = pos + len
     let at = pos
     if dist >= 32 {
@@ -235,12 +259,19 @@ priv fn copy_match(mut out: [u8], pos: u64, dist: u64, len: u64) {
 }
 
 /// The most bytes one trip around the fast loop can write: three groups of literals and a match.
-priv const TRIP: u64 = 9 + 258 + 32 + 4
+pub const TRIP: u64 = 9 + 258 + 32 + 4
 
 /// Decodes symbols of the open block. Stops with `WANT_INPUT`, `FULL`, `BAD`, or `ENDED` after the
 /// end-of-block code. `out` may be longer than `limit`; the spare room is scratch.
+priv fn run_codes(input: [u8], mut b: Bits, t: Tables, mut out: [u8], mut pos: u64, limit: u64) -> i32 {
+    let code = run_fast(input, mut b, t, mut out, mut pos, limit)
+    if code != NEAR { return code }
+    run_codes_carefully(input, mut b, t.lit.view_of(), t.dist.view_of(), mut out, mut pos, limit)
+}
+
+/// `run_codes` while both ends are far away. Then it stops with `NEAR`, between two symbols.
 @overflow(wrap)
-priv fn run_codes(input: [u8], mut bits: Bits, t: Tables, mut out: [u8], mut pos_io: u64, limit: u64) -> i32 {
+pub fn run_fast(input: [u8], mut bits: Bits, t: Tables, mut out: [u8], mut pos_io: u64, limit: u64) -> i32 {
     let lit = t.lit.view_of()
     let dist = t.dist.view_of()
     if lit.len() < LIT_SPACE || dist.len() < DIST_SPACE || limit > out.len() { return BAD }
@@ -250,30 +281,26 @@ priv fn run_codes(input: [u8], mut bits: Bits, t: Tables, mut out: [u8], mut pos
         let in_stop = input.len() - 16
         let out_stop = limit - TRIP
         while b.at <= in_stop && pos <= out_stop {
-            b.acc |= std.bytes.load_u64_le(input, b.at) << (b.n & 63)
-            b.at += (63 - b.n) >> 3
-            b.n |= 56
+            b.top_up(input)
             let e = lit[b.acc & (LIT_SIZE - 1)]
             if e & 0xc0 != 0 {
                 std.bytes.store_u32_le_slice(mut out, pos, e >> 8)
                 pos += ((e >> 6) & 3).to_u64()
-                b.drop((e & 63).to_u64())
+                b.pass(e)
                 e = lit[b.acc & (LIT_SIZE - 1)]
                 if e & 0xc0 != 0 {
                     std.bytes.store_u32_le_slice(mut out, pos, e >> 8)
                     pos += ((e >> 6) & 3).to_u64()
-                    b.drop((e & 63).to_u64())
+                    b.pass(e)
                     e = lit[b.acc & (LIT_SIZE - 1)]
                     if e & 0xc0 != 0 {
                         std.bytes.store_u32_le_slice(mut out, pos, e >> 8)
                         pos += ((e >> 6) & 3).to_u64()
-                        b.drop((e & 63).to_u64())
+                        b.pass(e)
                         continue
                     }
                 }
-                b.acc |= std.bytes.load_u64_le(input, b.at) << (b.n & 63)
-                b.at += (63 - b.n) >> 3
-                b.n |= 56
+                b.top_up(input)
             }
             if e & RARE != 0 {
                 if kind_of(e) == IS_LINK {
@@ -281,13 +308,14 @@ priv fn run_codes(input: [u8], mut bits: Bits, t: Tables, mut out: [u8], mut pos
                     if e & 0xc0 != 0 {
                         out[pos] = (e >> 8).to_u8()
                         pos += 1
-                        b.drop((e & 63).to_u64())
+                        b.pass(e)
                         continue
                     }
                 }
                 if e & RARE != 0 {
                     if kind_of(e) != IS_END { bits = b; pos_io = pos; return BAD }
-                    b.drop((e & 63).to_u64())
+                    b.pass(e)
+                    b.settle()
                     bits = b
                     pos_io = pos
                     return ENDED
@@ -312,10 +340,10 @@ priv fn run_codes(input: [u8], mut bits: Bits, t: Tables, mut out: [u8], mut pos
             pos += len
         }
     }
-    let code = run_codes_carefully(input, mut b, lit, dist, mut out, mut pos, limit)
+    b.settle()
     bits = b
     pos_io = pos
-    code
+    NEAR
 }
 
 /// One symbol at a time, for the ends of the input and the output.

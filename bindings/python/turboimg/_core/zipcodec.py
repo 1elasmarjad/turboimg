@@ -245,13 +245,18 @@ def _read(fp, first: int, seq: int, walk: _Walk) -> Buffer | None:
 
 def _decode(im, at, shape, ptr: int, size: int, first: int, walk: _Walk) -> bool:
     n = walk.data
-    if walk.chunks > 1:
-        whole = Buffer(n)
+    # The engine reads a big stream in parallel if some bytes follow it.
+    if walk.chunks > 1 or (size < n + 32 and n > 50_000):
+        whole = Buffer(n + 32)
         if lib.ti_png_join(ptr, size, first, walk.chunks, whole.ptr, n) != OK:
             return False
-        ptr = whole.ptr
-    raw = Buffer(lib.ti_png_stream_size(*shape) + 16)
-    status = _write(im, at, shape, lambda out, m: lib.ti_png_decode(ptr, n, *shape, raw.ptr, raw.nbytes, out, m))
+        ptr, size = whole.ptr, n + 32
+    size_out = lib.ti_png_stream_size(*shape)
+    raw = Buffer(size_out + 16)
+    more = lib.ti_zlib_scratch(n, size_out) if size >= n + 32 else 0
+    scratch = Buffer(more)
+    status = _write(im, at, shape, lambda out, m: lib.ti_png_decode(
+        ptr, size, n, *shape, scratch.ptr, more, raw.ptr, raw.nbytes, out, m))
     if status != MALFORMED:
         check(status)
     return status == OK
