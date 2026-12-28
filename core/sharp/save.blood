@@ -20,6 +20,11 @@ pub struct Keep {
     pub loops: i64,
 }
 
+/// Nothing to store.
+pub fn Keep.none() -> Keep {
+    Keep { xres: 1.0, yres: 1.0, unit: "inch", orientation: 0, icc: [], exif: [], xmp: [], iptc: [], pages: 1, page_h: 0, delay: [], loops: 0 }
+}
+
 priv const KEEP_EXIF: i64 = 1
 priv const KEEP_XMP: i64 = 2
 priv const KEEP_IPTC: i64 = 4
