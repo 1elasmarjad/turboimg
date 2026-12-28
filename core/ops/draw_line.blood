@@ -131,7 +131,12 @@ pub fn wide_edges(x0: i32, y0: i32, x1: i32, y1: i32, width: i32, mut e: [Edge])
 }
 
 /// One wide line, limited to the canvas's rows.
+@overflow(wrap)
 pub fn wide_line(mut px: [u8], c: Canvas, x0: i32, y0: i32, x1: i32, y1: i32, width: i32, mask: [u8]) {
+    // Most lines miss a thread's band of rows. The bounds keep clear of C ints that wrap around.
+    let (lo, hi) = if y0 < y1 { (y0.to_i64(), y1.to_i64()) } else { (y1.to_i64(), y0.to_i64()) }
+    let reach = width.to_i64().abs() + 2
+    if reach < 0x20000000 && lo > -0x40000000 && hi < 0x40000000 && (hi + reach < c.top || lo - reach >= c.end) { return }
     let e: [Edge; 4] = [NO_EDGE; 4]
     if !wide_edges(x0, y0, x1, y1, width, mut e) {
         point(mut px, c, x0.to_i64(), y0.to_i64())
@@ -188,7 +193,8 @@ pub fn line_bytes(xy: [i32], c: Canvas, width: i32) -> u64 {
     }
     // A wide line paints runs, so its pixels are cheaper than a thin line's.
     let per = if width == 1 { 8 } else { 24 + (if width > 1 { width.to_i64() } else { 1 }) }
-    (sum * per).to_u64()
+    // Setting up the four sides of a wide line costs about what copying 3 KB does.
+    (sum * per).to_u64() + if width == 1 { 0 } else { 1536 * xy.len() }
 }
 
 /// A long polyline: each thread takes a band of rows and draws the part of every line inside it.
