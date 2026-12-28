@@ -3,7 +3,9 @@
  * ctypes needs about 300 ns to make a call; this needs about 40, which decides who wins on small
  * shapes and single pixels. Everything works without it, through ctypes.
  *
- *   bind(address, argument_count, returns_u64, release_gil) -> callable taking ints, None, bytes, bytearray
+ *   setup(type of ctypes array types, convert)     -> call once; convert(object) gives an address as an int
+ *   bind(address, argument_count, returns_u64, release_gil) -> callable taking what ctypes would take
+ *   capsule(address, im)                           -> a "Pillow Imaging" capsule that keeps `im` alive
  *   PixelAccess(im, readonly, slow_get, slow_set)  -> what `Image.load()` returns
  *   store(items, address, count, bands)            -> how many leading items it could write
  *
@@ -15,6 +17,7 @@
 #ifdef _WIN32
 #define API __declspec(dllimport)
 #define EXPORT __declspec(dllexport)
+int _fltused = 1; /* linked without a C runtime, which would define it */
 #else
 #define API
 #define EXPORT __attribute__((visibility("default")))
@@ -66,6 +69,10 @@ API PyObject *PyUnicode_InternFromString(const char *);
 API PyObject *PyErr_Occurred(void);
 API void PyErr_Clear(void);
 API void PyErr_SetString(PyObject *, const char *);
+API int PyObject_AsWriteBuffer(PyObject *, void **, Py_ssize_t *); /* kept for the stable ABI */
+API PyObject *PyCapsule_New(void *, const char *, void (*)(PyObject *));
+API int PyCapsule_SetContext(PyObject *, void *);
+API void *PyCapsule_GetContext(PyObject *);
 API void *PyEval_SaveThread(void);
 API void PyEval_RestoreThread(void *);
 API void Py_IncRef(PyObject *);
@@ -90,6 +97,32 @@ typedef uint64_t (*Engine)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uin
                            uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 enum { MAX_ARGS = 24 };
 struct bound { Engine fn; int count, wide, release; };
+static PyObject *array_meta, *convert;
+
+/* A ctypes array is its memory; byref(), pointers and the rest are left to ctypes itself. */
+static int address_of(PyObject *o, uint64_t *out) {
+    void *p;
+    Py_ssize_t n;
+    if (o->type->type == array_meta) {
+        if (PyObject_AsWriteBuffer(o, &p, &n) < 0) return 0;
+        *out = (uint64_t)(uintptr_t)p;
+        return 1;
+    }
+    PyObject *v = PyObject_CallFunctionObjArgs(convert, o, NULL);
+    if (!v) return 0;
+    *out = PyLong_AsUnsignedLongLongMask(v);
+    Py_DecRef(v);
+    return !(*out == (uint64_t)-1 && PyErr_Occurred());
+}
+
+static PyObject *setup(PyObject *self, PyObject *args) {
+    (void)self;
+    if (!PyArg_ParseTuple(args, "OO", &array_meta, &convert)) return NULL;
+    Py_IncRef(array_meta);
+    Py_IncRef(convert);
+    Py_IncRef(&_Py_NoneStruct);
+    return &_Py_NoneStruct;
+}
 
 static PyObject *call(PyObject *self, PyObject *const *args, Py_ssize_t n) {
     struct bound b = *(struct bound *)PyBytes_AsString(self);
@@ -104,10 +137,7 @@ static PyObject *call(PyObject *self, PyObject *const *args, Py_ssize_t n) {
         else if (o == &_Py_NoneStruct) a[i] = 0;
         else if (IS(o, PyBytes_Type)) a[i] = (uint64_t)PyBytes_AsString(o);
         else if (IS(o, PyByteArray_Type)) a[i] = (uint64_t)PyByteArray_AsString(o);
-        else {
-            a[i] = PyLong_AsUnsignedLongLongMask(o); /* honours __index__, raises TypeError */
-            if (a[i] == (uint64_t)-1 && PyErr_Occurred()) return NULL;
-        }
+        else if (!address_of(o, a + i)) return NULL;
     }
     void *state = b.release ? PyEval_SaveThread() : NULL;
     /* Every argument is an integer or a pointer, so each takes one 8-byte slot in both the System V
@@ -136,6 +166,22 @@ static PyObject *bind(PyObject *self, PyObject *args) {
     PyObject *f = PyCFunction_NewEx(&call_def, state, NULL);
     Py_DecRef(state);
     return f;
+}
+
+/* -- C's view of an image --------------------------------------------------------------------- */
+
+static void let_go(PyObject *capsule) { Py_DecRef(PyCapsule_GetContext(capsule)); }
+
+static PyObject *capsule(PyObject *self, PyObject *args) {
+    unsigned long long address;
+    PyObject *im;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "KO", &address, &im)) return NULL;
+    PyObject *c = PyCapsule_New((void *)(uintptr_t)address, "Pillow Imaging", let_go);
+    if (!c) return NULL;
+    Py_IncRef(im);
+    PyCapsule_SetContext(c, im);
+    return c;
 }
 
 /* -- single pixels --------------------------------------------------------------------------- */
@@ -339,6 +385,8 @@ static PyObject *store(PyObject *self, PyObject *args) {
 }
 
 static PyMethodDef methods[] = {
+    {"setup", setup, METH_VARARGS, "Hands over what only ctypes knows."},
+    {"capsule", capsule, METH_VARARGS, "Wraps an image's C struct for Pillow's own C extensions."},
     {"bind", bind, METH_VARARGS, "Makes an engine export callable."},
     {"store", store, METH_VARARGS, "Writes leading plain pixels from a list or tuple; returns how many."},
     {0}};

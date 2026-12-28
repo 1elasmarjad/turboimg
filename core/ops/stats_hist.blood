@@ -1,0 +1,213 @@
+/// `ImagingGetHistogram`: 256 counters per band.
+///
+/// Each thread counts into four copies of the tables in turn, so equal neighbours never wait on the
+/// store before them, and the copies are added up at the end.
+namespace turboimg.ops
+
+const HIST_SLOTS: u64 = 1024
+
+/// What the bytes mean. `bands` is 1 for one byte a pixel, otherwise pixels are 4 bytes and bands
+/// 2 (first and last byte), 3 or 4 are counted.
+@derive(Copy)
+pub struct HistShape {
+    w: u64
+    h: u64
+    stride: u64
+    mask_stride: u64
+    bands: u64
+}
+
+/// A 32-bit image mapped to bins: `(int)((v - lo) * scale)`, counted when it lands in 0..=255.
+@derive(Copy)
+pub struct HistRange {
+    float: bool
+    imin: i32
+    fmin: f32
+    scale: f32
+}
+
+@inline(always)
+priv fn load64(b: [u8], i: u64) -> u64 { get32(b, i).to_u64() | (get32(b, i + 4).to_u64() << 32) }
+
+@inline(always) @overflow(wrap)
+priv fn bump(mut t: [u32; 4096], copy: u64, slot: u64) {
+    let i = (copy << 10) | (slot & 1023)
+    if i < 4096 { t[i] = t[i] + 1 }
+}
+
+@inline(never)
+priv fn hist_bytes(s: [u8], mut t: [u32; 4096]) {
+    let n = s.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = load64(s, i)
+        bump(mut t, 0, v & 255)
+        bump(mut t, 1, (v >> 8) & 255)
+        bump(mut t, 2, (v >> 16) & 255)
+        bump(mut t, 3, (v >> 24) & 255)
+        bump(mut t, 0, (v >> 32) & 255)
+        bump(mut t, 1, (v >> 40) & 255)
+        bump(mut t, 2, (v >> 48) & 255)
+        bump(mut t, 3, v >> 56)
+        i += 8
+    }
+    while i < n {
+        bump(mut t, 0, s[i].to_u64())
+        i += 1
+    }
+}
+
+@inline(always)
+priv fn bump_pixel(mut t: [u32; 4096], copy: u64, p: u64, bands: u64) {
+    bump(mut t, copy, p & 255)
+    if bands == 2 {
+        bump(mut t, copy, 256 | ((p >> 24) & 255))
+    } else {
+        bump(mut t, copy, 256 | ((p >> 8) & 255))
+        bump(mut t, copy, 512 | ((p >> 16) & 255))
+        if bands == 4 { bump(mut t, copy, 768 | ((p >> 24) & 255)) }
+    }
+}
+
+@inline(always)
+priv fn hist_pixels_of(s: [u8], bands: u64, mut t: [u32; 4096]) {
+    let n = s.len()
+    let i: u64 = 0
+    while i + 16 <= n {
+        let a = load64(s, i)
+        let b = load64(s, i + 8)
+        bump_pixel(mut t, 0, a, bands)
+        bump_pixel(mut t, 1, a >> 32, bands)
+        bump_pixel(mut t, 2, b, bands)
+        bump_pixel(mut t, 3, b >> 32, bands)
+        i += 16
+    }
+    while i + 4 <= n {
+        bump_pixel(mut t, 0, get32(s, i).to_u64(), bands)
+        i += 4
+    }
+}
+
+@inline(never)
+priv fn hist_pixels(s: [u8], bands: u64, mut t: [u32; 4096]) {
+    if bands == 2 { hist_pixels_of(s, 2, mut t) } else if bands == 3 { hist_pixels_of(s, 3, mut t) } else { hist_pixels_of(s, 4, mut t) }
+}
+
+/// Adds `on` (0 or 1) to every band's counter, so a ragged mask costs no mispredicted branches.
+@inline(always) @overflow(wrap)
+priv fn bump_if(mut t: [u32; 4096], copy: u64, slot: u64, on: u32) {
+    let i = (copy << 10) | (slot & 1023)
+    if i < 4096 { t[i] = t[i] + on }
+}
+
+/// Pixels whose mask byte isn't zero. Eight at a time, so that empty and full stretches stay cheap.
+@inline(never)
+priv fn hist_masked(s: [u8], mask: [u8], bands: u64, mut t: [u32; 4096]) {
+    let px: u64 = if bands == 1 { 1 } else { 4 }
+    let n = std.num.min(s.len() / px, mask.len())
+    let i: u64 = 0
+    while i + 8 <= n {
+        if load64(mask, i) != 0 {
+            for k in 0..8 { masked_pixel(s, i + k, px, bands, mask[i + k], mut t) }
+        }
+        i += 8
+    }
+    while i < n {
+        masked_pixel(s, i, px, bands, mask[i], mut t)
+        i += 1
+    }
+}
+
+@inline(always)
+priv fn masked_pixel(s: [u8], i: u64, px: u64, bands: u64, m: u8, mut t: [u32; 4096]) {
+    let on: u32 = if m != 0 { 1 } else { 0 }
+    let copy = i & 3
+    let at = i * px
+    if px == 1 {
+        bump_if(mut t, copy, s[at].to_u64(), on)
+        return
+    }
+    let p = get32(s, at).to_u64()
+    bump_if(mut t, copy, p & 255, on)
+    if bands == 2 {
+        bump_if(mut t, copy, 256 | (p >> 24), on)
+    } else {
+        bump_if(mut t, copy, 256 | ((p >> 8) & 255), on)
+        bump_if(mut t, copy, 512 | ((p >> 16) & 255), on)
+        bump_if(mut t, copy, 768 | (p >> 24), on)
+    }
+}
+
+/// `(int)v` for a bin, or 256, a slot nobody reads, for NaN and anything out of range. C drops those
+/// too, because it converts them to `INT_MIN`.
+@inline(always)
+priv fn bin_of(v: f32) -> u16 {
+    let c: f32 = if v > 0.0 { v } else { 0.0 }
+    if v > -1.0 && v < 256.0 { (c.floor() + 8388608.0).to_bits().to_u16() } else { 256 }
+}
+
+/// Bins 256 pixels at a time as vectors, then counts them.
+@inline(never) @overflow(wrap)
+priv fn hist_range(s: [u8], r: HistRange, mut t: [u32; 4096]) {
+    let bins: [u16; 256] = [256u16; 256]
+    let n = s.len() / 4
+    let at: u64 = 0
+    while at < n {
+        let k = std.num.min(256, n - at)
+        let block = s[at * 4..(at + k) * 4]
+        if r.float {
+            for i in 0..k { bins[i] = bin_of((std.f32.from_bits(get32(block, i * 4)) - r.fmin) * r.scale) }
+        } else {
+            for i in 0..k { bins[i] = bin_of((get32(block, i * 4).to_i32() - r.imin).to_f32() * r.scale) }
+        }
+        for i in 0..k { bump(mut t, i & 3, bins[i].to_u64()) }
+        at += k
+    }
+}
+
+priv fn fold_tables(t: [u32; 4096], mut out: [u32]) {
+    if out.len() < HIST_SLOTS { return }
+    for i in 0..HIST_SLOTS {
+        out[i] = t[i].wrapping_add(t[i + 1024]).wrapping_add(t[i + 2048]).wrapping_add(t[i + 3072])
+    }
+}
+
+priv fn hist_rows(g: HistShape, src: [u8], mask: [u8], range: Option<HistRange>, y0: u64, y1: u64, mut out: [u32]) {
+    let t: [u32; 4096] = [0u32; 4096]
+    let row = if g.bands == 1 && range.is_none() { g.w } else { g.w * 4 }
+    let packed = row == g.stride && mask.is_empty()
+    let y = y0
+    while y < y1 {
+        let rows = if packed { y1 - y } else { 1 }
+        let line = src[y * g.stride..y * g.stride + row * rows]
+        if range is .Some(r) {
+            hist_range(line, r, mut t)
+        } else if !mask.is_empty() {
+            hist_masked(line, mask[y * g.mask_stride..y * g.mask_stride + g.w], g.bands, mut t)
+        } else if g.bands == 1 {
+            hist_bytes(line, mut t)
+        } else {
+            hist_pixels(line, g.bands, mut t)
+        }
+        y += rows
+    }
+    fold_tables(t, mut out)
+}
+
+/// Counts into `out`, 1024 slots, band after band.
+pub fn histogram(g: HistShape, src: [u8], mask: [u8], range: Option<HistRange>, mut out: [u32]) needs { std.tasks.Tasks } {
+    let rows = turboimg.par.rows_per_chunk(g.stride, g.h, 12, std.tasks.Tasks.width())
+    if rows >= g.h {
+        hist_rows(g, src, mask, range, 0, g.h, mut out)
+        return
+    }
+    let chunks = (g.h - 1) / rows + 1
+    let tables = Vec.filled<u32>(chunks * HIST_SLOTS, 0)
+    std.tasks.par_for_chunks_mut(mut tables, HIST_SLOTS) { i, mut t =>
+        hist_rows(g, src, mask, range, i * rows, std.num.min(g.h, (i + 1) * rows), mut t)
+    }
+    for i in 0..HIST_SLOTS { out[i] = 0 }
+    for c in 0..chunks {
+        for i in 0..HIST_SLOTS { out[i] = out[i].wrapping_add(tables[c * HIST_SLOTS + i]) }
+    }
+}
