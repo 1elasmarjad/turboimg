@@ -6,14 +6,10 @@ from ctypes import c_float
 from operator import index
 from struct import Struct
 
+from . import storage
 from .buffers import Buffer
 from .image import FLOAT32, I16, INT32, ImagingCore
 from .native import check, lib
-
-try:
-    from . import storage
-except ImportError:  # the storage domain lands separately
-    storage = None
 
 _floats = Struct("4f")
 _INT_MAX = 2**31 - 1
@@ -96,7 +92,7 @@ def resize(self, size, resample=_NEAREST, box=None):
         raise MemoryError
     if not self.xsize or not self.ysize:
         return ImagingCore(self.mode, (xsize, ysize))
-    if storage is not None and storage.watching and _passes(self, xsize, ysize, x0, y0, x1, y1) == 2:
+    if storage.watching and _passes(self, xsize, ysize, x0, y0, x1, y1) == 2:
         self.like(size=(xsize, self.ysize))  # callers who count images expect one between the passes
     out = self.like(size=(xsize, ysize))
     # Only strong downscales of large images use the scratch rows.
