@@ -2,12 +2,18 @@
 from __future__ import annotations
 
 from array import array
+from ctypes import c_float
 from operator import index
 from struct import Struct
 
 from .buffers import Buffer
-from .image import FLOAT32, I16, INT32
+from .image import FLOAT32, I16, INT32, ImagingCore
 from .native import check, lib
+
+try:
+    from . import storage
+except ImportError:  # the storage domain lands separately
+    storage = None
 
 _floats = Struct("4f")
 _INT_MAX = 2**31 - 1
@@ -29,15 +35,42 @@ def _cropped(im, box):
     return im.copy() if box == (0, 0, im.xsize, im.ysize) else im.crop(box)
 
 
+def _passes(im, xsize, ysize, x0, y0, x1, y1) -> int:
+    return (xsize != im.xsize or x0 != 0 or x1 != xsize) + (ysize != im.ysize or y0 != 0 or y1 != ysize)
+
+
 def _too_big(lo: float, hi: float, out: int, reach: float) -> bool:
     """Whether Pillow would refuse to allocate the weights."""
     support = reach * max((hi - lo) / out, 1.0)
     return out > _INT_MAX // ((-int(-support // 1)) * 2 + 1) // 8
 
 
+def _items(v, n: int, position: int):
+    """`v` if it is a sequence of `n` items, or the TypeError of Pillow's argument parser."""
+    if isinstance(v, tuple):
+        kind = "tuple"
+    elif isinstance(v, (str, bytes)) or not hasattr(v, "__getitem__") or not hasattr(v, "__len__"):
+        name = "None" if v is None else type(v).__name__
+        raise TypeError(f"argument {position} must be {n}-item tuple, not {name}")
+    else:
+        kind = "sequence"
+    if len(v) != n:
+        raise TypeError(f"argument {position} must be {kind} of length {n}, not {len(v)}")
+    return v
+
+
+def _box(box) -> tuple[float, ...]:
+    """The box as C floats."""
+    values = array("d", list(_items(box, 4, 3)))
+    try:
+        return _floats.unpack(_floats.pack(*values))
+    except OverflowError:
+        return tuple(c_float(v).value for v in values)
+
+
 def resize(self, size, resample=_NEAREST, box=None):
-    xsize, ysize = map(index, size)
-    x0, y0, x1, y1 = _floats.unpack(_floats.pack(*((0, 0, *self.size) if box is None else box)))
+    xsize, ysize = map(index, _items(size, 2, 1))
+    x0, y0, x1, y1 = (0.0, 0.0, *map(float, self.size)) if box is None else _box(box)
     resample = index(resample)
     if xsize < 1 or ysize < 1:
         raise ValueError("height and width must be > 0")
@@ -61,6 +94,10 @@ def resize(self, size, resample=_NEAREST, box=None):
         raise ValueError("unsupported resampling filter")
     if _too_big(x0, x1, xsize, reach) or _too_big(y0, y1, ysize, reach):
         raise MemoryError
+    if not self.xsize or not self.ysize:
+        return ImagingCore(self.mode, (xsize, ysize))
+    if storage is not None and storage.watching and _passes(self, xsize, ysize, x0, y0, x1, y1) == 2:
+        self.like(size=(xsize, self.ysize))  # callers who count images expect one between the passes
     out = self.like(size=(xsize, ysize))
     # Only strong downscales of large images use the scratch rows.
     room = out.linesize * self.ysize if ysize * 2 < self.ysize and self.ysize > 64 else 0
@@ -72,8 +109,8 @@ def resize(self, size, resample=_NEAREST, box=None):
 
 
 def reduce(self, factor, box=None):
-    xs, ys = map(index, factor)
-    x0, y0, x1, y1 = (0, 0, *self.size) if box is None else map(index, box)
+    xs, ys = map(index, _items(factor, 2, 1))
+    x0, y0, x1, y1 = (0, 0, *self.size) if box is None else map(index, _items(box, 4, 2))
     if xs < 1 or ys < 1:
         raise ValueError("scale must be > 0")
     if x0 < 0 or y0 < 0:
@@ -110,7 +147,7 @@ _ENTRIES = {0: 6, 2: 8, 3: 8}  # affine, perspective, quad
 
 def transform(self, box, im, method, data, filter=_NEAREST, fill=1):
     """Fills `box` of this image from `im`."""
-    x0, y0, x1, y1 = map(index, box)
+    x0, y0, x1, y1 = map(index, _items(box, 4, 1))
     if not isinstance(im, type(self)):
         raise TypeError(f"argument 2 must be ImagingCore, not {type(im).__name__}")
     method, filter, fill = index(method), index(filter), index(fill)

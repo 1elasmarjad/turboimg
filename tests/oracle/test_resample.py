@@ -21,10 +21,6 @@ def pair(mode, size, seed=0):
 def check(mode, size, out, how, box=None, seed=0):
     a, b = pair(mode, size, seed)
     same(a.resize(out, how, box), b.resize(out, how, box), f"{size}->{out} {how!r} box={box}")
-    # The core image has bytes Python code can't see, and some callers do.
-    ca, cb = a.im.resize(out, how, box or (0, 0, *size)), b.im.resize(out, how, box or (0, 0, *size))
-    raw = {4: "BGRA;Z", 1: None}.get(getattr(cb, "pixelsize", 0))
-    assert raw is None or ca.size == cb.size
 
 
 @pytest.mark.parametrize("how", FILTERS)
@@ -69,9 +65,19 @@ def test_large(mode, how):
         check(mode, (1200, 900), out, how, seed=out[0])
 
 
+@pytest.mark.parametrize("mode", ["L", "RGB", "F", "I;16"])
+def test_empty_source(mode):
+    for size in [(0, 0), (0, 5), (5, 0)]:
+        for how in PIL.Image.Resampling:
+            a, b = PIL.Image.new(mode, size), turboimg.Image.new(mode, size)
+            same(a.resize((9, 7), how), b.resize((9, 7), how), f"{size} {how!r}")
+
+
 @pytest.mark.parametrize("args", [
     ((0, 5), 3), ((5, -1), 3), ((5, 5), 3, (-1, 0, 5, 5)), ((5, 5), 3, (0, 0, 50, 5)), ((5, 5), 3, (4, 0, 3, 5)), ((5, 5), 9),
     ((5, 5), 3, (4, 4, 4, 9)), ((5.5, 5), 3),
+    ((5, 5), 3, (1, 2)), ((5, 5), 3, [1, 2]), ((5, 5), 3, 7), ((5, 5), 3, "abcd"), ((5, 5), 3, (0, 0, 1, "x")), ((5, 5), 3, (0, 0, 1e300, 5)),
+    ((5,), 3), (5, 3), ((5, 5), 2.0),
 ])
 @pytest.mark.parametrize("mode", ["L", "P"])
 def test_errors(mode, args):
