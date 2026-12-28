@@ -1,0 +1,130 @@
+/// Pasting an image or a colour into a rectangle, with or without a mask. Slices start at the
+/// rectangle's first pixel, so callers clip and offset first.
+namespace turboimg.ops
+
+/// A rectangle of rows inside a larger raster: bytes from its first pixel to its last.
+pub fn span(stride: u64, row: u64, h: u64) -> u64 { if h == 0 { 0 } else { (h - 1) * stride + row } }
+
+/// Below this many bytes one core copies faster than others wake up.
+const COPY_ALONE: u64 = 3 << 20
+
+/// Rows per chunk for work that costs `cost` a byte, where 1 is a plain copy or fill.
+priv fn rows_to_share(row: u64, h: u64, cost: u64) -> u64 needs { std.tasks.Tasks } {
+    if cost == 1 && row * h < COPY_ALONE { return h }
+    turboimg.par.rows_per_chunk(row, h, cost, std.tasks.Tasks.width())
+}
+
+/// Combines `h` rows of `w` pixels of `px` bytes from `src` into `dst`. `kind` is a `MASK_*`.
+pub fn paste(kind: u32, px: u64, src: [u8], src_stride: u64, mask: [u8], mask_stride: u64, mut dst: [u8], dst_stride: u64, w: u64, h: u64) needs { std.tasks.Tasks } {
+    let row = w * px
+    let mrow = w * turboimg.ops.mask_step(kind)
+    let cost: u64 = if kind == MASK_NONE { 1 } else { 3 }
+    let rows_each = rows_to_share(row, h, cost)
+    std.tasks.par_for_chunks_mut(mut dst[0..span(dst_stride, row, h)], rows_each * dst_stride) { i, mut band =>
+        let y0 = i * rows_each
+        let rows = (band.len() + dst_stride - row) / dst_stride
+        if kind == MASK_NONE && row == dst_stride && row == src_stride {
+            let _ = std.slice.copy_bytes(mut band, src[y0 * row..y0 * row + band.len()])
+        } else {
+            for r in 0..rows {
+                let y = y0 + r
+                let s = src[y * src_stride..y * src_stride + row]
+                let m = if kind == MASK_NONE { mask[0..0] } else { mask[y * mask_stride..y * mask_stride + mrow] }
+                turboimg.ops.paste_run(kind, px, mut band[r * dst_stride..r * dst_stride + row], s, m, w)
+            }
+        }
+    }
+}
+
+/// Writes the four bytes of `word` over and over.
+pub fn fill_run(mut d: [u8], word: u32) {
+    let v = turboimg.ops.word_bytes32(word)
+    let n = d.len()
+    let i: u64 = 0
+    while i + 128 <= n {
+        v.store(mut d, i)
+        v.store(mut d, i + 32)
+        v.store(mut d, i + 64)
+        v.store(mut d, i + 96)
+        i += 128
+    }
+    while i + 32 <= n {
+        v.store(mut d, i)
+        i += 32
+    }
+    let b = v.to_array()
+    while i < n {
+        d[i] = b[i % 32]
+        i += 1
+    }
+}
+
+/// Fills a rectangle with a colour. `word` holds the pixel's bytes repeated to four. With a mask, the
+/// colour goes through `paste_run` as a short tile of itself.
+pub fn fill(kind: u32, px: u64, word: u32, mask: [u8], mask_stride: u64, mut dst: [u8], dst_stride: u64, w: u64, h: u64) needs { std.tasks.Tasks } {
+    let row = w * px
+    let cost: u64 = if kind == MASK_NONE { 1 } else { 3 }
+    let rows_each = rows_to_share(row, h, cost)
+    std.tasks.par_for_chunks_mut(mut dst[0..span(dst_stride, row, h)], rows_each * dst_stride) { i, mut band =>
+        let y0 = i * rows_each
+        let rows = (band.len() + dst_stride - row) / dst_stride
+        if kind == MASK_NONE {
+            if row == dst_stride {
+                fill_run(mut band, word)
+            } else {
+                for r in 0..rows { fill_run(mut band[r * dst_stride..r * dst_stride + row], word) }
+            }
+        } else {
+            let tile: [u8; 1024] = [0; 1024]
+            fill_run(mut tile[0..1024], word)
+            let step = turboimg.ops.mask_step(kind)
+            let most = 1024 / px
+            for r in 0..rows {
+                let x: u64 = 0
+                while x < w {
+                    let n = std.num.min(most, w - x)
+                    let at = r * dst_stride + x * px
+                    let from = (y0 + r) * mask_stride + x * step
+                    turboimg.ops.paste_run(kind, px, mut band[at..at + n * px], tile[0..n * px], mask[from..from + n * step], n)
+                    x += n
+                }
+            }
+        }
+    }
+}
+
+/// Grows an image by `margin` on every side, repeating its edge pixels.
+pub fn expand(src: [u8], px: u64, w: u64, h: u64, margin: u64, mut dst: [u8]) needs { std.tasks.Tasks } {
+    let row = w * px
+    let out = row + 2 * margin * px
+    let rows = h + 2 * margin
+    let step = turboimg.par.chunk_bytes(out, rows, 1, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst[0..out * rows], step) { i, mut band =>
+        for r in 0..band.len() / out {
+            let y = i * (step / out) + r
+            let from = std.num.min(h - 1, if y < margin { 0 } else { y - margin }) * row
+            let at = r * out
+            let side = margin * px
+            repeat_pixel(mut band[at..at + side], src[from..from + px])
+            let _ = std.slice.copy_bytes(mut band[at + side..at + side + row], src[from..from + row])
+            repeat_pixel(mut band[at + side + row..at + out], src[from + row - px..from + row])
+        }
+    }
+}
+
+priv fn repeat_pixel(mut d: [u8], p: [u8]) {
+    for i in 0..d.len() { d[i] = p[i % p.len()] }
+}
+
+/// Rolls an image by (`dx`, `dy`): the pixel at (x, y) comes from (x + dx, y + dy), wrapping round.
+pub fn roll(src: [u8], row: u64, h: u64, dx: u64, dy: u64, mut dst: [u8]) needs { std.tasks.Tasks } {
+    let step = turboimg.par.chunk_bytes(row, h, 1, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst[0..row * h], step) { i, mut band =>
+        for r in 0..band.len() / row {
+            let from = (i * (step / row) + r + dy) % h * row
+            let at = r * row
+            let _ = std.slice.copy_bytes(mut band[at..at + row - dx], src[from + dx..from + row])
+            let _ = std.slice.copy_bytes(mut band[at + row - dx..at + row], src[from..from + dx])
+        }
+    }
+}

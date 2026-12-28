@@ -1,0 +1,31 @@
+/// Raw bytes in and out of images. `op` is a `turboimg.ops.UNPACK_*` or `PACK_*` id.
+namespace turboimg.exports
+
+/// Unpacks `h` rows of `w` pixels from `src` into a raster (or part of one) at `dst`.
+@export("ti_unpack")
+pub fn ti_unpack(op: u32, src: [u8], src_stride: u64, mut dst: [u8], dst_stride: u64, w: u64, h: u64, flip: u32) -> i32 {
+    let px = turboimg.ops.unpack_pixel_bytes(op)
+    if px == 0 { return turboimg.BAD_MODE }
+    if w == 0 || h == 0 { return turboimg.OK }
+    if w > 0x7fffffff || h > 0x7fffffff || src_stride > 0xffffffffff || dst_stride > 0xffffffffff { return turboimg.BAD_ARG }
+    let need = turboimg.ops.unpack_row_bytes(op, w)
+    if src_stride < need || src.len() < (h - 1) * src_stride + need { return turboimg.BAD_ARG }
+    if dst_stride < w * px || dst.len() < (h - 1) * dst_stride + w * px { return turboimg.BAD_ARG }
+    let end = (h - 1) * dst_stride + w * px
+    provide { std.tasks.PoolTasks } { turboimg.ops.unpack(op, src, src_stride, mut dst[0..end], dst_stride, w, h, flip != 0) }
+    turboimg.OK
+}
+
+/// Packs `h` rows of `w` pixels from a raster (or part of one) at `src`.
+@export("ti_pack")
+pub fn ti_pack(op: u32, src: [u8], src_stride: u64, mut dst: [u8], dst_stride: u64, w: u64, h: u64, flip: u32) -> i32 {
+    let px = turboimg.ops.pack_pixel_bytes(op)
+    if px == 0 { return turboimg.BAD_MODE }
+    if w == 0 || h == 0 { return turboimg.OK }
+    if w > 0x7fffffff || h > 0x7fffffff || src_stride > 0xffffffffff || dst_stride > 0xffffffffff { return turboimg.BAD_ARG }
+    let need = turboimg.ops.pack_row_bytes(op, w)
+    if src_stride < w * px || src.len() < (h - 1) * src_stride + w * px { return turboimg.BAD_ARG }
+    if dst_stride < need || dst.len() < h * dst_stride { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.ops.pack(op, src, src_stride, mut dst, dst_stride, w, h, flip != 0) }
+    turboimg.OK
+}
