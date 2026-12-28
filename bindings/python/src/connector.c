@@ -8,6 +8,8 @@
  *   capsule(address, im)                           -> a "Pillow Imaging" capsule that keeps `im` alive
  *   PixelAccess(im, readonly, slow_get, slow_set)  -> what `Image.load()` returns
  *   store(items, address, count, bands)            -> how many leading items it could write
+ *   Pen                                            -> the base of `ImagingDraw`, for plain arguments
+ *   coords(list)                                   -> coordinates as packed doubles
  *
  * The prototypes below are Python's stable ABI, written out so that building needs no Python
  * headers and one binary serves every Python from 3.10 on (not the free-threaded builds). */
@@ -66,6 +68,8 @@ API Py_ssize_t PyList_Size(PyObject *);
 API PyObject *PyObject_GetAttr(PyObject *, PyObject *);
 API int PyObject_SetAttr(PyObject *, PyObject *, PyObject *);
 API PyObject *PyObject_CallFunctionObjArgs(PyObject *, ...);
+API PyObject *PyObject_CallMethodObjArgs(PyObject *, PyObject *, ...);
+API PyObject *PyObject_CallObject(PyObject *, PyObject *);
 API PyObject *PyUnicode_InternFromString(const char *);
 API PyObject *PyErr_Occurred(void);
 API void PyErr_Clear(void);
@@ -81,6 +85,7 @@ API void Py_DecRef(PyObject *);
 
 #define IS(o, T) ((o)->type == &T)
 #define METH_VARARGS 1
+#define METH_O 8
 #define METH_FASTCALL 0x80
 
 /* A plain int that fits 32 bits. Anything else (bool, subclass, too big) goes the slow way. */
@@ -450,7 +455,195 @@ static PyObject *store(PyObject *self, PyObject *args) {
     return PyLong_FromLongLong(i);
 }
 
+/* -- shapes ------------------------------------------------------------------------------------ */
+
+/* Plain coordinates, as x, y doubles: a list or tuple of numbers, or of (x, y) tuples. */
+static inline int as_double(PyObject *o, double *out) {
+    int64_t v;
+    if (IS(o, PyFloat_Type)) return *out = PyFloat_AsDouble(o), 1;
+    if (!small_int(o, &v)) return 0;
+    *out = (double)v;
+    return 1;
+}
+
+static Py_ssize_t coord_count(PyObject *xy) {
+    int list = IS(xy, PyList_Type);
+    if (!list && !IS(xy, PyTuple_Type)) return 0;
+    Py_ssize_t n = list ? PyList_Size(xy) : PyTuple_Size(xy);
+    if (n < 1) return 0;
+    PyObject *first = list ? PyList_GetItem(xy, 0) : ITEM(xy, 0);
+    return IS(first, PyTuple_Type) ? 2 * n : n & 1 ? 0 : n;
+}
+
+static int read_coords(PyObject *xy, double *out, Py_ssize_t count) {
+    int list = IS(xy, PyList_Type);
+    PyObject *first = list ? PyList_GetItem(xy, 0) : ITEM(xy, 0);
+    if (IS(first, PyTuple_Type)) {
+        for (Py_ssize_t i = 0; i < count / 2; i++) {
+            PyObject *p = list ? PyList_GetItem(xy, i) : ITEM(xy, i);
+            if (!IS(p, PyTuple_Type) || PyTuple_Size(p) != 2) return 0;
+            if (!as_double(ITEM(p, 0), out + 2 * i) || !as_double(ITEM(p, 1), out + 2 * i + 1)) return 0;
+        }
+        return 1;
+    }
+    for (Py_ssize_t i = 0; i < count; i++)
+        if (!as_double(list ? PyList_GetItem(xy, i) : ITEM(xy, i), out + i)) return 0;
+    return 1;
+}
+
+/* coords(xy) -> the doubles as bytes, or None if some of it isn't plain. */
+static PyObject *coords(PyObject *self, PyObject *xy) {
+    (void)self;
+    Py_ssize_t n = coord_count(xy);
+    PyObject *out = n ? PyBytes_FromStringAndSize(NULL, n * 8) : NULL;
+    if (n && !out) return NULL;
+    if (out && read_coords(xy, (double *)PyBytes_AsString(out), n)) return out;
+    drop(&out);
+    Py_IncRef(&_Py_NoneStruct);
+    return &_Py_NoneStruct;
+}
+
+/* The base of `ImagingDraw`: the same methods, for plain arguments. All else goes to the method of the
+ * same name with `py_` in front, which also reports what is wrong. The structs are core/exports/draw.blood's. */
+typedef struct { uint32_t w, h, pixel, spare; } Target;
+typedef struct { double at[4]; uint32_t ink; int32_t width, fill; uint32_t what; } Shape;
+typedef int32_t (*ShapeFn)(uint8_t *, uint64_t, const Target *, const Shape *);
+typedef int32_t (*PathFn)(uint8_t *, uint64_t, const Target *, const Shape *, const double *, uint64_t, const uint8_t *, uint64_t);
+enum { LINE = 0, RECT = 1, ELLIPSE = 2, LINES = 6, POINTS = 7, POLYGON = 8, NEED_EXACT = 2, FEW = 64 };
+typedef struct {
+    PyObject head;
+    PyObject *im, *buf;
+    uint8_t *px;
+    uint64_t len;
+    Target on;
+} Pen;
+static ShapeFn draw_shape;
+static PathFn draw_path;
+static PyObject *s_attach, *s_failed, *s_py[5];
+
+/* aim(im, address, bytes, width, height, pixel kind): `im` is about to be written, and owns its memory. */
+static PyObject *pen_aim(PyObject *self, PyObject *args) {
+    Pen *p = (Pen *)self;
+    PyObject *im;
+    unsigned long long px, len;
+    int w, h, kind;
+    if (!PyArg_ParseTuple(args, "OKKiii", &im, &px, &len, &w, &h, &kind)) return NULL;
+    drop(&p->im);
+    drop(&p->buf);
+    Py_IncRef(p->im = im);
+    p->buf = PyObject_GetAttr(im, s_buf);
+    if (!p->buf) return NULL;
+    p->px = (uint8_t *)(uintptr_t)px;
+    p->len = len;
+    p->on = (Target){(uint32_t)w, (uint32_t)h, (uint32_t)kind, 0};
+    Py_IncRef(&_Py_NoneStruct);
+    return &_Py_NoneStruct;
+}
+
+static int pen_ready(PyObject *self) {
+    Pen *p = (Pen *)self;
+    if (p->buf && SLOT(p->im, at_buf) == p->buf && SLOT(p->buf, at_shares) == one) return 1;
+    PyObject *r = PyObject_CallMethodObjArgs(self, s_attach, NULL);
+    if (!r) return 0;
+    Py_DecRef(r);
+    return p->buf != NULL;
+}
+
+/* 1 done, 0 leave it to Python, -1 an error is set. */
+static int pen_draw(PyObject *self, int what, PyObject *const *args, Py_ssize_t n) {
+    Pen *p = (Pen *)self;
+    double few[FEW], *xy = few;
+    PyObject *many = NULL;
+    int64_t ink, a = 0, b = 0;
+    if (!at_buf || n < 2 || n > 4 || !small_int(args[1], &ink)) return 0;
+    if (what == LINES ? n != 3 : what == POINTS && n != 2) return 0;
+    if (n > 2 && !small_int(args[2], &a)) return 0;
+    if (n > 3 && !small_int(args[3], &b)) return 0;
+    Py_ssize_t count = coord_count(args[0]);
+    if (!count || ((what == RECT || what == ELLIPSE) && count != 4) || (what == POLYGON && count < 4)) return 0;
+    if (count > FEW) {
+        many = PyBytes_FromStringAndSize(NULL, count * 8);
+        if (!many) return -1;
+        xy = (double *)PyBytes_AsString(many);
+    }
+    if (!read_coords(args[0], xy, count)) {
+        drop(&many);
+        return 0;
+    }
+    if (!pen_ready(self)) {
+        drop(&many);
+        return -1;
+    }
+    Shape s = {{0, 0, 0, 0}, (uint32_t)ink, (int32_t)b, (int32_t)a, (uint32_t)what};
+    if (what == LINES) s.width = (int32_t)a, s.fill = 0; /* draw_lines(xy, ink, width) */
+    int32_t status;
+    if (what == RECT || what == ELLIPSE || (what == LINES && count == 4) || (what == POINTS && count == 2)) {
+        if (what == LINES) s.what = LINE;
+        for (int i = 0; i < count; i++) s.at[i] = xy[i];
+        status = draw_shape(p->px, p->len, &p->on, &s);
+    } else status = draw_path(p->px, p->len, &p->on, &s, xy, (uint64_t)count, NULL, 0);
+    drop(&many);
+    if (status == 1) return 1;
+    if (status == NEED_EXACT) return 0;
+    PyObject *code = PyLong_FromLong(status), *r = PyObject_CallMethodObjArgs(self, s_failed, code, NULL);
+    drop(&code);
+    if (!r) return -1;
+    Py_DecRef(r);
+    return 1;
+}
+
+static PyObject *pen_call(PyObject *self, int what, int name, PyObject *const *args, Py_ssize_t n) {
+    int done = pen_draw(self, what, args, n);
+    if (done < 0) return NULL;
+    if (done) {
+        Py_IncRef(&_Py_NoneStruct);
+        return &_Py_NoneStruct;
+    }
+    PyObject *slow = PyObject_GetAttr(self, s_py[name]), *all = slow ? PyTuple_New(n) : NULL, *r = NULL;
+    for (Py_ssize_t i = 0; all && i < n; i++) {
+        Py_IncRef(args[i]);
+        PyTuple_SetItem(all, i, args[i]);
+    }
+    if (all) r = PyObject_CallObject(slow, all);
+    drop(&all);
+    drop(&slow);
+    return r;
+}
+static PyObject *pen_rectangle(PyObject *s, PyObject *const *a, Py_ssize_t n) { return pen_call(s, RECT, 0, a, n); }
+static PyObject *pen_ellipse(PyObject *s, PyObject *const *a, Py_ssize_t n) { return pen_call(s, ELLIPSE, 1, a, n); }
+static PyObject *pen_lines(PyObject *s, PyObject *const *a, Py_ssize_t n) { return pen_call(s, LINES, 2, a, n); }
+static PyObject *pen_points(PyObject *s, PyObject *const *a, Py_ssize_t n) { return pen_call(s, POINTS, 3, a, n); }
+static PyObject *pen_polygon(PyObject *s, PyObject *const *a, Py_ssize_t n) { return pen_call(s, POLYGON, 4, a, n); }
+
+static void pen_free(PyObject *self) {
+    Pen *p = (Pen *)self;
+    PyObject *type = self->type;
+    drop(&p->im);
+    drop(&p->buf);
+    ((void (*)(void *))PyType_GetSlot(type, 74 /* Py_tp_free */))(self);
+    Py_DecRef(type);
+}
+#define FAST(f) (PyCFunction)(void *)f, METH_FASTCALL, NULL
+static PyMethodDef pen_methods[] = {
+    {"aim", pen_aim, METH_VARARGS, NULL}, {"draw_rectangle", FAST(pen_rectangle)}, {"draw_ellipse", FAST(pen_ellipse)},
+    {"draw_lines", FAST(pen_lines)}, {"draw_points", FAST(pen_points)}, {"draw_polygon", FAST(pen_polygon)}, {0}};
+static PyType_Slot pen_slots[] = {{52 /* tp_dealloc */, pen_free}, {64 /* tp_methods */, pen_methods}, {0, 0}};
+static PyType_Spec pen_spec = {"turboimg.Pen", sizeof(Pen), 0, 1 << 10 /* BASETYPE */, pen_slots};
+
+/* pens(address of ti_draw_shape, of ti_draw_path) */
+static PyObject *pens(PyObject *self, PyObject *args) {
+    unsigned long long shape, path;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "KK", &shape, &path)) return NULL;
+    draw_shape = (ShapeFn)(uintptr_t)shape;
+    draw_path = (PathFn)(uintptr_t)path;
+    Py_IncRef(&_Py_NoneStruct);
+    return &_Py_NoneStruct;
+}
+
 static PyMethodDef methods[] = {
+    {"pens", pens, METH_VARARGS, "Hands over the two engine functions Pen calls."},
+    {"coords", coords, METH_O, "Plain coordinates as packed doubles, or None."},
     {"setup", setup, METH_VARARGS, "Hands over what only ctypes knows."},
     {"capsule", capsule, METH_VARARGS, "Wraps an image's C struct for Pillow's own C extensions."},
     {"learn", learn, METH_VARARGS, "Finds where images keep the attributes a pixel access needs."},
@@ -464,7 +657,11 @@ static PyType_Slot access_slots[] = {
 static PyType_Spec access_spec = {"turboimg.PixelAccess", sizeof(Access), 0, 0 /* DEFAULT */, access_slots};
 
 EXPORT PyObject *PyInit__connector(void) {
-    PyObject *m = PyModule_Create2(&module, 3 /* stable ABI */), *t = PyType_FromSpec(&access_spec);
+    PyObject *m = PyModule_Create2(&module, 3 /* stable ABI */), *t = PyType_FromSpec(&access_spec), *pen = PyType_FromSpec(&pen_spec);
+    static const char *const names[5] = {"py_draw_rectangle", "py_draw_ellipse", "py_draw_lines", "py_draw_points", "py_draw_polygon"};
+    for (int i = 0; i < 5; i++) s_py[i] = PyUnicode_InternFromString(names[i]);
+    s_attach = PyUnicode_InternFromString("_attach");
+    s_failed = PyUnicode_InternFromString("_failed");
     s_buf = PyUnicode_InternFromString("buf");
     s_ptr = PyUnicode_InternFromString("ptr");
     s_shares = PyUnicode_InternFromString("shares");
@@ -476,7 +673,8 @@ EXPORT PyObject *PyInit__connector(void) {
     s_mode_swapped = PyUnicode_InternFromString("swapped");
     s_mode = PyUnicode_InternFromString("mode");
     if (!make_constants()) return NULL;
-    if (!m || !t || PyModule_AddObjectRef(m, "PixelAccess", t) < 0) return NULL;
+    if (!m || !t || !pen || PyModule_AddObjectRef(m, "PixelAccess", t) < 0 || PyModule_AddObjectRef(m, "Pen", pen) < 0) return NULL;
     Py_DecRef(t);
+    Py_DecRef(pen);
     return m;
 }
