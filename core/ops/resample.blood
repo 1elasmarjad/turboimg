@@ -119,21 +119,31 @@ priv fn blend_slow(src: [u8], rows: [u64], weights: [i32], keep: u32, mut dst: [
 @derive(Copy)
 priv struct Shelf { pitch: u64, first: u64, last: u64, ring: u64 }
 
+/// The offsets of `taps` rows from `s` on. Padding taps, which weigh nothing, may lie past the end or
+/// before the first row kept: they read one that is there.
+@inline
+priv fn push_rows(at: Shelf, s: u64, taps: u64, mut rows: Vec<u64>) {
+    let i = (std.num.clamp(s, at.first, at.last) - at.first) % at.ring
+    for k in s..s + taps {
+        rows.push(i * at.pitch)
+        if k >= at.first && k < at.last { i = if i + 1 == at.ring { 0 } else { i + 1 } }
+    }
+}
+
 /// Output row `y` of a vertical pass.
 @inline
 priv fn blend(src: [u8], at: Shelf, j: Job, p: Pass, y: u64, keep: u32, mut rows: Vec<u64>, mut dst: [u8]) needs { Vnni } {
     let axis = p.axis
     rows.clear()
     if p.d.usable {
-        // Zero-weight padding taps may point past the end, or before the first row kept.
         let s = p.d.windows[y * 2].to_u64()
-        for k in 0..p.d.taps { rows.push((std.num.clamp(s + k, at.first, at.last) - at.first) % at.ring * at.pitch) }
+        push_rows(at, s, p.d.taps, mut rows)
         blend_vnni(src, rows.view_of(), p.d, y, keep, mut dst)
         return
     }
     if p.t.usable && j.kind == BYTES {
         let s = p.t.start[y].to_u64()
-        for k in 0..p.t.taps { rows.push((std.num.clamp(s + k, at.first, at.last) - at.first) % at.ring * at.pitch) }
+        push_rows(at, s, p.t.taps, mut rows)
         let k = p.t.at[y].to_u64()
         blend_rows(src, rows.view_of(), p.t.words.view_of()[k..k + p.t.taps], p.t.low, keep, mut dst)
         return
