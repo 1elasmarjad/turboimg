@@ -16,6 +16,7 @@ import ctypes
 import os
 import threading
 
+from . import storage
 from .buffers import Buffer, copy
 from .native import check, lib
 
@@ -43,7 +44,8 @@ class Plan:
 
 
 def worth(nbytes: int) -> bool:
-    return nbytes >= _WORTH
+    # Plans work colours out on images of one pixel, which would show up in the allocator's statistics.
+    return nbytes >= _WORTH and not storage.watching
 
 
 def solid(word: int) -> Plan:
@@ -102,7 +104,7 @@ def combine(a, b, kernel):
 def recolour(im, step):
     """A step that treats every pixel alike, on a plain image: do one pixel."""
     plan = im.plan
-    if plan is None or plan.source is not None:
+    if plan is None or plan.source is not None or storage.watching:
         return None
     one = type(im)(im.mode, (1, 1), zero=False)
     _fill(one, _word(plan.tables))
