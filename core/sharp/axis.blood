@@ -1,0 +1,163 @@
+/// Works out how one axis shrinks: an optional whole-number box shrink, then a kernel for the rest.
+///
+/// libvips shrinks by whole pixels while the image is still more than twice its final size, then
+/// finishes with the real kernel. Weights are kept for 65 sub-pixel positions, in 12-bit fixed
+/// point for integer samples, cut (not rounded) from the exact value. The cut matters: rounding
+/// them instead moves many pixels by one.
+namespace turboimg.sharp
+
+pub const PHASES: u64 = 64
+
+@derive(Copy, Eq)
+pub enum Kernel { Nearest, Linear, Cubic, Mitchell, Lanczos2, Lanczos3, Mks2013, Mks2021 }
+
+pub fn Kernel.parse(name: str) -> Kernel {
+    if name == "nearest" { return .Nearest }
+    if name == "linear" { return .Linear }
+    if name == "cubic" { return .Cubic }
+    if name == "mitchell" { return .Mitchell }
+    if name == "lanczos2" { return .Lanczos2 }
+    if name == "mks2013" { return .Mks2013 }
+    if name == "mks2021" { return .Mks2021 }
+    .Lanczos3
+}
+
+pub struct Axis {
+    /// Length before and after.
+    pub from: u64,
+    pub to: u64,
+    /// Pixels averaged into one before the kernel runs, and how many come out of that.
+    pub box: u64,
+    pub mid: u64,
+    /// Kernel taps, or 0 when the box shrink was exact.
+    pub points: u64,
+    /// For each output pixel, the first tap (may be negative) and which weights to use.
+    pub start: Vec<i32>,
+    pub phase: Vec<u32>,
+    pub fixed: Vec<i16>,
+    pub real: Vec<f32>,
+}
+
+priv fn cubic(x: f64, b: f64, c: f64) -> f64 {
+    let a = x.abs()
+    let a2 = a * a
+    let a3 = a2 * a
+    if a <= 1.0 {
+        return ((12.0 - 9.0 * b - 6.0 * c) * a3 + (-18.0 + 12.0 * b + 6.0 * c) * a2 + (6.0 - 2.0 * b)) / 6.0
+    }
+    if a <= 2.0 {
+        return ((-b - 6.0 * c) * a3 + (6.0 * b + 30.0 * c) * a2 + (-12.0 * b - 48.0 * c) * a + (8.0 * b + 24.0 * c)) / 6.0
+    }
+    0.0
+}
+
+priv fn sinc(x: f64) -> f64 {
+    if x == 0.0 { return 1.0 }
+    let p = x * std.f64.PI
+    p.sin() / p
+}
+
+priv fn weight(k: Kernel, x: f64) -> f64 {
+    let a = x.abs()
+    match k {
+        .Nearest => 1.0,
+        .Linear => if a < 1.0 { 1.0 - a } else { 0.0 },
+        .Cubic => cubic(x, 0.0, 0.5),
+        .Mitchell => cubic(x, 1.0 / 3.0, 1.0 / 3.0),
+        .Lanczos2 => if a <= 2.0 { sinc(x) * sinc(x / 2.0) } else { 0.0 },
+        .Lanczos3 => if a <= 3.0 { sinc(x) * sinc(x / 3.0) } else { 0.0 },
+        .Mks2013 => {
+            if a >= 2.5 { 0.0 }
+            else if a >= 1.5 { (a - 2.5) * (a - 2.5) / -8.0 }
+            else if a >= 0.5 { (4.0 * a * a - 11.0 * a + 7.0) / 4.0 }
+            else { 17.0 / 16.0 - 7.0 * a * a / 4.0 }
+        },
+        .Mks2021 => {
+            if a >= 4.5 { 0.0 }
+            else if a >= 3.5 { (4.0 * a * a - 36.0 * a + 81.0) / -1152.0 }
+            else if a >= 2.5 { (4.0 * a * a - 27.0 * a + 45.0) / 144.0 }
+            else if a >= 1.5 { (24.0 * a * a - 113.0 * a + 130.0) / -144.0 }
+            else if a >= 0.5 { (140.0 * a * a - 379.0 * a + 239.0) / 144.0 }
+            else { 577.0 / 576.0 - 239.0 * a * a / 144.0 }
+        },
+    }
+}
+
+priv fn taps(k: Kernel, shrink: f64) -> u64 {
+    let reach = match k {
+        .Nearest => return 1,
+        .Linear => 1.0,
+        .Cubic | .Mitchell | .Lanczos2 => 2.0,
+        .Lanczos3 | .Mks2013 => 3.0,
+        .Mks2021 => 5.0,
+    }
+    2 * round_even(reach * shrink).to_u64() + 1
+}
+
+/// Round halves to even, like C's `rint`.
+pub fn round_even(x: f64) -> f64 {
+    let f = x.floor()
+    let d = x - f
+    if d > 0.5 { return f + 1.0 }
+    if d < 0.5 { return f }
+    if (f / 2.0).floor() * 2.0 == f { f } else { f + 1.0 }
+}
+
+/// Plan shrinking `from` pixels by `factor` (1 or more).
+pub fn Axis.plan(from: u64, factor: f64, kernel: Kernel) -> Axis {
+    let to = std.num.max(1, (from.to_f64() / factor + 0.5).floor().to_u64())
+    let extra = to.to_f64() * factor - from.to_f64()
+    let left = factor
+    let box: u64 = 1
+    let mid = from
+    if kernel != .Nearest {
+        box = std.num.max(1, (from.to_f64() / to.to_f64() / 2.0).floor().to_u64())
+        if box > 1 {
+            mid = (from + box - 1) / box
+            extra = extra / box.to_f64()
+            left = left / box.to_f64()
+        }
+    }
+    let ax = Axis { from, to, box, mid, points: 0, start: [], phase: [], fixed: [], real: [] }
+    if left == 1.0 { return ax }
+    let n = taps(kernel, left)
+    ax.points = n
+    let offset = (1.0 + extra) / 2.0 - 1.0
+    let pad = ((n + 1) / 2).to_i64() - 1
+    for i in 0..to {
+        let x = (i.to_f64() + 0.5) * left - 0.5 - offset
+        let at = x.trunc()
+        ax.start.push((at.to_i64() - pad).to_i32())
+        ax.phase.push(phase_of(x))
+    }
+    let row: Vec<f64> = Vec.filled(n, 0.0)
+    for p in 0..PHASES + 1 {
+        let half = p.to_f64() / PHASES.to_f64() + n.to_f64() / 2.0 - 1.0
+        let sum = 0.0
+        for i in 0..n {
+            row[i] = weight(kernel, (i.to_f64() - half) / left)
+            sum += row[i]
+        }
+        for i in 0..n {
+            let c = row[i] / sum
+            ax.real.push(c.to_f32())
+            ax.fixed.push((c * 4096.0).trunc().to_i32().to_i16())
+        }
+    }
+    ax
+}
+
+/// Which of the 65 weight sets fits position `x`, rounding to the nearest.
+pub fn phase_of(x: f64) -> u32 {
+    let s = (x * (PHASES * 2).to_f64()).to_i64() & (PHASES * 2 - 1).to_i64()
+    ((s + 1) >> 1).to_u32()
+}
+
+/// The first and last box-shrunk line that outputs `lo..hi` need.
+pub fn Axis.span(ax: Axis, lo: u64, hi: u64) -> (u64, u64) {
+    if ax.points == 0 { return (lo, hi) }
+    let top = (ax.mid - 1).to_i64()
+    let a = std.num.clamp(ax.start[lo].to_i64(), 0, top)
+    let b = std.num.clamp(ax.start[hi - 1].to_i64() + ax.points.to_i64() - 1, 0, top)
+    (a.to_u64(), b.to_u64() + 1)
+}

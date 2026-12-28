@@ -1,0 +1,306 @@
+/// GIF files: a palette per picture or per frame, and only what changed from one frame to the next.
+namespace turboimg.sharp
+
+priv struct GifFrame { index: Vec<u8>, rgb: Vec<[u8; 4]>, local: bool, clear: i64, keep_alpha: bool, x: u64, y: u64, w: u64, h: u64 }
+
+priv fn put_le16(mut out: Vec<u8>, v: u64) { out.push((v & 255).to_u8()); out.push(((v >> 8) & 255).to_u8()) }
+
+/// How far a palette lies from another: the root mean square distance to the nearest entry.
+priv fn palette_gap(a: Palette, b: Palette) -> f64 {
+    let total: f64 = 0.0
+    for p in a.rgba {
+        let best: i64 = 195075
+        for q in b.rgba {
+            if (p[3] == 0) != (q[3] == 0) { continue }
+            if p[3] == 0 { best = 0; break }
+            let d: i64 = 0
+            for k in 0..3 { let v = p[k].to_i64() - q[k].to_i64(); d += v * v }
+            if d < best { best = d }
+        }
+        total += best.to_f64()
+    }
+    (total / (3 * a.rgba.len()).to_f64()).sqrt()
+}
+
+/// Mark pixels that look the same as in the frame before as see-through, in runs long enough to
+/// help the compressor. `old` keeps what the viewer sees.
+priv fn hide_same(mut old: [u8], new: [u8], mut index: [u8], w: u64, clear: u8, limit: f64) {
+    let most = (limit * limit).to_i64()
+    let n = index.len()
+    let state: u8 = 0
+    let from: u64 = 0
+    let hidden: u64 = 0
+    let same: u64 = 0
+    for i in 0..n {
+        let a = i * 4
+        let match_ = false
+        if old[a + 3] == new[a + 3] {
+            if old[a + 3] == 0 {
+                index[i] = clear
+                match_ = true
+            } else {
+                let d: i64 = 0
+                for k in 0..3 { let v = old[a + k].to_i64() - new[a + k].to_i64(); d += v * v }
+                match_ = d <= most
+            }
+        }
+        same = if i > 0 && index[i - 1] == index[i] { same + 1 } else { 1 }
+        if !match_ {
+            if state == 1 { let _ = std.slice.copy_bytes(mut old[from * 4..a], new[from * 4..a]) }
+            state = 0
+            hidden = 0
+        } else {
+            hidden += 1
+            if state == 0 {
+                if i % w == 0 { state = 2 } else { state = 1; from = i }
+            } else if state == 1 && (hidden * 2 >= same + 32 || i % w == w - 1 || index[i] != index[i - 1]) {
+                state = 2
+                for k in from..i { index[k] = clear }
+            }
+        }
+        if state == 2 { index[i] = clear }
+        if state == 0 { for k in 0..4 { old[a + k] = new[a + k] } }
+    }
+    if state == 1 { for k in from..n { index[k] = clear } }
+}
+
+priv fn bits_for(n: u64) -> u64 {
+    let b: u64 = 1
+    while (1u64 << b) < n { b += 1 }
+    b
+}
+
+priv fn colour_table(mut out: Vec<u8>, rgb: [[u8; 4]], bits: u64) {
+    for i in 0..1u64 << bits {
+        let c = if i < rgb.len() { rgb[i] } else { [0u8; 4] }
+        out.push(c[0])
+        out.push(c[1])
+        out.push(c[2])
+    }
+}
+
+pub struct GifHow {
+    pub bits: u64,
+    pub effort: u64,
+    pub dither: f64,
+    pub frame_error: f64,
+    pub palette_error: f64,
+    pub reuse: bool,
+    pub interlace: bool,
+    pub keep_same: bool,
+}
+
+pub fn write_gif(move im: Img, how: GifHow, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks } {
+    let w = im.w
+    let h = if keep.pages > 1 { keep.page_h } else { im.h }
+    let pages = im.h / h
+    let px = to_rgba(move im)
+    let changed_alpha: Vec<bool> = Vec.filled(pages, false)
+    let size = w * h * 4
+    for p in 0..pages {
+        for i in p * w * h..(p + 1) * w * h {
+            let a = i * 4
+            if px[a + 3] >= 128 {
+                px[a + 3] = 255
+            } else {
+                for k in 0..4 { px[a + k] = 0 }
+                if p > 0 && px[a + 3 - size] != 0 { changed_alpha[p] = true }
+            }
+        }
+    }
+    let most = std.num.min(255, 1u64 << how.bits)
+    let frames: Vec<GifFrame> = []
+    let palettes: Vec<Palette> = []
+    let last: u64 = 0
+    let seen: Vec<u8> = copy_bytes(px[0..size])
+    let global_only = how.palette_error > 255.0
+    for p in 0..pages {
+        let now = px[p * size..(p + 1) * size]
+        let use_: u64 = 0
+        if p == 0 || !global_only {
+            let own = make_palette(now, most, 100.0, how.effort)
+            if p == 0 {
+                palettes.push(move own)
+            } else {
+                let g = palette_gap(own, palettes[0])
+                let q = if last == 0 { g } else { palette_gap(own, palettes[last]) }
+                if g <= q && g < how.palette_error {
+                    use_ = 0
+                } else if q < how.palette_error {
+                    use_ = last
+                } else {
+                    palettes.push(move own)
+                    use_ = palettes.len() - 1
+                }
+            }
+            last = use_
+        }
+        let pal = palettes[use_]
+        // A palette made for another frame can't promise exact colours for this one.
+        let fits = Palette { rgba: pal.rgba.clone(), lanes: pal.lanes.clone(), error: pal.error, exact: pal.exact && (p == 0 || use_ == palettes.len() - 1 && !global_only) }
+        let index = remap_to(now, w, fits, how.dither)
+        let see = pal.rgba[0][3] == 0
+        let f = GifFrame { index: [], rgb: pal.rgba.clone(), local: use_ != 0, clear: if see { 0 } else { -1 }, keep_alpha: see, x: 0, y: 0, w, h }
+        if p > 0 && !changed_alpha[p] {
+            let clear = if see { 0 } else { f.rgb.len() }
+            hide_same(mut seen[..], now, mut index[..], w, clear.to_u8(), how.frame_error)
+            f.clear = clear.to_i64()
+            f.keep_alpha = false
+        } else {
+            let _ = std.slice.copy_bytes(mut seen[..], now)
+        }
+        f.index = move index
+        frames.push(move f)
+    }
+    trim_frames(mut frames, changed_alpha.view_of())
+    let out: Vec<u8> = copy_bytes(b"GIF89a")
+    put_le16(mut out, w)
+    put_le16(mut out, h)
+    let gbits = bits_for(palettes[0].rgba.len())
+    out.push((0x80 | 0x70 | (gbits - 1)).to_u8())
+    out.push(0)
+    out.push(0)
+    colour_table(mut out, palettes[0].rgba.view_of(), gbits)
+    if keep.loops != 1 {
+        out.push_bytes(b"\x21\xff\x0bNETSCAPE2.0\x03\x01")
+        put_le16(mut out, (if keep.loops > 1 { keep.loops - 1 } else { 0 }).to_u64())
+        out.push(0)
+    }
+    let bodies: Vec<Vec<u8>> = []
+    for _ in frames { bodies.push([]) }
+    let fs = frames.view_of()
+    std.tasks.par_for_chunks_mut(mut bodies[..], 1) { i, mut slot => slot[0] = frame_body(fs[i], w, how.interlace) }
+    let wait: i64 = 0
+    for i in 0..frames.len() {
+        let delay = if i < keep.delay.len() { keep.delay[i] } else { 0 }
+        wait = round_even(delay.to_f64() / 10.0).to_i64()
+        if !how.keep_same && i > 0 && bodies[i].len() == 0 { continue }
+        let f = fs[i]
+        // The next frame decides whether this one is cleared away first.
+        let dispose: u64 = if i + 1 < frames.len() && changed_alpha[i + 1] { 2 } else { 1 }
+        let extra = extra_wait(bodies.view_of(), keep.delay.view_of(), i, how.keep_same)
+        out.push_bytes(b"\x21\xf9\x04")
+        out.push((dispose * 4 + (if f.clear >= 0 { 1 } else { 0 })).to_u8())
+        put_le16(mut out, std.num.clamp(wait + extra, 0, 65535).to_u64())
+        out.push(if f.clear >= 0 { f.clear.to_u8() } else { 0 })
+        out.push(0)
+        if bodies[i].len() == 0 {
+            // Nothing changed, but the frame was asked for: one see-through pixel.
+            let dot = GifFrame { index: [f.index[0]], rgb: f.rgb.clone(), local: f.local, clear: f.clear, keep_alpha: false, x: 0, y: 0, w: 1, h: 1 }
+            out.push_bytes(frame_body(dot, 1, false).view_of())
+        } else {
+            out.push_bytes(bodies[i].view_of())
+        }
+    }
+    out.push(0x3b)
+    out
+}
+
+/// Time taken over from the unchanged frames that follow frame `i` and are left out.
+priv fn extra_wait(bodies: [Vec<u8>], delay: [i64], i: u64, keep_same: bool) -> i64 {
+    let sum: i64 = 0
+    if keep_same { return 0 }
+    let k = i + 1
+    while k < bodies.len() && bodies[k].len() == 0 {
+        if k < delay.len() { sum += round_even(delay[k].to_f64() / 10.0).to_i64() }
+        k += 1
+    }
+    sum
+}
+
+/// Shrink each frame to the part that changed. A frame with nothing left gets no size.
+priv fn trim_frames(mut frames: Vec<GifFrame>, whole: [bool]) {
+    for i in 1..frames.len() {
+        // After a frame that cleared the canvas, everything has to be drawn again.
+        if whole[i] || frames[i].keep_alpha { continue }
+        let c = frames[i].clear.to_u8()
+        let w = frames[i].w
+        let h = frames[i].h
+        let x0 = w
+        let x1: u64 = 0
+        let y0 = h
+        let y1: u64 = 0
+        for y in 0..h {
+            let row = frames[i].index[y * w..(y + 1) * w]
+            let a: u64 = 0
+            while a < w && row[a] == c { a += 1 }
+            if a == w { continue }
+            let b = w
+            while row[b - 1] == c { b -= 1 }
+            x0 = std.num.min(x0, a)
+            x1 = std.num.max(x1, b)
+            y0 = std.num.min(y0, y)
+            y1 = y + 1
+        }
+        if y1 == 0 { x0 = 0; y0 = 0; x1 = 0 }
+        frames[i].x = x0
+        frames[i].y = y0
+        frames[i].w = x1 - x0
+        frames[i].h = y1 - y0
+    }
+}
+
+priv fn line_of(f: GifFrame, stride: u64, y: u64) -> [u8] from { f } {
+    let at = (f.y + y) * stride + f.x
+    f.index[at..at + f.w]
+}
+
+priv fn frame_body(f: GifFrame, stride: u64, interlace: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if f.w == 0 || f.h == 0 { return out }
+    let colours = std.num.max(f.rgb.len(), (f.clear + 1).to_u64())
+    out.push(0x2c)
+    put_le16(mut out, f.x)
+    put_le16(mut out, f.y)
+    put_le16(mut out, f.w)
+    put_le16(mut out, f.h)
+    let bits = bits_for(colours)
+    out.push(((if f.local { 0x80 + bits - 1 } else { 0u64 }) + (if interlace { 0x40u64 } else { 0u64 })).to_u8())
+    if f.local { colour_table(mut out, f.rgb.view_of(), bits) }
+    let some: Vec<u8> = Vec.with_capacity<u8>(f.w * f.h)
+    if interlace {
+        for (from, step) in [(0u64, 8u64), (4u64, 8u64), (2u64, 4u64), (1u64, 2u64)] {
+            let y = from
+            while y < f.h { some.push_bytes(line_of(f, stride, y)); y += step }
+        }
+    } else {
+        for y in 0..f.h { some.push_bytes(line_of(f, stride, y)) }
+    }
+    let code = std.num.max(2, bits)
+    out.push(code.to_u8())
+    let packed = gif_pack(some.view_of(), code)
+    let i: u64 = 0
+    while i < packed.len() {
+        let n = std.num.min(255, packed.len() - i)
+        out.push(n.to_u8())
+        out.push_bytes(packed[i..i + n])
+        i += n
+    }
+    out.push(0)
+    out
+}
+
+/// Bare LZW codes for one frame, least significant bit first.
+priv fn gif_pack(src: [u8], code: u64) -> Vec<u8> {
+    let top: u8 = 0
+    for v in src { if v > top { top = v } }
+    let table: Vec<u16> = Vec.filled(turboimg.gif.table_len(top), 0)
+    let room = turboimg.gif.lzw_bound(src.len())
+    let out: Vec<u8> = Vec.with_capacity_u8(room)
+    let _ = out.write_zeroed_u8(room) { mut o => turboimg.gif.encode_rows(src, src.len(), src.len(), 1, false, code.to_u32(), mut table[..], mut o) }
+    out
+}
+
+pub fn save_gif(move im: Img, o: Opts, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks } fails { Fault } {
+    let how = GifHow {
+        bits: o.int("gifBitdepth", 8).to_u64(),
+        effort: o.int("gifEffort", 7).to_u64(),
+        dither: o.num("gifDither", 1.0),
+        frame_error: o.num("gifInterFrameMaxError", 0.0),
+        palette_error: o.num("gifInterPaletteMaxError", 3.0),
+        reuse: o.on("gifReuse", true),
+        interlace: o.on("gifProgressive", false),
+        keep_same: o.on("gifKeepDuplicateFrames", false),
+    }
+    write_gif(settle_for(move im, false, 4), how, keep)
+}

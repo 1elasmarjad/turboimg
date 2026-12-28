@@ -1,0 +1,411 @@
+/// Moves pictures between colour spaces with libvips' numbers: D65 white, its own sRGB matrices,
+/// and 8-bit gamma that goes through a 256-step table. The table's coarse steps are visible in the
+/// output (a dark grey can come back one lower than it went in), so they are kept.
+///
+/// Every route goes through one of three float spaces: linear RGB, XYZ or Lab. Alpha and any other
+/// extra band is carried over, scaled to the new space's opaque value.
+namespace turboimg.sharp
+
+pub const WHITE_X: f32 = 95.0470
+pub const WHITE_Y: f32 = 100.0
+pub const WHITE_Z: f32 = 108.8827
+
+@derive(Copy, Eq)
+priv enum Hub { Linear, Xyz, Lab }
+
+/// Gamma tables. The 16-bit ones are filled only when a 16-bit picture is involved.
+pub struct Gamma {
+    pub to_linear: Vec<f32>,
+    pub to_linear16: Vec<f32>,
+    pub from_linear: Vec<f32>,
+    pub from_linear16: Vec<f32>,
+    /// What it takes to leave CMC, when that is where the picture is.
+    pub cmc: Vec<f32>,
+}
+
+priv fn encode_gamma(f: f32) -> f32 {
+    if f <= 0.0031308 { 12.92 * f } else { 1.055 * f.pow(1.0 / 2.4) - 0.055 }
+}
+
+priv fn decode_gamma(f: f32) -> f32 {
+    if f <= 0.04045 { f / 12.92 } else { ((f + 0.055) / 1.055).pow(2.4) }
+}
+
+priv fn curve(n: u64, encode: bool) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(n + 1)
+    let top = (n - 1).to_f32()
+    for i in 0..n {
+        let f = i.to_f32() / top
+        out.push(if encode { round_even((top * encode_gamma(f)).to_f64()).to_f32() } else { decode_gamma(f) })
+    }
+    out.push(out[n - 1])
+    out
+}
+
+pub fn Gamma.new(from: Space, to: Space) -> Gamma {
+    let g = Gamma { to_linear: curve(256, false), to_linear16: [], from_linear: curve(256, true), from_linear16: [], cmc: [] }
+    if from == .Cmc { g.cmc = cmc_tables() }
+    if from.is16() { g.to_linear16 = curve(65536, false) }
+    if to.is16() { g.from_linear16 = curve(65536, true) }
+    g
+}
+
+/// Look `v` (0..1) up in an encode table, blending between entries, and round.
+@inline
+priv fn encode(table: [f32], top: f32, v: f32) -> f32 {
+    let y = v * top
+    let c = if y > 0.0 { if y < top { y } else { top } } else { 0.0 }
+    let i = c.to_i32().to_u64()
+    let a = table[i]
+    let s = a + (table[i + 1] - a) * (c - i.to_f32())
+    round_even(s.to_f64()).to_f32()
+}
+
+/// How many colour bands a space has.
+pub fn Space.colours(s: Space) -> u64 {
+    match s {
+        .Bw | .Grey16 => 1,
+        .Cmyk => 4,
+        _ => 3,
+    }
+}
+
+pub fn Space.natural_fmt(s: Space) -> Fmt {
+    match s {
+        .Bw | .Srgb | .Rgb | .Cmyk | .Hsv => .U8,
+        .Rgb16 | .Grey16 => .U16,
+        .Labs => .I16,
+        _ => .F32,
+    }
+}
+
+/// Convert to `to`. Bands past the colour ones follow along.
+pub fn convert(move im: Img, to: Space) -> Img needs { std.tasks.Tasks } {
+    let from: Space = if im.space == .Rgb { .Srgb } else { im.space }
+    let fmt = to.natural_fmt()
+    if from == to {
+        im.space = to
+        return cast(move im, fmt)
+    }
+    let nc = from.colours()
+    if im.bands < nc || from == .Multi || to == .Multi {
+        im.space = to
+        return im
+    }
+    let extra = im.bands - nc
+    let mc = to.colours()
+    let n = im.bands
+    let m = mc + extra
+    let w = im.w
+    let h = im.h
+    let scale = to.max_alpha() / from.max_alpha()
+    let g = Gamma.new(from, to)
+    let is8 = im.is8()
+    let b = im.b.view_of()
+    let f = im.f.view_of()
+    let row = w * m
+    if fmt == .U8 {
+        let out: Vec<u8> = Vec.filled(row * h, 0)
+        let step = turboimg.par.chunk_bytes(row, h, 32, std.tasks.Tasks.width())
+        std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+            let src: Vec<f32> = Vec.filled(w * n, 0.0)
+            let dst: Vec<f32> = Vec.filled(row, 0.0)
+            for y in 0..band.len() / row {
+                let at = (i * step / row + y) * w * n
+                if is8 { widen_row(b[at..at + w * n], mut src[..]) }
+                else { let _ = std.slice.copy_from(mut src[..], f[at..at + w * n]) }
+                convert_row(mut src[..], n, from, to, g, scale, m, mut dst[..])
+                narrow_row(dst.view_of(), mut band[y * row..(y + 1) * row])
+            }
+        }
+        return Img.of_u8(w, h, m, to, move out)
+    }
+    let (lo, hi) = fmt.range()
+    let whole = fmt.is_int()
+    let out: Vec<f32> = Vec.filled(row * h, 0.0)
+    let step = turboimg.par.chunk_bytes(row, h, 32, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        let src: Vec<f32> = Vec.filled(w * n, 0.0)
+        for y in 0..band.len() / row {
+            let at = (i * step / row + y) * w * n
+            if is8 { widen_row(b[at..at + w * n], mut src[..]) }
+            else { let _ = std.slice.copy_from(mut src[..], f[at..at + w * n]) }
+            convert_row(mut src[..], n, from, to, g, scale, m, mut band[y * row..(y + 1) * row])
+        }
+        if whole {
+            for k in 0..band.len() { band[k] = std.num.clamp(band[k], lo, hi).trunc() }
+        }
+    }
+    Img.of_f32(w, h, m, fmt, to, move out)
+}
+
+/// Convert one row. `src` is scratch and is overwritten.
+priv fn convert_row(mut src: [f32], n: u64, from: Space, to: Space, g: Gamma, scale: f32, m: u64, mut dst: [f32]) {
+    let nc = from.colours()
+    let mc = to.colours()
+    let w = src.len() / n
+    // 8 and 16 bit RGB differ by a shift, not by light.
+    let shift_up = (from == .Srgb || from == .Bw) && to == .Rgb16
+    let shift_down = (from == .Rgb16 || from == .Grey16) && to == .Srgb
+    let spread = (from == .Bw && to == .Srgb) || (from == .Grey16 && to == .Rgb16)
+    for x in 0..w {
+        let s = x * n
+        let d = x * m
+        for k in nc..n { dst[d + mc + k - nc] = src[s + k] * scale }
+        let p0 = src[s]
+        let p1 = if nc > 1 { src[s + 1] } else { p0 }
+        let p2 = if nc > 1 { src[s + 2] } else { p0 }
+        if spread {
+            dst[d] = p0
+            dst[d + 1] = p1
+            dst[d + 2] = p2
+            continue
+        }
+        if shift_up {
+            dst[d] = up16(p0)
+            dst[d + 1] = up16(p1)
+            dst[d + 2] = up16(p2)
+            continue
+        }
+        if shift_down {
+            dst[d] = (p0 / 256.0).trunc()
+            dst[d + 1] = (p1 / 256.0).trunc()
+            dst[d + 2] = (p2 / 256.0).trunc()
+            continue
+        }
+        if from == .Srgb && to == .Hsv {
+            let (a, b, c) = rgb_to_hsv(p0, p1, p2)
+            dst[d] = a
+            dst[d + 1] = b
+            dst[d + 2] = c
+            continue
+        }
+        let p3 = if nc > 3 { src[s + 3] } else { 0.0 }
+        let (hub, a, b, c) = to_hub(from, g, p0, p1, p2, p3)
+        let (r0, r1, r2, r3) = from_hub(hub, to, g, a, b, c)
+        dst[d] = r0
+        if mc > 1 {
+            dst[d + 1] = r1
+            dst[d + 2] = r2
+        }
+        if mc > 3 { dst[d + 3] = r3 }
+    }
+}
+
+/// Eight bits to sixteen: shift up and copy the lowest bit down through the new bits.
+@inline
+priv fn up16(v: f32) -> f32 {
+    let i = v.to_i32()
+    ((i << 8) | (((i & 1) << 8) - (i & 1))).to_f32()
+}
+
+priv fn to_hub(from: Space, g: Gamma, p0: f32, p1: f32, p2: f32, p3: f32) -> (Hub, f32, f32, f32) {
+    match from {
+        .Srgb | .Bw | .Rgb => (.Linear, linear8(g, p0), linear8(g, p1), linear8(g, p2)),
+        .Rgb16 | .Grey16 => (.Linear, linear16(g, p0), linear16(g, p1), linear16(g, p2)),
+        .Hsv => {
+            let (r, gg, b) = hsv_to_rgb(p0, p1, p2)
+            (.Linear, linear8(g, r), linear8(g, gg), linear8(g, b))
+        },
+        .ScRgb => (.Linear, p0, p1, p2),
+        .Cmyk => {
+            // No ICC engine here, so ink is treated as a plain mask over white paper.
+            let k = 1.0 - p3 / 255.0
+            (.Linear, linear8(g, (255.0 - p0) * k), linear8(g, (255.0 - p1) * k), linear8(g, (255.0 - p2) * k))
+        },
+        .Lab => (.Lab, p0, p1, p2),
+        .Labs => (.Lab, p0 / 327.67, p1 / 256.0, p2 / 256.0),
+        .Lch => {
+            let (a, b) = round_the_axis(p1, p2)
+            (.Lab, p0, a, b)
+        },
+        .Cmc => {
+            let (l, c, h) = cmc_to_lch(g.cmc.view_of(), p0, p1, p2)
+            let (a, b) = round_the_axis(c, h)
+            (.Lab, l, a, b)
+        },
+        .Oklab | .Oklch => {
+            let (a, b) = if from == .Oklch { round_the_axis(p1, p2) } else { (p1, p2) }
+            let (x, y, z) = oklab_to_xyz(p0, a, b)
+            (.Xyz, x, y, z)
+        },
+        .Yxy => {
+            if p2 == 0.0 { (.Xyz, 0.0, p0, 0.0) } else {
+                let t = p0 / p2
+                (.Xyz, p1 * t, p0, t * (1.0 - p1 - p2))
+            }
+        },
+        _ => (.Xyz, p0, p1, p2),
+    }
+}
+
+/// Chroma and hue back to the two axes they came from.
+@inline
+priv fn round_the_axis(c: f32, h: f32) -> (f32, f32) {
+    let r = h * (std.f64.PI / 180.0).to_f32()
+    (c * r.cos(), c * r.sin())
+}
+
+@inline
+priv fn linear8(g: Gamma, v: f32) -> f32 { g.to_linear[std.num.clamp(v.to_i32(), 0, 255).to_u64()] }
+
+@inline
+priv fn linear16(g: Gamma, v: f32) -> f32 { g.to_linear16[std.num.clamp(v.to_i32(), 0, 65535).to_u64()] }
+
+priv fn from_hub(hub: Hub, to: Space, g: Gamma, a: f32, b: f32, c: f32) -> (f32, f32, f32, f32) {
+    match to {
+        .Srgb | .Rgb | .Rgb16 | .ScRgb | .Bw | .Grey16 | .Hsv | .Cmyk => {
+            let (r, gg, bb) = match hub {
+                .Linear => (a, b, c),
+                .Xyz => xyz_to_linear(a, b, c),
+                .Lab => {
+                    let (x, y, z) = lab_to_xyz(a, b, c)
+                    xyz_to_linear(x, y, z)
+                },
+            }
+            if to == .ScRgb { return (r, gg, bb, 0.0) }
+            if to == .Rgb16 {
+                let t = g.from_linear16.view_of()
+                return (encode(t, 65535.0, r), encode(t, 65535.0, gg), encode(t, 65535.0, bb), 0.0)
+            }
+            if to == .Bw { return (encode(g.from_linear.view_of(), 255.0, luma(r, gg, bb)), 0.0, 0.0, 0.0) }
+            if to == .Grey16 { return (encode(g.from_linear16.view_of(), 65535.0, luma(r, gg, bb)), 0.0, 0.0, 0.0) }
+            let t = g.from_linear.view_of()
+            let r8 = encode(t, 255.0, r)
+            let g8 = encode(t, 255.0, gg)
+            let b8 = encode(t, 255.0, bb)
+            if to == .Hsv {
+                let (hh, s, v) = rgb_to_hsv(r8, g8, b8)
+                return (hh, s, v, 0.0)
+            }
+            if to == .Cmyk {
+                let k = 255.0 - std.num.max(r8, std.num.max(g8, b8))
+                if k >= 255.0 { return (0.0, 0.0, 0.0, 255.0) }
+                let t2 = 255.0 / (255.0 - k)
+                return ((255.0 - r8 - k) * t2, (255.0 - g8 - k) * t2, (255.0 - b8 - k) * t2, k)
+            }
+            (r8, g8, b8, 0.0)
+        },
+        .Oklab | .Oklch => {
+            let (x, y, z) = match hub {
+                .Linear => linear_to_xyz(a, b, c),
+                .Xyz => (a, b, c),
+                .Lab => lab_to_xyz(a, b, c),
+            }
+            let (l, p, q) = xyz_to_oklab(x, y, z)
+            if to == .Oklab { return (l, p, q, 0.0) }
+            (l, (p * p + q * q).sqrt(), hue(p.to_f64(), q.to_f64()).to_f32(), 0.0)
+        },
+        _ => {
+            let (l, aa, bb) = if hub == .Lab { (a, b, c) } else {
+                let (x, y, z) = if hub == .Xyz { (a, b, c) } else { linear_to_xyz(a, b, c) }
+                if to == .Xyz { return (x, y, z, 0.0) }
+                if to == .Yxy {
+                    let t = x + y + z
+                    return if t == 0.0 { (0.0, 0.0, 0.0, 0.0) } else { (y, x / t, y / t, 0.0) }
+                }
+                xyz_to_lab(x, y, z)
+            }
+            match to {
+                .Xyz => {
+                    let (x, y, z) = lab_to_xyz(l, aa, bb)
+                    (x, y, z, 0.0)
+                },
+                .Labs => (l * 327.67, aa * 256.0, bb * 256.0, 0.0),
+                .Lch | .Cmc => {
+                    let ch = (aa * aa + bb * bb).sqrt()
+                    let h = hue(aa.to_f64(), bb.to_f64()).to_f32()
+                    if to == .Lch { return (l, ch, h, 0.0) }
+                    let (lc, cc, hc) = lch_to_cmc(l, ch, h)
+                    (lc, cc, hc, 0.0)
+                },
+                _ => (l, aa, bb, 0.0),
+            }
+        },
+    }
+}
+
+@inline
+priv fn luma(r: f32, g: f32, b: f32) -> f32 { 0.2126 * r + 0.7152 * g + 0.0722 * b }
+
+@inline
+pub fn linear_to_xyz(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let x = r * 100.0
+    let y = g * 100.0
+    let z = b * 100.0
+    (0.4124 * x + 0.3576 * y + 0.1805 * z, 0.2126 * x + 0.7152 * y + 0.0722 * z, 0.0193 * x + 0.1192 * y + 0.9505 * z)
+}
+
+@inline
+priv fn xyz_to_linear(xx: f32, yy: f32, zz: f32) -> (f32, f32, f32) {
+    let x = xx / 100.0
+    let y = yy / 100.0
+    let z = zz / 100.0
+    (3.240625 * x - 1.537208 * y - 0.498629 * z, -0.968931 * x + 1.875756 * y + 0.041518 * z, 0.055710 * x - 0.204021 * y + 1.056996 * z)
+}
+
+@inline
+priv fn lab_curve(t: f32) -> f32 {
+    let v = std.num.max(t, 0.0)
+    if v < 0.008856 { 7.787 * v + 16.0 / 116.0 } else { v.cbrt() }
+}
+
+pub fn xyz_to_lab(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    let a = lab_curve(x / WHITE_X)
+    let b = lab_curve(y / WHITE_Y)
+    let c = lab_curve(z / WHITE_Z)
+    (116.0 * b - 16.0, 500.0 * (a - b), 200.0 * (b - c))
+}
+
+pub fn lab_to_xyz(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
+    let y: f32 = 0.0
+    let fy: f32 = 0.0
+    if l < 8.0 {
+        y = l * WHITE_Y / 903.3
+        fy = 7.787 * (y / WHITE_Y) + 16.0 / 116.0
+    } else {
+        fy = (l + 16.0) / 116.0
+        y = WHITE_Y * fy * fy * fy
+    }
+    let tx = a / 500.0 + fy
+    let x = if tx < 0.2069 { WHITE_X * (tx - 0.13793) / 7.787 } else { WHITE_X * tx * tx * tx }
+    let tz = fy - b / 200.0
+    let z = if tz < 0.2069 { WHITE_Z * (tz - 0.13793) / 7.787 } else { WHITE_Z * tz * tz * tz }
+    (x, y, z)
+}
+
+/// Hue angle in degrees, 0 to 360.
+pub fn hue(a: f64, b: f64) -> f64 {
+    if a == 0.0 { return if b < 0.0 { 270.0 } else if b == 0.0 { 0.0 } else { 90.0 } }
+    let t = (b / a).atan() * 180.0 / std.f64.PI
+    if a > 0.0 { if b < 0.0 { t + 360.0 } else { t } } else { t + 180.0 }
+}
+
+priv fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let top = std.num.max(r, std.num.max(g, b))
+    let low = std.num.min(r, std.num.min(g, b))
+    if top == 0.0 { return (0.0, 0.0, 0.0) }
+    let (diff, base) = if g < b {
+        if b < r { (g - b, 255.0f32) } else { (r - g, 170.0f32) }
+    } else {
+        if g < r { (g - b, 0.0f32) } else { (b - r, 85.0f32) }
+    }
+    let delta = top - low
+    let h = if delta == 0.0 { 0.0 } else { (42.5 * (diff / delta) + base).trunc() }
+    (h, (delta * 255.0 / top).trunc(), top)
+}
+
+priv fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
+    let c = v * s / 255.0
+    let q = h / 42.5
+    let m2 = q - (q / 2.0).floor() * 2.0
+    let x = c * (1.0 - (m2 - 1.0).abs())
+    let m = v - c
+    let (r, g, b) = if h < 42.0 { (c, x, 0.0f32) }
+        else if h < 85.0 { (x, c, 0.0f32) }
+        else if h < 127.0 { (0.0f32, c, x) }
+        else if h < 170.0 { (0.0f32, x, c) }
+        else if h < 212.0 { (x, 0.0f32, c) }
+        else { (c, 0.0f32, x) }
+    ((r + m).trunc(), (g + m).trunc(), (b + m).trunc())
+}

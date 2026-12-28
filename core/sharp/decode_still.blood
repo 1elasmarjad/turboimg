@@ -1,0 +1,228 @@
+/// JPEG and PNG pixels for the sharp pipeline, through the engine's own parallel codecs, and what
+/// happens when a file is cut short.
+namespace turboimg.sharp
+
+/// How forgiving a decode is. `failOn: 'none'` shows what a damaged file still holds.
+@derive(Copy)
+pub struct Care { pub strict: bool }
+
+/// Four bytes a pixel to three, dropping the last. Rows of `pw` pixels are cut to `w`.
+priv fn pack_rgb(src: [u8], pw: u64, w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out: Vec<u8> = Vec.filled(w * h * 3, 0)
+    let step = turboimg.par.chunk_bytes(w * 3, h, 1, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        let first = i * step / (w * 3)
+        for y in 0..band.len() / (w * 3) { pack_rgb_row(src[(first + y) * pw * 4..(first + y) * pw * 4 + w * 4], mut band[y * w * 3..(y + 1) * w * 3]) }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn pack_rgb_row(src: [u8], mut dst: [u8]) {
+    let w = dst.len() / 3
+    let pick = std.simd.u8x16.from_array([0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 255, 255, 255, 255])
+    let x: u64 = 0
+    while x + 6 <= w && x * 4 + 16 <= src.len() && x * 3 + 16 <= dst.len() {
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(src, x * 4), pick), mut dst, x * 3)
+        x += 4
+    }
+    while x < w {
+        dst[x * 3] = src[x * 4]
+        dst[x * 3 + 1] = src[x * 4 + 1]
+        dst[x * 3 + 2] = src[x * 4 + 2]
+        x += 1
+    }
+}
+
+/// Decode at 1/`shrink` size. libjpeg rounds a shrunk size up and fills the part-pixel edge with
+/// guesses, so the last row and column are dropped as libvips does. `bands` is 1, 3, or 4 for CMYK, whose
+/// inks files store upside down whether or not they say so.
+pub fn jpeg_pixels(d: [u8], shrink: u64, bands: u64, care: Care) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
+    let h = turboimg.jpeg.new_header()
+    if turboimg.jpeg.open_image(d, mut h) != turboimg.OK {
+        fail Fault { msg: if h.sof && h.w > 0 { "VipsJpeg: premature end of JPEG image" } else { "VipsJpeg: Unsupported or damaged JPEG file" } }
+    }
+    let pw = (h.w + shrink - 1) / shrink
+    let ph = (h.h + shrink - 1) / shrink
+    let w = std.num.max(1, h.w / shrink)
+    let rows = std.num.max(1, h.h / shrink)
+    let out: u32 = if bands == 1 { turboimg.jpeg.OUT_L } else if bands == 4 { turboimg.jpeg.OUT_CMYK_INV } else { turboimg.jpeg.OUT_RGBX }
+    let px: u64 = if bands == 1 { 1 } else { 4 }
+    let dst: Vec<u8> = Vec.filled(pw * px * ph, 0)
+    // Files in several scans need scratch of a second kind; lossless ones go straight to the careful reader.
+    let (n, deep): (u64, u64) = if h.lossless { (0, 0) } else if h.many { turboimg.jpeg.layers_need(d, mut h) } else { (turboimg.jpeg.scratch_words(h, d.len() - h.pos, std.tasks.Tasks.width()), 0) }
+    let words: Vec<u32> = Vec.filled(n, 0)
+    let layers: Vec<u64> = Vec.filled(deep, 0)
+    let coefs: Vec<i16> = []
+    let (st, done) = turboimg.jpeg.decode_image(d, 0, out, shrink.to_u32(), true, pw, ph, pw * px, mut words[..], mut layers[..], mut coefs[..], mut dst[..])
+    if st == turboimg.TOO_SMALL {
+        words = []
+        layers = []
+        coefs = Vec.filled(if h.lossless { h.blocks } else { h.blocks * 64 }, 0)
+        let again = turboimg.jpeg.decode_image(d, 0, out, shrink.to_u32(), true, pw, ph, pw * px, mut words[..], mut layers[..], mut coefs[..], mut dst[..])
+        st = again.0
+        done = again.1
+    }
+    if st != turboimg.OK && care.strict { fail Fault { msg: "VipsJpeg: premature end of JPEG image" } }
+    // What never arrived is mid-grey, as libjpeg leaves it.
+    if done < ph { std.slice.fill(mut dst[done * pw * px..ph * pw * px], 128u8) }
+    let cut = st != turboimg.OK
+    if bands == 3 {
+        let im = Img.of_u8(w, rows, 3, .Srgb, pack_rgb(dst.view_of(), pw, w, rows))
+        im.cut_short = cut
+        return im
+    }
+    let space: Space = if bands == 1 { .Bw } else { .Cmyk }
+    if pw != w {
+        for y in 0..rows { for x in 0..w * px { dst[y * w * px + x] = dst[y * pw * px + x] } }
+    }
+    dst.truncate(w * rows * px)
+    let im = Img.of_u8(w, rows, px, space, move dst)
+    im.cut_short = cut
+    im
+}
+
+/// The palette, or the one colour that is clear, of a PNG.
+priv struct PngExtras { plte: Vec<u8>, trns: Vec<u8>, first: u64 }
+
+priv fn png_extras(d: [u8]) -> PngExtras {
+    let e = PngExtras { plte: [], trns: [], first: 0 }
+    let at: u64 = 33
+    while at + 12 <= d.len() {
+        let len = be32(d, at)
+        let p = at + 8
+        if holds(d, at + 4, "IDAT") {
+            e.first = at
+            return e
+        }
+        if p + len > d.len() { return e }
+        if holds(d, at + 4, "PLTE") { e.plte = copy_bytes(d[p..p + len]) }
+        if holds(d, at + 4, "tRNS") { e.trns = copy_bytes(d[p..p + len]) }
+        at = p + len + 4
+    }
+    e
+}
+
+/// The samples of a PNG, 8 or 16 bits each, exactly as wide as the file's own colour type, and
+/// whether some never arrived.
+priv fn png_samples(d: [u8], h: Head, first: u64, stored: u64, care: Care) -> (Vec<u8>, bool) needs { std.tasks.Tasks } fails { Fault } {
+    let bits = stored * h.bits
+    let f = turboimg.png.Format {
+        kind: if h.bits < 8 { turboimg.png.TO_BYTES } else { turboimg.png.TO_FLAT },
+        scale: 1,
+        bits,
+        px: if h.bits < 8 { 1 } else { bits / 8 },
+    }
+    let size = turboimg.png.stream_size(f, h.w, h.h, h.interlaced)
+    if first == 0 { fail Fault { msg: "vipspng: libpng read error" } }
+    let packed: Vec<u8> = []
+    let at = first
+    while at + 8 <= d.len() && holds(d, at + 4, "IDAT") {
+        let n = std.num.min(be32(d, at), d.len() - at - 8)
+        if at == first { packed = Vec.with_capacity<u8>(if holds(d, at + 12 + n, "IDAT") { d.len() - at } else { n + 64 }) }
+        packed.push_bytes(d[at + 8..at + 8 + n])
+        at += 12 + n
+    }
+    let real = packed.len()
+    for _ in 0..40 { packed.push(0) }
+    let raw: Vec<u8> = Vec.filled(size + 64, 0)
+    let have = size
+    let scratch: Vec<u8> = Vec.filled(turboimg.deflate.parallel_scratch(real, size), 0)
+    if !turboimg.deflate.inflate_parallel(packed.view_of(), real, mut scratch[..], mut raw[..], size) {
+        let r = turboimg.deflate.Resume.new()
+        let t = turboimg.deflate.Tables.new()
+        let used: u64 = 0
+        let _ = turboimg.deflate.inflate_run(packed[0..real], mut r, mut t, mut raw[..], size, mut used)
+        have = r.pos
+        if have < size && care.strict { fail Fault { msg: "vipspng: libpng read error" } }
+    }
+    let out: Vec<u8> = Vec.filled(h.w * h.h * f.px, 0)
+    let whole = turboimg.png.decode_image(raw.view_of(), have, f, h.w, h.h, h.interlaced, mut out[..]) && have >= size
+    if !whole && care.strict { fail Fault { msg: "vipspng: libpng read error" } }
+    (move out, !whole)
+}
+
+pub fn png_pixels(d: [u8], h: Head, care: Care) -> Img needs { std.tasks.Tasks } fails { Fault } {
+    let e = png_extras(d)
+    let stored: u64 = match d[25] { 2 => 3, 4 => 2, 6 => 4, _ => 1 }
+    let (raw, cut) = png_samples(d, h, e.first, stored, care)?
+    let im = png_shaped(move raw, e, stored, d[25] == 3, h)
+    im.cut_short = cut
+    im
+}
+
+/// Turn a PNG's own samples into plain ones: palette looked up, small ones scaled, clear colour made
+/// an alpha band.
+priv fn png_shaped(move raw: Vec<u8>, e: PngExtras, stored: u64, mapped: bool, h: Head) -> Img needs { std.tasks.Tasks } {
+    let w = h.w
+    let n = w * h.h
+    let bands = h.bands
+    if h.fmt == .U16 { return png_wide(raw.view_of(), h, stored, e.trns.view_of()) }
+    if mapped {
+        let table = [0u8; 1024]
+        for i in 0..256 {
+            for k in 0..3 { if i * 3 + k < e.plte.len() { table[i * 4 + k] = e.plte[i * 3 + k] } }
+            table[i * 4 + 3] = if i < e.trns.len() { e.trns[i] } else { 255 }
+        }
+        let out: Vec<u8> = Vec.filled(n * bands, 0)
+        let src = raw.view_of()
+        let step = turboimg.par.chunk_bytes(w * bands, h.h, 2, std.tasks.Tasks.width())
+        std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band => look_up(src[i * step / bands..], table, bands, mut band) }
+        return Img.of_u8(w, h.h, bands, .Srgb, move out)
+    }
+    if h.bits < 8 {
+        let scale: u8 = if h.bits == 1 { 255 } else if h.bits == 2 { 85 } else { 17 }
+        let clear: u64 = if e.trns.len() >= 2 { be16(e.trns.view_of(), 0) } else { 999 }
+        if bands == 1 {
+            for i in 0..n { raw[i] = raw[i] * scale }
+            return Img.of_u8(w, h.h, 1, .Bw, move raw)
+        }
+        let out: Vec<u8> = Vec.with_capacity<u8>(n * 2)
+        for i in 0..n {
+            out.push(raw[i] * scale)
+            out.push(if raw[i].to_u64() == clear { 0 } else { 255 })
+        }
+        return Img.of_u8(w, h.h, 2, .Bw, move out)
+    }
+    if bands == stored { return Img.of_u8(w, h.h, bands, h.space, move raw) }
+    // One colour stands for clear.
+    let out: Vec<u8> = Vec.with_capacity<u8>(n * bands)
+    let key = e.trns.view_of()
+    for i in 0..n {
+        let same = key.len() >= stored * 2
+        for k in 0..stored {
+            let v = raw[i * stored + k]
+            out.push(v)
+            if same && be16(key, k * 2) != v.to_u64() { same = false }
+        }
+        out.push(if same { 0 } else { 255 })
+    }
+    Img.of_u8(w, h.h, bands, h.space, move out)
+}
+
+@inline
+priv fn look_up(src: [u8], table: [u8; 1024], bands: u64, mut dst: [u8]) {
+    for x in 0..dst.len() / bands {
+        let at = src[x].to_u64() * 4
+        for k in 0..bands { dst[x * bands + k] = table[at + k] }
+    }
+}
+
+priv fn png_wide(raw: [u8], h: Head, stored: u64, key: [u8]) -> Img needs { std.tasks.Tasks } {
+    let bands = h.bands
+    let out: Vec<f32> = Vec.filled(h.w * h.h * bands, 0.0)
+    let step = turboimg.par.chunk_bytes(h.w * bands, h.h, 4, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        let first = i * step / bands
+        for p in 0..band.len() / bands {
+            let same = key.len() >= stored * 2
+            for k in 0..stored {
+                let v = be16(raw, ((first + p) * stored + k) * 2)
+                band[p * bands + k] = v.to_f32()
+                if same && be16(key, k * 2) != v { same = false }
+            }
+            if bands > stored { band[p * bands + stored] = if same { 0.0 } else { 65535.0 } }
+        }
+    }
+    Img.of_f32(h.w, h.h, bands, .U16, h.space, move out)
+}

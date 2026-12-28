@@ -1,0 +1,350 @@
+/// Reduces a picture to a palette of up to 256 colours, alpha included, for PNG and GIF.
+///
+/// The work happens in a gamma-adjusted space with colour already multiplied by alpha, so that
+/// distances match what the eye sees and invisible pixels all count as one colour. A median cut
+/// makes the first palette, k-means improves it, and error diffusion hides what is left.
+namespace turboimg.sharp
+
+pub struct Palette {
+    pub rgba: Vec<[u8; 4]>,
+    /// The same colours as the search wants them: four runs of 256 floats, r g b a.
+    pub lanes: Vec<f32>,
+    /// Mean squared distance between pixels and palette when it was made.
+    pub error: f32,
+    /// Every colour of the picture is in the palette.
+    pub exact: bool,
+}
+
+@derive(Copy)
+priv struct Dot { c: [f32; 4], n: f32, key: u32 }
+
+priv fn gamma_table() -> [f32; 256] {
+    let t = [0.0f32; 256]
+    for i in 0..256 { t[i] = (i.to_f64() / 255.0).pow(0.5499 / 0.45455).to_f32() }
+    t
+}
+
+@inline
+priv fn lift(g: [f32; 256], r: u8, gr: u8, b: u8, a: u8) -> [f32; 4] {
+    let k = a.to_f32() / 255.0
+    [g[r.to_u64()] * k, g[gr.to_u64()] * k, g[b.to_u64()] * k, k]
+}
+
+priv fn lower(c: [f32; 4]) -> [u8; 4] {
+    let a = std.num.clamp(c[3], 0.0, 1.0)
+    let out = [0u8; 4]
+    if a < 1.0 / 256.0 { return out }
+    for i in 0..3 {
+        let v = std.num.clamp(c[i] / a, 0.0, 1.0).to_f64().pow(0.45455 / 0.5499)
+        out[i] = (v * 255.0 + 0.5).to_u8()
+    }
+    out[3] = (a * 255.0 + 0.5).to_u8()
+    out
+}
+
+/// Every colour with how often it occurs. Low bits are dropped until the list is short enough.
+@overflow(wrap)
+priv fn census(px: [u8], g: [f32; 256], most: u64) -> (Vec<Dot>, u32) {
+    let shift: u32 = 0
+    loop {
+        let slots: Vec<u32> = Vec.filled(most * 4, 0)
+        let mask = most * 4 - 1
+        let list: Vec<Dot> = []
+        let low = (0xffu32 >> shift << shift) * 0x01010101
+        let full = false
+        let i: u64 = 0
+        while i + 4 <= px.len() {
+            let raw = std.bytes.load_u32_le(px, i)
+            let key = if raw >> 24 == 0 { 0u32 } else { raw & low }
+            i += 4
+            let at = (key * 0x9e3779b1).to_u64() >> 8 & mask
+            while slots[at] != 0 && list[(slots[at] - 1).to_u64()].key != key { at = (at + 1) & mask }
+            if slots[at] == 0 {
+                if list.len() == most { full = true; break }
+                list.push(Dot { c: lift(g, (raw & 255).to_u8(), ((raw >> 8) & 255).to_u8(), ((raw >> 16) & 255).to_u8(), (raw >> 24).to_u8()), n: 0.0, key })
+                slots[at] = list.len().to_u32()
+            }
+            let k = (slots[at] - 1).to_u64()
+            list[k].n += 1.0
+        }
+        if !full { return (move list, shift) }
+        shift += 1
+    }
+}
+
+@derive(Copy)
+priv struct Box { from: u64, to: u64, mean: [f32; 4], n: f32, spread: f32, axis: u64 }
+
+priv fn measure(list: [Dot], from: u64, to: u64) -> Box {
+    let sum = [0.0f64; 4]
+    let sq = [0.0f64; 4]
+    let n: f64 = 0.0
+    for s in list[from..to] {
+        let w = s.n.to_f64()
+        n += w
+        for k in 0..4 {
+            let v = s.c[k].to_f64()
+            sum[k] += v * w
+            sq[k] += v * v * w
+        }
+    }
+    let mean = [0.0f32; 4]
+    let axis: u64 = 0
+    let top: f64 = -1.0
+    let all: f64 = 0.0
+    for k in 0..4 {
+        let m = sum[k] / n
+        mean[k] = m.to_f32()
+        let v = std.num.max(sq[k] - m * m * n, 0.0)
+        all += v
+        if v > top { top = v; axis = k }
+    }
+    Box { from, to, mean, n: n.to_f32(), spread: all.to_f32(), axis }
+}
+
+/// Reorder a run so that colours below `at` on `axis` come first; answers where the rest starts.
+priv fn part(mut list: [Dot], from: u64, to: u64, axis: u64, at: f32) -> u64 {
+    let a = from
+    let b = to
+    while a < b {
+        if list[a].c[axis] < at { a += 1; continue }
+        b -= 1
+        let t = list[a]
+        list[a] = list[b]
+        list[b] = t
+    }
+    a
+}
+
+pub fn lanes_of(colours: [[f32; 4]]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(1024, 1.0e9)
+    for i in 0..colours.len() {
+        for k in 0..4 { out[k * 256 + i] = colours[i][k] }
+    }
+    out
+}
+
+/// The palette entry nearest to `c`, and its squared distance over a black and a white background,
+/// whichever is worse.
+@inline
+@overflow(wrap)
+priv fn nearest(lanes: [f32], count: u64, c: [f32; 4]) -> (u64, f32) {
+    let zero = std.simd.f32x8.splat(0.0)
+    let r = std.simd.f32x8.splat(c[0])
+    let g = std.simd.f32x8.splat(c[1])
+    let b = std.simd.f32x8.splat(c[2])
+    let a = std.simd.f32x8.splat(c[3])
+    let best = std.simd.f32x8.splat(1.0e30)
+    let who = std.simd.i32x8.splat(0)
+    let i: u64 = 0
+    while i < count {
+        let da = std.simd.f32x8.load_slice(lanes, 768 + i) - a
+        let dr = r - std.simd.f32x8.load_slice(lanes, i)
+        let dg = g - std.simd.f32x8.load_slice(lanes, 256 + i)
+        let db = b - std.simd.f32x8.load_slice(lanes, 512 + i)
+        let wr = dr + da
+        let wg = dg + da
+        let wb = db + da
+        let d = std.simd.f32x8.max(dr * dr, wr * wr) + std.simd.f32x8.max(dg * dg, wg * wg) + std.simd.f32x8.max(db * db, wb * wb) + zero
+        let less = d < best
+        best = std.simd.f32x8.select(less, d, best)
+        who = std.simd.i32x8.select(less, std.simd.i32x8.splat(i.to_i32()), who)
+        i += 8
+    }
+    let d = best.to_array()
+    let w = who.to_array()
+    let pick: u64 = 0
+    for k in 1..8 { if d[k] < d[pick] { pick = k } }
+    (w[pick].to_u64() + pick, d[pick])
+}
+
+/// How much error a quality of 0 to 100 allows, on the scale libimagequant uses.
+priv fn allowed(quality: f64) -> f32 {
+    if quality >= 100.0 { return 0.0 }
+    let extra = std.num.max(0.016 / (0.001 + quality) - 0.001, 0.0)
+    (0.45 * (extra + 2.5 / (210.0 + quality).pow(1.2) * (100.1 - quality) / 100.0)).to_f32()
+}
+
+/// Make a palette for RGBA pixels. `effort` 1 to 10 sets how long k-means may go on.
+pub fn make_palette(px: [u8], most: u64, quality: f64, effort: u64) -> Palette needs { std.tasks.Tasks } {
+    let g = gamma_table()
+    let (list, shift) = census(px, g, if effort > 6 { 65536 } else { 32768 })
+    let total = (px.len() / 4).to_f32()
+    if list.len() <= most && shift == 0 {
+        let rgba: Vec<[u8; 4]> = []
+        let seen = move list
+        seen.sort_by_key(|s| if s.key >> 24 == 0 { -1.0e30f32 } else { -s.n })
+        let cs: Vec<[f32; 4]> = []
+        for s in seen {
+            rgba.push([(s.key & 255).to_u8(), ((s.key >> 8) & 255).to_u8(), ((s.key >> 16) & 255).to_u8(), (s.key >> 24).to_u8()])
+            cs.push(s.c)
+        }
+        return Palette { lanes: lanes_of(cs.view_of()), rgba: move rgba, error: 0.0, exact: true }
+    }
+    let goal = allowed(quality)
+    let boxes: Vec<Box> = [measure(list.view_of(), 0, list.len())]
+    while boxes.len() < most {
+        let pick: u64 = 0
+        let top: f32 = 0.0
+        let sum: f32 = 0.0
+        for i in 0..boxes.len() {
+            let b = boxes[i]
+            sum += b.spread
+            if b.to - b.from > 1 && b.spread > top { top = b.spread; pick = i }
+        }
+        if top <= 0.0 || sum / total < goal { break }
+        let b = boxes[pick]
+        let mid = part(mut list[..], b.from, b.to, b.axis, b.mean[b.axis])
+        if mid == b.from || mid == b.to { boxes[pick].spread = 0.0; continue }
+        boxes[pick] = measure(list.view_of(), b.from, mid)
+        boxes.push(measure(list.view_of(), mid, b.to))
+    }
+    let colours: Vec<[f32; 4]> = []
+    for b in boxes { colours.push(b.mean) }
+    let error: f32 = 0.0
+    let rounds = 2 + effort
+    for round in 0..rounds {
+        let (next, e) = improve(list.view_of(), colours.view_of(), total)
+        let gain = error - e
+        error = e
+        colours = move next
+        if round > 1 && gain < error * 0.005 { break }
+    }
+    finish_palette(move colours, error)
+}
+
+priv struct Pull { sum: Vec<[f32; 5]>, error: f32 }
+
+/// One k-means step: each colour moves to the mean of the pixels nearest to it.
+priv fn improve(list: [Dot], colours: [[f32; 4]], total: f32) -> (Vec<[f32; 4]>, f32) needs { std.tasks.Tasks } {
+    let lanes = lanes_of(colours)
+    let n = colours.len()
+    // A fixed number, so that the sums round the same way on every machine.
+    let parts = std.num.clamp(list.len() / 1024, 1, 16)
+    let tallies: Vec<Pull> = []
+    for _ in 0..parts { tallies.push(Pull { sum: Vec.filled(n, [0.0f32; 5]), error: 0.0 }) }
+    let ls = lanes.view_of()
+    std.tasks.par_for_chunks_mut(mut tallies[..], 1) { i, mut slot =>
+        for s in list[i * list.len() / parts..(i + 1) * list.len() / parts] {
+            let (k, d) = nearest(ls, n, s.c)
+            slot[0].error += d * s.n
+            for j in 0..4 { slot[0].sum[k][j] += s.c[j] * s.n }
+            slot[0].sum[k][4] += s.n
+        }
+    }
+    let out: Vec<[f32; 4]> = []
+    let error: f32 = 0.0
+    for t in tallies { error += t.error }
+    for k in 0..n {
+        let s = [0.0f32; 5]
+        for t in tallies { for j in 0..5 { s[j] += t.sum[k][j] } }
+        if s[4] == 0.0 { out.push(colours[k]) } else { out.push([s[0] / s[4], s[1] / s[4], s[2] / s[4], s[3] / s[4]]) }
+    }
+    (move out, error / total)
+}
+
+/// Round to bytes, put a see-through entry first, and drop repeats.
+priv fn finish_palette(move colours: Vec<[f32; 4]>, error: f32) -> Palette {
+    let g = gamma_table()
+    let rgba: Vec<[u8; 4]> = []
+    for pass in 0..2 {
+        for c in colours {
+            let v = lower(c)
+            if (v[3] == 0) != (pass == 0) { continue }
+            let known = false
+            for r in rgba { if r == v { known = true } }
+            if !known { rgba.push(v) }
+        }
+    }
+    let cs: Vec<[f32; 4]> = []
+    for v in rgba { cs.push(lift(g, v[0], v[1], v[2], v[3])) }
+    Palette { lanes: lanes_of(cs.view_of()), rgba: move rgba, error, exact: false }
+}
+
+/// Give each RGBA pixel the index of a palette colour, spreading what is lost over its neighbours
+/// by `dither` (0 to 1). Rows run back and forth so the pattern has no direction.
+@overflow(wrap)
+pub fn remap_to(px: [u8], w: u64, p: Palette, dither: f64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let n = px.len() / 4
+    let g = gamma_table()
+    let count = p.rgba.len()
+    let lanes = p.lanes.view_of()
+    let out: Vec<u8> = Vec.filled(n, 0)
+    if dither <= 0.0 || p.exact {
+        let step = turboimg.par.chunk_bytes(w, n / w, 40, std.tasks.Tasks.width())
+        std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+            let last: u32 = 0
+            let last_k: u64 = nearest(lanes, count, lift(g, 0, 0, 0, 0)).0
+            for x in 0..band.len() {
+                let raw = std.bytes.load_u32_le(px, (i * step + x) * 4)
+                if raw != last {
+                    last = raw
+                    last_k = nearest(lanes, count, lift(g, (raw & 255).to_u8(), ((raw >> 8) & 255).to_u8(), ((raw >> 16) & 255).to_u8(), (raw >> 24).to_u8())).0
+                }
+                band[x] = last_k.to_u8()
+            }
+        }
+        return out
+    }
+    let level = dither.to_f32() * 15.0 / 16.0
+    let limit = std.num.max(p.error * 2.4, 16.0 / 256.0)
+    let now: Vec<[f32; 4]> = Vec.filled(w + 2, [0.0f32; 4])
+    let next: Vec<[f32; 4]> = Vec.filled(w + 2, [0.0f32; 4])
+    let guess: u64 = 0
+    for y in 0..n / w {
+        let right = y % 2 == 0
+        for j in 0..w {
+            let x = if right { j } else { w - 1 - j }
+            let at = (y * w + x) * 4
+            let c = lift(g, px[at], px[at + 1], px[at + 2], px[at + 3])
+            let e = now[x + 1]
+            // Errors that grew past what a palette step explains would smear; hold them back.
+            let size = e[0] * e[0] + e[1] * e[1] + e[2] * e[2] + e[3] * e[3]
+            let k = if size > limit { level * 0.8 } else if size < 2.0 / 65536.0 { 0.0 } else { level }
+            let v = [0.0f32; 4]
+            if px[at + 3] == 0 {
+                v = c
+            } else {
+                for b in 0..4 { v[b] = std.num.clamp(c[b] + e[b] * k, 0.0, 1.0) }
+            }
+            let (pick, _) = nearest(lanes, count, v)
+            guess = pick
+            out[y * w + x] = pick.to_u8()
+            if px[at + 3] == 0 { continue }
+            let d = [0.0f32; 4]
+            for b in 0..4 { d[b] = v[b] - lanes[b * 256 + pick] }
+            let ahead = if right { x + 2 } else { x }
+            let behind = if right { x } else { x + 2 }
+            for b in 0..4 {
+                now[ahead][b] += d[b] * 0.4375
+                next[behind][b] += d[b] * 0.1875
+                next[x + 1][b] += d[b] * 0.3125
+                next[ahead][b] += d[b] * 0.0625
+            }
+        }
+        let t = move now
+        now = move next
+        next = move t
+        for i in 0..next.len() { next[i] = [0.0f32; 4] }
+    }
+    let _ = guess
+    out
+}
+
+/// RGBA bytes of any 8-bit picture; grey is repeated and missing alpha is solid.
+pub fn to_rgba(move im: Img) -> Vec<u8> needs { std.tasks.Tasks } {
+    if im.bands == 4 { return move im.b }
+    let bands = im.bands
+    let src = im.b.view_of()
+    let out: Vec<u8> = Vec.filled(im.w * im.h * 4, 255)
+    let step = turboimg.par.chunk_bytes(im.w * 4, im.h, 2, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        let first = i * step / 4
+        for x in 0..band.len() / 4 {
+            let s = (first + x) * bands
+            for k in 0..3 { band[x * 4 + k] = src[s + (if bands >= 3 { k } else { 0 })] }
+            if bands == 2 { band[x * 4 + 3] = src[s + 1] }
+        }
+    }
+    out
+}

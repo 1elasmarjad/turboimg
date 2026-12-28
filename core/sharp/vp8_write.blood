@@ -18,6 +18,8 @@ pub struct VpHow {
     pub crisp: bool,
     /// Free to change colours under clear pixels.
     pub hush: bool,
+    /// Find the smoothing filter's strength by trying.
+    pub try_smooth: bool = false,
 }
 
 priv struct VPlan { segs: Vec<VSeg>, map: Vec<u8>, dq_uv_dc: i32, dq_uv_ac: i32 }
@@ -348,16 +350,28 @@ pub fn write_vp8(px: [u8], w: u64, h: u64, bands: u64, how: VpHow) -> Vec<u8> ne
             edge[s] = std.num.max(edge[s], m.edge)
         }
     }
+    let levels = [0i32; 4]
+    for k in 0..pl.segs.len() { levels[k] = filter_level(pl.segs[k], edge[k], how) }
     let count = p.mw * p.mh
     let skip_p = ((count - empty) * 255 / count).to_u8()
     let skips = skip_p < 250
     let logs: u64 = if p.mh >= 16 { 3 } else if p.mh >= 4 { 2 } else { 0 }
-    // The first part holds the header and all modes, the others the levels of every eighth row.
+    let frame = VFrame { pl, seen, levels, how, skip_p, skips, logs, probs: probs.view_of(), sent: sent.view_of() }
+    let out = pack_frame(frame, mbs.view_of(), w, h)
+    if how.try_smooth {
+        frame.levels = try_levels(p, out.view_of(), mbs.view_of(), frame.pl.segs.view_of(), levels, how.sharpness, w, h)
+        out = pack_frame(frame, mbs.view_of(), w, h)
+    }
+    out
+}
+
+/// The first part holds the header and all modes, the others the levels of every eighth row.
+priv fn pack_frame(frame: VFrame, all: [Vec<VMb>], w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let logs = frame.logs
+    let known = frame.probs
+    let skips = frame.skips
     let parts: Vec<Vec<u8>> = []
     for _ in 0..(1u64 << logs) + 1 { parts.push([]) }
-    let all = mbs.view_of()
-    let known = probs.view_of()
-    let frame = VFrame { pl, seen, edge, how, skip_p, skips, logs, probs: known, sent: sent.view_of() }
     std.tasks.par_for_chunks_mut(mut parts[..], 1) { i, mut slot =>
         if i == 0 {
             slot[0] = header(frame, all)
@@ -391,7 +405,7 @@ pub fn write_vp8(px: [u8], w: u64, h: u64, bands: u64, how: VpHow) -> Vec<u8> ne
 }
 
 /// What the header says about the whole frame.
-priv struct VFrame { pl: VPlan, seen: [u64; 4], edge: [i32; 4], how: VpHow, skip_p: u8, skips: bool, logs: u64, probs: [u8], sent: [bool] }
+priv struct VFrame { pl: VPlan, seen: [u64; 4], levels: [i32; 4], how: VpHow, skip_p: u8, skips: bool, logs: u64, probs: [u8], sent: [bool] }
 
 /// The frame header, then the segment and modes of every macroblock.
 priv fn header(f: VFrame, rows: [Vec<VMb>]) -> Vec<u8> {
@@ -406,14 +420,14 @@ priv fn header(f: VFrame, rows: [Vec<VMb>]) -> Vec<u8> {
         b.plain(3, 2)
         b.plain(1, 1)
         for k in 0..4 { b.signed(if k < n { f.pl.segs[k].quant } else { 0 }, 7) }
-        for k in 0..4 { b.signed(if k < n { filter_level(f.pl.segs[k], f.edge[k], f.how) } else { 0 }, 6) }
+        for k in 0..4 { b.signed(f.levels[k], 6) }
         for t in tree {
             b.plain(if t != 255 { 1 } else { 0 }, 1)
             if t != 255 { b.plain(t.to_u64(), 8) }
         }
     }
     let level: i32 = 0
-    for k in 0..n { level = std.num.max(level, filter_level(f.pl.segs[k], f.edge[k], f.how)) }
+    for k in 0..n { level = std.num.max(level, f.levels[k]) }
     b.plain(0, 1)
     b.plain(level.to_u64(), 6)
     b.plain(f.how.sharpness.to_u64(), 3)

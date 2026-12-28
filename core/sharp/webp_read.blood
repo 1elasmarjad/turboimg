@@ -1,0 +1,146 @@
+/// WebP pixels: finds a picture's chunks, decodes them, whole or already scaled, and lays an
+/// animation's frames over each other as libvips does.
+namespace turboimg.sharp
+
+/// Where one picture's data is: its `VP8 ` or `VP8L` chunk, and the `ALPH` chunk beside a lossy one.
+priv struct WebpSpot { lossy: bool, from: u64, to: u64, alpha_from: u64, alpha_to: u64, w: u64, h: u64 }
+
+priv fn webp_bad() -> Fault { Fault { msg: "webp2vips: unable to read pixels" } }
+
+priv fn webp_spot(d: [u8], from: u64, to: u64) -> WebpSpot fails { Fault } {
+    let s = WebpSpot { lossy: false, from: 0, to: 0, alpha_from: 0, alpha_to: 0, w: 0, h: 0 }
+    let at = from
+    while at + 8 <= to {
+        let p = at + 8
+        let len = le32(d, at + 4)
+        let end = std.num.min(p + len, to)
+        if holds(d, at, "ALPH") {
+            s.alpha_from = p
+            s.alpha_to = end
+        } else if holds(d, at, "VP8 ") {
+            let .Some((w, h)) = turboimg.webp.vp8_size(d[p..end]) else { fail webp_bad() }
+            s.lossy = true
+            s.from = p
+            s.to = end
+            s.w = w
+            s.h = h
+            return s
+        } else if holds(d, at, "VP8L") {
+            if end < p + 5 { fail webp_bad() }
+            let bits = le32(d, p + 1)
+            s.from = p
+            s.to = end
+            s.w = (bits & 0x3fff) + 1
+            s.h = ((bits >> 14) & 0x3fff) + 1
+            return s
+        }
+        at = p + len + (len & 1)
+    }
+    fail webp_bad()
+}
+
+/// One picture as RGBA, `w` by `h`. Anything but its own size goes through libwebp's scaler.
+priv fn webp_picture(d: [u8], s: WebpSpot, w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Fault } {
+    let data = d[s.from..s.to]
+    let same = w == s.w && h == s.h
+    if !s.lossy {
+        let px: Vec<u8> = Vec.filled(s.w * s.h * 4, 0)
+        let solid = (data[4] >> 4) & 1 == 0
+        let kind = if solid { turboimg.webp.VP8L_RGBX } else { turboimg.webp.VP8L_RGBA }
+        if !turboimg.webp.vp8l_decode(data, s.w, s.h, kind, mut px[..]) { fail webp_bad() }
+        if same { return px }
+        return webp_fit_pixels(move px, s.w, s.h, w, h, solid)
+    }
+    let alpha: Vec<u8> = []
+    if s.alpha_from > 0 {
+        alpha = Vec.filled(s.w * s.h, 0)
+        if !turboimg.webp.alph_decode(d[s.alpha_from..s.alpha_to], s.w, s.h, mut alpha[..]) { fail webp_bad() }
+    }
+    let room = turboimg.webp.VP8_HEADROOM * s.w * 4
+    let out: Vec<u8> = Vec.filled(room + s.w * s.h * 4, 0)
+    if same {
+        if !turboimg.webp.vp8_decode(data, s.w, s.h, alpha.view_of(), mut out[..]) { fail webp_bad() }
+        let px: Vec<u8> = Vec.filled(s.w * s.h * 4, 0)
+        let src = out.view_of()
+        let step = turboimg.par.chunk_bytes(s.w * 4, s.h, 1, std.tasks.Tasks.width())
+        std.tasks.par_for_chunks_mut(mut px[..], step) { i, mut band =>
+            let from = src[room + i * step..room + i * step + band.len()]
+            let _ = std.slice.copy_bytes(mut band[..], from)
+        }
+        return px
+    }
+    // Much smaller pictures don't show block edges, so libwebp spares itself smoothing them.
+    let smooth = w >= s.w * 3 / 4 || h >= s.h * 3 / 4
+    if !turboimg.webp.vp8_planes(data, s.w, s.h, smooth, mut out[..]) { fail webp_bad() }
+    webp_fit_planes(out[room..], alpha.view_of(), s.w, s.h, w, h)
+}
+
+@inline
+priv fn webp_near(v: u64, scale: f64) -> u64 { round_even(v.to_f64() * scale).to_u64() }
+
+/// Decode `pages` frames from `page` on, 1/`shrink` the size, one above the other.
+pub fn webp_pixels(d: [u8], h: Head, page: u64, pages: u64, shrink: f64) -> Img needs { std.tasks.Tasks } fails { Fault } {
+    let scale = 1.0 / shrink
+    // A frame smaller than the canvas has no exact place on a smaller one.
+    for at in h.at { if h.pages > 0 && (le24(d, at + 14) + 1 != h.w || le24(d, at + 17) + 1 != h.h) { scale = 1.0 } }
+    let cw = webp_near(h.w, scale)
+    let ch = webp_near(h.h, scale)
+    if cw == 0 || ch == 0 { fail Fault { msg: "webp: bad image dimensions" } }
+    if h.pages == 0 {
+        let s = webp_spot(d, 12, d.len())?
+        let (w, tall) = (webp_near(s.w, scale), webp_near(s.h, scale))
+        if w == 0 || tall == 0 { fail webp_bad() }
+        let px = webp_picture(d, s, w, tall)?
+        if w != cw || tall != ch {
+            let canvas: Vec<u8> = Vec.filled(cw * ch * 4, 0)
+            webp_lay(px.view_of(), w, tall, mut canvas[..], cw, ch, 0, 0, false)
+            px = move canvas
+        }
+        return from_rgba(move px, cw, cw, ch, h.bands)
+    }
+    let canvas: Vec<u8> = Vec.filled(cw * ch * 4, 0)
+    let out: Vec<u8> = Vec.with_capacity<u8>(cw * ch * 4 * pages)
+    for i in 0..page + pages {
+        let at = h.at[i]
+        let x = webp_near(le24(d, at + 8) * 2, scale)
+        let y = webp_near(le24(d, at + 11) * 2, scale)
+        let flags = d[at + 23]
+        let s = webp_spot(d, at + 24, std.num.min(at + 8 + le32(d, at + 4), d.len()))?
+        let (w, tall) = (webp_near(s.w, scale), webp_near(s.h, scale))
+        if w == 0 || tall == 0 { fail webp_bad() }
+        webp_lay(webp_picture(d, s, w, tall)?, w, tall, mut canvas[..], cw, ch, x, y, i > 0 && flags & 2 == 0)
+        if i >= page { out.push_bytes(canvas.view_of()) }
+        if flags & 1 == 1 && x < cw {
+            for r in y..std.num.min(y + tall, ch) { std.slice.fill(mut canvas[(r * cw + x) * 4..(r * cw + std.num.min(x + w, cw)) * 4], 0u8) }
+        }
+    }
+    from_rgba(move out, cw, cw, ch * pages, h.bands)
+}
+
+/// Lay a frame on the canvas at (`x`, `y`), over what is there or in its place.
+priv fn webp_lay(px: [u8], w: u64, h: u64, mut canvas: [u8], cw: u64, ch: u64, x: u64, y: u64, blend: bool) {
+    if x >= cw || y >= ch { return }
+    let wide = std.num.min(w, cw - x) * 4
+    for r in 0..std.num.min(h, ch - y) {
+        let from = px[r * w * 4..r * w * 4 + wide]
+        let to = ((y + r) * cw + x) * 4
+        if blend { webp_over(from, mut canvas[to..to + wide]) } else { let _ = std.slice.copy_bytes(mut canvas[to..to + wide], from) }
+    }
+}
+
+/// libvips' own mix of two rows whose colours don't have alpha multiplied in.
+@overflow(wrap)
+priv fn webp_over(src: [u8], mut dst: [u8]) {
+    for p in 0..src.len() / 4 {
+        let i = p * 4
+        let a = src[i + 3].to_u32()
+        if a == 0 { continue }
+        let below = (dst[i + 3].to_u32() * (255 - a) + 127) >> 8
+        let sum = a + below
+        let scale = (1u32 << 24) / sum
+        for k in 0..3u64 {
+            dst[i + k] = (((src[i + k].to_u32() * a + dst[i + k].to_u32() * below) * scale + 4096) >> 24).to_u8()
+        }
+        dst[i + 3] = sum.to_u8()
+    }
+}

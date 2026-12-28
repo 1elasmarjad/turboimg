@@ -32,6 +32,8 @@ pub struct Vp8Head {
     /// `[segment * 2 + is 4x4]`
     edges: [Vp8Edge; 8] = [Vp8Edge {}; 8]
     probs: [u8; 2048] = [0; 2048]
+    /// Write planes instead of pixels: see `vp8_planes`.
+    planes: bool = false
     /// Where in the data the token partitions start and end.
     parts: Vec<u64> = Vec.new()
 }

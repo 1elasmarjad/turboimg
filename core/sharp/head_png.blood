@@ -1,0 +1,133 @@
+/// Reads PNG headers: size, sample layout, density, and the chunks that carry ICC, EXIF and text.
+namespace turboimg.sharp
+
+/// More text chunks than this in one file is an attack, not a picture.
+priv const MAX_TEXT: u64 = 200
+
+pub fn head_png(d: [u8]) -> Head fails { Fault } {
+    if d.len() < 33 || !holds(d, 12, "IHDR") { fail Fault { msg: "pngload_buffer: libspng read error" } }
+    let h = Head.new(.Png)
+    h.w = be32(d, 16)
+    h.h = be32(d, 20)
+    h.bits = d[24].to_u64()
+    let colour = d[25]
+    h.interlaced = d[28] == 1
+    h.xres = 72.0 / 25.4
+    h.yres = 72.0 / 25.4
+    if h.w == 0 || h.h == 0 || h.w > 0x7fffffff || h.h > 0x7fffffff { fail Fault { msg: "pngload_buffer: invalid image size" } }
+    h.bands = match colour {
+        0 => 1,
+        2 => 3,
+        3 => 3,
+        4 => 2,
+        6 => 4,
+        _ => { fail Fault { msg: "pngload_buffer: unsupported color type" } },
+    }
+    h.palette = colour == 3
+    let clear = false
+    let texts: u64 = 0
+    let at: u64 = 33
+    while at + 12 <= d.len() {
+        let len = be32(d, at)
+        let p = at + 8
+        if len > d.len() || p + len > d.len() { break }
+        let body = d[p..p + len]
+        if holds(d, at + 4, "IEND") { break }
+        if holds(d, at + 4, "IDAT") {
+            // Skip the pixels quickly; only text can follow them.
+        } else if holds(d, at + 4, "tRNS") {
+            clear = true
+        } else if holds(d, at + 4, "pHYs") && len >= 9 {
+            let x = be32(body, 0).to_f64()
+            let y = be32(body, 4).to_f64()
+            h.xres = if body[8] == 1 { x / 1000.0 } else { x }
+            h.yres = if body[8] == 1 { y / 1000.0 } else { y }
+        } else if holds(d, at + 4, "iCCP") {
+            let z = after_zero(body, 0)
+            if z + 1 < len { h.icc = unzip(body[z + 1..]) }
+        } else if holds(d, at + 4, "eXIf") {
+            h.exif = copy_bytes(body)
+        } else if holds(d, at + 4, "bKGD") {
+            if (colour == 0 || colour == 4) && len >= 2 {
+                h.background = [png_sample(body, 0, h.bits)]
+            } else if (colour == 2 || colour == 6) && len >= 6 {
+                h.background = [png_sample(body, 0, h.bits), png_sample(body, 2, h.bits), png_sample(body, 4, h.bits)]
+            }
+        } else if texts < MAX_TEXT {
+            let found = png_text(d, at + 4, body)
+            if found is .Some((key, text)) {
+                texts += 1
+                if key == "XML:com.adobe.xmp" {
+                    h.xmp = copy_bytes(std.bytes.of_str(text).view_of())
+                } else {
+                    h.comments.push((move key, move text))
+                }
+            }
+        }
+        at = p + len + 4
+    }
+    if clear && (colour == 0 || colour == 2 || colour == 3) { h.bands += 1 }
+    if h.bits == 16 {
+        h.fmt = .U16
+        h.space = if h.bands < 3 { .Grey16 } else { .Rgb16 }
+    } else if h.bands < 3 {
+        h.space = .Bw
+    }
+    h
+}
+
+priv fn png_sample(d: [u8], at: u64, bits: u64) -> f64 {
+    let v = be16(d, at)
+    if bits == 16 { (v / 256).to_f64() } else { v.to_f64() }
+}
+
+/// The index just past the next zero byte.
+pub fn after_zero(d: [u8], at: u64) -> u64 {
+    let p = at
+    while p < d.len() && d[p] != 0 { p += 1 }
+    p + 1
+}
+
+/// Unpack a zlib stream that shouldn't be large. A broken one gives nothing.
+pub fn unzip(d: [u8]) -> Vec<u8> {
+    let options = std.compress.deflate.Options { max_out: 64_000_000, max_blocks: 1_000_000 }
+    std.compress.deflate.inflate_zlib(d, options) ?? []
+}
+
+priv fn png_text(d: [u8], kind: u64, body: [u8]) -> Option<(str, str)> {
+    let plain = holds(d, kind, "tEXt")
+    let packed = holds(d, kind, "zTXt")
+    let wide = holds(d, kind, "iTXt")
+    if !plain && !packed && !wide { return .None }
+    let p = after_zero(body, 0)
+    if p > body.len() { return .None }
+    let key = latin(body[0..p - 1])
+    if plain { return .Some((move key, latin(body[p..]))) }
+    if packed {
+        if p + 1 > body.len() { return .None }
+        return .Some((move key, latin(unzip(body[p + 1..]).view_of())))
+    }
+    if p + 2 > body.len() { return .None }
+    let squeezed = body[p] == 1
+    let q = after_zero(body, after_zero(body, p + 2))
+    if q > body.len() { return .None }
+    if squeezed { return .Some((move key, latin(unzip(body[q..]).view_of()))) }
+    .Some((move key, latin(body[q..])))
+}
+
+/// Text that may not be valid UTF-8: keep it when it is, else read each byte as Latin-1.
+pub fn latin(d: [u8]) -> str {
+    let whole = std.text.from_utf8_slice(d) ?? ""
+    if whole.len() == d.len() { return whole }
+    let out: Vec<u8> = []
+    for i in 0..d.len() {
+        let c = d[i]
+        if c < 128 {
+            out.push(c)
+        } else {
+            out.push(0xc0 | (c >> 6))
+            out.push(0x80 | (c & 63))
+        }
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}

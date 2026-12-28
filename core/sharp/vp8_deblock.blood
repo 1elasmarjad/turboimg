@@ -1,0 +1,123 @@
+/// `smartDeblock`: how strongly a reader should smooth block edges, found by trying. Every macroblock is
+/// smoothed at a range of strengths and each segment keeps the one that looks most like the original,
+/// judged by structural similarity. Only edges inside a macroblock are tried, as in libwebp.
+namespace turboimg.sharp
+
+/// Weighted sums over a 7 by 7 window of two blocks.
+@derive(Copy)
+priv struct VSame { w: u64, a: u64, b: u64, aa: u64, ab: u64, bb: u64 }
+
+@inline
+@overflow(wrap)
+priv fn VSame.score(s: VSame) -> f64 {
+    let n2 = s.w * s.w
+    let aa = s.a * s.a
+    let bb = s.b * s.b
+    // Too dark for anyone to see a difference.
+    if aa + bb < 64 * n2 { return 1.0 }
+    let ab = s.a * s.b
+    let joint = if s.ab * s.w > ab { s.ab * s.w - ab } else { 0 }
+    let top = (2 * joint + 60 * n2) >> 8
+    let low = (s.aa * s.w - aa + s.bb * s.w - bb + 60 * n2) >> 8
+    ((2 * ab + 20 * n2) * top).to_f64() / ((aa + bb + 20 * n2) * low).to_f64()
+}
+
+/// Similarity of two `size` by `size` blocks, summed over the windows whose middles are `from` or more
+/// away from the edges. Windows are cut at the edges.
+@overflow(wrap)
+priv fn likeness(a: [u8], b: [u8], stride: u64, size: u64, from: u64) -> f64 {
+    let weight = [1u64, 2, 3, 4, 3, 2, 1]
+    let sum = 0.0
+    for y in from..size - from {
+        for x in from..size - from {
+            let s = VSame { w: 0, a: 0, b: 0, aa: 0, ab: 0, bb: 0 }
+            for j in std.num.max(y, 3) - 3..std.num.min(y + 4, size) {
+                for i in std.num.max(x, 3) - 3..std.num.min(x + 4, size) {
+                    let w = weight[i + 3 - x] * weight[j + 3 - y]
+                    let p = a[j * stride + i].to_u64()
+                    let q = b[j * stride + i].to_u64()
+                    s.w += w
+                    s.a += w * p
+                    s.b += w * q
+                    s.aa += w * p * p
+                    s.ab += w * p * q
+                    s.bb += w * q * q
+                }
+            }
+            sum += s.score()
+        }
+    }
+    sum
+}
+
+priv fn likeness_all(y: [u8], uv: [u8], ny: [u8], nuv: [u8]) -> f64 {
+    likeness(y, ny, 16, 16, 3) + likeness(uv, nuv, 16, 8, 1) + likeness(uv[8..], nuv[8..], 16, 8, 1)
+}
+
+/// The best strength for each segment. `file` is the frame as written so far, which is read back to
+/// see what a decoder would. Macroblocks cut by the picture's edge have no vote.
+pub fn try_levels(p: VPlanes, file: [u8], rows: [Vec<VMb>], segs: [VSeg], levels: [i32; 4], sharpness: i32, w: u64, h: u64) -> [i32; 4] needs { std.tasks.Tasks } {
+    let room = turboimg.webp.VP8_HEADROOM * w * 4
+    let back: Vec<u8> = Vec.filled(room + w * h * 4, 0)
+    if !turboimg.webp.vp8_planes(file, w, h, false, mut back[..]) { return levels }
+    let seen = back[room..]
+    let across = w / 16
+    let cw = (w + 1) / 2
+    let line = w * 4
+    // For each row, 64 strengths for each of four segments.
+    let votes: Vec<f64> = Vec.filled(h / 16 * 256, 0.0)
+    std.tasks.par_for_chunks_mut(mut votes[..], 256) { my, mut mine =>
+        for mx in 0..across {
+            let m = rows[my][mx]
+            if m.whole && m.nz == 0 { continue }
+            let y = [0u8; 256]
+            let c = [0u8; 128]
+            cut_block(p, mx, my, mut y, mut c)
+            // U and V side by side, which is how the filter takes them.
+            let uv = [0u8; 128]
+            let ny = [0u8; 256]
+            let nuv = [0u8; 128]
+            for r in 0..16u64 {
+                let at = (my * 16 + r) * line + mx * 16
+                for i in 0..16u64 { ny[r * 16 + i] = seen[at + i] }
+            }
+            for r in 0..8u64 {
+                let at = (my * 8 + r) * 2 * line + w + mx * 8
+                for i in 0..8u64 {
+                    uv[r * 16 + i] = c[r * 8 + i]
+                    uv[r * 16 + 8 + i] = c[64 + r * 8 + i]
+                    nuv[r * 16 + i] = seen[at + i]
+                    nuv[r * 16 + 8 + i] = seen[at + cw + i]
+                }
+            }
+            let s = m.seg.to_u64()
+            mine[s * 64] += likeness_all(y, uv, ny, nuv)
+            let reach = segs[s].quant
+            let step = if reach >= 2 { 4 } else { 1 }
+            let level = levels[s] - reach
+            while level <= levels[s] + reach {
+                if level > 0 && level < 64 {
+                    let ty = ny
+                    let tuv = nuv
+                    turboimg.webp.vp8_smooth(mut ty, 0, 16, mut tuv, 0, 16, 8, turboimg.webp.vp8_edge(level, sharpness), true, false, false)
+                    mine[s * 64 + level.to_u64()] += likeness_all(y, uv, ty, tuv)
+                }
+                level += step
+            }
+        }
+    }
+    let out = [0i32; 4]
+    for s in 0..segs.len() {
+        let best = 0.0
+        for level in 0..64u64 {
+            let v = 0.0
+            for r in 0..h / 16 { v += votes[r * 256 + s * 64 + level] }
+            // Smoothing must earn its keep.
+            if level == 0 { best = v * 1.00001 } else if v > best {
+                best = v
+                out[s] = level.to_i32()
+            }
+        }
+    }
+    if h / 16 * across == 0 { levels } else { out }
+}

@@ -1,0 +1,302 @@
+/// Affine maps, arbitrary rotation and enlarging, all by looking back into the source picture.
+///
+/// Positions step along a row in doubles and the kernels use the same fixed-point tables as
+/// libvips, so results follow it closely. `vsqbs`, `lbb` and `nohalo` are in smooth.blood.
+namespace turboimg.sharp
+
+@derive(Copy, Eq)
+pub enum Interp { Nearest, Bilinear, Bicubic, Vsqbs, Lbb, Nohalo }
+
+pub fn Interp.parse(name: str) -> Interp {
+    if name == "nearest" { return .Nearest }
+    if name == "bilinear" { return .Bilinear }
+    if name == "vsqbs" { return .Vsqbs }
+    if name == "lbb" { return .Lbb }
+    if name == "nohalo" { return .Nohalo }
+    .Bicubic
+}
+
+@derive(Copy)
+pub struct Affine {
+    pub a: f64 = 1.0,
+    pub b: f64 = 0.0,
+    pub c: f64 = 0.0,
+    pub d: f64 = 1.0,
+    pub idx: f64 = 0.0,
+    pub idy: f64 = 0.0,
+    pub odx: f64 = 0.0,
+    pub ody: f64 = 0.0,
+    pub interp: Interp = .Bilinear,
+    pub extend: Extend = .Background,
+}
+
+/// The inverse map, plus where the output rectangle starts.
+@derive(Copy)
+priv struct Back { ia: f64, ib: f64, ic: f64, id: f64, x0: f64, y0: f64, left: f64, top: f64, w: i64, h: i64 }
+
+/// Catmull-Rom weights for 65 sub-pixel positions.
+priv fn catmull() -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>((PHASES + 1) * 4)
+    for p in 0..PHASES + 1 {
+        let x = p.to_f64() / PHASES.to_f64()
+        let r1 = 1.0 - x
+        let r3 = r1 * (-0.5 * x)
+        let one = r1 * r3
+        let four = x * r3
+        let r4 = four - one
+        out.push(one)
+        out.push(r1 - one + r4)
+        out.push(x - four - r4)
+        out.push(four)
+    }
+    out
+}
+
+/// Alpha is multiplied in first and divided out after, unless the caller already did.
+pub fn affine(move im: Img, m: Affine, ink: [f32], premultiplied: bool) -> Img needs { std.tasks.Tasks } fails { Fault } {
+    let det = m.a * m.d - m.b * m.c
+    if det.abs() < 2.0e-20 { fail Fault { msg: "vips__transform_calc_inverse: singular or near-singular matrix" } }
+    let wf = im.w.to_f64()
+    let hf = im.h.to_f64()
+    let xs: [f64; 4] = [0.0, m.a * wf, m.b * hf, m.a * wf + m.b * hf]
+    let ys: [f64; 4] = [0.0, m.c * wf, m.d * hf, m.c * wf + m.d * hf]
+    let (l, r) = extent(xs)
+    let (t, b) = extent(ys)
+    let left = round_away(l)
+    let top = round_away(t)
+    let w = round_away(r - l)
+    let h = round_away(b - t)
+    if w <= 0.0 || h <= 0.0 || w > 1.0e7 || h > 1.0e7 { fail Fault { msg: "affine: output coordinates out of range" } }
+    let (win, off) = match m.interp {
+        .Nearest => (1u64, 0u64),
+        .Bilinear => (2u64, 0u64),
+        .Bicubic | .Vsqbs | .Lbb => (4u64, 1u64),
+        .Nohalo => (6u64, 2u64),
+    }
+    let fmt = im.fmt
+    let edge = off + 1
+    let src_w = im.w.to_i64()
+    let src_h = im.h.to_i64()
+    let padded = embed(im, edge.to_i64(), edge.to_i64(), im.w + win + 1, im.h + win + 1, m.extend, ink)
+    let undo = padded.has_alpha() && !premultiplied
+    if undo { padded = premultiply(move padded) }
+    let back = Back {
+        ia: m.d / det,
+        ib: -m.b / det,
+        ic: -m.c / det,
+        id: m.a / det,
+        x0: off.to_f64() + 1.0 - m.idx,
+        y0: off.to_f64() + 1.0 - m.idy,
+        left: left - m.odx,
+        top: top - m.ody,
+        w: src_w,
+        h: src_h,
+    }
+    let out = sample(move padded, back, m.interp, off.to_i64(), w.to_u64(), h.to_u64(), ink)
+    if undo { return cast(unpremultiply(move out), fmt) }
+    out
+}
+
+priv fn extent(v: [f64; 4]) -> (f64, f64) {
+    let lo = v[0]
+    let hi = v[0]
+    for i in 1..4u64 {
+        if v[i] < lo { lo = v[i] }
+        if v[i] > hi { hi = v[i] }
+    }
+    (lo, hi)
+}
+
+/// Round halves away from zero, like libvips' VIPS_ROUND_INT.
+pub fn round_away(x: f64) -> f64 { if x > 0.0 { (x + 0.5).trunc() } else { (x - 0.5).trunc() } }
+
+priv fn sample(move im: Img, b: Back, how: Interp, off: i64, w: u64, h: u64, ink: [f32]) -> Img needs { std.tasks.Tasks } {
+    let bands = im.bands
+    let row = w * bands
+    let sw = im.w
+    let table = catmull()
+    let real = table.view_of()
+    let cut: Vec<i32> = []
+    for v in table { cut.push((v * 4096.0).trunc().to_i32()) }
+    let fixed = cut.view_of()
+    let slow = how == .Vsqbs || how == .Lbb || how == .Nohalo
+    let fmt = im.fmt
+    if slow { im = cast(move im, .F32) }
+    if im.is8() {
+        let src = im.b.view_of()
+        let fill: Vec<u8> = []
+        for k in 0..bands { fill.push(trunc_u8(if ink.len() == 0 { 0.0 } else { ink[std.num.min(k, ink.len() - 1)] })) }
+        let bg = fill.view_of()
+        let out: Vec<u8> = Vec.filled(row * h, 0)
+        let step = turboimg.par.chunk_bytes(row, h, 32, std.tasks.Tasks.width())
+        std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+            for y in 0..band.len() / row {
+                map_row_u8(src, sw, bands, b, how, off, fixed, bg, (i * step / row + y).to_f64(), mut band[y * row..(y + 1) * row])
+            }
+        }
+        return Img.of_u8(w, h, bands, im.space, move out)
+    }
+    let src = im.f.view_of()
+    let whole = fmt.is_int()
+    let (lo, hi) = fmt.range()
+    let out: Vec<f32> = Vec.filled(row * h, 0.0)
+    let step = turboimg.par.chunk_bytes(row, h, 32, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        for y in 0..band.len() / row {
+            map_row_f32(src, sw, bands, b, how, off, real, ink, (i * step / row + y).to_f64(), mut band[y * row..(y + 1) * row])
+        }
+        if whole {
+            for k in 0..band.len() { band[k] = std.num.clamp((band[k] + 0.5).floor(), lo, hi) }
+        }
+    }
+    from_floats(w, h, bands, fmt, im.space, move out)
+}
+
+@overflow(wrap)
+priv fn map_row_u8(src: [u8], sw: u64, bands: u64, b: Back, how: Interp, off: i64, fixed: [i32], bg: [u8], y: f64, mut out: [u8]) {
+    let oy = y + b.top
+    let x = b.ia * b.left + b.ib * oy + b.x0
+    let yy = b.ic * b.left + b.id * oy + b.y0
+    let row = sw * bands
+    for i in 0..out.len() / bands {
+        let fx = x.floor().to_i64()
+        let fy = yy.floor().to_i64()
+        let o = i * bands
+        if fx < off || fx > off + b.w || fy < off || fy > off + b.h {
+            for k in 0..bands { out[o + k] = bg[k] }
+            x += b.ia
+            yy += b.ic
+            continue
+        }
+        let ix = x.to_u64()
+        let iy = yy.to_u64()
+        match how {
+            .Nearest => {
+                let p = iy * row + ix * bands
+                for k in 0..bands { out[o + k] = src[p + k] }
+            },
+            .Bilinear => {
+                let fracx = ((x - ix.to_f64()) * 4096.0).to_i32()
+                let fracy = ((yy - iy.to_f64()) * 4096.0).to_i32()
+                let yd = 4096 - fracy
+                let c4 = (fracy * fracx) >> 12
+                let c2 = (yd * fracx) >> 12
+                let c3 = fracy - c4
+                let c1 = yd - c2
+                let p = iy * row + ix * bands
+                for k in 0..bands {
+                    let s = c1 * src[p + k].to_i32() + c2 * src[p + bands + k].to_i32()
+                        + c3 * src[p + row + k].to_i32() + c4 * src[p + row + bands + k].to_i32()
+                    out[o + k] = ((s + 2048) >> 12).to_u8()
+                }
+            },
+            .Bicubic => {
+                let cx = phase_of(x).to_u64() * 4
+                let cy = phase_of(yy).to_u64() * 4
+                let p = (iy - 1) * row + (ix - 1) * bands
+                let wx = fixed[cx..cx + 4]
+                for k in 0..bands {
+                    let s: i32 = 0
+                    for j in 0..4u64 {
+                        let q = p + j * row + k
+                        let r = wx[0] * src[q].to_i32() + wx[1] * src[q + bands].to_i32()
+                            + wx[2] * src[q + bands * 2].to_i32() + wx[3] * src[q + bands * 3].to_i32()
+                        s += fixed[cy + j] * ((r + 2048) >> 12)
+                    }
+                    out[o + k] = std.num.clamp((s + 2048) >> 12, 0, 255).to_u8()
+                }
+            },
+            // These go through floats: see `sample`.
+            _ => {},
+        }
+        x += b.ia
+        yy += b.ic
+    }
+}
+
+priv fn map_row_f32(src: [f32], sw: u64, bands: u64, b: Back, how: Interp, off: i64, real: [f64], ink: [f32], y: f64, mut out: [f32]) {
+    let oy = y + b.top
+    let x = b.ia * b.left + b.ib * oy + b.x0
+    let yy = b.ic * b.left + b.id * oy + b.y0
+    let row = sw * bands
+    for i in 0..out.len() / bands {
+        let fx = x.floor().to_i64()
+        let fy = yy.floor().to_i64()
+        let o = i * bands
+        if fx < off || fx > off + b.w || fy < off || fy > off + b.h {
+            for k in 0..bands { out[o + k] = if ink.len() == 0 { 0.0 } else { ink[std.num.min(k, ink.len() - 1)] } }
+            x += b.ia
+            yy += b.ic
+            continue
+        }
+        let ix = x.to_u64()
+        let iy = yy.to_u64()
+        match how {
+            .Nearest => {
+                let p = iy * row + ix * bands
+                for k in 0..bands { out[o + k] = src[p + k] }
+            },
+            .Bilinear => {
+                let dx = x - ix.to_f64()
+                let dy = yy - iy.to_f64()
+                let p = iy * row + ix * bands
+                for k in 0..bands {
+                    let top = src[p + k].to_f64() * (1.0 - dx) + src[p + bands + k].to_f64() * dx
+                    let low = src[p + row + k].to_f64() * (1.0 - dx) + src[p + row + bands + k].to_f64() * dx
+                    out[o + k] = (top * (1.0 - dy) + low * dy).to_f32()
+                }
+            },
+            .Bicubic => {
+                let cx = phase_of(x).to_u64() * 4
+                let cy = phase_of(yy).to_u64() * 4
+                let p = (iy - 1) * row + (ix - 1) * bands
+                for k in 0..bands {
+                    let s = 0.0
+                    for j in 0..4u64 {
+                        let q = p + j * row + k
+                        let r = real[cx] * src[q].to_f64() + real[cx + 1] * src[q + bands].to_f64()
+                            + real[cx + 2] * src[q + bands * 2].to_f64() + real[cx + 3] * src[q + bands * 3].to_f64()
+                        s += real[cy + j] * r
+                    }
+                    out[o + k] = s.to_f32()
+                }
+            },
+            _ => { for k in 0..bands { out[o + k] = smooth_at(src, row, bands, how, x, yy, k).to_f32() } },
+        }
+        x += b.ia
+        yy += b.ic
+    }
+}
+
+/// Resize as `vips_resize` does, shrinking with `kernel` and enlarging with the matching interpolator.
+/// Alpha must already be multiplied in.
+pub fn resize(move im: Img, hscale: f64, vscale: f64, kernel: Kernel) -> Img needs { std.tasks.Tasks } fails { Fault } {
+    let hs = hscale
+    let vs = vscale
+    if kernel == .Nearest {
+        let nx = std.num.max(1.0, (im.w.to_f64() / round_away(im.w.to_f64() * hs) / 2.0).floor())
+        let ny = std.num.max(1.0, (im.h.to_f64() / round_away(im.h.to_f64() * vs) / 2.0).floor())
+        if nx > 1.0 || ny > 1.0 {
+            im = subsample(im, nx.to_u64(), ny.to_u64())
+            hs *= nx
+            vs *= ny
+        }
+    }
+    hs = std.num.max(hs, 1.0 / im.w.to_f64())
+    vs = std.num.max(vs, 1.0 / im.h.to_f64())
+    if hs < 1.0 || vs < 1.0 {
+        let ax = Axis.plan(im.w, std.num.max(1.0, 1.0 / hs), kernel)
+        let ay = Axis.plan(im.h, std.num.max(1.0, 1.0 / vs), kernel)
+        im = shrink(move im, ax, ay)
+    }
+    if hs <= 1.0 && vs <= 1.0 { return im }
+    let sx = std.num.max(hs, 1.0)
+    let sy = std.num.max(vs, 1.0)
+    let interp: Interp = match kernel {
+        .Nearest => .Nearest,
+        .Linear => .Bilinear,
+        _ => .Bicubic,
+    }
+    let shift = if kernel == .Nearest { 0.0 } else { 0.5 }
+    affine(move im, Affine { a: sx, d: sy, idx: shift, idy: shift, interp, extend: .Copy }, [], true)?
+}

@@ -1,0 +1,239 @@
+/// WebP files: the container, alpha, metadata and animation around lossy (`vp8_write.blood`) and
+/// lossless frames.
+namespace turboimg.sharp
+
+priv struct WebpHow { vp: VpHow, lossless: bool, near: u64, alpha: i64, exact: bool }
+
+priv fn webp_how(o: Opts) -> WebpHow {
+    let vp = VpHow { quality: o.num("webpQuality", 80.0), effort: o.int("webpEffort", 4).to_u64(), shift: 50.0, smooth: 60, sharpness: 0, segments: 4, crisp: o.on("webpSmartSubsample", false), hush: !o.on("webpExact", false), try_smooth: o.on("webpSmartDeblock", false) }
+    match o.text("webpPreset", "default") {
+        "picture" => { vp.shift = 80.0; vp.sharpness = 4; vp.smooth = 35 },
+        "photo" => { vp.shift = 80.0; vp.sharpness = 3; vp.smooth = 30 },
+        "drawing" => { vp.shift = 25.0; vp.sharpness = 6; vp.smooth = 10 },
+        "icon" => { vp.shift = 0.0; vp.smooth = 0 },
+        "text" => { vp.shift = 0.0; vp.smooth = 0; vp.segments = 2 },
+        _ => {},
+    }
+    let near = o.on("webpNearLossless", false)
+    let steps = 5 - std.num.min(vp.quality.to_u64() / 20, 5)
+    WebpHow {
+        lossless: near || o.on("webpLossless", false),
+        near: if near { steps } else { 0 },
+        alpha: o.int("webpAlphaQuality", 100),
+        exact: o.on("webpExact", false),
+        vp,
+    }
+}
+
+priv fn riff(mut out: Vec<u8>, kind: [u8], body: [u8]) {
+    out.push_bytes(kind)
+    wr32(mut out, body.len(), false)
+    out.push_bytes(body)
+    if body.len() % 2 == 1 { out.push(0) }
+}
+
+/// A lossless bitstream, without the container the encoder wraps it in.
+priv fn lossless_stream(move px: Vec<u8>, w: u64, h: u64) -> Vec<u8> fails { Fault } {
+    let pic = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move px }
+    let file = try { image.webp_encode(pic)? } catch { _ => { fail Fault { msg: "webpsave: unable to encode" } } }
+    let at: u64 = 12
+    while at + 8 <= file.len() {
+        let n = le32(file, at + 4)
+        if holds(file, at, "VP8L") { return copy_bytes(file[at + 8..at + 8 + n]) }
+        at += 8 + n + (n & 1)
+    }
+    fail Fault { msg: "webpsave: unable to encode" }
+}
+
+/// Fewer alpha levels when the caller accepts some loss.
+priv fn coarse_alpha(mut a: Vec<u8>, quality: i64) {
+    if quality >= 100 { return }
+    let levels = if quality <= 70 { 2 + quality / 5 } else { 16 + (quality - 70) * 8 }
+    let n = std.num.max(std.num.min(levels, 256), 2).to_u32() - 1
+    for i in 0..a.len() { a[i] = ((a[i].to_u32() * n + 127) / 255 * 255 / n).to_u8() }
+}
+
+/// Round busy pixels to coarser values, coarsest first, leaving smooth areas exact.
+priv fn near_lossless(mut px: Vec<u8>, w: u64, h: u64, steps: u64) {
+    if (w < 64 && h < 64) || h < 3 || w < 3 { return }
+    let bits = steps
+    while bits > 0 {
+        let was = px.clone()
+        let limit: i32 = 1 << bits.to_i32()
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                let at = (y * w + x) * 4
+                let smooth = true
+                for n in [at - 4, at + 4, at - w * 4, at + w * 4] {
+                    for k in 0..4 {
+                        let d = was[at + k].to_i32() - was[n + k].to_i32()
+                        if d >= limit || d <= -limit { smooth = false }
+                    }
+                }
+                if smooth { continue }
+                for k in 0..4 {
+                    let v = was[at + k].to_u32()
+                    let mask = (1u32 << bits.to_u32()) - 1
+                    let b = v + (mask >> 1) + ((v >> bits.to_u32()) & 1)
+                    px[at + k] = if b > 255 { 255 } else { (b - (b & mask)).to_u8() }
+                }
+            }
+        }
+        bits -= 1
+    }
+}
+
+/// The chunks for one picture (an alpha chunk if needed, then the frame) and whether it has alpha.
+priv fn frame_chunks(move px: Vec<u8>, w: u64, h: u64, bands: u64, how: WebpHow) -> (Vec<u8>, bool) needs { std.tasks.Tasks } fails { Fault } {
+    let clear = false
+    if bands == 4 {
+        for i in 0..w * h { if px[i * 4 + 3] != 255 { clear = true } }
+    }
+    let out: Vec<u8> = []
+    if how.lossless {
+        let full = if bands == 4 { move px } else { to_rgba(Img.of_u8(w, h, 3, .Srgb, move px)) }
+        if clear && !how.exact {
+            for i in 0..w * h { if full[i * 4 + 3] == 0 { for k in 0..3 { full[i * 4 + k] = 0 } } }
+        }
+        if how.near > 0 { near_lossless(mut full, w, h, how.near) }
+        riff(mut out, b"VP8L", lossless_stream(move full, w, h)?.view_of())
+        return (move out, clear)
+    }
+    if clear {
+        let a: Vec<u8> = Vec.with_capacity<u8>(w * h)
+        for i in 0..w * h { a.push(px[i * 4 + 3]) }
+        coarse_alpha(mut a, how.alpha)
+        // Alpha travels as the green of a lossless picture, minus that picture's own header.
+        let g: Vec<u8> = Vec.filled(w * h * 4, 255)
+        for i in 0..w * h {
+            g[i * 4] = 0
+            g[i * 4 + 1] = a[i]
+            g[i * 4 + 2] = 0
+        }
+        let packed = lossless_stream(move g, w, h)?
+        let body: Vec<u8> = []
+        if packed.len() < a.len() + 5 {
+            body.push(1)
+            body.push_bytes(packed[5..])
+        } else {
+            body.push(0)
+            body.push_bytes(a.view_of())
+        }
+        riff(mut out, b"ALPH", body.view_of())
+    }
+    let vp = how.vp
+    vp.hush = vp.hush && clear
+    let frame = write_vp8(px.view_of(), w, h, bands, vp)
+    if frame.len() == 0 { fail Fault { msg: "webpsave: unable to encode" } }
+    riff(mut out, b"VP8 ", frame.view_of())
+    (move out, clear)
+}
+
+priv fn put24(mut out: Vec<u8>, v: u64) { for i in 0..3u64 { out.push(((v >> (i * 8)) & 255).to_u8()) } }
+
+/// The part of a frame that changed, on even coordinates as the format wants: x, y, width, height.
+priv fn changed(now: [u8], was: [u8], w: u64, h: u64, n: u64) -> Option<(u64, u64, u64, u64)> {
+    let row = w * n
+    let top: u64 = 0
+    while top < h && now[top * row..(top + 1) * row] == was[top * row..(top + 1) * row] { top += 1 }
+    if top == h { return .None }
+    let end = h
+    while end > top && now[(end - 1) * row..end * row] == was[(end - 1) * row..end * row] { end -= 1 }
+    let left = w
+    let right: u64 = 0
+    for y in top..end {
+        let x: u64 = 0
+        while x < left && now[y * row + x * n..y * row + x * n + n] == was[y * row + x * n..y * row + x * n + n] { x += 1 }
+        left = std.num.min(left, x)
+        x = w
+        while x > right && now[y * row + x * n - n..y * row + x * n] == was[y * row + x * n - n..y * row + x * n] { x -= 1 }
+        right = std.num.max(right, x)
+    }
+    top -= top & 1
+    left -= left & 1
+    .Some((left, top, right - left, end - top))
+}
+
+priv fn animated(im: Img, how: WebpHow, keep: Keep) -> (Vec<u8>, bool) needs { std.tasks.Tasks } fails { Fault } {
+    let w = im.w
+    let h = keep.page_h
+    let n = im.bands
+    let size = w * h * n
+    let out: Vec<u8> = []
+    let head: Vec<u8> = [255, 255, 255, 255]
+    wr16(mut head, std.num.max(keep.loops, 0).to_u64(), false)
+    riff(mut out, b"ANIM", head.view_of())
+    let alpha = false
+    let p: u64 = 0
+    while p < keep.pages {
+        let now = im.b[p * size..(p + 1) * size]
+        let part: (u64, u64, u64, u64) = (0, 0, w, h)
+        if p > 0 { part = changed(now, im.b[(p - 1) * size..p * size], w, h, n) ?? part }
+        // A frame like the last one only shows the last one for longer.
+        let wait: u64 = 0
+        let q = p
+        while true {
+            let d = if q < keep.delay.len() { keep.delay[q] } else { 100 }
+            wait += (if d <= 10 { 100 } else { d }).to_u64()
+            q += 1
+            if q >= keep.pages || im.b[q * size..(q + 1) * size] != now { break }
+        }
+        let (x, y, fw, fh) = part
+        let px: Vec<u8> = Vec.with_capacity<u8>(fw * fh * n)
+        for r in 0..fh { px.push_bytes(now[((y + r) * w + x) * n..((y + r) * w + x + fw) * n]) }
+        let (chunks, clear) = frame_chunks(move px, fw, fh, n, how)?
+        if clear || fw != w || fh != h { alpha = alpha || clear }
+        let body: Vec<u8> = []
+        put24(mut body, x / 2)
+        put24(mut body, y / 2)
+        put24(mut body, fw - 1)
+        put24(mut body, fh - 1)
+        put24(mut body, std.num.min(wait, 0xffffff))
+        // Replace what was there rather than blend with it.
+        body.push(2)
+        body.push_bytes(chunks.view_of())
+        riff(mut out, b"ANMF", body.view_of())
+        p = q
+    }
+    (move out, alpha)
+}
+
+pub fn save_webp(move im: Img, o: Opts, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks } fails { Fault } {
+    let how = webp_how(o)
+    let s = settle_for(move im, false, 4)
+    let bands: u64 = if s.bands == 2 || s.bands == 4 { 4 } else { 3 }
+    if s.bands != bands {
+        let w = s.w
+        let h = s.h
+        let full = to_rgba(move s)
+        s = Img.of_u8(w, h, 4, .Srgb, move full)
+        if bands == 3 { s = take_bands(s, 0, 3, .Srgb) }
+    }
+    let w = s.w
+    let moving = keep.pages > 1 && keep.page_h > 0
+    let h = if moving { keep.page_h } else { s.h }
+    let (body, alpha) = if moving { animated(s, how, keep)? } else { frame_chunks(move s.b, w, h, bands, how)? }
+    let out: Vec<u8> = copy_bytes(b"RIFF\0\0\0\0WEBP")
+    let extra = keep.icc.len() + keep.exif.len() + keep.xmp.len() > 0
+    if moving || extra || (alpha && !how.lossless) {
+        let x: Vec<u8> = []
+        let flags: u8 = 0
+        if moving { flags = flags | 2 }
+        if keep.xmp.len() > 0 { flags = flags | 4 }
+        if keep.exif.len() > 0 { flags = flags | 8 }
+        if alpha { flags = flags | 16 }
+        if keep.icc.len() > 0 { flags = flags | 32 }
+        x.push(flags)
+        put24(mut x, 0)
+        put24(mut x, w - 1)
+        put24(mut x, h - 1)
+        riff(mut out, b"VP8X", x.view_of())
+    }
+    if keep.icc.len() > 0 { riff(mut out, b"ICCP", keep.icc.view_of()) }
+    out.push_bytes(body.view_of())
+    if keep.exif.len() > 0 { riff(mut out, b"EXIF", keep.exif.view_of()) }
+    if keep.xmp.len() > 0 { riff(mut out, b"XMP ", keep.xmp.view_of()) }
+    let size = out.len() - 8
+    for i in 0..4u64 { out[4 + i] = ((size >> (i * 8)) & 255).to_u8() }
+    out
+}
