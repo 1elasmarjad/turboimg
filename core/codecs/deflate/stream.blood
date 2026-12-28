@@ -1,0 +1,109 @@
+/// Block by block through a zlib stream.
+namespace turboimg.deflate
+
+/// Continues a stream with `input`, which starts at the first byte the last call did not consume.
+/// Writes into `out` at `r.pos` and never past `limit`; `out` must hold everything produced so far,
+/// and any room it has beyond `limit` is scratch. `consumed` tells how many input bytes are done with.
+@overflow(wrap)
+pub fn inflate_run(input: [u8], mut r: Resume, mut t: Tables, mut out: [u8], limit: u64, mut consumed: u64) -> i32 {
+    let b = Bits { at: 0, acc: r.acc, n: r.used_bits & 7 }
+    if limit > out.len() || r.pos > limit { return BAD }
+    let summed = r.pos
+    if r.phase == IN_CODES && !t.ready {
+        if !t.build(r.lens, r.n_lit, r.n_dist) { r.phase = AT_ERROR }
+    }
+    let result = loop {
+        let mark = b
+        if r.phase == AT_BLOCK {
+            refill(input, mut b)
+            if b.n < 3 { b = mark; break WANT_INPUT }
+            r.last = (b.acc & 1).to_u32()
+            let kind = (b.acc >> 1) & 3
+            b.drop(3)
+            if kind == 0 {
+                b.drop(b.n & 7)
+                // Back to whole bytes.
+                let at = b.at - (b.n >> 3)
+                if input.len() - at < 4 { b = mark; break WANT_INPUT }
+                let head = std.bytes.load_u32_le(input, at)
+                b = Bits { at: at + 4, acc: 0, n: 0 }
+                if (head & 0xffff) ^ (head >> 16) != 0xffff { break BAD }
+                r.stored_left = (head & 0xffff).to_u64()
+                r.phase = IN_STORED
+            } else if kind == 1 {
+                r.lens = FIXED_LENGTHS
+                r.n_lit = 288
+                r.n_dist = 32
+                let _ = t.build(r.lens, 288, 32)
+                r.phase = IN_CODES
+            } else if kind == 2 {
+                let got = read_lengths(input, mut b, mut r.lens, mut r.n_lit, mut r.n_dist)
+                if got == WANT_INPUT { b = mark; break WANT_INPUT }
+                if got == BAD || !t.build(r.lens, r.n_lit, r.n_dist) { break BAD }
+                r.phase = IN_CODES
+            } else {
+                break BAD
+            }
+        } else if r.phase == IN_CODES {
+            let got = run_codes(input, mut b, t, mut out, mut r.pos, limit)
+            if got != ENDED { break got }
+            t.ready = false
+            r.phase = if r.last != 0 { AT_TRAILER } else { AT_BLOCK }
+        } else if r.phase == IN_STORED {
+            let n = std.num.min(r.stored_left, std.num.min(input.len() - b.at, limit - r.pos))
+            let _ = std.slice.copy_bytes(mut out[r.pos..r.pos + n], input[b.at..b.at + n])
+            r.pos += n
+            b.at += n
+            r.stored_left -= n
+            if r.stored_left != 0 { break if r.pos == limit { FULL } else { WANT_INPUT } }
+            r.phase = if r.last != 0 { AT_TRAILER } else { AT_BLOCK }
+        } else if r.phase == AT_TRAILER {
+            b.drop(b.n & 7)
+            let at = b.at - (b.n >> 3)
+            if input.len() - at < 4 { b = Bits { at, acc: 0, n: 0 }; break WANT_INPUT }
+            b = Bits { at: at + 4, acc: 0, n: 0 }
+            r.adler = std.compress.deflate.adler32_from(r.adler, out[summed..r.pos])
+            summed = r.pos
+            if std.bytes.load_u32_le(input, at).swap_bytes() != r.adler { break BAD }
+            r.phase = AT_END
+        } else if r.phase == AT_END {
+            break ENDED
+        } else if r.phase == AT_HEADER {
+            if input.len() - b.at < 2 { break WANT_INPUT }
+            let cmf = input[b.at].to_u32()
+            let flg = input[b.at + 1].to_u32()
+            if (cmf * 256 + flg) % 31 != 0 || cmf & 15 != 8 || cmf >> 4 > 7 { break BAD }
+            b.at += 2
+            r.adler = 1
+            r.phase = if flg & 32 != 0 { AT_DICTIONARY } else { AT_BLOCK }
+        } else if r.phase == AT_DICTIONARY {
+            break WANT_DICTIONARY
+        } else {
+            break BAD
+        }
+    }
+    r.adler = std.compress.deflate.adler32_from(r.adler, out[summed..r.pos])
+    if result == BAD { r.phase = AT_ERROR }
+    // Hand whole unused bytes back; keep the odd bits.
+    b.at -= b.n >> 3
+    b.n &= 7
+    r.acc = b.acc & ((1u64 << b.n) - 1)
+    r.used_bits = b.n
+    consumed = b.at
+    result
+}
+
+pub fn Resume.new() -> Resume {
+    Resume {
+        acc: 0, used_bits: 0, pos: 0, stored_left: 0, phase: AT_HEADER, last: 0, adler: 1, n_lit: 0, n_dist: 0, spare: 0,
+        lens: [0; 320],
+    }
+}
+
+/// Decodes a whole zlib stream that should give exactly `limit` bytes.
+pub fn inflate_whole(input: [u8], mut out: [u8], limit: u64) -> bool {
+    let r = Resume.new()
+    let t = Tables.new()
+    let consumed: u64 = 0
+    inflate_run(input, mut r, mut t, mut out, limit, mut consumed) == ENDED && r.pos == limit
+}

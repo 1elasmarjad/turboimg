@@ -24,3 +24,21 @@ pub fn ti_zlib_compress(src: [u8], dict: u64, level: i32, strategy: i32, prefix:
     if n == 0 { return -5 }
     n.to_i64()
 }
+
+@export("ti_zlib_decompress")
+pub fn ti_zlib_decompress(src: [u8], limit: u64, mut out: [u8]) -> i32 {
+    if out.len() < limit { return turboimg.BAD_ARG }
+    if turboimg.deflate.inflate_whole(src, mut out, limit) { turboimg.OK } else { turboimg.MALFORMED }
+}
+
+/// Bytes of caller memory one resumable stream needs.
+@export("ti_zlib_state_size")
+pub fn ti_zlib_state_size() -> u64 { std.mem.size_of<turboimg.deflate.Resume>() }
+
+/// Continues a stream. Returns `inflate_run`'s code plus 2, so that a trap (0) stays apart.
+@export("ti_zlib_resume")
+pub fn ti_zlib_resume(src: [u8], mut state: turboimg.deflate.Resume, limit: u64, mut out: [u8], mut consumed: u64) -> i32 {
+    if out.len() < limit { return turboimg.BAD_ARG }
+    let t = turboimg.deflate.Tables.new()
+    turboimg.deflate.inflate_run(src, mut state, mut t, mut out, limit, mut consumed) + 2
+}

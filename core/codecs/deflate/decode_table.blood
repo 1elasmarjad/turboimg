@@ -1,0 +1,151 @@
+/// Lookup tables for reading Huffman codes.
+///
+/// An entry is one `u32`. Bits 0..=5 say how many stream bits it takes, extra bits included.
+///   Literals: bits 6..=7 count them (1 to 3), bits 8..=31 hold them in order.
+///   Lengths and distances: bits 6..=7 are 0, bits 8..=22 the base (distances minus 1), bits
+///   23..=26 the length of the code alone.
+///   Anything rarer has bit 31 set and says what it is in bits 8..=9.
+namespace turboimg.deflate
+
+pub const LIT_BITS: u64 = 12
+pub const LIT_SIZE: u64 = 4096
+pub const DIST_BITS: u64 = 9
+pub const DIST_SIZE: u64 = 512
+/// Room for the first level and every second-level table a valid code can need.
+pub const LIT_SPACE: u64 = 4096 + 1024
+pub const DIST_SPACE: u64 = 512 + 1024
+
+pub const RARE: u32 = 0x8000_0000
+priv const KIND: u32 = 0x8000_0300
+pub const IS_END: u32 = 0x8000_0000
+pub const IS_LINK: u32 = 0x8000_0100
+pub const IS_BAD: u32 = 0x8000_0200
+
+@inline(always)
+pub fn kind_of(e: u32) -> u32 { e & KIND }
+
+/// Which alphabet a table is for.
+@derive(Copy, Eq)
+pub enum Alphabet { Literals, Distances }
+
+@inline
+@overflow(wrap)
+priv fn entry_of(kind: Alphabet, sym: u64, width: u32) -> u32 {
+    if kind is .Literals {
+        if sym < 256 { return (sym.to_u32() << 8) | 64 | width }
+        if sym == 256 { return IS_END | width }
+        if sym > 285 { return IS_BAD | width }
+        let s = sym - 257
+        return ((width << 23) | (LEN_BASE[s].to_u32() << 8)) | (width + LEN_EXTRA[s].to_u32())
+    }
+    if sym > 29 { return IS_BAD | width }
+    ((width << 23) | ((DIST_BASE[sym].to_u32() - 1) << 8)) | (width + DIST_EXTRA[sym].to_u32())
+}
+
+/// Fills `table` for `lens`. Answers false for a set of lengths zlib refuses: more codes than fit,
+/// or fewer, unless the only code is one bit long.
+@overflow(wrap)
+pub fn build_table(kind: Alphabet, lens: [u8], bits: u64, mut table: [u32]) -> bool {
+    let size = 1u64 << bits
+    if table.len() < size || lens.len() > 288 { return false }
+    let count = [0u32; 16]
+    for l in lens { count[(l & 15).to_u64()] += 1 }
+    count[0] = 0
+    let left: i32 = 1
+    let longest: u64 = 0
+    let first = [0u32; 17]
+    let place = [0u32; 17]
+    let code: u32 = 0
+    for d in 1..16u64 {
+        left = left * 2 - count[d].to_i32()
+        if left < 0 { return false }
+        if count[d] != 0 { longest = d }
+        first[d] = code
+        code = (code + count[d]) << 1
+        place[d + 1] = place[d] + count[d]
+    }
+    if left > 0 && longest > 1 { return false }
+    if left > 0 { for i in 0..size { table[i] = IS_BAD | 1 } }
+    if longest == 0 { return true }
+    let sorted = [0u16; 288]
+    let fill = place
+    for s in 0..lens.len() {
+        let l = (lens[s] & 15).to_u64()
+        if l != 0 {
+            sorted[std.num.min(fill[l].to_u64(), 287)] = s.to_u16()
+            fill[l] += 1
+        }
+    }
+    let at: u64 = 0
+    for d in 1..=std.num.min(longest, bits) {
+        for k in 0..count[d] {
+            let c = ((first[d] + k).reverse_bits() >> (32 - d.to_u32())).to_u64()
+            let e = entry_of(kind, sorted[std.num.min(at, 287)].to_u64(), d.to_u32())
+            at += 1
+            let i = c
+            while i < size {
+                table[i] = e
+                i += 1u64 << d
+            }
+        }
+    }
+    // Longer codes share a first-level slot that links to a table for their remaining bits.
+    let next = size
+    let link: u64 = std.u64.MAX
+    let sub_bits: u64 = 0
+    let sub_at: u64 = 0
+    let d = bits + 1
+    while d <= longest {
+        for k in 0..count[d] {
+            let c = ((first[d] + k).reverse_bits() >> (32 - d.to_u32())).to_u64()
+            let low = c & (size - 1)
+            if low != link {
+                link = low
+                // As deep as needed for the codes that start this way.
+                sub_bits = d - bits
+                let room: i32 = (1i32 << sub_bits.to_i32()) - (count[d] - k).to_i32()
+                while sub_bits + bits < longest && room > 0 {
+                    sub_bits += 1
+                    room = room * 2 - count[sub_bits + bits].to_i32()
+                }
+                sub_at = next
+                next += 1u64 << sub_bits
+                if next > table.len() { return false }
+                table[low] = IS_LINK | (sub_at.to_u32() << 10) | (sub_bits.to_u32() << 24) | bits.to_u32()
+            }
+            let e = entry_of(kind, sorted[std.num.min(at, 287)].to_u64(), d.to_u32())
+            at += 1
+            let i = c >> bits
+            while i < (1u64 << sub_bits) {
+                table[sub_at + i] = e
+                i += 1u64 << (d - bits)
+            }
+        }
+        d += 1
+    }
+    true
+}
+
+/// Joins entries whose bits hold two or three whole literals. Goes from the top down, so that the
+/// shorter indexes it reads are still single.
+@overflow(wrap)
+pub fn join_literals(mut table: [u32]) {
+    if table.len() < LIT_SIZE { return }
+    let i: u64 = LIT_SIZE
+    while i > 0 {
+        i -= 1
+        let e = table[i]
+        if e & 0xc0 == 0 { continue }
+        let n = e & 63
+        let f = table[(i >> n.to_u64()) & 4095]
+        let m = n + (f & 63)
+        if f & 0xc0 == 0 || m > 12 { continue }
+        let g = table[(i >> m.to_u64()) & 4095]
+        let o = m + (g & 63)
+        if g & 0xc0 == 0 || o > 12 {
+            table[i] = ((e & 0xff00) | ((f & 0xff00) << 8)) | 128 | m
+        } else {
+            table[i] = ((e & 0xff00) | ((f & 0xff00) << 8)) | ((g & 0xff00) << 16) | 192 | o
+        }
+    }
+}
