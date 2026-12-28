@@ -93,6 +93,18 @@ def reduce(self, factor, box=None):
     return out
 
 
+def transpose(self, op):
+    op = index(op)
+    if not 0 <= op <= 6:
+        raise ValueError("No such transpose operation")
+    out = self.like(size=self.size if op in (0, 1, 3) else self.size[::-1])
+    if self.palette is not None:
+        out.palette = self.palette.copy()
+    check(lib.ti_transpose(self.buf.ptr, self.nbytes, self.xsize, self.ysize, self.pixelsize, op, out.buf.ptr, out.nbytes))
+    return out
+
+
 def install(cls, module) -> None:
     cls.resize = resize
     cls.reduce = reduce
+    cls.transpose = transpose

@@ -42,3 +42,13 @@ pub fn ti_reduce(
     }
     turboimg.OK
 }
+
+/// Flips or turns an image of `px` (1, 2 or 4) bytes a pixel. `op` is Pillow's `Transpose` value.
+@export("ti_transpose")
+pub fn ti_transpose(src: [u8], w: u64, h: u64, px: u64, op: u32, mut dst: [u8]) -> i32 {
+    if (px != 1 && px != 2 && px != 4) || op > turboimg.geo.TRANSVERSE || w > MOST || h > MOST { return turboimg.BAD_ARG }
+    if src.len() < w * px * h || dst.len() < w * px * h { return turboimg.BAD_ARG }
+    if w == 0 || h == 0 { return turboimg.OK }
+    provide { std.tasks.PoolTasks } { turboimg.geo.transpose(src, w, h, px, op, mut dst) }
+    turboimg.OK
+}
