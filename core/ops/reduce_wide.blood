@@ -1,0 +1,147 @@
+/// [[reduce_bytes]] for int32 and float32 pixels. The order of additions is Pillow's, because rounding
+/// shows it: whole boxes add 2x2 groups in the pixel's own type and then in doubles; partial boxes add
+/// one pixel at a time.
+namespace turboimg.geo
+
+@inline(always)
+priv fn float_at(src: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(src, at)) }
+
+@inline(always)
+priv fn int_at(src: [u8], at: u64) -> i32 { std.bytes.load_u32_le(src, at).to_i32() }
+
+/// The sum of `cols` pixels of the row at `a`, two at a time, and of the row at `b` if `two`.
+@inline(always)
+@overflow(wrap)
+priv fn add_rows(src: [u8], a: u64, b: u64, two: bool, cols: u64, float: bool, start: f64) -> f64 {
+    let sum = start
+    let x: u64 = 0
+    while x + 1 < cols {
+        let i = x * 4
+        if float {
+            let g = float_at(src, a + i) + float_at(src, a + i + 4)
+            if two { g = g + float_at(src, b + i) + float_at(src, b + i + 4) }
+            sum += g.to_f64()
+        } else {
+            let g = int_at(src, a + i) + int_at(src, a + i + 4)
+            if two { g = g + int_at(src, b + i) + int_at(src, b + i + 4) }
+            sum += g.to_f64()
+        }
+        x += 2
+    }
+    if x < cols {
+        let i = x * 4
+        if float {
+            let g = float_at(src, a + i)
+            if two { g = g + float_at(src, b + i) }
+            sum += g.to_f64()
+        } else {
+            let g = int_at(src, a + i)
+            if two { g = g + int_at(src, b + i) }
+            sum += g.to_f64()
+        }
+    }
+    sum
+}
+
+@inline(always)
+priv fn whole_wide(src: [u8], at: u64, stride: u64, xs: u64, ys: u64, float: bool, by: f64, mut dst: [u8]) {
+    for x in 0..dst.len() / 4 {
+        let left = at + x * xs * 4
+        let sum: f64 = 0.0
+        let y: u64 = 0
+        while y + 1 < ys {
+            sum = add_rows(src, left + y * stride, left + (y + 1) * stride, true, xs, float, sum)
+            y += 2
+        }
+        if y < ys { sum = add_rows(src, left + y * stride, 0, false, xs, float, sum) }
+        put_wide(sum * by, float, mut dst, x * 4)
+    }
+}
+
+@inline(always)
+priv fn put_wide(v: f64, float: bool, mut dst: [u8], at: u64) {
+    let bits = if float { v.to_f32().to_bits() } else { round_up(v).to_u32() }
+    std.bytes.store_u32_le_slice(mut dst, at, bits)
+}
+
+@inline(always)
+priv fn partial_wide(src: [u8], at: u64, stride: u64, cols: u64, rows: u64, float: bool, mut dst: [u8], to: u64) {
+    let sum: f64 = 0.0
+    for y in 0..rows {
+        for x in 0..cols {
+            let i = at + y * stride + x * 4
+            sum += if float { float_at(src, i).to_f64() } else { int_at(src, i).to_f64() }
+        }
+    }
+    put_wide(sum * (1.0 / (cols * rows).to_f64()), float, mut dst, to)
+}
+
+/// 2x2 boxes, four at a time.
+@inline(always)
+priv fn halve_wide(src: [u8], at: u64, stride: u64, float: bool, mut dst: [u8]) {
+    let n = dst.len() / 4
+    let blocks = n / 4
+    let quarter = std.simd.f64x4.splat(0.25)
+    let zero = std.simd.f64x4.splat(0.0)
+    for i in 0..blocks {
+        let a = at + i * 32
+        if float {
+            let (e, o) = pairs_f32(src, a)
+            let (p, q) = pairs_f32(src, a + stride)
+            let g = (e + o + p + q).to_array()
+            let d = std.simd.f64x4.from_array([g[0].to_f64(), g[1].to_f64(), g[2].to_f64(), g[3].to_f64()])
+            to_float4((zero + d) * quarter).store(mut dst, i * 16)
+        } else {
+            let g = quad_i32(src, a, a + stride).to_array()
+            let d = std.simd.f64x4.from_array([g[0].to_f64(), g[1].to_f64(), g[2].to_f64(), g[3].to_f64()])
+            round_up4(d * quarter).store(mut dst, i * 16)
+        }
+    }
+    let done = blocks * 4
+    whole_wide(src, at + done * 8, stride, 2, 2, float, 0.25, mut dst[done * 16 / 4..n * 4])
+}
+
+@inline(always)
+priv fn pairs_f32(src: [u8], at: u64) -> (simd<f32, 4>, simd<f32, 4>) {
+    let a = std.simd.f32x4.load(src, at).to_array()
+    let b = std.simd.f32x4.load(src, at + 16).to_array()
+    (std.simd.f32x4.from_array([a[0], a[2], b[0], b[2]]), std.simd.f32x4.from_array([a[1], a[3], b[1], b[3]]))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn quad_i32(src: [u8], p: u64, q: u64) -> simd<i32, 4> {
+    let a = (std.simd.i32x4.load(src, p) + std.simd.i32x4.load(src, q)).to_array()
+    let b = (std.simd.i32x4.load(src, p + 16) + std.simd.i32x4.load(src, q + 16)).to_array()
+    std.simd.i32x4.from_array([a[0], a[2], b[0], b[2]]) + std.simd.i32x4.from_array([a[1], a[3], b[1], b[3]])
+}
+
+priv fn row_wide(src: [u8], at: u64, stride: u64, xs: u64, ys: u64, float: bool, mut dst: [u8]) {
+    let by = 1.0 / (xs * ys).to_f64()
+    if xs == 2 && ys == 2 {
+        if float { halve_wide(src, at, stride, true, mut dst) } else { halve_wide(src, at, stride, false, mut dst) }
+    } else if float { whole_wide(src, at, stride, xs, ys, true, by, mut dst) }
+    else { whole_wide(src, at, stride, xs, ys, false, by, mut dst) }
+}
+
+pub fn reduce_wide(src: [u8], r: Reduction, float: bool, mut dst: [u8]) needs { std.tasks.Tasks } {
+    let stride = r.w * 4
+    let pitch = r.out_w() * 4
+    let out_h = r.out_h()
+    let whole = r.box_w / r.xs
+    let spare = r.box_w - whole * r.xs
+    let full = r.box_h / r.ys
+    let origin = r.top * stride + r.left * 4
+    let (xs, ys, tall) = (r.xs, r.ys, r.box_h)
+    let rows = rows_each(out_h, r.box_h * r.box_w / 2, 3, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst[0..pitch * out_h], rows * pitch) { c, mut band =>
+        for i in 0..band.len() / pitch {
+            let y = c * rows + i
+            let at = origin + y * ys * stride
+            let deep = if y < full { ys } else { tall - full * ys }
+            if y < full { row_wide(src, at, stride, xs, ys, float, mut band[i * pitch..i * pitch + whole * 4]) }
+            else { for x in 0..whole { partial_wide(src, at + x * xs * 4, stride, xs, deep, float, mut band, i * pitch + x * 4) } }
+            if spare > 0 { partial_wide(src, at + whole * xs * 4, stride, spare, deep, float, mut band, i * pitch + whole * 4) }
+        }
+    }
+}

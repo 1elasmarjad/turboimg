@@ -24,3 +24,21 @@ pub fn ti_resample(
     }
     if ok { turboimg.OK } else { turboimg.BAD_ARG }
 }
+
+/// Shrinks a box of the image by whole factors. `kind` as in [[ti_resample]], without the 16-bit ones.
+@export("ti_reduce")
+pub fn ti_reduce(
+    src: [u8], w: u64, h: u64, px: u64, kind: u32, keep: u32, xs: u64, ys: u64,
+    left: u64, top: u64, box_w: u64, box_h: u64, mut dst: [u8],
+) -> i32 {
+    let fits = if kind == turboimg.geo.BYTES { px == 1 || px == 4 } else { (kind == turboimg.geo.INT || kind == turboimg.geo.FLOAT) && px == 4 }
+    if !fits || w > MOST || h > MOST || xs == 0 || ys == 0 || xs > MOST || ys > MOST || box_w == 0 || box_h == 0 { return turboimg.BAD_ARG }
+    if left > w || box_w > w - left || top > h || box_h > h - top || src.len() < w * px * h { return turboimg.BAD_ARG }
+    let r = turboimg.geo.Reduction { w, h, left, top, box_w, box_h, xs, ys }
+    if dst.len() < r.out_w() * r.out_h() * px { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } {
+        if kind == turboimg.geo.BYTES { turboimg.geo.reduce_bytes(src, r, px, keep, mut dst) }
+        else { turboimg.geo.reduce_wide(src, r, kind == turboimg.geo.FLOAT, mut dst) }
+    }
+    turboimg.OK
+}

@@ -70,5 +70,29 @@ def resize(self, size, resample=_NEAREST, box=None):
     return out
 
 
+def reduce(self, factor, box=None):
+    xs, ys = map(index, factor)
+    x0, y0, x1, y1 = (0, 0, *self.size) if box is None else map(index, box)
+    if xs < 1 or ys < 1:
+        raise ValueError("scale must be > 0")
+    if x0 < 0 or y0 < 0:
+        raise ValueError("box offset can't be negative")
+    if x1 > self.xsize or y1 > self.ysize:
+        raise ValueError("box can't exceed original image size")
+    if x1 <= x0 or y1 <= y0:
+        raise ValueError("box can't be empty")
+    if xs == 1 and ys == 1:
+        return _cropped(self, (x0, y0, x1, y1))
+    if self.mode in ("P", "1") or self.type == I16:
+        raise ValueError("image has wrong mode")
+    w, h = x1 - x0, y1 - y0
+    out = self.like(size=((w - 1) // xs + 1, (h - 1) // ys + 1))
+    check(lib.ti_reduce(
+        self.buf.ptr, self.nbytes, self.xsize, self.ysize, self.pixelsize, _kind(self), _KEEP[self.bands],
+        xs, ys, x0, y0, w, h, out.buf.ptr, out.nbytes))
+    return out
+
+
 def install(cls, module) -> None:
     cls.resize = resize
+    cls.reduce = reduce
