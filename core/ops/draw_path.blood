@@ -1,0 +1,275 @@
+/// Coordinate lists (`ImagePath`), Bezier outlines and bitmap font text.
+namespace turboimg.ops.draw
+
+const NOT_PLAIN: i64 = -1
+
+/// A coordinate list as Python's `marshal` version 2 writes it: `[` or `(`, a count, and the items.
+/// That is the quickest way to get a list of tuples out of Python, and it keeps the types, which
+/// matter: Pillow rounds ints to `float` everywhere except inside a tuple.
+pub struct Marshalled {
+    data: [u8]
+    at: u64
+    left: u64
+}
+
+pub fn marshalled(data: [u8]) -> Marshalled {
+    if data.len() < 5 || (data[0] != 40 && data[0] != 91) { return Marshalled { data: data, at: 0, left: 0 } }
+    Marshalled { data: data, at: 5, left: std.bytes.load_u32_le(data, 1).to_u64() }
+}
+
+/// Reads on until `out`, of an even length, is full or the list ends. Returns how many numbers it
+/// wrote, or `NOT_PLAIN` if there is anything but ints, floats and pairs of them.
+@overflow(wrap)
+pub fn coords(mut r: Marshalled, mut out: [f64]) -> i64 {
+    let data = r.data
+    let len = data.len()
+    let (at, left) = (r.at, r.left)
+    let n: u64 = 0
+    while left > 0 && n + 2 <= out.len() {
+        // A pair of floats is by far the most common item.
+        if at + 23 <= len && data[at] == 40 && data[at + 5] == 103 && data[at + 14] == 103 && std.bytes.load_u32_le(data, at + 1) == 2 {
+            out[n] = f64.from_bits(std.bytes.load_u64_le(data, at + 6))
+            out[n + 1] = f64.from_bits(std.bytes.load_u64_le(data, at + 15))
+            n += 2
+            at += 23
+            left -= 1
+            continue
+        }
+        let pair = at < len && data[at] == 40
+        let count: u64 = 1
+        if pair || (at < len && data[at] == 91) {
+            if at + 5 > len || std.bytes.load_u32_le(data, at + 1) != 2 { return NOT_PLAIN }
+            count = 2
+            at += 5
+        }
+        for _ in 0..count {
+            if at + 5 > len { return NOT_PLAIN }
+            if data[at] == 105 {
+                let v = std.bytes.load_i32_le(data, at + 1)
+                out[n] = if pair { v.to_f64() } else { v.to_f32().to_f64() }
+                at += 5
+            } else if data[at] == 103 && at + 9 <= len {
+                out[n] = f64.from_bits(std.bytes.load_u64_le(data, at + 1))
+                at += 9
+            } else {
+                return NOT_PLAIN
+            }
+            n += 1
+        }
+        left -= 1
+    }
+    if left == 0 && (at != len || n % 2 != 0) { return NOT_PLAIN }
+    r.at = at
+    r.left = left
+    n.to_i64()
+}
+
+/// The whole list as C ints, onto the end of `out`. False if it isn't plain.
+pub fn coord_ints(data: [u8], mut out: Vec<i32>) -> bool {
+    let r = marshalled(data)
+    out.reserve(std.num.min(data.len() / 5, 2 * r.left))
+    let some: [f64; 512] = [0.0; 512]
+    loop {
+        let n = coords(mut r, mut some)
+        if n < 0 { return false }
+        for v in some[0..n.to_u64()] { out.push(c_int(v)) }
+        if r.left == 0 { return true }
+    }
+}
+
+/// `x' = a x + b y + c`, `y' = d x + e y + f` over packed pairs. Pillow has a second form for pure
+/// scaling, which matters for infinities: it never multiplies by the zero terms.
+@overflow(wrap)
+pub fn path_transform(mut xy: [f64], m: [f64]) {
+    let (a, b, c) = (m[0], m[1], m[2])
+    let (d, e, f) = (m[3], m[4], m[5])
+    let plain = b == 0.0 && d == 0.0
+    let own = std.simd.f64x4.from_array([a, e, a, e])
+    let other = std.simd.f64x4.from_array([b, d, b, d])
+    let add = std.simd.f64x4.from_array([c, f, c, f])
+    let i: u64 = 0
+    while i + 4 <= xy.len() {
+        let v = std.simd.f64x4.load_slice(xy, i)
+        let r = v * own
+        if !plain { r = r + std.simd.f64x4.from_array([v.lane(1), v.lane(0), v.lane(3), v.lane(2)]) * other }
+        std.simd.f64x4.store_slice(r + add, mut xy, i)
+        i += 4
+    }
+    if i + 1 < xy.len() {
+        let x = xy[i]
+        let y = xy[i + 1]
+        xy[i] = if plain { a * x + c } else { a * x + b * y + c }
+        xy[i + 1] = if plain { e * y + f } else { e * y + d * x + f }
+    }
+}
+
+/// Drops every point closer than `limit` (city block) to the last one kept. Returns how many stay.
+@overflow(wrap)
+pub fn path_compact(mut xy: [f64], limit: f64) -> u64 {
+    let n = xy.len() / 2
+    let j: u64 = 1
+    for i in 1..n {
+        let x = xy[2 * i]
+        let y = xy[2 * i + 1]
+        if (xy[2 * j - 2] - x).abs() + (xy[2 * j - 1] - y).abs() >= limit {
+            xy[2 * j] = x
+            xy[2 * j + 1] = y
+            j += 1
+        }
+    }
+    j
+}
+
+priv fn least(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+/// Smallest and largest x and y, compared the way Pillow does, so a NaN is skipped unless it is first.
+@overflow(wrap)
+pub fn path_bbox(xy: [f64], mut out: [f64]) {
+    let (x0, y0) = (xy[0], xy[1])
+    let (x1, y1) = (x0, y0)
+    let i: u64 = 2
+    if xy.len() >= 32 {
+        let first = std.simd.f64x4.from_array([x0, y0, x0, y0])
+        let (lo, hi, lo2, hi2) = (first, first, first, first)
+        let k: u64 = 0
+        while k + 8 <= xy.len() {
+            let v = std.simd.f64x4.load_slice(xy, k)
+            let w = std.simd.f64x4.load_slice(xy, k + 4)
+            lo = std.simd.f64x4.min(v, lo)
+            hi = std.simd.f64x4.max(v, hi)
+            lo2 = std.simd.f64x4.min(w, lo2)
+            hi2 = std.simd.f64x4.max(w, hi2)
+            k += 8
+        }
+        lo = std.simd.f64x4.min(lo2, lo)
+        hi = std.simd.f64x4.max(hi2, hi)
+        let a = [least(lo.lane(2), lo.lane(0)), least(lo.lane(3), lo.lane(1)), -least(-hi.lane(2), -hi.lane(0)), -least(-hi.lane(3), -hi.lane(1))]
+        // Lanes lose which zero came first, 0.0 or -0.0, so an edge at zero is left to the plain loop.
+        if a[0] != 0.0 && a[1] != 0.0 && a[2] != 0.0 && a[3] != 0.0 {
+            x0 = a[0]
+            y0 = a[1]
+            x1 = a[2]
+            y1 = a[3]
+            i = k
+        }
+    }
+    while i + 1 < xy.len() {
+        let x = xy[i]
+        let y = xy[i + 1]
+        if x < x0 { x0 = x }
+        if x > x1 { x1 = x }
+        if y < y0 { y0 = y }
+        if y > y1 { y1 = y }
+        i += 2
+    }
+    out[0] = x0
+    out[1] = y0
+    out[2] = x1
+    out[3] = y1
+}
+
+@inline(always)
+priv fn c_int32(v: f32) -> i32 { c_int(v.to_f64()) }
+
+pub const CURVE_STEPS: u64 = 32
+
+/// Flattens a Bezier curve into 32 lines, four ints each. `p` is the start, two controls and the
+/// end; `end` gets where the last line really stopped. Single precision, as in Pillow.
+@overflow(wrap)
+pub fn curve(p: [f32], mut out: [i32], mut end: [f32]) {
+    let xo = p[0]
+    let yo = p[1]
+    for i in 1..=CURVE_STEPS {
+        let t = i.to_f32() / 32.0
+        let t2 = t * t
+        let t3 = t2 * t
+        let u = 1.0 - t
+        let u2 = u * u
+        let u3 = u2 * u
+        let fx = p[0] * u3 + 3.0 * (p[2] * t * u2 + p[4] * t2 * u) + p[6] * t3
+        let fy = p[1] * u3 + 3.0 * (p[3] * t * u2 + p[5] * t2 * u) + p[7] * t3
+        let x = (fx.to_f64() + 0.5).to_f32()
+        let y = (fy.to_f64() + 0.5).to_f32()
+        let k = 4 * (i - 1)
+        out[k] = c_int32(xo)
+        out[k + 1] = c_int32(yo)
+        out[k + 2] = c_int32(x)
+        out[k + 3] = c_int32(y)
+        xo = x
+        yo = y
+    }
+    end[0] = xo
+    end[1] = yo
+}
+
+/// One glyph: how far to move on, where its box goes, and where it lies in the font's bitmap.
+@derive(Copy)
+priv struct Glyph {
+    dx: i64
+    dy: i64
+    x0: i64
+    y0: i64
+    x1: i64
+    y1: i64
+    sx: i64
+    sy: i64
+    w: i64
+    h: i64
+}
+
+@overflow(wrap)
+priv fn glyph(t: [i32], ch: u8) -> Glyph {
+    let g = t[10 * ch.to_u64()..10 * ch.to_u64() + 10]
+    Glyph {
+        dx: g[0].to_i64(),
+        dy: g[1].to_i64(),
+        x0: g[2].to_i64(),
+        y0: g[3].to_i64(),
+        x1: g[4].to_i64(),
+        y1: g[5].to_i64(),
+        sx: g[6].to_i64(),
+        sy: g[7].to_i64(),
+        w: std.num.max(0, g[8].to_i64() - g[6].to_i64()),
+        h: std.num.max(0, g[9].to_i64() - g[7].to_i64()),
+    }
+}
+
+/// Copies each character's glyph to its place. False when a glyph's two boxes differ in size,
+/// which Pillow refuses.
+@overflow(wrap)
+pub fn font_text(src: [u8], src_stride: u64, table: [i32], text: [u8], base: i64, mut dst: [u8], w: i64, h: i64, px: u64) -> bool {
+    let x: i64 = 0
+    let y = base
+    let stride = w.to_u64() * px
+    for ch in text {
+        let g = glyph(table, ch)
+        if g.x1 - g.x0 != g.w || g.y1 - g.y0 != g.h { return false }
+        let left = g.x0 + x
+        let cut = if left < 0 { -left } else { 0 }
+        let n = std.num.min(g.w, w - left) - cut
+        let top = g.y0 + y
+        let skip = if top < 0 { -top } else { 0 }
+        let rows = std.num.min(g.h, h - top) - skip
+        if n > 0 && rows > 0 {
+            let bytes = n.to_u64() * px
+            for r in 0..rows.to_u64() {
+                let from = (g.sy + skip).to_u64() * src_stride + r * src_stride + (g.sx + cut).to_u64() * px
+                let at = ((top + skip).to_u64() + r) * stride + (left + cut).to_u64() * px
+                let _ = std.slice.copy_bytes(mut dst[at..at + bytes], src[from..from + bytes])
+            }
+        }
+        x += g.dx
+        y += g.dy
+    }
+    true
+}
+
+/// Whether every glyph that has pixels lies inside the font's bitmap.
+@overflow(wrap)
+pub fn glyphs_inside(table: [i32], w: i64, h: i64) -> bool {
+    for ch in 0..256 {
+        let g = glyph(table, ch.to_u8())
+        if g.w > 0 && g.h > 0 && (g.sx < 0 || g.sy < 0 || g.sx + g.w > w || g.sy + g.h > h) { return false }
+    }
+    true
+}

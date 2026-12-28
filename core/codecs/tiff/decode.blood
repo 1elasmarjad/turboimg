@@ -1,0 +1,241 @@
+/// The strips and tiles of a TIFF, straight into an image. Rows of chunks decode in parallel; a chunk
+/// goes through a small scratch buffer, so its bytes are still in cache when they become pixels.
+namespace turboimg.tiff
+
+/// A file's layout, checked by the caller. A chunk is a strip or a tile.
+@derive(Copy)
+pub struct Plan {
+    pub w: u64
+    pub h: u64
+    /// Pixels across a chunk and rows down it.
+    pub cw: u64
+    pub ch: u64
+    pub tiled: bool
+    /// Separately stored bands, each with its own chunks.
+    pub planes: u64
+    pub across: u64
+    pub down: u64
+    pub compression: u32
+    pub samples: Samples
+    /// The file's bytes hold their first pixel at the bottom.
+    pub reversed: bool
+    /// Bytes of a decoded chunk row.
+    pub row: u64
+    pub fax_options: u32
+    /// Bytes to an image pixel.
+    pub px: u64
+    /// Unpacker of each plane.
+    pub ops: [u32; 4]
+    /// Undo the premultiplied alpha once all planes are in.
+    pub unmultiply: bool
+    /// Pixels that share one Cb and Cr, across and down. 0 when the data is not YCbCr.
+    pub hs: u64
+    pub vs: u64
+}
+
+pub const C_NONE: u32 = 1
+pub const C_RLE: u32 = 2
+pub const C_G3: u32 = 3
+pub const C_G4: u32 = 4
+pub const C_LZW: u32 = 5
+pub const C_DEFLATE: u32 = 8
+pub const C_RLEW: u32 = 32_771
+pub const C_PACKBITS: u32 = 32_773
+
+/// Tables every worker reads.
+pub struct Shared { pub fax: FaxTables, pub ycc: YccTables }
+
+/// What a worker keeps from chunk to chunk.
+priv struct Bench {
+    chunk: Vec<u8>
+    /// A row or so of space for the predictor and colour conversion.
+    spare: Vec<u8>
+    /// Compressed bytes that had to be copied first.
+    raw: Vec<u8>
+    plain: bool
+}
+
+const BAD: u32 = 1
+const AGAIN: u32 = 2
+
+@inline
+fn is_fax(c: u32) -> bool { c == C_RLE || c == C_G3 || c == C_G4 || c == C_RLEW }
+
+/// Bytes in a chunk with `rows` rows.
+@overflow(wrap)
+fn chunk_size(p: Plan, rows: u64) -> u64 {
+    if p.hs == 0 || p.planes > 1 { return p.row * rows }
+    (p.cw + p.hs - 1) / p.hs * (p.hs * p.vs + 2) * ((rows + p.vs - 1) / p.vs)
+}
+
+/// Decodes chunk `index` to the front of `b.chunk`. Returns 0, `BAD`, or `AGAIN` when what the chunk
+/// decodes to depends on the ones before it.
+@overflow(wrap)
+priv fn load(file: [u8], spots: [u64], index: u64, p: Plan, t: Shared, rows: u64, in_order: bool, mut b: Bench) -> u32 {
+    let from = spots[index * 2]
+    let n = spots[index * 2 + 1]
+    if n == 0 || n > file.len() || from > file.len() - n { return BAD }
+    let total = chunk_size(p, rows)
+    if is_fax(p.compression) {
+        let f = Fax {
+            group: if p.compression == C_G4 { 4 } else if p.compression == C_G3 { 3 } else { 2 },
+            two_d: p.compression == C_G3 && p.fax_options & 1 != 0, plain: b.plain, flip: !p.reversed,
+            align: if p.compression == C_RLE { 8 } else if p.compression == C_RLEW { 16 } else { 0 },
+        }
+        let got = fax_decode(file[from..from + n], f, t.fax, p.cw, p.row, rows, mut b.chunk)
+        let odd = got.plain != b.plain || got.ok && got.rows < rows
+        if odd && !in_order { return AGAIN }
+        b.plain = got.plain
+        return if got.ok { 0 } else { BAD }
+    }
+    // LZW reads past the end, and bits stored backwards have to be turned round first.
+    let copied = p.reversed || p.compression == C_LZW && from + n + LZW_SLACK > file.len()
+    if copied {
+        b.raw.truncate(0)
+        b.raw.push_bytes(file[from..from + n])
+        if p.reversed { for i in 0..n { b.raw[i] = turboimg.ops.flip_bits(b.raw[i]) } }
+        for _ in 0..LZW_SLACK { b.raw.push(0) }
+    }
+    if copied { unpress(b.raw, n, p.compression, total, mut b.chunk) } else { unpress(file[from..], n, p.compression, total, mut b.chunk) }
+}
+
+@overflow(wrap)
+priv fn unpress(data: [u8], n: u64, compression: u32, total: u64, mut out: [u8]) -> u32 {
+    let fine = if compression == C_LZW { lzw_decode(data, n, mut out, total) }
+        else if compression == C_PACKBITS { packbits_decode(data[0..n], mut out, total) }
+        else if compression == C_DEFLATE {
+            let r = turboimg.deflate.Resume.new()
+            let tables = turboimg.deflate.Tables.new()
+            let used: u64 = 0
+            let end = turboimg.deflate.inflate_run(data[0..n], mut r, mut tables, mut out, total, mut used)
+            end != turboimg.deflate.BAD && r.pos == total
+        } else if n >= total { std.slice.copy_bytes(mut out[0..total], data[0..total]) == total } else { false }
+    if fine { 0 } else { BAD }
+}
+
+@overflow(wrap)
+priv fn undo_rows(mut chunk: [u8], p: Plan, rows: u64, mut spare: [u8]) {
+    if p.samples.predictor == 1 && !(p.samples.swap && p.samples.bits > 8) { return }
+    for y in 0..rows { undo_row(mut chunk[y * p.row..(y + 1) * p.row], p.samples, mut spare) }
+}
+
+/// All chunks of chunk row `by` into `band`, the image rows they cover.
+@overflow(wrap)
+priv fn chunk_row(file: [u8], spots: [u64], p: Plan, t: Shared, by: u64, in_order: bool, mut b: Bench, mut band: [u8], stride: u64) -> u32 {
+    let shown = std.num.min(p.ch, p.h - by * p.ch)
+    let rows = if p.tiled { p.ch } else { shown }
+    let split_ycc = p.hs != 0 && p.planes == 3
+    for plane in 0..p.planes {
+        for bx in 0..p.across {
+            let x = bx * p.cw
+            let n = std.num.min(p.cw, p.w - x)
+            let index = (plane * p.down + by) * p.across + bx
+            // Nothing to undo: the file's own bytes will do.
+            let from = spots[index * 2]
+            if p.compression == C_NONE && !p.reversed && p.hs == 0 && p.samples.predictor == 1 && !(p.samples.swap && p.samples.bits > 8) {
+                let have = spots[index * 2 + 1]
+                if have < p.row * rows || have > file.len() || from > file.len() - have { return BAD }
+                for y in 0..shown {
+                    turboimg.ops.unpack_row(p.ops[plane], mut band[y * stride + x * p.px..y * stride + (x + n) * p.px], file[from + y * p.row..from + (y + 1) * p.row], n)
+                }
+                continue
+            }
+            let got = load(file, spots, index, p, t, rows, in_order, mut b)
+            if got != 0 { return got }
+            undo_rows(mut b.chunk, p, rows, mut b.spare)
+            if p.hs != 0 && p.planes == 1 {
+                let line = chunk_size(p, 1)
+                for y in 0..shown {
+                    ycc_row(b.chunk, line, p.hs, p.vs, y, n, t.ycc, mut b.spare)
+                    turboimg.ops.unpack_row(p.ops[0], mut band[y * stride + x * p.px..y * stride + (x + n) * p.px], b.spare[0..n * 4], n)
+                }
+                continue
+            }
+            for y in 0..shown {
+                let op = if split_ycc { turboimg.tiff.BAND_OP + plane.to_u32() } else { p.ops[plane] }
+                turboimg.ops.unpack_row(op, mut band[y * stride + x * p.px..y * stride + (x + n) * p.px], b.chunk[y * p.row..(y + 1) * p.row], n)
+            }
+        }
+    }
+    if split_ycc {
+        for y in 0..shown { 
+            ycc_pixels(band[y * stride..y * stride + p.w * 4], p.w, t.ycc, mut b.spare)
+            turboimg.ops.unpack_row(p.ops[0], mut band[y * stride..y * stride + p.w * 4], b.spare[0..p.w * 4], p.w)
+        }
+    }
+    if p.unmultiply { for y in 0..shown { turboimg.ops.unpremultiply(mut band[y * stride..y * stride + p.w * 4]) } }
+    0
+}
+
+/// The unpacker that fills the first band of four.
+pub const BAND_OP: u32 = 120
+
+priv fn new_bench(p: Plan) -> Bench {
+    Bench { chunk: Vec.filled(chunk_size(p, p.ch) + LZW_PAD, 0), spare: Vec.filled(std.num.max(p.row, p.w * 4) + 64, 0), raw: [], plain: false }
+}
+
+/// Decodes the whole image. `spots` holds each chunk's offset and size in `file`. False when any chunk
+/// is damaged.
+@overflow(wrap)
+pub fn decode(file: [u8], spots: [u64], p: Plan, t: Shared, mut im: [u8], stride: u64) -> bool needs { std.tasks.Tasks } {
+    let width = std.tasks.Tasks.width()
+    if p.down == 1 && p.across == 1 && p.planes == 1 && p.hs == 0 && !is_fax(p.compression) && stride * p.h > 1 << 18 {
+        return decode_one(file, spots, p, t, mut im, stride)
+    }
+    let grouped = (turboimg.par.rows_per_chunk(stride, p.h, 6, width) + p.ch - 1) / p.ch
+    let state = std.sync.Atomic.new(0u32)
+    std.tasks.par_for_chunks_mut(mut im[0..stride * p.h], stride * p.ch * grouped) { i, mut band =>
+        let b = new_bench(p)
+        let each = stride * p.ch
+        let at: u64 = 0
+        let by = i * grouped
+        while at < band.len() && state.load(std.sync.Ordering.Relaxed) == 0 {
+            let end = std.num.min(at + each, band.len())
+            let got = chunk_row(file, spots, p, t, by, false, mut b, mut band[at..end], stride)
+            if got != 0 { let _ = state.fetch_or(got, std.sync.Ordering.Relaxed) }
+            at = end
+            by += 1
+        }
+    }
+    let end = state.load(std.sync.Ordering.Relaxed)
+    if end & AGAIN == 0 { return end == 0 }
+    // Damaged fax data shows what the last chunk left behind, so it has to go in file order.
+    let b = new_bench(p)
+    for by in 0..p.down {
+        let from = by * p.ch * stride
+        let to = std.num.min(from + p.ch * stride, p.h * stride)
+        if chunk_row(file, spots, p, t, by, true, mut b, mut im[from..to], stride) != 0 { return false }
+    }
+    true
+}
+
+/// A file that is all one strip: the stream decodes in one go, and the rows are shared out after.
+@overflow(wrap)
+priv fn decode_one(file: [u8], spots: [u64], p: Plan, t: Shared, mut im: [u8], stride: u64) -> bool needs { std.tasks.Tasks } {
+    let b = new_bench(p)
+    let direct = p.compression == C_NONE && !p.reversed
+    let undo = p.samples.predictor != 1 || p.samples.swap && p.samples.bits > 8
+    let rows = if p.tiled { p.ch } else { p.h }
+    let total = p.row * rows
+    let from = spots[0]
+    let n = spots[1]
+    if direct && !undo {
+        if n < total || n > file.len() || from > file.len() - n { return false }
+    } else if load(file, spots, 0, p, t, rows, true, mut b) != 0 { return false }
+    let width = std.tasks.Tasks.width()
+    if undo {
+        std.tasks.par_for_chunks_mut(mut b.chunk[0..p.row * p.h], turboimg.par.chunk_bytes(p.row, p.h, 4, width)) { _, mut band =>
+            let spare: Vec<u8> = Vec.filled(if p.samples.predictor == 3 { p.row } else { 0 }, 0)
+            undo_rows(mut band, p, band.len() / p.row, mut spare)
+        }
+    }
+    let src = if direct && !undo { file[from..from + total] } else { b.chunk[0..total] }
+    let step = turboimg.par.chunk_bytes(stride, p.h, 2, width)
+    std.tasks.par_for_chunks_mut(mut im[0..stride * p.h], step) { i, mut band =>
+        for k in 0..band.len() / stride {
+            let y = i * (step / stride) + k
+            turboimg.ops.unpack_row(p.ops[0], mut band[k * stride..k * stride + p.w * p.px], src[y * p.row..(y + 1) * p.row], p.w)
+        }
+    }
+    true
+}

@@ -1,0 +1,201 @@
+/// The bottom of every drawing kernel: a horizontal run of one ink, and a single pixel.
+///
+/// Every shape uses one ink, so painting is order independent: an opaque pixel ends up as the ink,
+/// and a blended one depends only on how many times it was hit. That is what lets the shapes hand
+/// rows to different threads and still match Pillow byte for byte.
+namespace turboimg.ops.draw
+
+pub const BYTE: u8 = 0
+pub const WORD: u8 = 1
+pub const QUAD: u8 = 2
+pub const BLEND: u8 = 3
+
+/// What a kernel draws on: the image rows `top..end`, held in one slice that starts at `top`.
+/// `ink` is laid out as the pixel is stored and, for one and two byte pixels, repeated to 32 bits.
+@derive(Copy)
+pub struct Canvas {
+    pub w: i64
+    pub h: i64
+    pub top: i64
+    pub end: i64
+    pub stride: u64
+    pub px: u64
+    pub kind: u8
+    pub ink: u32
+}
+
+/// Fills whole pixels with a repeating 32-bit pattern. The last store overlaps the one before it, so
+/// there is no tail loop.
+@inline @overflow(wrap)
+pub fn fill_run(mut d: [u8], ink: u32) {
+    let n = d.len()
+    if n < 16 {
+        fill_short(mut d, ink)
+        return
+    }
+    if n < 32 {
+        let v = std.simd.u32x4.splat(ink)
+        v.store(mut d, 0)
+        v.store(mut d, n - 16)
+        return
+    }
+    let v = std.simd.u32x8.splat(ink)
+    let i: u64 = 0
+    while i + 128 <= n {
+        v.store(mut d, i)
+        v.store(mut d, i + 32)
+        v.store(mut d, i + 64)
+        v.store(mut d, i + 96)
+        i += 128
+    }
+    while i + 32 <= n {
+        v.store(mut d, i)
+        i += 32
+    }
+    if i < n { v.store(mut d, n - 32) }
+}
+
+@inline @overflow(wrap)
+priv fn fill_short(mut d: [u8], ink: u32) {
+    let n = d.len()
+    if n >= 8 {
+        let two = ink.to_u64() | (ink.to_u64() << 32)
+        std.bytes.store_u64_le_slice(mut d, 0, two)
+        std.bytes.store_u64_le_slice(mut d, n - 8, two)
+    } else if n >= 4 {
+        std.bytes.store_u32_le_slice(mut d, 0, ink)
+        std.bytes.store_u32_le_slice(mut d, n - 4, ink)
+    } else {
+        let v = ink
+        for i in 0..n {
+            d[i] = v.to_u8()
+            v = v >> 8
+        }
+    }
+}
+
+/// Pillow's `BLEND` over R, G and B of one pixel. The fourth byte keeps its value.
+@inline(always) @overflow(wrap)
+pub fn blend_px(p: u32, ink: u32) -> u32 {
+    let a = ink >> 24
+    let ia: u32 = 255 - a
+    let rb = (p & 0xff00ff) * ia + (ink & 0xff00ff) * a + 0x800080
+    let g = ((p >> 8) & 255) * ia + ((ink >> 8) & 255) * a + 128
+    let rb2 = ((((rb >> 8) & 0xff00ff) + rb) >> 8) & 0xff00ff
+    let g2 = ((g >> 8) + g) & 0xff00
+    (p & 0xff000000) | rb2 | g2
+}
+
+/// `blend_px` over a run of pixels. Red and blue sit in the low half of each 16-bit lane, green
+/// and the padding in the high half. The padding's weights (255 and 0) give it back unchanged.
+@overflow(wrap)
+pub fn blend_run(mut d: [u8], ink: u32) {
+    if ink >> 24 == 0 { return }
+    let n = d.len()
+    let i: u64 = 0
+    if n >= 32 {
+        let a = ink >> 24
+        let ia: u32 = 255 - a
+        let c_rb = std.simd.u32x8.splat((ink & 0xff00ff) * a + 0x800080)
+        let c_ga = std.simd.u32x8.splat(((ink >> 8) & 255) * a + 0x800080)
+        let m_rb = std.simd.u32x8.splat(ia | (ia << 16))
+        let m_ga = std.simd.u32x8.splat(ia | (255 << 16))
+        let low = std.simd.u16x16.splat(255)
+        let high = std.simd.u16x16.splat(0xff00)
+        let eight = std.simd.u16x16.splat(8)
+        let crb = as_u16(c_rb)
+        let cga = as_u16(c_ga)
+        let mrb = as_u16(m_rb)
+        let mga = as_u16(m_ga)
+        while i + 32 <= n {
+            let p = std.simd.u16x16.load(d, i)
+            let e = (p & low) * mrb + crb
+            let o = (p >> eight) * mga + cga
+            let e2 = ((e >> eight) + e) >> eight
+            let o2 = ((o >> eight) + o) & high
+            (e2 | o2).store(mut d, i)
+            i += 32
+        }
+    }
+    while i + 4 <= n {
+        std.bytes.store_u32_le_slice(mut d, i, blend_px(std.bytes.load_u32_le(d, i), ink))
+        i += 4
+    }
+}
+
+@inline(always)
+pub fn as_u16(v: simd<u32, 8>) -> simd<u16, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.u16x16.load(t, 0)
+}
+
+/// `n` pixels of ink from byte `at`.
+@inline @overflow(wrap)
+pub fn run(mut px: [u8], c: Canvas, at: u64, n: u64) {
+    let to = at + n * c.px
+    if c.kind == BLEND { blend_run(mut px[at..to], c.ink) } else { fill_run(mut px[at..to], c.ink) }
+}
+
+/// Pillow's `hline`: pixels `x0..=x1` of row `y`, clipped to the canvas.
+@inline @overflow(wrap)
+pub fn hline(mut px: [u8], c: Canvas, x0: i64, y: i64, x1: i64) {
+    if y < c.top || y >= c.end { return }
+    let a = if x0 < 0 { 0 } else { x0 }
+    let b = if x1 >= c.w { c.w - 1 } else { x1 }
+    if a > b { return }
+    run(mut px, c, (y - c.top).to_u64() * c.stride + a.to_u64() * c.px, (b - a + 1).to_u64())
+}
+
+/// `hline` that skips pixels whose mask byte is 0. The mask covers the whole image, a byte a pixel.
+@overflow(wrap)
+pub fn hline_masked(mut px: [u8], c: Canvas, x0: i64, y: i64, x1: i64, mask: [u8]) {
+    if y < c.top || y >= c.end { return }
+    let a = if x0 < 0 { 0 } else { x0 }
+    let b = if x1 >= c.w { c.w - 1 } else { x1 }
+    if a > b { return }
+    let row = y.to_u64() * c.w.to_u64()
+    let m = mask[row + a.to_u64()..row + b.to_u64() + 1]
+    let at = (y - c.top).to_u64() * c.stride + a.to_u64() * c.px
+    let n = m.len()
+    // Masks come in long runs of one value, so find the runs and paint each at full speed.
+    let i: u64 = 0
+    while i < n {
+        while i < n && m[i] == 0 { i += 1 }
+        let from = i
+        while i + 32 <= n && zero_bits(std.simd.u8x32.load(m, i)) == 0 { i += 32 }
+        while i < n && m[i] != 0 { i += 1 }
+        if i > from { run(mut px, c, at + from * c.px, i - from) }
+    }
+}
+
+@inline(always)
+priv fn zero_bits(v: simd<u8, 32>) -> u32 { (v == std.simd.u8x32.splat(0)).bitmask() }
+
+/// One pixel, clipped.
+@inline @overflow(wrap)
+pub fn point(mut px: [u8], c: Canvas, x: i64, y: i64) {
+    if x < 0 || x >= c.w || y < c.top || y >= c.end { return }
+    let at = (y - c.top).to_u64() * c.stride + x.to_u64() * c.px
+    put(mut px, c.kind, at, c.ink)
+}
+
+@inline(always)
+pub fn put(mut px: [u8], kind: u8, at: u64, ink: u32) {
+    if kind == QUAD {
+        std.bytes.store_u32_le_slice(mut px, at, ink)
+    } else if kind == BYTE {
+        px[at] = ink.to_u8()
+    } else if kind == BLEND {
+        std.bytes.store_u32_le_slice(mut px, at, blend_px(std.bytes.load_u32_le(px, at), ink))
+    } else {
+        px[at] = ink.to_u8()
+        px[at + 1] = (ink >> 8).to_u8()
+    }
+}
+
+/// C's `(int)` on a double, as x86 does it: toward zero, and `INT_MIN` for anything that won't fit.
+@inline(always)
+pub fn c_int(v: f64) -> i32 {
+    if v > -2147483649.0 && v < 2147483648.0 { v.to_i32() } else { std.i32.MIN }
+}

@@ -1,0 +1,369 @@
+/// CCITT Group 3, Group 4 and run-length decoding, including what libtiff makes of damaged data. A row
+/// is a list of run lengths, white first; two-dimensional rows are read against the row above.
+namespace turboimg.tiff
+
+@derive(Copy)
+pub struct Fax {
+    /// 4 for Group 4, 3 for Group 3, 2 for run lengths alone.
+    pub group: u32
+    /// Group 3 rows may refer to the one above.
+    pub two_d: bool
+    /// Rows have no end-of-line codes.
+    pub plain: bool
+    /// Bytes hold their first pixel at the top.
+    pub flip: bool
+    /// Rows start on a multiple of this many bits.
+    pub align: u64
+}
+
+/// How a strip went: whether libtiff accepts it, the rows it wrote, and whether it found out that the
+/// file has no end-of-line codes, which it then assumes for later strips too.
+@derive(Copy)
+pub struct FaxResult { pub ok: bool, pub rows: u64, pub plain: bool }
+
+@derive(Copy)
+priv struct Source { acc: u64, held: u64, at: u64 }
+
+/// The row being built, and the reading position in the row above.
+@derive(Copy)
+priv struct Row {
+    a0: i64
+    run: i64
+    /// Runs written.
+    n: u64
+    b1: i64
+    pb: u64
+    last: i64
+    saw_eol: bool
+}
+
+const R_OK: u32 = 0
+const R_ENDED: u32 = 1
+const R_FAIL: u32 = 2
+
+@inline(always)
+@overflow(wrap)
+priv fn flip_bytes(v: u64) -> u64 {
+    let w = (v >> 1 & 0x5555_5555_5555_5555) | (v & 0x5555_5555_5555_5555) << 1
+    w = (w >> 2 & 0x3333_3333_3333_3333) | (w & 0x3333_3333_3333_3333) << 2
+    (w >> 4 & 0x0f0f_0f0f_0f0f_0f0f) | (w & 0x0f0f_0f0f_0f0f_0f0f) << 4
+}
+
+/// Makes `n` bits available. Once the data is out, whatever is left counts as that many, with zeros on
+/// top; false when nothing is left.
+@inline(always)
+@overflow(wrap)
+priv fn need(data: [u8], mut s: Source, n: u64, flip: bool) -> bool {
+    if s.held >= n { return true }
+    if s.at + 8 <= data.len() {
+        let w = std.bytes.load_u64_le(data, s.at)
+        s.acc |= (if flip { flip_bytes(w) } else { w }) << s.held
+        let take = (63 - s.held) >> 3
+        s.at += take
+        s.held += take * 8
+        return true
+    }
+    while s.held <= 48 && s.at < data.len() {
+        let b = if flip { turboimg.ops.flip_bits(data[s.at]) } else { data[s.at] }
+        s.acc |= b.to_u64() << s.held
+        s.at += 1
+        s.held += 8
+    }
+    if s.held >= n { return true }
+    if s.held == 0 { return false }
+    s.acc &= (1u64 << s.held) - 1
+    s.held = n
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn drop_bits(mut s: Source, n: u64) {
+    s.acc >>= n
+    s.held -= n
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn set_run(mut r: Row, mut runs: [i32], add: i64) -> bool {
+    if r.n >= runs.len() { return false }
+    runs[r.n] = (r.run + add).to_i32()
+    r.n += 1
+    r.a0 += add
+    r.run = 0
+    true
+}
+
+/// Makes the runs add up to the row.
+@overflow(wrap)
+priv fn tidy(mut r: Row, mut runs: [i32]) -> bool {
+    if r.run != 0 && !set_run(mut r, mut runs, 0) { return false }
+    if r.a0 == r.last { return true }
+    while r.a0 > r.last && r.n > 0 {
+        r.n -= 1
+        r.a0 -= runs[r.n].to_i64()
+    }
+    if r.a0 < r.last {
+        if r.a0 < 0 { r.a0 = 0 }
+        if r.n & 1 != 0 && !set_run(mut r, mut runs, 0) { return false }
+        let rest = r.last - r.a0
+        return set_run(mut r, mut runs, rest)
+    }
+    if r.a0 > r.last {
+        let all = r.last
+        return set_run(mut r, mut runs, all) && set_run(mut r, mut runs, 0)
+    }
+    true
+}
+
+/// One run: any number of make-up codes and a last one. Returns the kind of code that ended it, 0 for
+/// an unknown one, or 99 when the data ran out.
+@inline(always)
+@overflow(wrap)
+priv fn read_run(data: [u8], mut s: Source, flip: bool, table: [u32], bits: u64, mut r: Row, mut runs: [i32]) -> u32 {
+    loop {
+        if !need(data, mut s, bits, flip) { return 99 }
+        let e = table[s.acc & ((1u64 << bits) - 1)]
+        drop_bits(mut s, (e & 15).to_u64())
+        let kind = e >> 4 & 15
+        let run = (e >> 8).to_i64()
+        if kind == F_LAST { return if set_run(mut r, mut runs, run) { F_LAST } else { 98 } }
+        if kind != F_MORE { return kind }
+        r.a0 += run
+        r.run += run
+    }
+}
+
+/// A row coded by itself.
+@overflow(wrap)
+priv fn row_1d(data: [u8], mut s: Source, flip: bool, t: FaxTables, mut r: Row, mut runs: [i32]) -> u32 {
+    loop {
+        let got = read_run(data, mut s, flip, t.white, 12, mut r, mut runs)
+        if got == 98 { return R_FAIL }
+        if got == 99 { return if tidy(mut r, mut runs) { R_ENDED } else { R_FAIL } }
+        if got != F_LAST { r.saw_eol = got == F_EOL; break }
+        if r.a0 >= r.last { break }
+        let dark = read_run(data, mut s, flip, t.black, 13, mut r, mut runs)
+        if dark == 98 { return R_FAIL }
+        if dark == 99 { return if tidy(mut r, mut runs) { R_ENDED } else { R_FAIL } }
+        if dark != F_LAST { r.saw_eol = dark == F_EOL; break }
+        if r.a0 >= r.last { break }
+        if runs[r.n - 1] == 0 && runs[r.n - 2] == 0 { r.n -= 2 }
+    }
+    if tidy(mut r, mut runs) { R_OK } else { R_FAIL }
+}
+
+/// Moves `b1` to the first change above that lies right of `a0`.
+@inline(always)
+@overflow(wrap)
+priv fn find_b1(mut r: Row, above: [i32]) -> bool {
+    if r.n != 0 {
+        while r.b1 <= r.a0 && r.b1 < r.last {
+            if r.pb + 1 >= above.len() { return false }
+            r.b1 += above[r.pb].to_i64() + above[r.pb + 1].to_i64()
+            r.pb += 2
+        }
+    }
+    true
+}
+
+/// A row coded against the one above.
+@overflow(wrap)
+priv fn row_2d(data: [u8], mut s: Source, flip: bool, t: FaxTables, mut r: Row, mut runs: [i32], above: [i32]) -> u32 {
+    let ended = false
+    while r.a0 < r.last {
+        if r.n >= runs.len() { return R_FAIL }
+        if !need(data, mut s, 7, flip) { ended = true; break }
+        let e = t.modes[s.acc & 127]
+        drop_bits(mut s, (e & 15).to_u64())
+        let kind = e >> 4 & 15
+        let by = (e >> 8).to_i64()
+        if kind == F_V0 || kind == F_RIGHT {
+            if !find_b1(mut r, above) { return R_FAIL }
+            let add = r.b1 - r.a0 + by
+            if !set_run(mut r, mut runs, add) || r.pb >= above.len() { return R_FAIL }
+            r.b1 += above[r.pb].to_i64()
+            r.pb += 1
+        } else if kind == F_LEFT {
+            if !find_b1(mut r, above) { return R_FAIL }
+            if r.b1 < r.a0 + by { return if tidy(mut r, mut runs) { R_OK } else { R_FAIL } }
+            let add = r.b1 - r.a0 - by
+            if !set_run(mut r, mut runs, add) || r.pb == 0 { return R_FAIL }
+            r.pb -= 1
+            r.b1 -= above[r.pb].to_i64()
+        } else if kind == F_ACROSS {
+            let dark = r.n & 1 != 0
+            let got: u32 = 0
+            for half in 0..2u32 {
+                got = if dark == (half == 0) {
+                    read_run(data, mut s, flip, t.black, 13, mut r, mut runs)
+                } else { read_run(data, mut s, flip, t.white, 12, mut r, mut runs) }
+                if got != F_LAST { break }
+            }
+            if got == 98 { return R_FAIL }
+            if got == 99 { ended = true; break }
+            if got != F_LAST { return if tidy(mut r, mut runs) { R_OK } else { R_FAIL } }
+            if !find_b1(mut r, above) { return R_FAIL }
+        } else if kind == F_PASS {
+            if !find_b1(mut r, above) || r.pb + 1 >= above.len() { return R_FAIL }
+            r.b1 += above[r.pb].to_i64()
+            r.run += r.b1 - r.a0
+            r.a0 = r.b1
+            r.b1 += above[r.pb + 1].to_i64()
+            r.pb += 2
+        } else {
+            if kind == F_EOL || kind == F_RAW {
+                runs[r.n] = (r.last - r.a0).to_i32()
+                r.n += 1
+            }
+            if kind == F_EOL {
+                if !need(data, mut s, 4, flip) { ended = true; break }
+                drop_bits(mut s, 4)
+                r.saw_eol = true
+            }
+            return if tidy(mut r, mut runs) { R_OK } else { R_FAIL }
+        }
+    }
+    if !ended && r.run != 0 {
+        let whole = true
+        if r.run + r.a0 < r.last {
+            // The rest of the row should be one more code, for "same as above".
+            if !need(data, mut s, 1, flip) { ended = true }
+            else if s.acc & 1 == 0 { whole = false }
+            else { drop_bits(mut s, 1) }
+        }
+        if !ended && whole && !set_run(mut r, mut runs, 0) { return R_FAIL }
+    }
+    if !tidy(mut r, mut runs) { return R_FAIL }
+    if ended { R_ENDED } else { R_OK }
+}
+
+/// Finds the end-of-line code before a row. `R_ENDED` when the data ran out, `R_FAIL` when there is no
+/// such code and the strip has to be read without them.
+@overflow(wrap)
+priv fn skip_eol(data: [u8], mut s: Source, flip: bool, seen: bool) -> u32 {
+    if !seen {
+        loop {
+            if !need(data, mut s, 11, flip) { return R_ENDED }
+            if s.acc & 0x7ff == 0 { break }
+            drop_bits(mut s, 1)
+        }
+    }
+    loop {
+        if !need(data, mut s, 8, flip) { return R_FAIL }
+        if s.acc & 255 != 0 { break }
+        drop_bits(mut s, 8)
+    }
+    drop_bits(mut s, s.acc.trailing_zeros() + 1)
+    R_OK
+}
+
+/// Sets the black pixels of a cleared row. Runs that leave the row are cut, for the next row to see.
+@overflow(wrap)
+priv fn draw(mut row: [u8], mut runs: [i32], count: u64, last: u32) {
+    let n = count
+    if n & 1 != 0 && n < runs.len() {
+        runs[n] = 0
+        n += 1
+    }
+    let x: u32 = 0
+    let i: u64 = 0
+    while i + 1 < n {
+        let white = runs[i].to_u32()
+        if x + white > last || white > last {
+            white = last - x
+            runs[i] = white.to_i32()
+        }
+        x += white
+        let black = runs[i + 1].to_u32()
+        if x + black > last || black > last {
+            black = last - x
+            runs[i + 1] = black.to_i32()
+        }
+        if black > 0 { set_bits(mut row, x.to_u64(), black.to_u64()) }
+        x += black
+        i += 2
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn set_bits(mut row: [u8], x: u64, n: u64) {
+    let at = x >> 3
+    let shift = x & 7
+    if shift + n <= 57 && at + 8 <= row.len() {
+        let ones = ((1u64 << n) - 1) << (64 - shift - n)
+        std.bytes.store_u64_le_slice(mut row, at, std.bytes.load_u64_le(row, at) | ones.swap_bytes())
+        return
+    }
+    let end = x + n
+    let stop = end >> 3
+    if at == stop {
+        row[at] |= (0xffu64 >> shift & ~(0xffu64 >> (end & 7))).to_u8()
+        return
+    }
+    row[at] |= (0xffu64 >> shift).to_u8()
+    for k in at + 1..stop { row[k] = 255 }
+    if end & 7 != 0 { row[stop] |= (~(0xffu64 >> (end & 7)) & 255).to_u8() }
+}
+
+/// Decodes `rows` rows of `width` pixels, `row` bytes each, into `out`.
+@overflow(wrap)
+pub fn fax_decode(data: [u8], f: Fax, t: FaxTables, width: u64, row: u64, rows: u64, mut out: [u8]) -> FaxResult {
+    let room = (width + 32) / 32 * 32 * (if f.two_d || f.group == 4 { 2 } else { 1 })
+    let runs_a: Vec<i32> = Vec.filled(room, 0)
+    let runs_b: Vec<i32> = Vec.filled(room, 0)
+    runs_b[0] = width.to_i32()
+    let last = width.to_i64()
+    let s = Source { acc: 0, held: 0, at: 0 }
+    let plain = f.plain
+    let seen = false
+    let y: u64 = 0
+    while y < rows {
+        if f.group == 3 && !plain {
+            let got = skip_eol(data, mut s, f.flip, seen)
+            if got == R_ENDED { return FaxResult { ok: false, rows: y, plain } }
+            if got == R_FAIL {
+                // libtiff starts over at the top of the strip, but goes on with this row.
+                plain = true
+                seen = false
+                s = Source { acc: 0, held: 0, at: 0 }
+                continue
+            }
+            seen = false
+        }
+        let single = f.group != 4
+        if f.group == 3 && f.two_d {
+            if !need(data, mut s, 1, f.flip) { return FaxResult { ok: false, rows: y, plain } }
+            single = s.acc & 1 != 0
+            drop_bits(mut s, 1)
+        }
+        let odd = y & 1 != 0 && (f.two_d || f.group == 4)
+        let r = Row { a0: 0, run: 0, n: 0, b1: (if odd { runs_a[0] } else { runs_b[0] }).to_i64(), pb: 1, last, saw_eol: false }
+        let got = if single {
+            if odd { row_1d(data, mut s, f.flip, t, mut r, mut runs_b) } else { row_1d(data, mut s, f.flip, t, mut r, mut runs_a) }
+        } else {
+            if odd { row_2d(data, mut s, f.flip, t, mut r, mut runs_b, runs_a) } else { row_2d(data, mut s, f.flip, t, mut r, mut runs_a, runs_b) }
+        }
+        if got == R_FAIL || got == R_ENDED && f.group != 4 { return FaxResult { ok: false, rows: y, plain } }
+        let line = y * row
+        std.slice.fill(mut out[line..line + row], 0)
+        if odd { draw(mut out[line..], mut runs_b, r.n, width.to_u32()) } else { draw(mut out[line..], mut runs_a, r.n, width.to_u32()) }
+        y += 1
+        if f.group == 4 {
+            // The end-of-block code, or the end of the data: fine once there is a row to show for it.
+            if got == R_ENDED || r.saw_eol { return FaxResult { ok: y > 1, rows: y, plain } }
+            if r.n >= room { return FaxResult { ok: false, rows: y, plain } }
+        }
+        if r.n < room { if odd { runs_b[r.n] = 0 } else { runs_a[r.n] = 0 } }
+        seen = r.saw_eol
+        if f.align > 0 {
+            let used = s.at * 8 - s.held
+            let pad = (0 - used) & (f.align - 1)
+            if pad <= s.held { drop_bits(mut s, pad) } else {
+                s = Source { acc: 0, held: 0, at: std.num.min((used + pad) / 8, data.len()) }
+            }
+        }
+    }
+    FaxResult { ok: true, rows: y, plain }
+}

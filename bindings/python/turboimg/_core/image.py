@@ -54,7 +54,7 @@ class Palette:
 
 class ImagingCore:
     __slots__ = ("mode", "size", "xsize", "ysize", "type", "bands", "pixelsize", "linesize", "buf",
-                 "palette", "readonly", "cells", "layout", "__weakref__")
+                 "palette", "readonly", "cells", "layout", "cview", "__weakref__")
 
     def __init__(self, mode: str, size: tuple[int, int], zero: bool = True, buf: Buffer | None = None):
         try:

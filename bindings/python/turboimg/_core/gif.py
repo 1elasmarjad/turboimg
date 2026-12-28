@@ -6,6 +6,7 @@ import ctypes
 from .buffers import Buffer
 from .codec import CONFIG, Decoder, WholeEncoder, address, packed_rows
 from .native import check, lib
+from .raw import raw_encoder
 
 _WORDS = lib.ti_gif_state_words()
 _PAD = 4200
@@ -38,11 +39,9 @@ class GifDecoder(Decoder):
 
 
 class GifEncoder(WholeEncoder):
-    core = None  # the `_imaging` module, for modes that need packing first
-
     def __init__(self, mode, rawmode, bits=8, interlace=0):
         if (mode, rawmode) not in _DIRECT:
-            self.core.raw_encoder(mode, rawmode)  # raises for a pair that has no packer
+            raw_encoder(mode, rawmode)  # raises for a pair that has no packer
         self.rawmode, self.bits, self.interlace = rawmode, bits, interlace
 
     def piece(self, bufsize):
@@ -53,7 +52,7 @@ class GifEncoder(WholeEncoder):
             self.errcode = CONFIG
             return b""
         w, h = self.xsize, self.ysize
-        ptr, stride, _, keep = packed_rows(self, self.core, self.rawmode)
+        ptr, stride, _, keep = packed_rows(self, self.rawmode)
         need = (ctypes.c_uint64 * 2)()
         check(lib.ti_gif_encode_bounds(w, h, bufsize, need, 2))
         work, out = Buffer(need[0]), Buffer(need[1])
@@ -72,4 +71,3 @@ _DIRECT = {("L", "L"), ("P", "P"), ("P", "L")}
 def install(cls, module) -> None:
     module.gif_decoder = GifDecoder
     module.gif_encoder = GifEncoder
-    GifEncoder.core = module
