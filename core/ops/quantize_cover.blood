@@ -142,7 +142,7 @@ priv fn cover_turn_of(c: u32, length: u32) -> u64 {
 }
 
 /// A round that looks at fewer colours than this costs less than waking the pool.
-const COVER_FEW: u64 = 200_000
+const COVER_FEW: u64 = 100_000
 
 /// Chooses `entries` colours. `first` is the first pixel, used once every colour is taken.
 @overflow(wrap)
