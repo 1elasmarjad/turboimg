@@ -1,0 +1,12 @@
+/// Status codes every export returns. The runtime makes an export return 0 when it traps, so 0 is
+/// never a success.
+namespace turboimg
+
+pub const OK: i32 = 1
+pub const TRAP: i32 = 0
+pub const BAD_ARG: i32 = -1
+pub const BAD_MODE: i32 = -2
+pub const MALFORMED: i32 = -3
+pub const UNSUPPORTED: i32 = -4
+pub const TOO_SMALL: i32 = -5
+pub const TRUNCATED: i32 = -6

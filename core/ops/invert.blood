@@ -1,0 +1,26 @@
+/// The reference kernel: a SIMD row loop, a parallel driver and (in `exports/`) a C entry point.
+namespace turboimg.ops
+
+@inline
+priv fn invert_run(mut d: [u8], s: [u8]) {
+    let n = std.num.min(d.len(), s.len())
+    let ones = std.simd.u8x32.splat(255)
+    let i: u64 = 0
+    while i + 32 <= n {
+        (std.simd.u8x32.load(s, i) ^ ones).store(mut d, i)
+        i += 32
+    }
+    while i < n {
+        d[i] = 255 - s[i]
+        i += 1
+    }
+}
+
+/// Inverts every byte, padding included, the way `ImagingNegative` does.
+pub fn invert(src: [u8], stride: u64, h: u64, mut dst: [u8]) needs { std.tasks.Tasks } {
+    let step = turboimg.par.chunk_bytes(stride, h, 1, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst[0..stride * h], step) { i, mut band =>
+        let from = i * step
+        invert_run(mut band, src[from..from + band.len()])
+    }
+}

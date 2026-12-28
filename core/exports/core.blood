@@ -1,0 +1,18 @@
+/// The functions Python and JS can call. One file per domain sits beside this one.
+/// Slices cross as `(ptr, size_t)`. The caller owns every buffer. 1 is success, 0 a trap, < 0 an error.
+namespace turboimg.exports
+
+@export("ti_abi_version")
+pub fn ti_abi_version() -> u32 { 1 }
+
+@export("ti_threads")
+pub fn ti_threads() -> u64 {
+    provide { std.tasks.PoolTasks } { std.tasks.Tasks.width() }
+}
+
+@export("ti_invert")
+pub fn ti_invert(src: [u8], stride: u64, h: u64, mut dst: [u8]) -> i32 {
+    if src.len() < stride * h || dst.len() < stride * h { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.ops.invert(src, stride, h, mut dst) }
+    turboimg.OK
+}

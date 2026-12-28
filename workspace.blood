@@ -1,0 +1,5 @@
+/// turboimg: the image engine. The compiler version is pinned; see `blood toolchain use`.
+Workspace {
+    members: ["core"]
+    toolchain: "0.0.26"
+}

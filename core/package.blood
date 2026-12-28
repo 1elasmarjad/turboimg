@@ -1,0 +1,9 @@
+/// The engine behind the Python and Node bindings, built as one shared library.
+Package {
+    name: "turboimg"
+    src: "."
+    version: "0.1.0"
+    caps: [.Scheduler, .Fs]
+    deps: [Dep { name: "image", source: .Blood }]
+    ffi: Ffi { symbols: ["ti_*"] }
+}

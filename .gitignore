@@ -1,0 +1,16 @@
+/build/
+/.blood/
+/.claude/
+/.cache/
+node_modules/
+__pycache__/
+*.pyc
+*.so
+*.dll
+*.dylib
+*.node
+*.lib
+*.pdb
+/bindings/python/turboimg/_abi.py
+/bindings/node/lib/abi.json
+/benchmarks/results/*.tmp.json

@@ -1,0 +1,135 @@
+"""`ImagingCore`: one image's pixels, laid out the way Pillow's C core lays them out.
+
+Rows are contiguous with no padding. `1`, `L` and `P` take 1 byte a pixel (`1` stores 0 or 255),
+`I;16*` take 2, and every other mode takes 4: `I` is int32, `F` float32, `RGB` is R,G,B,255, and
+`LA`, `La` and `PA` are L,L,L,A.
+
+Kernels read through `ptr` and write through `wptr()`. `copy()` shares the buffer; the first write
+to either image splits them.
+"""
+from __future__ import annotations
+
+import ctypes
+
+from .buffers import Buffer
+
+UINT8, INT32, FLOAT32, I16 = 0, 1, 2, 3
+# mode -> (type, bands, bytes per pixel)
+MODES = {
+    "1": (UINT8, 1, 1), "L": (UINT8, 1, 1), "P": (UINT8, 1, 1),
+    "I": (INT32, 1, 4), "F": (FLOAT32, 1, 4),
+    "I;16": (I16, 1, 2), "I;16L": (I16, 1, 2), "I;16B": (I16, 1, 2), "I;16N": (I16, 1, 2),
+    "LA": (UINT8, 2, 4), "La": (UINT8, 2, 4), "PA": (UINT8, 2, 4),
+    "RGB": (UINT8, 3, 4), "YCbCr": (UINT8, 3, 4), "LAB": (UINT8, 3, 4), "HSV": (UINT8, 3, 4),
+    "RGBA": (UINT8, 4, 4), "RGBX": (UINT8, 4, 4), "RGBa": (UINT8, 4, 4), "CMYK": (UINT8, 4, 4),
+}
+
+
+class Palette:
+    """256 RGBA entries, four bytes each."""
+
+    __slots__ = ("mode", "size", "data")
+
+    def __init__(self, mode: str = "RGB"):
+        if mode not in ("RGB", "RGBA"):
+            raise ValueError("unrecognized image mode")
+        self.mode = mode
+        self.size = 0
+        self.data = bytearray(b"".join(bytes((i, i, i, 255)) for i in range(256)))
+
+    def copy(self) -> Palette:
+        new = object.__new__(Palette)
+        new.mode, new.size, new.data = self.mode, self.size, bytearray(self.data)
+        return new
+
+    @property
+    def ptr(self) -> int:
+        return ctypes.addressof(ctypes.c_char.from_buffer(self.data))
+
+
+class ImagingCore:
+    __slots__ = ("mode", "size", "xsize", "ysize", "type", "bands", "pixelsize", "linesize", "buf",
+                 "palette", "readonly", "__weakref__")
+
+    def __init__(self, mode: str, size: tuple[int, int], zero: bool = True, buf: Buffer | None = None):
+        try:
+            self.type, self.bands, px = MODES[mode]
+        except KeyError:
+            raise ValueError("unrecognized image mode") from None
+        x, y = size
+        if x < 0 or y < 0:
+            raise ValueError("bad image size")
+        if x > (2**31 - 1) // 4 - 1:
+            raise MemoryError
+        self.mode, self.xsize, self.ysize, self.size = mode, x, y, (x, y)
+        self.pixelsize, self.linesize = px, x * px
+        self.palette = Palette("RGB") if mode in ("P", "PA") else None
+        self.readonly = 0
+        self.buf = Buffer(x * px * y, zero) if buf is None else buf
+
+    # -- memory ---------------------------------------------------------------
+    @property
+    def nbytes(self) -> int:
+        return self.linesize * self.ysize
+
+    @property
+    def rptr(self) -> int:
+        """Address for reading."""
+        return self.buf.ptr
+
+    def wptr(self) -> int:
+        """Address for writing in place. Splits from any copy that shares the buffer."""
+        buf = self.buf
+        if buf.shares > 1:
+            new = Buffer(self.nbytes)
+            ctypes.memmove(new.ptr, buf.ptr, self.nbytes)
+            buf.shares -= 1
+            self.buf = new
+            return new.ptr
+        return buf.ptr
+
+    def like(self, mode: str | None = None, size: tuple[int, int] | None = None) -> ImagingCore:
+        """A new image to write a result into. Its pixels start undefined."""
+        return ImagingCore(mode or self.mode, size or self.size, zero=False)
+
+    def view(self) -> memoryview:
+        """Read-only bytes of the whole raster. Valid while this image is alive and unwritten."""
+        return memoryview((ctypes.c_char * self.nbytes).from_address(self.buf.ptr)).cast("B").toreadonly()
+
+    def __del__(self):
+        buf = getattr(self, "buf", None)
+        if buf is not None:
+            buf.shares -= 1
+
+    # -- the few things every domain needs ------------------------------------
+    def copy(self) -> ImagingCore:
+        buf = self.buf
+        if buf.owner is not None:  # borrowed memory can change under us
+            new = self.like()
+            ctypes.memmove(new.buf.ptr, buf.ptr, self.nbytes)
+        else:
+            buf.shares += 1
+            new = ImagingCore(self.mode, self.size, buf=buf)
+        if self.palette is not None:
+            new.palette = self.palette.copy()
+        return new
+
+    def isblock(self) -> bool:
+        return True
+
+    @property
+    def ptr(self):
+        """A capsule for C extensions built against Pillow; see `cstruct`."""
+        from .cstruct import capsule
+
+        return capsule(self)
+
+
+def new(mode: str, size: tuple[int, int]) -> ImagingCore:
+    return ImagingCore(mode, size)
+
+
+def install(cls, module) -> None:
+    module.ImagingCore = cls
+    module.new = new
+    module.new_block = new
