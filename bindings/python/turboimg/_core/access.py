@@ -1,9 +1,10 @@
 """Single pixels and sequences of them: getpixel, putpixel, `load()[x, y]`, putdata, iteration.
 
-One pixel never crosses into the engine. Single-band images are read through a two-dimensional
-memoryview indexed `[x, y]`, which does the bounds check and the unpacking in C; the rest go
-through `struct`. Those views are built on first use and kept on the image until its buffer
-changes. Anything unusual (floats for coordinates, colours to clip, errors) takes the slow path.
+One pixel never crosses into the engine. An image is read through a two-dimensional memoryview
+indexed `[x, y]`, which does the bounds check, the negative positions and the unpacking in C.
+Colours of several bands come out as one 32-bit word. The view is built on first use and kept on the
+image until its buffer changes. Anything unusual (floats for coordinates, colours to clip, errors)
+takes the slow path.
 """
 from __future__ import annotations
 
@@ -22,30 +23,26 @@ from .pointers import Pinned, PyBufferStruct
 
 _view_of = ctypes.pythonapi.PyMemoryView_FromBuffer
 _view_of.restype, _view_of.argtypes = py_object, (c_void_p,)
-_FORMAT = {"1": b"B", "L": b"B", "P": b"B", "I": b"i", "F": b"f", "I;16": b"H", "I;16L": b"H", "I;16N": b"H"}
+_FORMAT = {FLOAT32: b"f", I16: b"H"}
+_BYTES = {1: b"B", 4: b"i"}
 _CODES = {1: "B", 2: "BxxB", 3: "BBBx", 4: "BBBB"}
-_READ = {k: struct.Struct(v).unpack_from for k, v in _CODES.items()}
-_READ_BIG = struct.Struct(">H").unpack_from
-_WRITE = struct.Struct("<I").pack_into
+_pack = struct.Struct("BBBB").pack
+_word = struct.Struct("<I").unpack
 
 
 class Cells:
-    """Views of one image's pixels. `grid[x, y]` works for one-band images; `flat` is the bytes."""
+    """A view of one image's pixels, `grid[x, y]`."""
 
-    __slots__ = ("buf", "grid", "flat")
+    __slots__ = ("buf", "grid")
 
     def __init__(self, im):
+        px = im.pixelsize
         self.buf = im.buf
-        n = im.nbytes
-        self.flat = memoryview((ctypes.c_char * n).from_address(im.buf.ptr)).cast("B")
-        fmt = _FORMAT.get(im.mode)
-        self.grid = None
-        if fmt and n:
-            px = im.pixelsize
-            shape = (c_ssize_t * 4)(im.xsize, im.ysize, px, im.linesize)
-            at = ctypes.addressof(shape)
-            view = PyBufferStruct(im.buf.ptr, None, n, px, 0, 2, fmt, at, at + 16, None, None)
-            self.grid = _view_of(ctypes.addressof(view))  # copies shape and strides
+        fmt = _FORMAT.get(im.type) or (b"I" if im.bands > 1 else _BYTES[px])
+        shape = (c_ssize_t * 4)(im.xsize, im.ysize, px, im.linesize)
+        at = ctypes.addressof(shape)
+        view = PyBufferStruct(im.buf.ptr, None, im.nbytes, px, 0, 2, fmt, at, at + 16, None, None)
+        self.grid = _view_of(ctypes.addressof(view))  # copies shape and strides
 
 
 def cells(im) -> Cells:
@@ -87,26 +84,24 @@ def _xy(im, xy) -> tuple[int, int]:
 
 def _read(im, x: int, y: int):
     x, y = _position(im, x, y)
-    c = cells(im)
-    if c.grid is not None:
-        return c.grid[x, y]
-    if im.type == I16:
-        return _READ_BIG(c.flat, y * im.linesize + x * 2)[0]
-    return _READ[im.bands](c.flat, y * im.linesize + x * 4)
+    v = cells(im).grid[x, y]
+    if im.bands > 1:
+        return _SPLIT[im.bands](v)
+    return v >> 8 | (v & 255) << 8 if im.mode == "I;16B" else v
 
 
 def _write(im, x: int, y: int, ink: int) -> None:
     if im.buf.shares > 1:
         im.wptr()
-    flat = cells(im).flat
-    at = y * im.linesize + x * im.pixelsize
-    if im.pixelsize == 4:
-        _WRITE(flat, at, ink)
+    if im.type == I16:
+        ink = (ink & 255) << 8 | ink >> 8 if im.mode == "I;16B" else ink
     elif im.pixelsize == 1:
-        flat[at] = ink & 255
-    else:
-        big = im.mode == "I;16B"
-        flat[at + big], flat[at + 1 - big] = ink & 255, ink >> 8 & 255
+        ink &= 255
+    elif im.type == FLOAT32:
+        ink = struct.unpack("<f", struct.pack("<I", ink))[0]
+    elif im.bands == 1:
+        ink = (ink + 2**31 & 0xFFFFFFFF) - 2**31
+    cells(im).grid[x, y] = ink
 
 
 # -- colours -----------------------------------------------------------------
@@ -239,59 +234,84 @@ class _OneBand(PixelAccess):
         _slow_set(self, xy, color)
 
 
-class _FourByte(PixelAccess):
-    __slots__ = ("_flat", "_w", "_h", "_line")
-    _get = None
-
-    def _bind(self, c) -> None:
-        im = self.im
-        self._buf, self._flat, self._w, self._h, self._line = c.buf, c.flat, im.xsize, im.ysize, im.linesize
-
+def _setter(word):
     def __setitem__(self, xy, color):
         buf = self._buf
-        if buf is self.im.buf and buf.shares == 1 and not self.readonly and xy.__class__ is color.__class__ is tuple:
+        if buf is self.im.buf and buf.shares == 1 and not self.readonly and color.__class__ is tuple:
             try:
-                x, y = xy
-                if 0 <= x < self._w and 0 <= y < self._h:
-                    self._put(self._flat, y * self._line + x * 4, *color)
-                    return
+                self._grid[xy] = word(*color)
+                return
             except Exception:  # noqa: BLE001, S110
                 pass
         _slow_set(self, xy, color)
 
+    return __setitem__
 
-def _reader(bands: int):
-    get = _READ[bands]
+
+class _Bands(PixelAccess):
+    """Several bands: the grid holds whole words."""
+
+    __slots__ = ()
+
+    def _bind(self, c) -> None:
+        self._buf, self._grid = c.buf, c.grid
+
+
+class _TwoBands(_Bands):
+    __slots__ = ()
 
     def __getitem__(self, xy):
-        if self._buf is self.im.buf and xy.__class__ is tuple:
+        if self._buf is self.im.buf:
             try:
-                x, y = xy
-                if 0 <= x < self._w and 0 <= y < self._h:
-                    return get(self._flat, y * self._line + x * 4)
+                v = self._grid[xy]
+                return v & 255, v >> 24
             except Exception:  # noqa: BLE001, S110
                 pass
         return _slow_get(self, xy)
 
-    return __getitem__
+    __setitem__ = _setter(lambda v, a: _word(_pack(v, v, v, a))[0])
 
 
-def _put3(flat, at, r, g, b, a=255, _pack=struct.Struct("BBBB").pack_into):
-    _pack(flat, at, r, g, b, a)
+class _ThreeBands(_Bands):
+    __slots__ = ()
+
+    def __getitem__(self, xy):
+        if self._buf is self.im.buf:
+            try:
+                v = self._grid[xy]
+                return v & 255, v >> 8 & 255, v >> 16 & 255
+            except Exception:  # noqa: BLE001, S110
+                pass
+        return _slow_get(self, xy)
+
+    __setitem__ = _setter(lambda r, g, b, a=255: _word(_pack(r, g, b, a))[0])
 
 
-def _put2(flat, at, v, a, _pack=struct.Struct("BBBB").pack_into):
-    _pack(flat, at, v, v, v, a)
+class _FourBands(_Bands):
+    __slots__ = ()
+
+    def __getitem__(self, xy):
+        if self._buf is self.im.buf:
+            try:
+                v = self._grid[xy]
+                return v & 255, v >> 8 & 255, v >> 16 & 255, v >> 24
+            except Exception:  # noqa: BLE001, S110
+                pass
+        return _slow_get(self, xy)
+
+    __setitem__ = _ThreeBands.__setitem__
 
 
-_KINDS = {
-    bands: type("PixelAccess", (_FourByte,), {"__slots__": (), "__getitem__": _reader(bands), "_put": staticmethod(put)})
-    for bands, put in ((2, _put2), (3, _put3), (4, _put3))
+_SPLIT = {
+    2: lambda v: (v & 255, v >> 24),
+    3: lambda v: (v & 255, v >> 8 & 255, v >> 16 & 255),
+    4: lambda v: (v & 255, v >> 8 & 255, v >> 16 & 255, v >> 24),
 }
+_KINDS = {2: _TwoBands, 3: _ThreeBands, 4: _FourBands}
 
 
 def pixel_access(self, readonly=0) -> PixelAccess:
-    if self.pixelsize == 4 and self.bands > 1:
+    if self.bands > 1:
         return _KINDS[self.bands](self, readonly)
     return (PixelAccess if self.mode == "I;16B" else _OneBand)(self, readonly)
 
@@ -301,13 +321,10 @@ def getpixel(self, *args):
         raise TypeError("argument 1 must be sequence of length 2")
     xy = args[0]
     c = self.cells
-    if c is not None and c.buf is self.buf and xy.__class__ is tuple:
+    if c is not None and c.buf is self.buf and self.mode != "I;16B":
         try:
-            if c.grid is not None:
-                return c.grid[xy]
-            x, y = xy
-            if 0 <= x < self.xsize and 0 <= y < self.ysize and self.pixelsize == 4:
-                return _READ[self.bands](c.flat, y * self.linesize + x * 4)
+            v = c.grid[xy]
+            return v if self.bands == 1 else _SPLIT[self.bands](v)
         except Exception:  # noqa: BLE001, S110
             pass
     return _read(self, *_xy(self, xy))
@@ -344,9 +361,11 @@ def item(self, i: int):
     if i < 0:
         i += self.xsize * self.ysize
     w = self.xsize
-    if w <= 0 or i < 0:
+    if w <= 0:
         raise IndexError("image index out of range")
-    return _read(self, i % w, i // w)
+    # C's division rounds towards zero, and `_read` counts negative positions from the far edge.
+    y = abs(i) // w * (-1 if i < 0 else 1)
+    return _read(self, i - y * w, y)
 
 
 def iterate(self):

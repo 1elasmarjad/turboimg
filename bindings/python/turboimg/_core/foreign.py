@@ -193,7 +193,7 @@ def _array(length: int, buffers, keep, child=None) -> ArrowArray:
 
 def arrow_c_array(self, requested_schema=None):
     """The pixels themselves, not a copy. A later write to the image leaves them as they are."""
-    schema = arrow_c_schema(self)
+    _check_layout(self)
     n = self.xsize * self.ysize
     if self.buf.stable:
         ptr, keep = self.buf.ptr, Lease(self.buf)
@@ -203,7 +203,7 @@ def arrow_c_array(self, requested_schema=None):
         a = _array(n, [None, ptr if n else None], keep)
     else:
         a = _array(n, [None], keep, child=_array(n * 4, [None, ptr if n else None], keep))
-    return schema, _capsule(a, _ARRAY, _destroy_array)
+    return _capsule(a, _ARRAY, _destroy_array)
 
 
 def new_arrow(mode: str, size, schema_capsule, array_capsule) -> ImagingCore:

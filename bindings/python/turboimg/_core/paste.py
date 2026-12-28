@@ -49,7 +49,7 @@ def paste(self, source, box, mask=None) -> None:
     whole = kind == _COPY and (w, h) == self.size
     if not image:
         _fill_box(self, ink, kind, mask, x, y, sx, sy, w, h, whole)
-    elif whole and source.buf.stable:
+    elif whole and source.size == self.size and source.buf.stable:
         self.adopt(source.buf)
     else:
         _paste_box(self, source, kind, mask, x, y, sx, sy, w, h)
@@ -207,8 +207,7 @@ def offset(self, xoffset: int, yoffset: int) -> ImagingCore:
     out = _with_palette(self.like(), self)
     w, h = self.size
     if w and h:
-        # C's remainder takes the sign of the left side; adding the size again lands in range.
-        dx, dy = index(xoffset) % w, index(yoffset) % h
+        dx, dy = -index(xoffset) % w, -index(yoffset) % h
         check(lib.ti_roll(self.buf.ptr, self.nbytes, self.linesize, h, dx * self.pixelsize, dy, out.buf.ptr, out.nbytes))
     return out
 
@@ -241,6 +240,8 @@ def getband(self, band: int) -> ImagingCore:
 
 
 def split(self) -> tuple[ImagingCore, ...]:
+    if self.type != UINT8:
+        raise ValueError("image has wrong mode")
     if self.bands == 1:
         return (self.copy(),)
     n = self.xsize * self.ysize

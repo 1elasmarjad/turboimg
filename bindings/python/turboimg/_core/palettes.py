@@ -25,7 +25,7 @@ def putpalette(self, mode: str, rawmode: str, data) -> None:
     if size > 256:
         raise ValueError("invalid palette size")
     if mode not in ("RGB", "RGBA", "CMYK"):
-        raise ValueError("unrecognized image mode")
+        raise ValueError("image has wrong mode")
     pal = Palette(mode)
     pal.size = size
     if rawmode in _SAME:
