@@ -74,20 +74,35 @@ priv fn style(a: Axis, from: u64, to: u64) -> Style {
     Style { from, to, digits, drop }
 }
 
-@inline
+/// The digits of four weights, four bytes to a word: all first digits, all second ones, all third ones.
+@inline(always)
 @overflow(wrap)
+priv fn four_digits(k: simd<i32, 4>, drop: i32) -> [i32; 4] {
+    // Adding 128 to each byte makes the carries that signed digits need; flipping the top bits takes it off.
+    let half = std.simd.i32x4.splat(0x80_8080)
+    let bytes = [0u8; 16]
+    (((k >> std.simd.i32x4.splat(drop)) + half) ^ half).store(mut bytes, 0)
+    std.simd.u8x16.swizzle(std.simd.u8x16.load(bytes, 0), std.simd.u8x16.from_array([0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]))
+        .store(mut bytes, 0)
+    std.simd.i32x4.load(bytes, 0).to_array()
+}
+
+/// Appends the window with the weights `k` after `pad` zeros, as `taps` taps.
+@inline
 priv fn push_digits(mut words: Vec<i32>, k: [i32], pad: u64, taps: u64, block: u64, p: Style) {
     let t: u64 = 0
     while t < taps {
-        let word = [0i32; 12]
-        for i in 0..block {
-            let v = if t + i < pad || t + i - pad >= k.len() { 0 } else { k[t + i - pad] >> p.drop }
-            let at: i32 = (i % 4).to_i32() * 8
-            for d in 0..3 {
-                let low = (v << 24) >> 24
-                word[d * 4 + i / 4] = word[d * 4 + i / 4] | ((low & 255) << at)
-                v = (v - low) >> 8
+        let word = [0i32; 16]
+        for q in 0..block / 4 {
+            let at = t + q * 4
+            let d = if at >= pad && at - pad + 4 <= k.len() { four_digits(std.simd.i32x4.load_slice(k, at - pad), p.drop) } else {
+                let four = [0i32; 4]
+                for i in 0..4 { if at + i >= pad && at + i - pad < k.len() { four[i] = k[at + i - pad] } }
+                four_digits(std.simd.i32x4.from_array(four), p.drop)
             }
+            word[q] = d[0]
+            word[4 + q] = d[1]
+            word[8 + q] = d[2]
         }
         for d in 0..p.digits { for i in 0..block / 4 { words.push(word[d * 4 + i]) } }
         t += block
