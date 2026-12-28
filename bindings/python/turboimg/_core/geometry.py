@@ -16,6 +16,8 @@ _INT_MAX = 2**31 - 1
 _NEAREST = 0
 # filter -> how far it reaches, for Pillow's own size limit
 _REACH = {4: 0.5, 2: 1.0, 5: 1.0, 3: 2.0, 1: 3.0, 6: 2.5, 7: 4.5}
+# Tests set this to 256, which keeps the engine to the kernels every CPU can run
+_PLAIN = 0
 # Which channels a kernel writes, by number of bands. The others come out as zero.
 _KEEP = {1: 0xFFFFFFFF, 2: 0xFF0000FF, 3: 0x00FFFFFF, 4: 0xFFFFFFFF}
 
@@ -102,7 +104,7 @@ def resize(self, size, resample=_NEAREST, box=None):
     room = out.linesize * self.ysize if ysize * 2 < self.ysize and self.ysize > 64 else 0
     scratch = Buffer(room)
     check(lib.ti_resample(
-        self.buf.ptr, self.nbytes, self.xsize, self.ysize, self.pixelsize, _kind(self), _KEEP[self.bands], resample,
+        self.buf.ptr, self.nbytes, self.xsize, self.ysize, self.pixelsize, _kind(self), _KEEP[self.bands], resample + _PLAIN,
         x0, y0, x1, y1, scratch.ptr, room, out.buf.ptr, out.nbytes, xsize, ysize))
     return out
 

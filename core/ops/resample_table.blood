@@ -12,8 +12,12 @@ pub struct Table {
     pub at: Vec<u32>
     /// For groups of 2 and 4: `high01 low01 high23 low23 ..`. For groups of 8: `high01 .. high67 low01 .. low67`.
     pub words: Vec<i32>
-    /// False when every `low` is zero, which halves the work.
+    /// The windows `left..right` are those of [[Axis.middle]]. `low` is false when every low part in them is
+    /// zero, which halves the work there; `rim_low` says the same for the others.
+    pub left: u64
+    pub right: u64
     pub low: bool
+    pub rim_low: bool
     /// False when the windows don't fit the axis or a weight needs more than 24 bits.
     pub usable: bool
 }
@@ -39,7 +43,16 @@ priv fn push_window(mut words: Vec<i32>, k: [i32], pad: u64, taps: u64, group: u
 }
 
 pub fn no_table() -> Table {
-    Table { taps: 0, start: Vec.new(), at: Vec.new(), words: Vec.new(), low: false, usable: false }
+    Table { taps: 0, start: Vec.new(), at: Vec.new(), words: Vec.new(), left: 0, right: 0, low: false, rim_low: false, usable: false }
+}
+
+/// Whether any weight of the outputs `from..to` has a low part.
+priv fn any_low(a: Axis, from: u64, to: u64) -> bool {
+    for i in from..to {
+        let k = a.at[i].to_u64()
+        for w in a.fixed.view_of()[k..k + a.count[i].to_u64()] { if (w & 255) != 0 { return true } }
+    }
+    false
 }
 
 /// `inside` keeps every padded window within `len` source positions by moving it left. The vertical
@@ -47,17 +60,17 @@ pub fn no_table() -> Table {
 pub fn table(a: Axis, len: u64, group: u64, inside: bool) -> Table {
     let taps = (std.num.max(a.widest.to_u64(), 1) + group - 1) / group * group
     let n = a.start.len()
-    let low = false
     let usable = a.fixed.len() > 0 && (!inside || taps <= len)
     for k in a.fixed {
-        if (k & 255) != 0 { low = true }
         if k >= 8_388_608 || k < -8_388_608 { usable = false }
     }
+    if !usable { return no_table() }
+    let (left, right) = a.middle()
     let t = Table {
         taps, start: Vec.with_capacity(n), at: Vec.with_capacity(n),
-        words: Vec.with_capacity(if usable { a.fixed.len() + taps * 4 } else { 0 }), low, usable,
+        words: Vec.with_capacity(a.fixed.len() + taps * 4), left, right,
+        low: any_low(a, left, right), rim_low: any_low(a, 0, left) || any_low(a, right, n), usable,
     }
-    if !usable { return t }
     let seen: Vec<u32> = Vec.filled(a.fixed.len() + 1, std.u32.MAX)
     let fixed = a.fixed.view_of()
     for i in 0..n {

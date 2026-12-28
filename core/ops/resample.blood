@@ -60,16 +60,16 @@ priv fn batch(j: Job) -> u64 { if j.kind == BYTES { 2 } else { 4 } }
 @inline
 priv fn weave_bytes(j: Job) -> u64 { if j.kind == BYTES { 0 } else { j.w * 16 } }
 
-/// Rough nanoseconds to squeeze one row.
+/// Rough nanoseconds to squeeze one row. The machine code takes about half as long as the other kernels.
 priv fn squeeze_cost(j: Job, p: Pass) -> u64 {
     let taps = p.axis.widest.to_u64()
-    if j.kind == BYTES { j.out_w * (taps + 6) * j.px / 32 + 1 } else { (j.w + j.out_w * (taps + 4)) / 6 + 1 }
+    if j.kind == BYTES { j.out_w * (taps + 6) * j.px / (if p.d.usable { 64 } else { 32 }) + 1 } else { (j.w + j.out_w * (taps + 4)) / 6 + 1 }
 }
 
 /// Rough nanoseconds to blend one row of `n` bytes.
 priv fn blend_cost(j: Job, n: u64, p: Pass) -> u64 {
     let taps = p.axis.widest.to_u64()
-    if j.kind == BYTES { n * (taps + 2) / 64 + 1 } else { n * (taps + 2) / 24 + 1 }
+    if j.kind == BYTES { n * (taps + 2) / (if p.d.usable { 128 } else { 64 }) + 1 } else { n * (taps + 2) / 24 + 1 }
 }
 
 /// Squeezes one batch of rows from the byte offsets `from` in `src` to `to` in `dst`.
@@ -145,7 +145,8 @@ priv fn blend(src: [u8], at: Shelf, j: Job, p: Pass, y: u64, keep: u32, mut rows
         let s = p.t.start[y].to_u64()
         push_rows(at, s, p.t.taps, mut rows)
         let k = p.t.at[y].to_u64()
-        blend_rows(src, rows.view_of(), p.t.words.view_of()[k..k + p.t.taps], p.t.low, keep, mut dst)
+        let low = if y >= p.t.left && y < p.t.right { p.t.low } else { p.t.rim_low }
+        blend_rows(src, rows.view_of(), p.t.words.view_of()[k..k + p.t.taps], low, keep, mut dst)
         return
     }
     let s = axis.start[y].to_u64()

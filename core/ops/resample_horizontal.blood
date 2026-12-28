@@ -59,20 +59,22 @@ priv fn four4(a: [u8], b: [u8], t: Table, quads: u64, low: bool, s: [u32], o: [u
 
 @inline(always)
 @overflow(wrap)
-priv fn both4(a: [u8], b: [u8], t: Table, quads: u64, low: bool, keep: u32, mut dst: [u8], da: u64, db: u64) {
-    let n = t.start.len()
+priv fn both4(a: [u8], b: [u8], t: Table, from: u64, to: u64, quads: u64, low: bool, keep: u32, mut dst: [u8], da: u64, db: u64) {
+    let start = t.start.view_of()[from..to]
+    let at = t.at.view_of()[from..to]
+    let n = start.len()
     let mask = i32_as_u8(std.simd.i32x8.splat(keep.to_i32()))
     let fours = n / 4
     let buf = [0u8; 32]
     for i in 0..fours {
-        let v = four4(a, b, t, quads, low, t.start.view_of()[i * 4..i * 4 + 4], t.at.view_of()[i * 4..i * 4 + 4]) & mask
+        let v = four4(a, b, t, quads, low, start[i * 4..i * 4 + 4], at[i * 4..i * 4 + 4]) & mask
         v.store(mut buf, 0)
         std.simd.u8x16.load(buf, 0).store(mut dst, da + i * 16)
         std.simd.u8x16.load(buf, 16).store(mut dst, db + i * 16)
     }
     let i = fours * 4
     if i < n {
-        let v = four4(a, b, t, quads, low, t.start.view_of()[i..n], t.at.view_of()[i..n]) & mask
+        let v = four4(a, b, t, quads, low, start[i..n], at[i..n]) & mask
         v.store(mut buf, 0)
         for x in 0..(n - i) * 4 {
             dst[da + i * 4 + x] = buf[x]
@@ -82,20 +84,31 @@ priv fn both4(a: [u8], b: [u8], t: Table, quads: u64, low: bool, keep: u32, mut 
 }
 
 @inline(always)
-priv fn sized4(a: [u8], b: [u8], t: Table, low: bool, keep: u32, mut dst: [u8], da: u64, db: u64) {
+priv fn sized4(a: [u8], b: [u8], t: Table, from: u64, to: u64, low: bool, keep: u32, mut dst: [u8], da: u64, db: u64) {
     let quads = t.taps / 4
-    if quads == 1 { both4(a, b, t, 1, low, keep, mut dst, da, db) }
-    else if quads == 2 { both4(a, b, t, 2, low, keep, mut dst, da, db) }
-    else if quads == 3 { both4(a, b, t, 3, low, keep, mut dst, da, db) }
-    else if quads == 4 { both4(a, b, t, 4, low, keep, mut dst, da, db) }
-    else if quads > 4 { both4(a, b, t, quads, low, keep, mut dst, da, db) }
+    if quads == 1 { both4(a, b, t, from, to, 1, low, keep, mut dst, da, db) }
+    else if quads == 2 { both4(a, b, t, from, to, 2, low, keep, mut dst, da, db) }
+    else if quads == 3 { both4(a, b, t, from, to, 3, low, keep, mut dst, da, db) }
+    else if quads == 4 { both4(a, b, t, from, to, 4, low, keep, mut dst, da, db) }
+    else if quads > 4 { both4(a, b, t, from, to, quads, low, keep, mut dst, da, db) }
+}
+
+@inline
+priv fn stretch4(a: [u8], b: [u8], t: Table, from: u64, to: u64, low: bool, keep: u32, mut dst: [u8], da: u64, db: u64) {
+    if from == to { return }
+    if low { sized4(a, b, t, from, to, true, keep, mut dst, da + from * 4, db + from * 4) }
+    else { sized4(a, b, t, from, to, false, keep, mut dst, da + from * 4, db + from * 4) }
 }
 
 /// Resamples rows `a` and `b` of 4-byte pixels into `dst` at `da` and `db`. The two may be the same row.
 pub fn squeeze4(a: [u8], b: [u8], t: Table, keep: u32, mut dst: [u8], da: u64, db: u64) {
     // Same length, so that one check covers a window of both.
     let c = b[0..a.len()]
-    if t.low { sized4(a, c, t, true, keep, mut dst, da, db) } else { sized4(a, c, t, false, keep, mut dst, da, db) }
+    let n = t.start.len()
+    if t.low == t.rim_low { stretch4(a, c, t, 0, n, t.low, keep, mut dst, da, db); return }
+    stretch4(a, c, t, 0, t.left, t.rim_low, keep, mut dst, da, db)
+    stretch4(a, c, t, t.left, t.right, t.low, keep, mut dst, da, db)
+    stretch4(a, c, t, t.right, n, t.rim_low, keep, mut dst, da, db)
 }
 
 @inline(always)
@@ -182,5 +195,5 @@ priv fn both1(a: [u8], b: [u8], t: Table, low: bool, mut dst: [u8], da: u64, db:
 
 /// [[squeeze4]] for 1-byte pixels. The table must use groups of 8.
 pub fn squeeze1(a: [u8], b: [u8], t: Table, mut dst: [u8], da: u64, db: u64) {
-    if t.low { both1(a, b, t, true, mut dst, da, db) } else { both1(a, b, t, false, mut dst, da, db) }
+    if t.low || t.rim_low { both1(a, b, t, true, mut dst, da, db) } else { both1(a, b, t, false, mut dst, da, db) }
 }

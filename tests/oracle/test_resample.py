@@ -4,10 +4,17 @@ import PIL.Image
 import pytest
 import turboimg.Image
 from parity import both, same
+from turboimg._core import geometry
 
 FILTERS = [f for f in PIL.Image.Resampling if f != PIL.Image.Resampling.NEAREST]
 MODES = ["L", "I", "F", "I;16", "I;16B", "LA", "La", "RGB", "RGBA", "RGBX", "RGBa", "CMYK", "YCbCr", "LAB", "HSV"]
 RNG = np.random.default_rng(5)
+
+
+@pytest.fixture(autouse=True, params=[0, 256], ids=["fastest", "plain"])
+def kernels(request, monkeypatch):
+    """Once with the machine code for newer CPUs, if this is one, and once without."""
+    monkeypatch.setattr(geometry, "_PLAIN", request.param)
 
 
 def pair(mode, size, seed=0):
@@ -39,6 +46,17 @@ def test_tiny(mode, how):
     for size in [(1, 1), (1, 9), (9, 1), (2, 3), (5, 5)]:
         for out in [(1, 1), (2, 2), (7, 1), (1, 7), (40, 3), (3, 40), (33, 35)]:
             check(mode, size, out, how, seed=sum(size))
+
+
+@pytest.mark.parametrize("how", FILTERS)
+@pytest.mark.parametrize("mode", ["L", "RGB", "RGBX"])
+def test_round_ratios(mode, how):
+    """Their weights are short, except where the image edge cuts the filter off."""
+    for w, h in [(160, 96), (163, 99), (48, 200), (17, 33)]:
+        for up, down in [(1, 2), (1, 4), (1, 8), (2, 1), (4, 1), (3, 2), (2, 3), (3, 4)]:
+            x, y = (v // down * down for v in (w, h))
+            if x and y:
+                check(mode, (x, y), (x * up // down, y * up // down), how)
 
 
 @pytest.mark.parametrize("how", FILTERS)
