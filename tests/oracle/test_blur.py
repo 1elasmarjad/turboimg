@@ -6,7 +6,7 @@ import PIL.ImageFilter
 import pytest
 import turboimg.Image
 import turboimg.ImageFilter
-from parity import SIZES, both, same
+from parity import both, same, SIZES, words
 
 BLUR_MODES = ("L", "LA", "La", "RGB", "RGBA", "RGBa", "RGBX", "CMYK")
 RADII = (0, 0.1, 0.5, 0.999, 1, 1.3, 2, 5, 7.25, 31, 62.9, 63, 64, 127, 128, 128.7, 129, 300, 5000)
@@ -18,7 +18,7 @@ def core(im, name, *args):
     try:
         r = getattr(im.im, name)(*args)
     except Exception as e:  # noqa: BLE001
-        return type(e), str(e)
+        return type(e), words(e)
     raw = {"RGB": "RGBX", "LA": "LA"}.get(r.mode, r.mode)
     return r.mode, r.size, im._new(r).tobytes("raw", raw)
 

@@ -11,6 +11,7 @@ import operator
 from array import array
 from ctypes import byref, c_double, c_float, c_int32, c_uint8, c_uint32, c_uint64
 
+from . import plan as planner
 from .buffers import Buffer
 from .image import FLOAT32, I16, INT32, UINT8, ImagingCore
 from .native import check, lib
@@ -40,6 +41,9 @@ def _mismatch() -> ValueError:
 
 # -- chops -------------------------------------------------------------------------------------
 def chop_invert(self):
+    out = planner.invert(self)
+    if out is not None:
+        return out
     out = self.like()
     n = self.nbytes
     check(lib.ti_invert(self.buf.ptr, n, self.linesize, self.ysize, out.buf.ptr, n))
@@ -53,6 +57,10 @@ def _chop(a, b, op, scale=1.0, offset=0, bilevel=False):
     if a.type != b.type or a.bands != b.bands:
         raise _mismatch()
     if a.size == b.size:
+        if not bilevel:
+            out = planner.combine(a, b, lambda x, y, z: check(lib.ti_chop(op, scale, offset, x, 1024, 1024, y, 1024, 1024, 1024, 1, z, 1024)))
+            if out is not None:
+                return out
         out = a.like()
     else:
         out = a.like(size=(min(a.xsize, b.xsize), min(a.ysize, b.ysize)))
@@ -98,6 +106,9 @@ def blend(im1, im2, alpha=0.5):
         return im1.copy()
     if alpha == 1.0:
         return im2.copy()
+    out = planner.combine(im1, im2, lambda x, y, z: check(lib.ti_blend(x, 1024, y, 1024, alpha, 1024, 1, z, 1024)))
+    if out is not None:
+        return out
     out, n = im1.like(), im1.nbytes
     check(lib.ti_blend(im1.buf.ptr, n, im2.buf.ptr, n, alpha, im1.linesize, im1.ysize, out.buf.ptr, n))
     return out

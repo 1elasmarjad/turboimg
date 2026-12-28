@@ -54,7 +54,8 @@ Rows are contiguous: `stride = width * pixelsize`. `1`/`L`/`P` 1 byte (`1` store
 - Return `turboimg.OK` (1). A trap returns 0 by itself, errors are negative (`core/status.blood`), and Python calls `check()`.
 - Validate every length and dimension against the slice before touching pixels. Bad input returns `BAD_ARG`; it never traps.
 - `[u8]` crosses as `(ptr, size_t)`; `mut` slices must not overlap any other. For in-place work take one `mut` slice.
-- Wrap work in `provide { std.tasks.PoolTasks } { .. }`. The pool lives between calls: dispatch costs about 1 µs.
+- Wrap work in `provide { std.tasks.PoolTasks } { .. }`. The pool lives between calls: dispatch costs about
+  1 µs while it is awake but 100-300 µs after a few idle ms, so keep jobs under about 150 µs on one thread.
 - The caller owns every buffer. Return variable-size output through a caller buffer with a safe bound and a length.
 - Engine functions hold no global state.
 
@@ -77,14 +78,29 @@ Rows are contiguous: `stride = width * pixelsize`. `1`/`L`/`P` 1 byte (`1` store
 - A `simd<bool>` carried around a loop is slow; carry 0/1 vectors. `swizzle` works within each 16-byte half.
 - Fixed-size arrays with masked offsets need no bounds checks. `mut px[a..b]` is legal only as an argument.
 - `par_for_chunks_mut` gives one output slice: put planes in one buffer. `provide PoolTasks` belongs in `@export` functions only.
+- Memory-bound kernels peak at 4-8 threads: wrap them in `turboimg.par.LightTasks`.
+- Cut the rows of a window into equal-length slices held in plain locals, and one bounds check covers them all.
+- Matching on a constant inside an inlined generic multiplies compile time. Unreferenced functions aren't type-checked.
+- A plain u16 high-multiply loop becomes `vpmulhuw`. Saturating f64 to i32 doesn't vectorize: add 1.5*2^52 instead.
+- Loads exactly 4096 bytes from recent stores stall. GNU `as` splits macro arguments at spaces: write `4*\D`.
 - Blood's `sin`/`cos`/`pow` differ from libm in the last bit; where Pillow uses them, match libm.
 - Waking the pool costs 40 us or more and one core copies about 25 GB/s, so a copy under 3 MB stays on one thread.
+
+## The planner
+
+`_core/plan.py` lets an image wait as one colour, or as a table look-up over another image. `point`, `invert`, `blend` and the
+chops merge such plans instead of running them, and reading `im.buf` does the work. `TURBOIMG_PLAN=0` turns it off; test both ways.
 
 ## The connector
 
 `bindings/python/src/connector.c` replaces ctypes' 280 ns per call with about 40. It is optional, uses only Python's
 stable ABI and holds no image logic. Test both ways: `TURBOIMG_CONNECTOR=0` goes through ctypes. Keep a name on any
 temporary whose address you pass.
+
+## Windows
+
+Build with `tools/windows/build.ps1`, then run `python -m pytest tests/oracle` with `PYTHONPATH=bindings/python`. The few places
+where Pillow itself differs there are listed with reasons in `tests/oracle/conftest.py`; turboimg gives the Linux result everywhere.
 
 ## House rules
 

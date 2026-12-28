@@ -7,7 +7,7 @@ import PIL.ImageFilter
 import pytest
 import turboimg.Image
 import turboimg.ImageFilter
-from parity import SIZES, both, same
+from parity import both, same, SIZES, words
 from test_blur import check
 
 BYTE_MODES = ("1", "L", "LA", "La", "RGB", "RGBA", "RGBX", "RGBa", "CMYK", "YCbCr", "LAB", "HSV")
@@ -18,7 +18,7 @@ def filtered(im, F, name, *args):
     try:
         r = im.filter(getattr(F, name)(*args))
     except Exception as e:  # noqa: BLE001
-        return type(e), str(e)
+        return type(e), words(e)
     raw = {"RGB": "RGBX"}.get(r.mode, r.mode)
     return r.mode, r.size, r.tobytes("raw", raw)
 

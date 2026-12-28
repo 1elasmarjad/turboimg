@@ -15,7 +15,7 @@ import turboimg.Image as OurImage
 import turboimg.ImageDraw as OurDraw
 import turboimg.ImageFont as OurFont
 import turboimg.ImagePath as OurPath
-from parity import both, same
+from parity import both, same, words
 
 MODES = ("1", "L", "P", "I", "F", "I;16", "I;16L", "I;16B", "LA", "PA", "RGB", "RGBA", "RGBX", "RGBa", "CMYK", "YCbCr",
          "LAB", "HSV")
@@ -31,7 +31,7 @@ def outcome(f, *args):
     except Exception as e:  # noqa: BLE001
         # Python words a wrong number of arguments differently for a method written in C, and
         # Pillow's SystemErrors (it returns a result with an exception set) name an address.
-        text = str(e)
+        text = words(e)
         odd = isinstance(e, SystemError) or re.search(r"(takes|missing) .*argument", text)
         return type(e).__name__, "" if odd else text
 

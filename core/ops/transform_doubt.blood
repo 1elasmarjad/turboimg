@@ -1,0 +1,97 @@
+/// Which of eight fast samples can't be trusted. A sample is in doubt when it lies so close below a whole
+/// number that Pillow's doubles might fall on the other side.
+///
+/// A window of one colour is exact in both arithmetics and never in doubt, except right at a pixel
+/// boundary: there Pillow's position may fall on the other side and read a different window. Opaque
+/// alpha and flat graphics are full of such windows.
+///
+/// All of these return four bits a pixel, one a channel.
+namespace turboimg.geo
+
+/// A sample moved up by more than this could truncate either way.
+pub const LIMIT: f32 = 0.5 - 2.0 * UNSURE
+
+/// Pixels whose position is too close to a boundary to say which window Pillow reads.
+@inline(always)
+priv fn on_edge(fx: simd<f32, 8>, fy: simd<f32, 8>) -> u32 {
+    let near = std.simd.f32x8.splat(0.000001)
+    let far = std.simd.f32x8.splat(0.999999)
+    ((fx < near) | (fx > far) | (fy < near) | (fy > far)).bitmask()
+}
+
+@inline(always)
+priv fn above(m: simd<f32, 8>) -> u32 { (m > std.simd.f32x8.splat(LIMIT)).bitmask() }
+
+/// Moves bit `k` to bit `4 * k`.
+@inline(always)
+priv fn spread_bits(b: u32) -> u32 {
+    let v = (b | (b << 12)) & 0x000f_000f
+    let w = (v | (v << 6)) & 0x0303_0303
+    (w | (w << 3)) & 0x1111_1111
+}
+
+/// A bit for each channel whose byte in the mask is set.
+@inline(always)
+pub fn channel_bits(keep: u32) -> u32 { (keep & 1) | ((keep >> 7) & 2) | ((keep >> 14) & 4) | ((keep >> 21) & 8) }
+
+/// `m0` to `m3` say how far rounding moved each channel. A byte of `odd` is zero where a window is level.
+@inline(never)
+pub fn doubt_bilinear4(m0: simd<f32, 8>, m1: simd<f32, 8>, m2: simd<f32, 8>, m3: simd<f32, 8>, odd: simd<u32, 8>, fx: simd<f32, 8>, fy: simd<f32, 8>) -> u32 {
+    let marks = spread_bits(above(m0)) | (spread_bits(above(m1)) << 1) | (spread_bits(above(m2)) << 2) | (spread_bits(above(m3)) << 3)
+    let level = (u32_as_u8(odd) == std.simd.u8x32.splat(0)).bitmask()
+    marks & (spread_bits(on_edge(fx, fy)) * 15 | ~level)
+}
+
+/// `v` holds the four bytes of each window.
+@inline(never)
+pub fn doubt_bilinear1(m: simd<f32, 8>, v: simd<u32, 8>, fx: simd<f32, 8>, fy: simd<f32, 8>) -> u32 {
+    let turned = (v >> std.simd.u32x8.splat(8)) | (v << std.simd.u32x8.splat(24))
+    spread_bits(above(m) & (on_edge(fx, fy) | ~(v == turned).bitmask()))
+}
+
+/// The arguments from `a` on are the kernel's. The first four hold pixels `k` and `k + 4` in vector `k`,
+/// a channel per lane.
+@inline(never)
+pub fn doubt_bicubic4(
+    m0: simd<f32, 8>, m1: simd<f32, 8>, m2: simd<f32, 8>, m3: simd<f32, 8>,
+    a: [u8], b: [u8], c: [u8], d: [u8], at: [u64; 8], fx: simd<f32, 8>, fy: simd<f32, 8>,
+) -> u32 {
+    let (p, q, r, s) = (above(m0), above(m1), above(m2), above(m3))
+    let marks = (p & 15) | ((q & 15) << 4) | ((r & 15) << 8) | ((s & 15) << 12) | ((p >> 4) << 16) | ((q >> 4) << 20) | ((r >> 4) << 24) | ((s >> 4) << 28)
+    let same = std.simd.u32x4.splat(std.bytes.load_u32_le(a, at[0]))
+    let odd = std.simd.u32x4.splat(0)
+    for k in 0..8 { odd = odd | odd_window(a, b, c, d, at[k], same) }
+    let level = level_bits(odd) * 0x1111_1111
+    let edge = spread_bits(on_edge(fx, fy)) * 15
+    if (marks & (edge | ~level)) == 0 { return 0 }
+    for k in 0u32..8 {
+        if ((marks >> (k * 4)) & 15) != 0 {
+            let o = at[k.to_u64()]
+            level = level | (level_bits(odd_window(a, b, c, d, o, std.simd.u32x4.splat(std.bytes.load_u32_le(a, o)))) << (k * 4))
+        }
+    }
+    marks & (edge | ~level)
+}
+
+@inline(always)
+priv fn odd_window(a: [u8], b: [u8], c: [u8], d: [u8], at: u64, same: simd<u32, 4>) -> simd<u32, 4> {
+    (std.simd.u32x4.load(a, at) ^ same) | (std.simd.u32x4.load(b, at) ^ same) | (std.simd.u32x4.load(c, at) ^ same) | (std.simd.u32x4.load(d, at) ^ same)
+}
+
+/// Folds the differences of four pixels into a bit for each channel without any.
+@inline(always)
+priv fn level_bits(odd: simd<u32, 4>) -> u32 {
+    let o = odd.to_array()
+    let v = o[0] | o[1] | o[2] | o[3]
+    let same: u32 = 0
+    for c in 0u32..4 { if ((v >> (c * 8)) & 255) == 0 { same = same | (1 << c) } }
+    same
+}
+
+/// `a` to `d` are the rows of each window.
+@inline(never)
+pub fn doubt_bicubic1(m: simd<f32, 8>, a: simd<u32, 8>, b: simd<u32, 8>, c: simd<u32, 8>, d: simd<u32, 8>, fx: simd<f32, 8>, fy: simd<f32, 8>) -> u32 {
+    let turned = (a >> std.simd.u32x8.splat(8)) | (a << std.simd.u32x8.splat(24))
+    let level = (((a ^ b) | (a ^ c) | (a ^ d) | (a ^ turned)) == std.simd.u32x8.splat(0)).bitmask()
+    spread_bits(above(m) & (on_edge(fx, fy) | ~level))
+}

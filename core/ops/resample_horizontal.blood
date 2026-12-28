@@ -1,0 +1,199 @@
+/// The horizontal byte pass, two rows at a time: row `a` in the low half of each vector, row `b`
+/// in the high half, so both share one broadcast weight.
+namespace turboimg.geo
+
+/// Running sums for one output pixel of 4 channels, by the high and low parts of the weights.
+@derive(Copy)
+priv struct Duo { h: simd<i32, 8>, l: simd<i32, 8> }
+
+/// Adds the four source pixels at `x` in each row, weighted by the four words of `w` at `q`.
+@inline(always)
+@overflow(wrap)
+priv fn add_quad(s: Duo, a: [u8], b: [u8], x: u64, w: [i32], q: u64, low: bool) -> Duo {
+    let v = join16(std.simd.u8x16.load(a, x), std.simd.u8x16.load(b, x))
+    let p = u8_as_i16(std.simd.u8x32.swizzle(v, std.simd.u8x32.from_array([
+        0, 16, 4, 16, 1, 16, 5, 16, 2, 16, 6, 16, 3, 16, 7, 16, 0, 16, 4, 16, 1, 16, 5, 16, 2, 16, 6, 16, 3, 16, 7, 16,
+    ])))
+    let r = u8_as_i16(std.simd.u8x32.swizzle(v, std.simd.u8x32.from_array([
+        8, 16, 12, 16, 9, 16, 13, 16, 10, 16, 14, 16, 11, 16, 15, 16, 8, 16, 12, 16, 9, 16, 13, 16, 10, 16, 14, 16, 11, 16, 15, 16,
+    ])))
+    let l = s.l
+    if low { l = l + p.madd(pair(w[q + 1])) + r.madd(pair(w[q + 3])) }
+    Duo { h: s.h + p.madd(pair(w[q])) + r.madd(pair(w[q + 2])), l }
+}
+
+/// The weighted sum for one output pixel. `quads` is a constant up to 4, so the usual windows unroll.
+@inline(always)
+priv fn window4(a: [u8], b: [u8], words: [i32], quads: u64, start: u64, at: u64, low: bool) -> Duo {
+    let sa = a[start * 4..start * 4 + quads * 16]
+    let sb = b[start * 4..start * 4 + quads * 16]
+    let w = words[at..at + quads * 4]
+    let s = Duo { h: std.simd.i32x8.splat(0), l: std.simd.i32x8.splat(1 << 21) }
+    if quads > 4 {
+        for q in 0..quads { s = add_quad(s, sa, sb, q * 16, w, q * 4, low) }
+        return s
+    }
+    s = add_quad(s, sa, sb, 0, w, 0, low)
+    if quads > 1 { s = add_quad(s, sa, sb, 16, w, 4, low) }
+    if quads > 2 { s = add_quad(s, sa, sb, 32, w, 8, low) }
+    if quads > 3 { s = add_quad(s, sa, sb, 48, w, 12, low) }
+    s
+}
+
+/// Four output pixels of both rows. `s` and `o` are their windows and weights; when fewer are left the
+/// last one repeats.
+@inline(always)
+@overflow(wrap)
+priv fn four4(a: [u8], b: [u8], t: Table, quads: u64, low: bool, s: [u32], o: [u32]) -> simd<u8, 32> {
+    let w = t.words.view_of()
+    let n = std.num.min(s.len(), o.len()) - 1
+    let v0 = window4(a, b, w, quads, s[0].to_u64(), o[0].to_u64(), low)
+    let v1 = window4(a, b, w, quads, s[std.num.min(1, n)].to_u64(), o[std.num.min(1, n)].to_u64(), low)
+    let v2 = window4(a, b, w, quads, s[std.num.min(2, n)].to_u64(), o[std.num.min(2, n)].to_u64(), low)
+    let v3 = window4(a, b, w, quads, s[std.num.min(3, n)].to_u64(), o[std.num.min(3, n)].to_u64(), low)
+    let v = finish2(v0.h, v0.l, v1.h, v1.l) | (finish2(v2.h, v2.l, v3.h, v3.l) << std.simd.i16x16.splat(8))
+    std.simd.u8x32.swizzle(i16_as_u8(v), std.simd.u8x32.from_array([
+        0, 4, 8, 12, 2, 6, 10, 14, 1, 5, 9, 13, 3, 7, 11, 15, 0, 4, 8, 12, 2, 6, 10, 14, 1, 5, 9, 13, 3, 7, 11, 15,
+    ]))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn both4(a: [u8], b: [u8], t: Table, from: u64, to: u64, quads: u64, low: bool, keep: u32, mut dst: [u8], da: u64, db: u64) {
+    let start = t.start.view_of()[from..to]
+    let at = t.at.view_of()[from..to]
+    let n = start.len()
+    let mask = i32_as_u8(std.simd.i32x8.splat(keep.to_i32()))
+    let fours = n / 4
+    let buf = [0u8; 32]
+    for i in 0..fours {
+        let v = four4(a, b, t, quads, low, start[i * 4..i * 4 + 4], at[i * 4..i * 4 + 4]) & mask
+        v.store(mut buf, 0)
+        std.simd.u8x16.load(buf, 0).store(mut dst, da + i * 16)
+        std.simd.u8x16.load(buf, 16).store(mut dst, db + i * 16)
+    }
+    let i = fours * 4
+    if i < n {
+        let v = four4(a, b, t, quads, low, start[i..n], at[i..n]) & mask
+        v.store(mut buf, 0)
+        for x in 0..(n - i) * 4 {
+            dst[da + i * 4 + x] = buf[x]
+            dst[db + i * 4 + x] = buf[16 + x]
+        }
+    }
+}
+
+@inline(always)
+priv fn sized4(a: [u8], b: [u8], t: Table, from: u64, to: u64, low: bool, keep: u32, mut dst: [u8], da: u64, db: u64) {
+    let quads = t.taps / 4
+    if quads == 1 { both4(a, b, t, from, to, 1, low, keep, mut dst, da, db) }
+    else if quads == 2 { both4(a, b, t, from, to, 2, low, keep, mut dst, da, db) }
+    else if quads == 3 { both4(a, b, t, from, to, 3, low, keep, mut dst, da, db) }
+    else if quads == 4 { both4(a, b, t, from, to, 4, low, keep, mut dst, da, db) }
+    else if quads > 4 { both4(a, b, t, from, to, quads, low, keep, mut dst, da, db) }
+}
+
+@inline
+priv fn stretch4(a: [u8], b: [u8], t: Table, from: u64, to: u64, low: bool, keep: u32, mut dst: [u8], da: u64, db: u64) {
+    if from == to { return }
+    if low { sized4(a, b, t, from, to, true, keep, mut dst, da + from * 4, db + from * 4) }
+    else { sized4(a, b, t, from, to, false, keep, mut dst, da + from * 4, db + from * 4) }
+}
+
+/// Resamples rows `a` and `b` of 4-byte pixels into `dst` at `da` and `db`. The two may be the same row.
+pub fn squeeze4(a: [u8], b: [u8], t: Table, keep: u32, mut dst: [u8], da: u64, db: u64) {
+    // Same length, so that one check covers a window of both.
+    let c = b[0..a.len()]
+    let n = t.start.len()
+    if t.low == t.rim_low { stretch4(a, c, t, 0, n, t.low, keep, mut dst, da, db); return }
+    stretch4(a, c, t, 0, t.left, t.rim_low, keep, mut dst, da, db)
+    stretch4(a, c, t, t.left, t.right, t.low, keep, mut dst, da, db)
+    stretch4(a, c, t, t.right, n, t.rim_low, keep, mut dst, da, db)
+}
+
+@inline(always)
+priv fn twice4(w: [i32], i: u64) -> simd<i16, 16> {
+    let v = std.simd.i32x4.load_slice(w, i).to_array()
+    i32_as_i16(std.simd.i32x8.from_array([v[0], v[1], v[2], v[3], v[0], v[1], v[2], v[3]]))
+}
+
+/// The sum for one output byte of each row, still spread over the 4 lanes of its half.
+@inline(always)
+@overflow(wrap)
+priv fn window1(a: [u8], b: [u8], words: [i32], taps: u64, start: u64, at: u64, low: bool) -> simd<i32, 8> {
+    let h = std.simd.i32x8.splat(0)
+    let l = h
+    let eights = taps / 8
+    let sa = a[start..start + eights * 8]
+    let sb = b[start..start + eights * 8]
+    let w = words[at..at + eights * 8]
+    for q in 0..eights {
+        let t = [0u8; 16]
+        std.bytes.store_u64_le_slice(mut t, 0, std.bytes.load_u64_le(sa, q * 8))
+        std.bytes.store_u64_le_slice(mut t, 8, std.bytes.load_u64_le(sb, q * 8))
+        let v = std.simd.i16x16.widen_u8(std.simd.u8x16.load(t, 0))
+        h = h + v.madd(twice4(w, q * 8))
+        if low { l = l + v.madd(twice4(w, q * 8 + 4)) }
+    }
+    (h << std.simd.i32x8.splat(8)) + l
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn four1(a: [u8], b: [u8], t: Table, low: bool, i: u64) -> simd<i32, 8> {
+    let w = t.words.view_of()
+    let s = t.start.view_of()
+    let o = t.at.view_of()
+    let v0 = window1(a, b, w, t.taps, s[i].to_u64(), o[i].to_u64(), low)
+    let v1 = window1(a, b, w, t.taps, s[i + 1].to_u64(), o[i + 1].to_u64(), low)
+    let v2 = window1(a, b, w, t.taps, s[i + 2].to_u64(), o[i + 2].to_u64(), low)
+    let v3 = window1(a, b, w, t.taps, s[i + 3].to_u64(), o[i + 3].to_u64(), low)
+    let x = zip_lo32(v0, v1) + zip_hi32(v0, v1)
+    let y = zip_lo32(v2, v3) + zip_hi32(v2, v3)
+    (zip_lo64(x, y) + zip_hi64(x, y) + std.simd.i32x8.splat(1 << 21)) >> std.simd.i32x8.splat(22)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn words2(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i16, 16> {
+    clip16(i32_as_i16((a & std.simd.i32x8.splat(0xffff)) | (b << std.simd.i32x8.splat(16))))
+}
+
+@overflow(wrap)
+priv fn single1(row: [u8], t: Table, i: u64) -> u8 {
+    let s = t.start[i].to_u64()
+    let at = t.at[i].to_u64()
+    let sum: i32 = 1 << 21
+    for k in 0..t.taps {
+        let sh: i32 = if k % 2 == 0 { 16 } else { 0 }
+        let w = at + k / 8 * 8 + k % 8 / 2
+        sum += row[s + k].to_i32() * (((t.words[w] << sh) >> 16) * 256 + ((t.words[w + 4] << sh) >> 16))
+    }
+    clip8(sum)
+}
+
+@inline(always)
+priv fn both1(a: [u8], b: [u8], t: Table, low: bool, mut dst: [u8], da: u64, db: u64) {
+    let n = t.start.len()
+    let blocks = n / 16
+    let buf = [0u8; 32]
+    for j in 0..blocks {
+        let i = j * 16
+        let e = words2(four1(a, b, t, low, i), four1(a, b, t, low, i + 4))
+        let o = words2(four1(a, b, t, low, i + 8), four1(a, b, t, low, i + 12))
+        std.simd.u8x32.swizzle(i16_as_u8(e | (o << std.simd.i16x16.splat(8))), std.simd.u8x32.from_array([
+            0, 4, 8, 12, 2, 6, 10, 14, 1, 5, 9, 13, 3, 7, 11, 15, 0, 4, 8, 12, 2, 6, 10, 14, 1, 5, 9, 13, 3, 7, 11, 15,
+        ])).store(mut buf, 0)
+        std.simd.u8x16.load(buf, 0).store(mut dst, da + i)
+        std.simd.u8x16.load(buf, 16).store(mut dst, db + i)
+    }
+    for i in blocks * 16..n {
+        dst[da + i] = single1(a, t, i)
+        dst[db + i] = single1(b, t, i)
+    }
+}
+
+/// [[squeeze4]] for 1-byte pixels. The table must use groups of 8.
+pub fn squeeze1(a: [u8], b: [u8], t: Table, mut dst: [u8], da: u64, db: u64) {
+    if t.low || t.rim_low { both1(a, b, t, true, mut dst, da, db) } else { both1(a, b, t, false, mut dst, da, db) }
+}
