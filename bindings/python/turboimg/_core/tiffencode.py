@@ -7,6 +7,7 @@ import os
 import struct
 from operator import index
 
+from . import tiffjpegwrite
 from . import tiffwrite as tw
 from .buffers import Buffer
 from .codec import BROKEN, CONFIG, END, MEMORY, WholeEncoder, packed_rows
@@ -117,7 +118,7 @@ class LibTiffEncoder(WholeEncoder):
         w, bits, spp = t.get(256, 0), t.get(258, 1), t.get(277, 1)
         if t.get(284, 1) != 1:
             return (w * bits + 7) // 8
-        if t.get(262, 0) == 6 and spp == 3 and t.compression != 7:
+        if t.get(262, 0) == 6 and spp == 3:
             hs, vs = t.get(530, (2, 2))
             if hs not in (1, 2, 4) or vs not in (1, 2, 4):
                 return 0
@@ -128,6 +129,8 @@ class LibTiffEncoder(WholeEncoder):
         """Compresses the image. Returns something to slice bytes from and the size of each strip."""
         t = self.tags
         compression, bits = t.compression, t.get(258, 1)
+        if compression == 7:
+            return tiffjpegwrite.strips(self, row, rows, per)
         spp = t.get(277, 1) if t.get(284, 1) == 1 else 1
         fax = compression in (2, 3, 4, 32771)
         if fax and (bits != 1 or spp != 1 or row < (t.get(256, 0) + 7) // 8):
@@ -214,6 +217,8 @@ class LibTiffEncoder(WholeEncoder):
             return None
         t.known[273] = LONG, count, struct.pack(f"<{count}I", *offsets, *idle)
         t.known.setdefault(259, 1)
+        if t.compression == 7 and t.get(262, 0) == 6:
+            t.known.setdefault(532, (0.0, 255.0, 128.0, 255.0, 128.0, 255.0))
         pad = at & 1
         tail = t.serialize(at + pad)
         if tail is None:

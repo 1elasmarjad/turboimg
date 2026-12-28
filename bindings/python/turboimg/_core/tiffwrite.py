@@ -20,7 +20,7 @@ _LIMITS = {266: (1, 2), 274: (1, 8), 277: (1, 0xFFFF), 278: (1, 0xFFFFFFFF), 284
 _SHORTS = {258, 259, 262, 263, 266, 274, 277, 280, 281, 284, 296, 317, 327, 334, 339, 531}
 # The order libtiff writes entries in. Only the data behind them shows it: the entries get sorted.
 _ORDER = (256, 257, 282, 283, 286, 287, 254, 258, 259, 262, 263, 266, 274, 277, 278, 280, 281, 284, 296, 297, 279, 273, 320,
-          338, 339, 340, 341, 32997, 32998, 321, 530, 531, 532, 301, 333, 334, 330, 292, 293, 317, 326, 327, 328)
+          338, 339, 340, 341, 32997, 32998, 321, 530, 531, 532, 301, 333, 334, 330, 292, 293, 317, 326, 327, 328, 347)
 
 
 def as_int(code: str, value: int) -> int:
@@ -199,6 +199,8 @@ class Tags:
             if count > self.get(277, 1) or any(k > 2 for k in kinds):
                 return False
             self.known[338] = tuple(kinds)
+        elif tag == 347:
+            self.known[347] = data[:count]
         elif tag in (297, 321):
             self.known[tag] = count & 0xFFFF, 0
         elif tag in (301, 330):
@@ -226,6 +228,8 @@ class Tags:
             return SHORT, spp, struct.pack("<H", value) * spp
         if tag in (273, 279):
             return value
+        if tag == 347:
+            return UNDEFINED, len(value), value
         if tag in (320, 333):
             return (SHORT, len(value) // 2, value) if tag == 320 else (ASCII, len(value), value)
         if tag in (340, 341):

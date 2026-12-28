@@ -78,7 +78,11 @@ TAGS = {
 OPTIONS = [{}, {"dpi": (72.5, 200)}, {"tiffinfo": {317: 2}}, {"strip_size": 1000}, {"tiffinfo": TAGS}]
 CODECS = [
     None, "raw", "tiff_lzw", "packbits", "group3", "group4", "tiff_ccitt", "tiff_raw_16", "lzma", "zstd", "tiff_adobe_deflate",
-    "webp", "tiff_thunderscan",
+    "webp", "tiff_thunderscan", "jpeg", "tiff_jpeg",
+]
+JPEG_OPTIONS = [
+    {"quality": 3}, {"quality": 93}, {"tiffinfo": {284: 2}}, {"tiffinfo": {278: 8}}, {"tiffinfo": {278: 12}},
+    {"tiffinfo": {530: (2, 2)}}, {"tiffinfo": {347: b"abcdefghijkl"}},
 ]
 
 
@@ -93,7 +97,7 @@ def test_encode(mode, compression, monkeypatch):
         ours = OI.frombytes(mode, size, real.tobytes())
         if mode == "P":
             ours.putpalette(real.getpalette())
-        for options in OPTIONS:
+        for options in OPTIONS + JPEG_OPTIONS * (compression == "jpeg"):
             files = []
             for im in (real, ours):
                 b = io.BytesIO()
