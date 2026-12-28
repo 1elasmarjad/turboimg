@@ -58,6 +58,7 @@ pub fn warp(src: [u8], t: Warp, filter: u32, mut dst: [u8]) needs { std.tasks.Ta
                 clear(mut band[i * pitch + inset + hi * t.px..i * pitch + end])
             }
         }
+        let spots: Vec<u8> = Vec.filled(TILE / 8 * TRACK, 0)
         let left: u64 = 0
         while left < n {
             let right = std.num.min(left + TILE, n)
@@ -67,7 +68,7 @@ pub fn warp(src: [u8], t: Warp, filter: u32, mut dst: [u8]) needs { std.tasks.Ta
                 if a >= b { continue }
                 let (from, to) = (i * pitch + inset, i * pitch + end)
                 if filter == NEAREST { nearest_four(src, t, c * each + i, a, b, mut band[from..to]) }
-                else if t.kind == BYTES && quick.fits { blend_bytes(src, t, quick, c * each + i, a, b, filter == BICUBIC, mut band[from..to]) }
+                else if t.kind == BYTES && quick.fits { blend_bytes(src, t, quick, c * each + i, a, b, filter == BICUBIC, mut spots.view_of_mut(), mut band[from..to]) }
                 else if t.kind == INT || t.kind == FLOAT { blend_wides(src, t, c * each + i, a, b, filter == BICUBIC, mut band[from..to]) }
                 else { exact_span(src, t, c * each + i, a, b, filter == BICUBIC, mut band[from..to]) }
             }
