@@ -1,0 +1,127 @@
+/// Rendering straight from the compact coefficient lists of the parallel decoder.
+namespace turboimg.jpeg
+
+/// Walks MCUs of the image in order, from one piece to the next.
+@derive(Copy)
+struct Walk {
+    piece: u64,
+    /// MCUs of the piece already passed.
+    used: u64,
+}
+
+fn walk_to(pieces: [Piece], mcu: u64) -> Walk {
+    let i: u64 = 0
+    while i + 1 < pieces.len() && pieces[i + 1].first <= mcu { i += 1 }
+    Walk { piece: i, used: mcu.saturating_sub(pieces[i].first) }
+}
+
+/// Spreads one block's words over 64 zeroed values in natural order. Returns the last zigzag position.
+@inline(always)
+@overflow(wrap)
+fn spread(words: [u32], at: u64, n: u64, dc: i32, mut blk: [i16]) -> u32 {
+    if blk.len() < 64 || at + n >= words.len() { return 0 }
+    let zero = std.simd.i16x16.splat(0)
+    zero.store_slice(mut blk, 0)
+    zero.store_slice(mut blk, 16)
+    zero.store_slice(mut blk, 32)
+    zero.store_slice(mut blk, 48)
+    blk[0] = dc.to_i16()
+    let last: u32 = 0
+    for i in 0..n {
+        let w = words[at + 1 + i]
+        blk[(NATURAL[w & 127] & 63).to_u64()] = (w >> 16).to_i16()
+        last = w & 127
+    }
+    last
+}
+
+/// Fills the ring with MCU row `k`; only the components that need context if `edge`.
+@overflow(wrap)
+fn sparse_row(words: [u32], s: Sparse, h: Header, p: Plan, k: u64, edge: bool, mut planes: [u8]) {
+    let single = h.scan_n == 1
+    let across = if single { h.comps[0].wb } else { h.mcu_w }
+    let down = if single { h.comps[0].v.to_u64() } else { 1u64 }
+    // Where each block of an MCU goes, relative to the MCU.
+    let bx = [0u64; 10]
+    let by = [0u64; 10]
+    let use_it = [false; 10]
+    let count: u32 = 0
+    for i in 0..h.scan_n {
+        let ci = h.scan[i] & 3
+        let f = h.comps[ci]
+        for v in 0..(if single { 1u64 } else { f.v.to_u64() }) {
+            for x in 0..(if single { 1u64 } else { f.h.to_u64() }) {
+                if count >= 10 { return }
+                bx[count] = x
+                by[count] = v
+                use_it[count] = p.comps[ci].needed && !(edge && p.comps[ci].tall != 2)
+                count += 1
+            }
+        }
+    }
+    let blks = [0i16; 640]
+    let lasts = [0u32; 10]
+    for row in 0..down {
+        let line = if single { k * down + row } else { k }
+        if single && line >= h.comps[0].hb { break }
+        let at = walk_to(s.pieces.view_of(), line * across)
+        for x in 0..across {
+            while at.used >= s.pieces[at.piece].count {
+                if at.piece + 1 >= s.pieces.len() { return }
+                at.piece += 1
+                at.used = 0
+            }
+            let pc = s.pieces[at.piece]
+            let data = pc.start + words_at(s.r)
+            let pos = data + words[pc.start + REGION_HEAD + (pc.rec + at.used) * RECORD].to_u64()
+            at.used += 1
+            // All blocks are spread before any is transformed: reading a block back right after writing
+            // it one value at a time would stall.
+            for j in 0..count {
+                let head = words[pos]
+                let n = (head & 0xffff).to_u64()
+                if use_it[j] {
+                    let ci = s.lay.comp[j] & 3
+                    let dc = (head.to_i32() >> 16) + pc.base[ci]
+                    if p.comps[ci].size == 1 { blks[j * 64] = dc.to_i16() }
+                    else { lasts[j] = spread(words, pos, n, dc, mut blks[(j * 64).to_u64()..(j * 64).to_u64() + 64]) }
+                }
+                pos += n + 1
+            }
+            for j in 0..count {
+                if !use_it[j] { continue }
+                let ci = s.lay.comp[j] & 3
+                let f = h.comps[ci]
+                let gx = if single { x } else { x * f.h.to_u64() + bx[j] }
+                let gy = if single { line } else { line * f.v.to_u64() + by[j] }
+                if gx >= f.wb || gy >= f.hb { continue }
+                place_block(p.comps[ci], blks[(j * 64).to_u64()..(j * 64).to_u64() + 64], lasts[j], gy, gx, mut planes)
+            }
+        }
+    }
+}
+
+/// Renders the first `rows` rows. `dst` holds rows `stride` bytes apart.
+pub fn render_sparse(words: [u32], s: Sparse, h: Header, p: Plan, rows: u64, stride: u64, mut dst: [u8]) needs { std.tasks.Tasks } {
+    let step = band_rows(h.mcu_h, p.w * p.h, std.tasks.Tasks.width())
+    let end = std.num.min(dst.len(), rows * stride)
+    std.tasks.par_for_chunks_mut(mut dst[0..end], step * p.rows * stride) { b, mut band =>
+        let w = new_work(p)
+        let k0 = b * step
+        let k1 = std.num.min(k0 + step, h.mcu_h)
+        let done = k0 * p.rows
+        let first = done
+        if p.context && k0 > 0 { sparse_row(words, s, h, p, k0 - 1, true, mut w.planes) }
+        for k in k0..k1 {
+            sparse_row(words, s, h, p, k, false, mut w.planes)
+            let to = std.num.min(rows, if k + 1 == h.mcu_h { p.h } else { (k + 1) * p.rows - (if p.context { 1u64 } else { 0u64 }) })
+            if to <= done { break }
+            emit_rows(p, mut w, done, to, first, stride, mut band)
+            done = to
+        }
+        if p.context && k1 < h.mcu_h && done < rows {
+            sparse_row(words, s, h, p, k1, true, mut w.planes)
+            emit_rows(p, mut w, done, done + 1, first, stride, mut band)
+        }
+    }
+}

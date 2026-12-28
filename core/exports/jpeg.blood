@@ -1,8 +1,9 @@
 /// C entry points of the JPEG codec.
 namespace turboimg
 
-/// Reads a JPEG header up to its first scan. `info` gets width, height, components, whether it needs a
-/// dense coefficient buffer, and how many bytes of scratch `ti_jpeg_decode` wants in fast and careful mode.
+/// Reads a JPEG header up to its first scan. `info` gets width, height, components, whether it needs full
+/// coefficient blocks from the start, 32-bit words of scratch for the parallel decoder, and 16-bit values
+/// of scratch for the careful one.
 @export("ti_jpeg_header")
 pub fn ti_jpeg_header(src: [u8], mut info: [u64]) -> i32 {
     if info.len() < 8 { return turboimg.BAD_ARG }
@@ -16,23 +17,38 @@ pub fn ti_jpeg_header(src: [u8], mut info: [u64]) -> i32 {
     info[1] = h.h
     info[2] = h.n.to_u64()
     info[3] = if h.many { 1 } else { 0 }
-    info[4] = h.blocks * 128
-    info[5] = h.blocks * 128
+    info[4] = provide { std.tasks.PoolTasks } { turboimg.jpeg.scratch_words(h, src.len() - h.pos, std.tasks.Tasks.width()) }
+    info[5] = h.blocks * 64
     turboimg.OK
 }
 
 /// Decodes `src` into `dst`, whose rows are `stride` bytes apart. `w` and `rows` say what the caller
-/// expects; a file that gives something else is refused as libjpeg's caller would. `coefs` is scratch.
+/// expects; a file that gives something else is refused as libjpeg's caller would. Scratch comes as either
+/// `words`, for the parallel decoder, or `coefs`, for the careful one. TOO_SMALL asks for the latter.
 @export("ti_jpeg_decode")
 pub fn ti_jpeg_decode(src: [u8], space: u32, out: u32, scale: u32, fancy: u32, w: u64, rows: u64, stride: u64,
-    mut coefs: [i16], mut dst: [u8]) -> i32 {
-    if stride > 1 << 20 || rows > 1 << 17 || out < 1 || out > 7 || space > 6 || rows == 0 || dst.len() < stride * (rows - 1) + w {  return turboimg.BAD_ARG }
+    mut words: [u32], mut coefs: [i16], mut dst: [u8]) -> i32 {
+    if stride > 1 << 20 || rows > 1 << 17 || out < 1 || out > 7 || space > 6 || rows == 0 || dst.len() < stride * (rows - 1) + w { return turboimg.BAD_ARG }
     let h = turboimg.jpeg.new_header()
     let st = turboimg.jpeg.read_markers(src, mut h)
     if st == turboimg.jpeg.AT_END { return turboimg.TRUNCATED }
     if st != turboimg.jpeg.AT_SCAN { return st }
     st = turboimg.jpeg.setup(mut h)
     if st != turboimg.OK { return st }
+    if words.len() > 0 {
+        st = turboimg.jpeg.start_scan(mut h)
+        if st != turboimg.OK { return st }
+        let (st2, p) = turboimg.jpeg.make_plan(h, space, out, scale, fancy != 0)
+        if st2 != turboimg.OK { return st2 }
+        if p.w > w || p.w * p.px > stride || p.h > rows { return turboimg.MALFORMED }
+        return provide { std.tasks.PoolTasks } {
+            let s = turboimg.jpeg.new_sparse()
+            if turboimg.jpeg.fast_image(src, mut h, mut words, mut s) {
+                turboimg.jpeg.render_sparse(words, s, h, p, p.h, stride, mut dst)
+                if p.h < rows { turboimg.TRUNCATED } else { turboimg.OK }
+            } else { turboimg.TOO_SMALL }
+        }
+    }
     if coefs.len() < h.blocks * 64 { return turboimg.TOO_SMALL }
     std.slice.fill(mut coefs[0..h.blocks * 64], 0i16)
     st = turboimg.jpeg.careful_image(src, mut h, mut coefs[0..h.blocks * 64])

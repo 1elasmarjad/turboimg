@@ -10,15 +10,15 @@ pub const PEEKS: u64 = 1024
 /// | bits | first coefficient | second |
 /// |---|---|---|
 /// | 0-6 | zeros before it | zeros before it, counted from the same `k` |
-/// | 8-15 | bits used (0-4), coefficients found (5-6) | how far `k` moves; 64 or more ends the block |
+/// | 8-15 | bits used (0-4), coefficients found (5-6) | how far `k` moves; 128 or more ends the block |
 /// | 16-31 | value | value |
 ///
-/// Zero bits used means the lookup wasn't enough and `spill` has to be asked.
+/// Zero bits used means the coefficient didn't fit in the window and has to be read in steps.
 @derive(Copy)
 pub struct AcTable {
     pair: [u64; 1024],
-    /// The same for one coefficient only: value << 16 | bits << 8 | how far k moves, with 128 ending the block.
-    one: [u32; 1024],
+    /// Just the code: symbol << 8 | length, or zero for codes longer than the window.
+    code: [u16; 1024],
     slow: Canonical,
 }
 
@@ -60,17 +60,16 @@ fn peek_one(t: Canonical, window: u32, avail: u32) -> (u32, u32, u32, i32) {
 
 @overflow(wrap)
 pub fn build_ac(t: Canonical) -> AcTable {
-    let out = AcTable { pair: [0; 1024], one: [0; 1024], slow: t }
+    let out = AcTable { pair: [0; 1024], code: [0; 1024], slow: t }
     for w in 0..1024u32 {
+        let (sym, l) = slow_symbol(t, (w << (16 - PEEK)) & 0xffff)
+        if l != 0 && l <= PEEK { out.code[w] = ((sym << 8) | l).to_u16() }
         let (n1, r1, s1, v1) = peek_one(t, w, PEEK)
         if n1 == 0 { continue }
         if s1 == 0 {
-            let step: u32 = if r1 == 15 { 16 } else { 128 }
-            out.one[w] = (n1 << 8) | step
-            out.pair[w] = (n1.to_u64() << 8) | ((if r1 == 15 { 16u64 } else { 64u64 }) << 40)
+            out.pair[w] = (n1.to_u64() << 8) | ((if r1 == 15 { 16u64 } else { 128u64 }) << 40)
             continue
         }
-        out.one[w] = ((v1.to_u32() & 0xffff) << 16) | (n1 << 8) | (r1 + 1)
         let lo = ((v1.to_u32() & 0xffff) << 16) | r1
         // What is left of the window may hold a second coefficient or the end of the block.
         let (n2, r2, s2, v2) = peek_one(t, (w << n1) & 1023, PEEK - n1)
@@ -78,7 +77,7 @@ pub fn build_ac(t: Canonical) -> AcTable {
             let hi = ((v2.to_u32() & 0xffff) << 16) | ((r1 + r2 + 2) << 8) | (r1 + 1 + r2)
             out.pair[w] = (hi.to_u64() << 32) | (lo | ((n1 + n2) << 8) | (2 << 13)).to_u64()
         } else if n2 != 0 && r2 != 15 {
-            out.pair[w] = ((r1 + 1 + 64).to_u64() << 40) | (lo | ((n1 + n2) << 8) | (1 << 13)).to_u64()
+            out.pair[w] = ((r1 + 1 + 128).to_u64() << 40) | (lo | ((n1 + n2) << 8) | (1 << 13)).to_u64()
         } else {
             out.pair[w] = ((r1 + 1).to_u64() << 40) | (lo | (n1 << 8) | (1 << 13)).to_u64()
         }
@@ -125,6 +124,6 @@ pub fn new_tables() -> FastTables {
     let c = Canonical { maxcode: [-1; 18], valoff: [0; 18], look: [0; 256], vals: [0; 256] }
     FastTables {
         dc: [DcTable { look: [0; 1024], slow: c }; 4],
-        ac: [AcTable { pair: [0; 1024], one: [0; 1024], slow: c }; 4],
+        ac: [AcTable { pair: [0; 1024], code: [0; 1024], slow: c }; 4],
     }
 }

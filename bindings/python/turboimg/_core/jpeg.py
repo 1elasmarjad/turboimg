@@ -125,18 +125,20 @@ class ImagingDecoder:
             stride = w * (4 if self.out < 7 else info[2])
             target = ctypes.create_string_buffer(stride * h)
             ptr = ctypes.addressof(target)
-        need = info[4]
-        while True:
-            m = _scratch.take(need)
+        room = stride * (h - 1) + (im.xsize - x0) * im.pixelsize if self.direct else len(target)
+        # The parallel decoder first; it hands anything unusual to the careful one, which keeps whole blocks.
+        for careful in (info[3], 1):
+            words, coefs = (0, info[5]) if careful else (info[4], 0)
+            m = _scratch.take(words * 4 + coefs * 2)
             try:
+                at = _address(m)
                 status = lib.ti_jpeg_decode(
                     src, len(src), self.space, self.out, max(1, self.scale), 0 if self.draft else 1, w, h, stride,
-                    _address(m), len(m) // 2, ptr, stride * (h - 1) + (im.xsize - x0) * im.pixelsize if self.direct else len(target))
+                    at, words, at, coefs, ptr, room)
             finally:
                 _scratch.give(m)
-            if status != TOO_SMALL or need == info[5]:
+            if status != TOO_SMALL:
                 break
-            need = info[5]
         if status == 1 and target is not None:
             self.raw.setimage(im, self.box)
             self.raw.decode(target.raw)

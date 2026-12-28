@@ -14,7 +14,7 @@ pub struct Layout {
     ac: [u32; 10],
 }
 
-/// Where a run of MCUs stands. `buf` holds the next `cnt` bits at its top.
+/// Where a run of MCUs stands. `buf` holds the next `cnt` bits at its top; `p` is the next byte to load.
 @derive(Copy)
 pub struct Cursor {
     p: u64,
@@ -31,47 +31,49 @@ pub const RUN_DONE: u32 = 0
 pub const RUN_BAD: u32 = 1
 pub const RUN_FULL: u32 = 2
 
-/// Bytes the reader may look at past the end of the data.
-pub const READ_SLACK: u64 = 2304
-/// Words per MCU record: where its words start, and its first bit.
-pub const RECORD: u64 = 2
-/// MCUs at the start of a chunk whose predictors are kept, for the chunk before to join on to.
-pub const HEADS: u64 = 256
+/// Words per MCU record: where its words start, its first bit, and the four predictors, 16 bits each.
+pub const RECORD: u64 = 4
 
-@inline(always)
+/// Starts reading at `bit`. `bytes` must have 8 spare bytes after that.
 @overflow(wrap)
-pub fn cursor_at(bit: u64) -> Cursor {
-    // `cnt` may go negative in effect: the first refill puts it right.
-    Cursor { p: bit >> 3, buf: 0, cnt: 0, pred: [0; 4], n: 0, m: 0 }
+pub fn start_at(bytes: [u8], bit: u64, pred: [i32; 4], n: u64, m: u64) -> Cursor {
+    let p = bit >> 3
+    let w = if p + 8 <= bytes.len() { std.bytes.load_u64_le(bytes, p).swap_bytes() } else { 0u64 }
+    Cursor { p: p + 7, buf: w << (bit & 7), cnt: 56 - (bit & 7), pred, n, m }
 }
 
-/// Loads the first bits, dropping those before `bit`.
-@overflow(wrap)
-pub fn prime(bytes: [u8], bit: u64) -> Cursor {
-    let c = cursor_at(bit)
-    if c.p + 8 > bytes.len() { return c }
-    let drop = bit & 7
-    c.buf = std.bytes.load_u64_le(bytes, c.p).swap_bytes() << drop
-    c.cnt = 64 - drop
-    c.p += 8
-    c
-}
-
+/// The signed value whose `size` bits are at the top of `buf`. A leading 0 means negative.
 @inline(always)
 @overflow(wrap)
 fn extend_top(buf: u64, size: u64) -> i32 {
-    // The value's bits are at the top. A leading 0 means negative: value - (2^size - 1).
-    if size == 0 { return 0 }
-    let raw = (buf >> (64 - size)).to_i32()
+    let raw = ((buf >> 1) >> (63 - size)).to_i32()
     let neg = 1 - (buf >> 63).to_i32()
     raw - ((1i32 << size.to_i32()) - 1) * neg
 }
 
-/// Decodes MCUs until `end_bit` or `max_m`, whichever comes first. `bytes` has the stuffing removed and
-/// `READ_SLACK` spare bytes. `heads` gets the predictors at each of the first `HEADS` MCUs.
+/// Tops `buf` up to at least 56 bits. Past the end of `bytes` it reads zeros.
+@inline(always)
+@overflow(wrap)
+fn refill(bytes: [u8], mut p: u64, mut buf: u64, mut cnt: u64) {
+    if bytes.len() >= 8 && p <= bytes.len() - 8 { buf |= std.bytes.load_u64_le(bytes, p).swap_bytes() >> (cnt & 63) }
+    p += (63 - cnt) >> 3
+    cnt |= 56
+}
+
+/// The next symbol and its length, 0 if the bits are no code.
+@inline(always)
+@overflow(wrap)
+fn ac_symbol(t: AcTable, buf: u64) -> (u32, u32) {
+    let c = t.code[(buf >> 54) & 1023].to_u32()
+    if c != 0 { (c >> 8, c & 255) } else { slow_symbol(t.slow, (buf >> 48).to_u32()) }
+}
+
+/// Decodes MCUs until `end_bit` or `max_m`, whichever comes first. `bytes` has the stuffing removed.
+/// Writes one record per MCU to `out[recs_at..words_at]`, plus one for the place it stopped, and
+/// coefficient words from `words_at` on; record offsets count from there.
 @overflow(wrap)
 pub fn decode_run(bytes: [u8], end_bit: u64, t: FastTables, lay: Layout, max_m: u64, mut c: Cursor,
-    mut records: [u32], mut heads: [i32], mut words: [u32]) -> u32 {
+    mut out: [u32], recs_at: u64, words_at: u64) -> u32 {
     let p = c.p
     let buf = c.buf
     let cnt = c.cnt
@@ -81,22 +83,23 @@ pub fn decode_run(bytes: [u8], end_bit: u64, t: FastTables, lay: Layout, max_m: 
     let status = RUN_DONE
     let blocks = std.num.min(lay.n, 10)
     let room = blocks.to_u64() * 68 + 8
-    let last = bytes.len().saturating_sub(8)
-    let keep = std.num.min(HEADS, heads.len() / 4)
+    if out.len() < room || words_at > out.len() - room || recs_at > words_at { return RUN_FULL }
+    let most = (words_at - recs_at) / RECORD
+    let top = out.len() - room
+    n += words_at
     loop {
         let bit = p * 8 - cnt
-        if RECORD * m + 1 >= records.len() || n + room > words.len() { status = RUN_FULL; break }
-        records[RECORD * m] = n.to_u32()
-        records[RECORD * m + 1] = bit.to_u32()
-        if m < keep { for i in 0..4u32 { heads[m * 4 + i.to_u64()] = pred[i] } }
+        if m >= most || n > top { status = RUN_FULL; break }
+        let rec = recs_at + RECORD * m
+        out[rec] = (n - words_at).to_u32()
+        out[rec + 1] = bit.to_u32()
+        out[rec + 2] = (pred[0].to_u32() & 0xffff) | (pred[1].to_u32() << 16)
+        out[rec + 3] = (pred[2].to_u32() & 0xffff) | (pred[3].to_u32() << 16)
         if m >= max_m || bit >= end_bit { break }
-        if (bit >> 3) + READ_SLACK > bytes.len() { status = RUN_BAD; break }
         for j in 0..blocks {
-            // Average: difference from the component's previous block.
-            if p <= last { buf |= std.bytes.load_u64_le(bytes, p).swap_bytes() >> cnt }
-            p += (63 - cnt) >> 3
-            cnt |= 56
             let ci = lay.comp[j] & 3
+            refill(bytes, mut p, mut buf, mut cnt)
+            // Average: difference from the component's previous block.
             let e = t.dc[lay.dc[j] & 3].look[(buf >> 54) & 1023]
             if e != 0 {
                 pred[ci] += e.to_i32() >> 16
@@ -105,7 +108,7 @@ pub fn decode_run(bytes: [u8], end_bit: u64, t: FastTables, lay: Layout, max_m: 
                 cnt -= used
             } else {
                 let (sym, l) = slow_symbol(t.dc[lay.dc[j] & 3].slow, (buf >> 48).to_u32())
-                if l == 0 { status = RUN_BAD; break }
+                if l == 0 || sym > 15 { status = RUN_BAD; break }
                 buf <<= l.to_u64()
                 pred[ci] += extend_top(buf, sym.to_u64())
                 buf <<= sym.to_u64()
@@ -114,57 +117,56 @@ pub fn decode_run(bytes: [u8], end_bit: u64, t: FastTables, lay: Layout, max_m: 
             let head = n
             n += 1
             let k: u64 = 1
-            let ac = t.ac[lay.ac[j] & 3]
+            let ai = lay.ac[j] & 3
+            let second = false
             while k < 48 {
-                if p <= last { buf |= std.bytes.load_u64_le(bytes, p).swap_bytes() >> cnt }
-                p += (63 - cnt) >> 3
-                cnt |= 56
-                let a = ac.pair[(buf >> 54) & 1023]
+                // Two lookups take at most 20 bits, which leaves enough for one long code.
+                if !second { refill(bytes, mut p, mut buf, mut cnt) }
+                let a = t.ac[ai].pair[(buf >> 54) & 1023]
                 let used = (a >> 8) & 31
-                if used == 0 {
-                    let (sym, l) = slow_symbol(ac.slow, (buf >> 48).to_u32())
-                    if l == 0 { status = RUN_BAD; break }
-                    buf <<= l.to_u64()
-                    let size = (sym & 15).to_u64()
-                    let run = (sym >> 4).to_u64()
-                    cnt -= l.to_u64() + size
-                    if size != 0 {
-                        words[n] = ((extend_top(buf, size) << 16).to_u32()) | (k + run).to_u32()
-                        n += 1
-                        buf <<= size
-                        k += run + 1
-                    } else if run == 15 { k += 16 } else { k = 128 }
+                if used != 0 {
+                    let w = a + k * 0x1_0000_0001
+                    out[n] = w.to_u32()
+                    out[n + 1] = (w >> 32).to_u32()
+                    n += (a >> 13) & 3
+                    k += (a >> 40) & 255
+                    buf <<= used
+                    cnt -= used
+                    second = !second
                     continue
                 }
-                let w = a + k * 0x1_0000_0001
-                words[n] = w.to_u32()
-                words[n + 1] = (w >> 32).to_u32()
-                n += (a >> 13) & 3
-                k += (a >> 40) & 255
-                buf <<= used
-                cnt -= used
-            }
-            // Near the end of a block a second coefficient could belong to the next one, so take them singly.
-            while k < 64 {
-                if p <= last { buf |= std.bytes.load_u64_le(bytes, p).swap_bytes() >> cnt }
-                p += (63 - cnt) >> 3
-                cnt |= 56
-                let (sym, l) = slow_symbol(ac.slow, (buf >> 48).to_u32())
+                second = false
+                let (sym, l) = ac_symbol(t.ac[ai], buf)
                 if l == 0 { status = RUN_BAD; break }
                 buf <<= l.to_u64()
                 let size = (sym & 15).to_u64()
                 let run = (sym >> 4).to_u64()
                 cnt -= l.to_u64() + size
                 if size != 0 {
-                    if k + run > 63 { status = RUN_BAD; break }
-                    words[n] = ((extend_top(buf, size) << 16).to_u32()) | (k + run).to_u32()
+                    out[n] = (extend_top(buf, size).to_u32() << 16) | (k + run).to_u32()
                     n += 1
                     buf <<= size
                     k += run + 1
                 } else if run == 15 { k += 16 } else { k = 128 }
             }
-            if status != RUN_DONE || (k > 64 && k < 112) { status = RUN_BAD; break }
-            words[head] = (pred[ci].to_u32() << 16) | (n - head - 1).to_u32()
+            // Near the end of a block a second coefficient could belong to the next one, so take them singly.
+            while k < 64 && status == RUN_DONE {
+                refill(bytes, mut p, mut buf, mut cnt)
+                let (sym, l) = ac_symbol(t.ac[ai], buf)
+                buf <<= l.to_u64()
+                let size = (sym & 15).to_u64()
+                let run = (sym >> 4).to_u64()
+                cnt -= l.to_u64() + size
+                if l == 0 || (size != 0 && k + run > 63) { status = RUN_BAD; break }
+                if size != 0 {
+                    out[n] = (extend_top(buf, size).to_u32() << 16) | (k + run).to_u32()
+                    n += 1
+                    buf <<= size
+                    k += run + 1
+                } else if run == 15 { k += 16 } else { k = 128 }
+            }
+            if status != RUN_DONE || (k > 64 && k < 128) { status = RUN_BAD; break }
+            out[head] = (pred[ci].to_u32() << 16) | (n - head - 1).to_u32()
         }
         if status != RUN_DONE { break }
         m += 1
@@ -173,7 +175,7 @@ pub fn decode_run(bytes: [u8], end_bit: u64, t: FastTables, lay: Layout, max_m: 
     c.buf = buf
     c.cnt = cnt
     c.pred = pred
-    c.n = n
+    c.n = n - words_at
     c.m = m
     status
 }
