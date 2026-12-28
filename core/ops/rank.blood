@@ -540,22 +540,3 @@ priv fn quick_select<T: std.Copy + Word>(mut a: [T], k: u64) -> T {
     }
     a[k]
 }
-
-/// See `ti_expand`.
-pub fn expand(src: [u8], w: u64, h: u64, px: u64, margin: u64, mut dst: [u8]) needs { std.tasks.Tasks } {
-    let bytes = (w + margin * 2) * px
-    let rows = turboimg.par.rows_per_chunk(bytes, h + margin * 2, 1, std.tasks.Tasks.width())
-    std.tasks.par_for_chunks_mut(mut dst[0..bytes * (h + margin * 2)], rows * bytes) { i, mut band =>
-        for j in 0..band.len() / bytes {
-            let y = std.num.min((i * rows + j).saturating_sub(margin), h - 1)
-            let from = src[y * w * px..(y + 1) * w * px]
-            let to = j * bytes
-            for x in 0..margin {
-                let _ = std.slice.copy_bytes(mut band[to + x * px..to + (x + 1) * px], from[0..px])
-                let right = to + (margin + w + x) * px
-                let _ = std.slice.copy_bytes(mut band[right..right + px], from[(w - 1) * px..w * px])
-            }
-            let _ = std.slice.copy_bytes(mut band[to + margin * px..to + (margin + w) * px], from)
-        }
-    }
-}

@@ -10,7 +10,7 @@ priv fn blur_status(xr: f32, yr: f32, passes: i32) -> i32 {
 }
 
 /// Whether `h` rows of `stride` bytes fit in `len`.
-priv fn fits(stride: u64, h: u64, len: u64) -> bool { h == 0 || stride <= len / h }
+priv fn rows_fit(stride: u64, h: u64, len: u64) -> bool { h == 0 || stride <= len / h }
 
 /// `gaussian`: the radii are standard deviations. `scratch` may be empty; see `turboimg.ops.box_blur`.
 /// Returns 2 when the result is in `scratch` instead of `dst`.
@@ -39,7 +39,7 @@ priv fn blur(
     mut dst: [u8], mut scratch: [u8],
 ) -> i32 needs { std.tasks.Tasks } {
     if (px != 1 && px != 4) || stride % px != 0 { return turboimg.BAD_ARG }
-    if !fits(stride, h, src.len()) || !fits(stride, h, dst.len()) { return turboimg.BAD_ARG }
+    if !rows_fit(stride, h, src.len()) || !rows_fit(stride, h, dst.len()) { return turboimg.BAD_ARG }
     let status = blur_status(x, y, passes)
     if status != turboimg.OK { return status }
     let xa = turboimg.ops.box_axis(x)
@@ -72,7 +72,7 @@ pub fn ti_convolve(
         _ => { return turboimg.BAD_ARG }
     }
     if h < size || stride / px < size || stride % px != 0 { return turboimg.BAD_ARG }
-    if !fits(stride, h, src.len()) || !fits(stride, h, dst.len()) { return turboimg.BAD_ARG }
+    if !rows_fit(stride, h, src.len()) || !rows_fit(stride, h, dst.len()) { return turboimg.BAD_ARG }
     let k = [0.0f32; 25]
     for i in 0..size * size { k[i] = kernel[i] / divisor }
     let offset = (offset.to_f64() + 0.5f64).to_f32()
@@ -100,10 +100,10 @@ pub fn ti_rank(
         _ => { return turboimg.BAD_ARG }
     }
     if size % 2 == 0 || size > 46340 || rank >= size * size || w > 0xffff_ffff || h > 0xffff_ffff { return turboimg.BAD_ARG }
-    if !fits(w * px, h, src.len()) { return turboimg.BAD_ARG }
+    if !rows_fit(w * px, h, src.len()) { return turboimg.BAD_ARG }
     if w == 0 || h == 0 || (!edges && (w < size || h < size)) { return turboimg.OK }
     let v = turboimg.ops.Windows { stride: w * px, w, h, px, size, edges }
-    if !fits(v.out_width() * px, v.out_height(), dst.len()) { return turboimg.BAD_ARG }
+    if !rows_fit(v.out_width() * px, v.out_height(), dst.len()) { return turboimg.BAD_ARG }
     provide { std.tasks.PoolTasks } { turboimg.ops.rank_filter(src, v, of, channels, rank, mut dst) }
     turboimg.OK
 }
@@ -112,7 +112,7 @@ pub fn ti_rank(
 @export("ti_mode")
 pub fn ti_mode(src: [u8], w: u64, h: u64, px: u64, channels: u64, radius: u64, mut dst: [u8]) -> i32 {
     if !(px == 1 && channels == 1) && !(px == 4 && channels >= 2 && channels <= 4) { return turboimg.BAD_ARG }
-    if w > 0xffff_ffff || h > 0xffff_ffff || !fits(w * px, h, src.len()) || !fits(w * px, h, dst.len()) { return turboimg.BAD_ARG }
+    if w > 0xffff_ffff || h > 0xffff_ffff || !rows_fit(w * px, h, src.len()) || !rows_fit(w * px, h, dst.len()) { return turboimg.BAD_ARG }
     if w == 0 || h == 0 { return turboimg.OK }
     // A window that reaches past every edge need not be larger.
     let size = std.num.min(radius, std.num.max(w, h)) * 2 + 1
@@ -120,15 +120,5 @@ pub fn ti_mode(src: [u8], w: u64, h: u64, px: u64, channels: u64, radius: u64, m
     provide { std.tasks.PoolTasks } {
         if size == 1 { turboimg.ops.rank_filter(src, v, .Bytes, channels, 0, mut dst) } else { turboimg.ops.mode_filter(src, v, channels, mut dst) }
     }
-    turboimg.OK
-}
-
-/// Copies an image into the middle of one that is `margin` pixels larger on every side, repeating the
-/// border.
-@export("ti_expand")
-pub fn ti_expand(src: [u8], w: u64, h: u64, px: u64, margin: u64, mut dst: [u8]) -> i32 {
-    if px == 0 || px > 4 || w == 0 || h == 0 || w > 0xffff_ffff || h > 0xffff_ffff || margin > 0x7fff_ffff { return turboimg.BAD_ARG }
-    if !fits(w * px, h, src.len()) || !fits((w + margin * 2) * px, h + margin * 2, dst.len()) { return turboimg.BAD_ARG }
-    provide { std.tasks.PoolTasks } { turboimg.ops.expand(src, w, h, px, margin, mut dst) }
     turboimg.OK
 }

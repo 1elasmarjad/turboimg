@@ -1,4 +1,4 @@
-"""filter, gaussian_blur, box_blur, unsharp_mask, rankfilter, modefilter, expand."""
+"""filter, gaussian_blur, box_blur, unsharp_mask, rankfilter, modefilter."""
 from __future__ import annotations
 
 import ctypes
@@ -50,7 +50,7 @@ def _blur(self, fn, *args):
     n, stride, h, px = (self.nbytes, self.linesize, self.ysize, self.pixelsize) if usable else (0, 0, 0, 1)
     scratch = self.like() if n > _SCRATCH_MIN else None
     status = fn(
-        self.buf.ptr, n, stride, h, px, *args, out.buf.ptr, n, scratch.buf.ptr if scratch else None, n if scratch else 0)
+        self.buf.ptr, n, stride, h, px, *args, out.buf.ptr, n, scratch.buf.ptr if scratch else 0, n if scratch else 0)
     if status in _BLUR_ERRORS:
         raise ValueError(_BLUR_ERRORS[status])
     return scratch if check(status if usable else BAD_MODE) == 2 else out
@@ -120,25 +120,6 @@ def _rank(self, size: int, rank: int, edges: bool, out):
     return out
 
 
-def expand(self, margin):
-    m = _int(margin)
-    if m == 0:
-        return self.copy()
-    if m < 0:
-        raise ValueError("bad kernel size")
-    if m * m * 4 > _INT_MAX:
-        raise ValueError("filter size too large")
-    size = self.xsize + 2 * m, self.ysize + 2 * m
-    if self.xsize and self.ysize:
-        out = self.like(size=size)
-        check(lib.ti_expand(self.buf.ptr, self.nbytes, self.xsize, self.ysize, self.pixelsize, m, out.buf.ptr, out.nbytes))
-    else:
-        out = type(self)(self.mode, size)
-    if self.palette is not None:
-        out.palette = self.palette.copy()
-    return out
-
-
 def rankfilter(self, size, rank):
     size, rank = _int(size), _int(rank)
     if self.bands != 1:
@@ -190,7 +171,6 @@ def install(cls, module) -> None:
     cls.box_blur = box_blur
     cls.unsharp_mask = unsharp_mask
     cls.filter = filter
-    cls.expand = expand
     cls.modefilter = modefilter
     cls.mode_all_bands = mode_all_bands
     cls.rankfilter = rankfilter

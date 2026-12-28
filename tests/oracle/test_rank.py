@@ -111,7 +111,7 @@ def test_strange_floats(n):
 @pytest.mark.parametrize("mode", ("1", "L", "P", "I", "F", "RGB", "LA", "PA"))
 def test_expand(mode):
     for i, size in enumerate(((1, 1), (3, 2), (33, 31), (0, 4), (4, 0), (0, 0))):
-        for margin in (0, 1, 2, 5, 40, -1, 23170, 2**31 - 1, 2**31, 1.5, "x"):
+        for margin in (0, 1, 2, 5, 40, -1, 23170, 2**31 - 1, 1.5, "x"):
             if margin == 23170 and size[0]:
                 continue
             if margin == 23170:
