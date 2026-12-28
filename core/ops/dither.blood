@@ -141,7 +141,7 @@ pub fn wide16(v: simd<u8, 32>) -> DitherLanes {
 
 /// The low bytes of 32 lanes that are all below 256.
 @inline(always)
-pub fn narrow16(v: DitherLanes) -> simd<u8, 32> {
+pub fn dither_narrow16(v: DitherLanes) -> simd<u8, 32> {
     let a = cs_u32_of_u16(cs_u16_of_i16(v.lo))
     let b = cs_u32_of_u16(cs_u16_of_i16(v.hi))
     let t = cs_u32_of_u8(cs_u8_of_u32(a | (b << cs_u32x8(8)))).to_array()
@@ -236,7 +236,7 @@ priv fn bilevel_band(s: [u8], spx: u64, mut d: [u8], w: u64, up: [std.sync.Atomi
             let out = DitherLanes { lo: std.simd.i16x16.select(l.lo > half, white, zero), hi: std.simd.i16x16.select(l.hi > half, white, zero) }
             let left = DitherLanes { lo: l.lo.wrapping_sub(out.lo), hi: l.hi.wrapping_sub(out.hi) }
             dither_remember(mut e, if edge { dither_only(left, dither_inside(at, w)) } else { left })
-            v[j] = narrow16(out)
+            v[j] = dither_narrow16(out)
             if at >= 2 * DITHER_ROWS && at - 2 * DITHER_ROWS < w { down[at - 2 * DITHER_ROWS].store(last_lane(sent).to_u64(), std.sync.Ordering.Relaxed) }
         }
         flip32(mut v)

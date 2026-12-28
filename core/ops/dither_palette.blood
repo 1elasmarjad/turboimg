@@ -131,7 +131,7 @@ priv fn palette_band(
                 dr = off_level(r, lr)
                 dg = off_level(g, lg)
                 db = off_level(b, lb)
-                vr[j] = narrow16(DitherLanes { lo: web_index(lr.lo, lg.lo, lb.lo), hi: web_index(lr.hi, lg.hi, lb.hi) })
+                vr[j] = dither_narrow16(DitherLanes { lo: web_index(lr.lo, lg.lo, lb.lo), hi: web_index(lr.hi, lg.hi, lb.hi) })
             } else {
                 let (idx, pr, pg, pb) = dither_look_up(cells, pal, r, g, b)
                 dr = dither_sub(r, pr)
