@@ -51,39 +51,6 @@ priv fn keep_bands(src: [u8], bands: u64, mut dst: [u8]) {
     }
 }
 
-/// Decode at 1/`shrink` size. libjpeg rounds a shrunk size up and fills the part-pixel edge with
-/// guesses, so the last row and column are dropped as libvips does.
-pub fn jpeg_pixels(d: [u8], shrink: u64, bands: u64) -> Img needs { std.tasks.Tasks } fails { Fault } {
-    let px: Vec<u8> = []
-    let options = image.JpegOptions { scale: (8 / shrink).to_u32(), conversion: .Pillow }
-    let full = try { image.inspect(d, caps())? } catch { e => { fail said(e, "VipsJpeg") } }
-    let (pw, _) = try { image.decode_jpeg_into(d, caps(), options, mut px)? } catch { e => { fail said(e, "VipsJpeg") } }
-    let w = std.num.max(1, full.w.to_u64() / shrink)
-    let h = std.num.max(1, full.h.to_u64() / shrink)
-    from_rgba(move px, pw.to_u64(), w, h, bands)
-}
-
-priv fn png_pixels(d: [u8], h: Head) -> Img needs { std.tasks.Tasks } fails { Fault } {
-    if h.fmt == .U16 {
-        let wide = try { image.png_decode_16(d, caps())? } catch { e => { fail said(e, "pngload_buffer") } }
-        let src = wide.samples.view_of()
-        let have = wide.color.channels().to_u64()
-        let n = h.w * h.h
-        let out: Vec<f32> = Vec.filled(n * h.bands, 0.0)
-        let bands = h.bands
-        let step = turboimg.par.chunk_bytes(h.w * bands, h.h, 4, std.tasks.Tasks.width())
-        std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
-            let first = i * step / bands
-            for p in 0..band.len() / bands {
-                for k in 0..bands { band[p * bands + k] = src[(first + p) * have + std.num.min(k, have - 1)].to_f32() }
-            }
-        }
-        return Img.of_f32(h.w, h.h, bands, .U16, h.space, move out)
-    }
-    let im = try { image.decode(d, caps())? } catch { e => { fail said(e, "pngload_buffer") } }
-    from_rgba(move im.pixels, h.w, h.w, h.h, h.bands)
-}
-
 /// Wrap the chunks of one animation frame as a file of its own.
 priv fn still_of(d: [u8], at: u64) -> Vec<u8> {
     let end = std.num.min(at + 8 + le32(d, at + 4), d.len())
@@ -166,10 +133,10 @@ priv fn gif_pixels(d: [u8], h: Head, page: u64, pages: u64) -> Img needs { std.t
 }
 
 /// Decode `pages` pages from `page` on, one above the other.
-pub fn pixels(d: [u8], h: Head, page: u64, pages: u64, shrink: u64) -> Img needs { std.tasks.Tasks } fails { Fault } {
+pub fn pixels(d: [u8], h: Head, page: u64, pages: u64, shrink: u64, care: Care) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
     match h.kind {
-        .Jpeg => jpeg_pixels(d, shrink, if h.bands == 4 { 3 } else { h.bands })?,
-        .Png => png_pixels(d, h)?,
+        .Jpeg => jpeg_pixels(d, shrink, h.bands, care)?,
+        .Png => png_pixels(d, h, care)?,
         .Webp => webp_pixels(d, h, page, pages)?,
         .Gif => gif_pixels(d, h, page, pages)?,
         .Tiff => {
@@ -177,7 +144,7 @@ pub fn pixels(d: [u8], h: Head, page: u64, pages: u64, shrink: u64) -> Img needs
             let parts: Vec<Img> = []
             for i in page..page + pages {
                 let (p, _) = tiff_page(d, h.at[i], big, wide)?
-                parts.push(tiff_pixels(d, p)?)
+                parts.push(tiff_pixels(d, p, care)?)
             }
             stack(move parts)
         },

@@ -382,10 +382,10 @@ priv fn half_to_f32(v: u64) -> f32 {
 }
 
 /// The pixels of one page.
-pub fn tiff_pixels(d: [u8], p: TiffPage) -> Img needs { std.tasks.Tasks } fails { Fault } {
+pub fn tiff_pixels(d: [u8], p: TiffPage, care: Care) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
     let (fmt, bands, space) = p.shape()
     if p.w * p.h * bands > 1_500_000_000 { fail Fault { msg: "tiff2vips: image too large" } }
-    if p.coding == 7 { return tiff_jpeg(d, p)? }
+    if p.coding == 7 { return tiff_jpeg(d, p, care)? }
     if p.bits < 8 && p.bits != 1 && p.bits != 2 && p.bits != 4 { fail Fault { msg: "tiff2vips: unsupported tiff image type" } }
     if p.bits != 8 && p.bits != 16 && p.bits != 32 && p.bits != 64 && p.bits > 8 { fail Fault { msg: "tiff2vips: unsupported tiff image type" } }
     if p.photo == 6 && p.samples == 3 { fail Fault { msg: "tiff2vips: unsupported tiff image type" } }
@@ -473,7 +473,7 @@ priv fn tiff_palette(p: TiffPage, raw: [f32], bands: u64, space: Space) -> Img {
 }
 
 /// Strips or tiles that are each a small JPEG sharing one set of tables.
-priv fn tiff_jpeg(d: [u8], p: TiffPage) -> Img needs { std.tasks.Tasks } fails { Fault } {
+priv fn tiff_jpeg(d: [u8], p: TiffPage, care: Care) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
     let across = (p.w + p.bw - 1) / p.bw
     let down = (p.h + p.bh - 1) / p.bh
     let bands: u64 = if p.samples == 1 { 1 } else { 3 }
@@ -492,7 +492,7 @@ priv fn tiff_jpeg(d: [u8], p: TiffPage) -> Img needs { std.tasks.Tasks } fails {
             } else {
                 whole.push_bytes(part)
             }
-            let tile = jpeg_pixels(whole.view_of(), 1, bands)?
+            let tile = jpeg_pixels(whole.view_of(), 1, bands, care)?
             let x0 = tx * p.bw
             let y0 = ty * p.bh
             let wide = std.num.min(tile.w, p.w - x0) * bands

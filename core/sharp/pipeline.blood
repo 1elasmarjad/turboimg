@@ -76,14 +76,14 @@ pub fn to_space(move im: Img, o: Opts) -> Img needs { std.tasks.Tasks } {
     convert(move im, s)
 }
 
-pub fn extra_input(o: Opts, main: [u8], aux: [u8], table: [u64]) -> (Img, Head) needs { std.tasks.Tasks } fails { Fault } {
+pub fn extra_input(o: Opts, main: [u8], aux: [u8], table: [u64]) -> (Img, Head) needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
     let l = look(o, main, aux, table)?
     let im = load(o, l, 1, main, aux, table)?
     (move im, move l.head)
 }
 
 /// Everything up to the output colour space.
-pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.tasks.Tasks } fails { Fault } {
+pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
     let input = o.child("input") ?? Opts { d: [] }
     let joined = o.children("join")
     let l = if joined.len() > 0 { Look { head: Head.new(.Png), page: 0, pages: 1, made: true } } else { look(input, main, aux, table)? }

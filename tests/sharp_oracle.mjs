@@ -31,8 +31,8 @@ const WEBP = at('4.webp');
 const WEBPA = at('rotating-squares.webp');
 const TREE = at('Landscape_5.jpg');
 const LAND = at('Landscape_1.jpg');
-const OVER = at('alpha-layer-2-ink.png');
-const BASE = at('alpha-layer-1-fill.png');
+const OVER = at('d.png');
+const BASE = at('alpha-premultiply-1024x768-paper.png');
 
 const cases = {};
 const add = (name, make) => { cases[name] = make; };
@@ -40,7 +40,7 @@ const add = (name, make) => { cases[name] = make; };
 for (const [n, f] of Object.entries({ jpg: JPG, png: PNG, rgba: RGBA, small: SMALL, png16: PNG16, cmyk: CMYK, noicc: NOICC, p3: P3, gif: GIF, tif: TIF, webp: WEBP, webpanim: WEBPA, exif5: TREE })) {
   add(`decode ${n}`, (s) => s(f));
 }
-for (const f of ['Landscape_1.jpg', 'grey-8bit-alpha-16bit.png', 'relax_tileencoded.png', 'cielab-dagams.tiff', '8bit_depth.tiff', 'uncompressed_tiff.tiff', 'swiss.png', 'low-contrast.jpg', 'full-transparent.png', 'grayscale.jpg', 'grayscale-icc.jpg', 'grey-plusalpha.gif', 'two-channel.png', 'flowers.jpeg', 'with-alpha.png', 'Crash_test.gif', 'tifftag-3-tiles.tif', 'progressive.jpg', 'Portrait_7.jpg', 'big-height.webp', 'dot-and-lines.png', 'bandbool.png', 'stripesH.png', 'fogra-0-100-100-0.tif', 'hilutite.tiff', 'multi-page.tif', 'thumbnail.jpg', 'xmp.png', 'concert.jpg', 'erode-bug.png', 'embedded-icc.jpg']) {
+for (const f of ['16-bit-grey-alpha.png', '2569067123_aca715a2ee_o.png', '2x2_fdcce6.png', '50020484-00001.png', '5_webp_a.webp', '8bit_depth.tiff', 'Crash_test.gif', 'Flag_of_the_Netherlands-16bit.png', 'Flag_of_the_Netherlands-alpha.png', 'Flag_of_the_Netherlands.png', 'G31D_MULTI.TIF', 'Landscape_9.jpg', 'alpha-layer-0-background.png', 'alpha-layer-1-fill.png', 'alpha-layer-2-ink.jpg', 'animated-loop-3.gif', 'animated-loop-3.webp', 'bandbool.png', 'bgbn4a08.png', 'bggn4a16.png', 'big-height.webp', 'bonne.geo.tif', 'booleanTest.jpg', 'centered_image.jpeg', 'cielab-dagams.tiff', 'concert.jpg', 'd.png', 'dot-and-lines.png', 'embedgravitybird.png', 'flowers.jpeg', 'full-transparent.png', 'gain-map.jpg', 'gamma_dalai_lama_gray.jpg', 'gradients-rgb8.png', 'grey-plus-alpha.gif', 'image-in-alpha.png', 'low-contrast.jpg', 'prophoto.png', 'random.jpg', 'slight-gradient-border.png', 'stripesH.png', 'stripesV.png', 'swiss.png', 'testJoinChannel.png', 'testimgl.jpg', 'thRandom.jpg', 'tifftag-photoshop.tiff', 'trim-mc.png', 'truncated.jpg', 'truncated.png', 'uncompressed_tiff.tiff', 'with-alpha.png']) {
   add(`decode ${f}`, (s) => s(at(f)));
 }
 for (const k of ['nearest', 'linear', 'cubic', 'mitchell', 'lanczos2', 'lanczos3', 'mks2013', 'mks2021']) {
@@ -104,10 +104,10 @@ for (const c of ['b-w', 'lab', 'lch', 'xyz', 'yxy', 'hsv', 'cmyk', 'scrgb', 'rgb
 for (const depth of ['char', 'ushort', 'short', 'uint', 'int', 'float', 'double']) add(`raw ${depth}`, (s) => s(LAND).resize(100).raw({ depth }));
 for (const blend of ['clear', 'source', 'over', 'in', 'out', 'atop', 'dest', 'dest-over', 'dest-in', 'dest-out', 'dest-atop', 'xor', 'add', 'saturate', 'multiply', 'screen', 'overlay', 'darken', 'lighten', 'colour-dodge', 'colour-burn', 'hard-light', 'soft-light', 'difference', 'exclusion']) {
   add(`composite ${blend}`, (s) => s(BASE).composite([{ input: OVER, blend }]));
-  add(`composite rgb ${blend}`, (s) => s(LAND).composite([{ input: SMALL, blend, left: -30, top: 40 }]));
+  add(`composite rgb ${blend}`, (s) => s(LAND).composite([{ input: OVER, blend, left: -30, top: 40 }]));
 }
 add('composite tile', (s) => s(LAND).composite([{ input: at('dot-and-lines.png'), tile: true, gravity: 'northeast' }]));
-add('composite multi', (s) => s(LAND).composite([{ input: SMALL, gravity: 'southeast' }, { input: OVER, left: 0, top: 0 }]));
+add('composite multi', (s) => s(LAND).composite([{ input: at('dot-and-lines.png'), gravity: 'southeast' }, { input: OVER, left: 0, top: 0 }]));
 for (const extendWith of ['background', 'copy', 'repeat', 'mirror']) add(`extend ${extendWith}`, (s) => s(LAND).extend({ top: 10, left: 33, bottom: 51, right: 7, background: '#abc', extendWith }));
 add('extend rgba', (s) => s(RGBA).extend({ top: 10, left: 33, background: '#abc8' }));
 add('flatten', (s) => s(RGBA).flatten({ background: '#e87' }));
@@ -119,8 +119,8 @@ add('extractChannel', (s) => s(LAND).extractChannel('green'));
 for (const o of ['and', 'or', 'eor']) { add(`boolean ${o}`, (s) => s(at('booleanTest.jpg')).boolean(at('booleanTest.jpg'), o)); add(`bandbool ${o}`, (s) => s(LAND).bandbool(o)); }
 add('dilate', (s) => s(at('dot-and-lines.png')).dilate(3));
 add('erode', (s) => s(at('dot-and-lines.png')).erode(3));
-add('trim', (s) => s(at('expected/alpha-layer-2-ink.png')).trim());
-add('trim 2', (s) => s(at('trim-32x32.png')).trim({ threshold: 20 }));
+add('trim', (s) => s(at('image-in-alpha.png')).trim());
+add('trim 2', (s) => s(at('trim-mc.png')).trim({ threshold: 20 }));
 add('ensureAlpha', (s) => s(LAND).ensureAlpha(0.4));
 add('removeAlpha', (s) => s(RGBA).removeAlpha());
 add('extract resize extract', (s) => s(JPG).extract({ left: 300, top: 200, width: 1501, height: 903 }).resize(500).extract({ left: 11, top: 17, width: 300, height: 200 }));
@@ -146,12 +146,12 @@ const run = async (s, make) => {
   }
 };
 
-const tally = { exact: 0, one: 0, more: 0, broken: 0 };
+const tally = { both: 0, exact: 0, one: 0, more: 0, broken: 0 };
 for (const [name, make] of Object.entries(cases)) {
   if (words.length && !words.some((w) => name.includes(w))) continue;
   const [a, b] = await Promise.all([run(ours, make), run(real, make)]);
   if (a.error || b.error) {
-    if (a.error && b.error) { tally.exact++; if (all) console.log(`${name.padEnd(34)} both fail: ${a.error} | ${b.error}`); continue; }
+    if (a.error && b.error) { tally.both++; console.log(`${name.padEnd(34)} both fail: ${a.error} | ${b.error}`); continue; }
     tally.broken++;
     console.log(`${name.padEnd(34)} ${a.error ? 'OURS FAILS: ' + a.error : 'REAL FAILS: ' + b.error}`);
     continue;
@@ -172,4 +172,4 @@ for (const [name, make] of Object.entries(cases)) {
     console.log(`${name.padEnd(34)} max ${String(+most.toPrecision(4)).padStart(6)}  over1 ${(100 * over / a.data.length).toFixed(3)}%  mean ${(sum / a.data.length).toFixed(4)}  at ${p % a.info.width},${Math.floor(p / a.info.width)} ch${where % c}: ${+a.data[where].toPrecision(5)} want ${+b.data[where].toPrecision(5)} ${note}`);
   }
 }
-console.log(`\n${tally.exact} exact, ${tally.one} within 1, ${tally.more} further apart, ${tally.broken} failed or misshapen`);
+console.log(`\n${tally.exact} exact, ${tally.one} within 1, ${tally.more} further apart, ${tally.broken} failed or misshapen, ${tally.both} refused by both`);
