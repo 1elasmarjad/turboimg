@@ -116,8 +116,13 @@ priv fn largest(src: [u8]) -> u8 {
     m
 }
 
+/// Entries `encode_rows` uses when no pixel is above `top`.
+@overflow(wrap)
+pub fn table_len(top: u8) -> u64 { 4096u64 << (32 - std.num.max(top, 1).to_u32().leading_zeros()) }
+
 /// Encodes a `w` x `h` frame of bytes to a bare LZW stream. Returns its length. `out` needs
-/// `lzw_bound(w * h)` bytes and `table` `TABLE_LEN` zeros.
+/// `lzw_bound(w * h)` bytes and `table`
+/// `table_len` zeros.
 @overflow(wrap)
 pub fn encode_rows(src: [u8], stride: u64, w: u64, h: u64, interlace: bool, bits: u32, mut table: [u16], mut out: [u8]) -> u64 {
     let shift = 32 - std.num.max(largest(src), 1).to_u32().leading_zeros()
@@ -170,4 +175,36 @@ pub fn pack_blocks(data: [u8], bufsize: u64, mut out: [u8]) -> u64 {
         room -= n + 1
     }
     to
+}
+
+/// One frame of a batch: `w * h` bytes at `from` in the batch's pixels.
+pub struct Job {
+    from: u64
+    w: u64
+    h: u64
+    bufsize: u64
+    out: Vec<u8>
+}
+
+/// Encodes many frames at once, one worker per frame. Results land in each job's `out`.
+pub fn encode_batch(src: [u8], mut jobs: Vec<Job>) needs { std.tasks.Tasks } {
+    // Workers keep one dictionary for a run of frames; big enough runs hide its 2 MB of zeroing.
+    let run = std.num.max(jobs.len() / (std.tasks.Tasks.width() * 3), 1)
+    std.tasks.par_for_chunks_mut(mut jobs.view_of_mut(), run) { _, mut some =>
+        let most: u64 = 0
+        let top: u8 = 0
+        for j in some {
+            most = std.num.max(most, j.w * j.h)
+            top = std.num.max(top, largest(src[j.from..j.from + j.w * j.h]))
+        }
+        let table = Vec.filled<u16>(table_len(top), 0)
+        let work: Vec<u8> = []
+        std.Vec.resize_u8(mut work, lzw_bound(most), 0)
+        for j in mut some {
+            let n = encode_rows(src[j.from..j.from + j.w * j.h], j.w, j.w, j.h, false, 8, mut table.view_of_mut(), mut work.view_of_mut())
+            std.Vec.resize_u8(mut j.out, blocks_bound(n, j.bufsize), 0)
+            let m = pack_blocks(work.view_of()[0..n], j.bufsize, mut j.out.view_of_mut())
+            j.out.truncate(m)
+        }
+    }
 }

@@ -131,3 +131,76 @@ def test_encoder_part_of_an_image():
     box = (7, 9, 101, 80)
     assert encode(real, "P", (120, 90), px, 65536, (8, 1), box) == encode(ours, "P", (120, 90), px, 65536, (8, 1), box)
     assert encode(real, "P", (120, 90), px, 4, (8, 1), box) == encode(ours, "P", (120, 90), px, 4, (8, 1), box)
+
+
+def saved(I, data, **options):
+    """Opens `data` with one library and saves every frame again."""
+    from importlib import import_module
+
+    im = I.open(io.BytesIO(data))
+    out = io.BytesIO()
+    im.save(out, "GIF", save_all=True, **options)
+    return out.getvalue()
+
+
+def frames_file(kind, seed):
+    """An animation of noise, moving shapes and still parts, in one of the modes people save."""
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    w, h = 160, 90
+    base = rng.integers(0, 5, (h // 10 + 1, w // 10 + 1)).repeat(10, 0).repeat(10, 1)[:h, :w] * 50
+    frames = []
+    for i in range(8):
+        a = np.stack([base, base[::-1], base // 2 + 9], -1).astype(np.uint8)
+        a[10 + i:40 + i, 5 + 4 * i:50 + 4 * i] = (200, i * 9, 30)
+        if i == 4:
+            frames.append(frames[-1])
+            continue
+        im = RI.fromarray(a)
+        if kind == "P":
+            im = im.quantize(16 + i % 2)
+        elif kind == "L":
+            im = im.convert("L")
+        elif kind == "RGBA":
+            im.putalpha(RI.fromarray(((a[..., 0] != 200) * 255).astype(np.uint8)))
+        frames.append(im)
+    out = io.BytesIO()
+    frames[0].save(out, "TIFF" if kind != "RGBA" else "PNG", save_all=True, append_images=frames[1:])
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("options", [
+    {}, {"optimize": False}, {"disposal": 2}, {"disposal": 2, "transparency": 0}, {"duration": 40, "loop": 0},
+    {"duration": list(range(10, 90, 10)), "disposal": [0, 1, 2, 0, 1, 2, 3, 1]}, {"transparency": 3}, {"interlace": 0},
+    {"palette": bytes(range(240))},
+], ids=str)
+@pytest.mark.parametrize("kind", ["RGB", "P", "L", "RGBA"])
+def test_animation_bytes(kind, options):
+    data = frames_file(kind, 1)
+    assert saved(RI, data, **options) == saved(OI, data, **options)
+
+
+@pytest.mark.parametrize("path", FILES, ids=os.path.basename)
+def test_fixture_frames_and_resave(path):
+    data = open(path, "rb").read()
+    results = []
+    for I in (RI, OI):
+        log = []
+        try:
+            im = I.open(io.BytesIO(data))
+            for i in range(200):
+                im.seek(i)
+                log.append((im.mode, im.size, im.tobytes(), sorted((k, str(v)) for k, v in im.info.items())))
+        except Exception as e:  # noqa: BLE001
+            log.append(f"{type(e).__name__}: {e}")
+        for options in ({}, {"save_all": True}, {"save_all": True, "disposal": 2}):
+            try:
+                im = I.open(io.BytesIO(data))
+                out = io.BytesIO()
+                im.save(out, "GIF", **options)
+                log.append(out.getvalue())
+            except Exception as e:  # noqa: BLE001
+                log.append(f"{type(e).__name__}: {e}")
+        results.append(log)
+    assert results[0] == results[1]
