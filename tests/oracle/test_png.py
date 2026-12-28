@@ -22,6 +22,7 @@ import turboimg.Image as OurImage
 import turboimg.ImageFile as OurFile
 import turboimg.ImagePalette as OurPalette
 import turboimg.PngImagePlugin as OurPng
+import turboimg._core.raw as OurRaw
 from parity import raster
 
 ROOTS = [os.environ.get("PILLOW_SRC", os.path.expanduser("~/ti/pillow-src")),
@@ -412,6 +413,70 @@ def test_animations_are_written_alike(mode, disposal, blend):
         a.seek(i)
         b.seek(i)
         assert packed(a) == packed(b), i
+
+
+RAW_IN = [(m, r) for m, table in OurRaw.UNPACKERS.items() for r in table]
+RAW_OUT = [(m, r) for m, table in OurRaw.PACKERS.items() for r in table]
+
+
+def raster_of(core, im) -> bytes:
+    e = core.raw_encoder(im.mode, {"1": "L"}.get(im.mode, im.mode))
+    e.setimage(im, None)
+    return e.encode(1 << 20)[2]
+
+
+@pytest.mark.parametrize("interlaced", [0, 1])
+@pytest.mark.parametrize("mode,rawmode", RAW_IN)
+def test_reads_every_rawmode(mode, rawmode, interlaced):
+    """PNG uses a few of these; `frombytes(.., "zip", rawmode)` takes them all."""
+    rng = np.random.default_rng(1)
+    bits = OurRaw.UNPACKERS[mode][rawmode][1]
+    if interlaced and (rawmode in ("P;2L", "P;4L", "I;12") or (bits < 8 and rawmode.endswith("R"))):
+        pytest.skip("Pillow unpacks bits of neighbouring pixels, or memory outside of its buffer")
+    for w, h in ((13, 9), (40, 31)):
+        data = zlib.compress(scanlines(rng, w, h, bits, interlaced))
+        results = []
+        for core in (RealImage.core, OurImage.core):
+            im = core.new(mode, (w, h))
+            d = core.zip_decoder(mode, rawmode, interlaced)
+            d.setimage(im, None)
+            results.append((d.decode(data), raster_of(core, im)))
+        assert results[0] == results[1]
+
+
+@pytest.mark.parametrize("mode,rawmode", RAW_OUT)
+def test_writes_every_rawmode(mode, rawmode):
+    w, h = 40, 31
+    data = np.random.default_rng(1).integers(0, 256, w * h * 4, np.uint8).tobytes()
+    streams = []
+    for image in (RealImage, OurImage):
+        core = image.core.new(mode, (w, h))
+        op = {"1": "1;8"}.get(mode, mode)
+        d = image.core.raw_decoder(mode, op, 0, 1)
+        d.setimage(core, None)
+        d.decode(data)
+        e = image.core.zip_encoder(mode, rawmode)
+        e.setimage(core, None)
+        code = e.encode(1 << 20)
+        assert code[1] == 1
+        streams.append(zlib.decompress(code[2]))
+    bpp = max(1, len(streams[0]) // h // w)
+    assert unfiltered(streams[0], h, bpp) == unfiltered(streams[1], h, bpp)
+
+
+def unfiltered(raw: bytes, h: int, bpp: int) -> list[bytes]:
+    n = len(raw) // h
+    rows, up = [], bytes(n - 1)
+    for y in range(h):
+        kind, row = raw[y * n], bytearray(raw[y * n + 1:(y + 1) * n])
+        for i in range(n - 1):
+            a, b, c = (row[i - bpp], up[i], up[i - bpp]) if i >= bpp else (0, up[i], 0)
+            p = a + b - c
+            near = min((abs(p - a), 0, a), (abs(p - b), 1, b), (abs(p - c), 2, c))[2]
+            row[i] = (row[i] + (0, a, b, (a + b) // 2, near)[kind]) & 255
+        rows.append(bytes(row))
+        up = row
+    return rows
 
 
 def test_arguments():

@@ -51,13 +51,13 @@ pub fn decode_rows(raw: [u8], at: u64, f: Format, w: u64, h: u64, mut out: [u8])
     let stride = w * f.px
     if raw.len() < at + (row + 1) * h + 16 || out.len() < stride * h { return false }
     // Filters work on whole bytes when a pixel is smaller than one.
-    let bpp = std.num.max(1, f.bits / 8)
+    let bpp = (f.bits + 7) / 8
     let job = Job { at, f, w, row, bpp, px: if f.direct() { f.px } else { bpp } }
 
     let threads = std.tasks.Tasks.width()
     let work = (row + 1) * h
     // Waking a thread costs as much as 100 KB of rows do.
-    let most = if work < 262_144 || threads < 2 { 1u64 } else { std.num.min(threads, std.num.min(work / 65_536 + 1, h)) }
+    let most = if work < 262_144 || threads < 2 || f.bits == 12 { 1u64 } else { std.num.min(threads, std.num.min(work / 65_536 + 1, h)) }
     let rows = (h + most - 1) / most
     let bands = (h + rows - 1) / rows
     // Narrow tiles let the next band start sooner; too narrow, and restarting the rows costs more.
@@ -172,7 +172,7 @@ priv fn tile_unpacked(raw: [u8], j: Job, y0: u64, y1: u64, x: u64, n: u64, line:
     for y in y0..y1 {
         let at = j.at + y * (j.row + 1)
         let d = (y - y0 + 1) * line + from
-        let a = Span { s: at + 1 + from, d, up: d - line, n: bytes / j.bpp, has_up: y > 0, first: x == 0 }
+        let a = Span { s: at + 1 + from, d, up: d - line, n: (bytes + j.bpp - 1) / j.bpp, has_up: y > 0, first: x == 0 }
         if !unfilter(raw, mut flat, a, j.bpp, j.bpp, raw[at]) { good = false }
         let to = ((y - y0) * j.w + x) * j.f.px
         unpack(j.f, flat[d..d + bytes], mut part[to..to + n * j.f.px], n)
@@ -285,6 +285,6 @@ priv fn scatter(src: [u8], mut dst: [u8], first: u64, step: u64, px: u64) {
             dst[(first + i * step) * 2 + 1] = src[i * 2 + 1]
         }
     } else {
-        for i in 0..n { dst[first + i * step] = src[i] }
+        for i in 0..n * px { dst[(first + i / px * step) * px + i % px] = src[i] }
     }
 }
