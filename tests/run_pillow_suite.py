@@ -25,13 +25,15 @@ class Alias(importlib.abc.MetaPathFinder, importlib.abc.Loader):
                 importlib.import_module("turboimg" + name[3:])
             except ModuleNotFoundError:
                 return None
-            return importlib.util.spec_from_loader(name, self)
+            return importlib.util.spec_from_loader(name, Alias())
 
     def create_module(self, spec):
-        return importlib.import_module("turboimg" + spec.name[3:])
+        module = importlib.import_module("turboimg" + spec.name[3:])
+        self.own_spec = module.__spec__
+        return module
 
     def exec_module(self, module):
-        pass
+        module.__spec__ = self.own_spec  # the import just replaced it, which breaks `from . import`
 
 
 def alias_pil() -> None:

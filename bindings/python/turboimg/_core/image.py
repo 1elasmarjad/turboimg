@@ -12,6 +12,7 @@ from __future__ import annotations
 import ctypes
 from operator import index
 
+from . import plan as planner
 from . import storage
 from .buffers import Buffer, copy
 
@@ -54,9 +55,10 @@ class Palette:
 
 class ImagingCore:
     __slots__ = ("mode", "size", "xsize", "ysize", "type", "bands", "pixelsize", "linesize", "buf",
-                 "palette", "readonly", "cells", "layout", "cview", "__weakref__")
+                 "palette", "readonly", "plan", "cells", "layout", "cview", "__weakref__")
 
-    def __init__(self, mode: str, size: tuple[int, int], zero: bool = True, buf: Buffer | None = None):
+    def __init__(self, mode: str, size: tuple[int, int], zero: bool = True, buf: Buffer | None = None,
+                 plan=None):
         try:
             self.type, self.bands, px = MODES[mode]
         except KeyError:
@@ -70,9 +72,21 @@ class ImagingCore:
         self.pixelsize, self.linesize = px, x * px
         self.palette = Palette("RGB") if mode in ("P", "PA") else None
         self.readonly = 0
-        self.buf = Buffer(x * px * y, zero) if buf is None else buf
+        self.plan = plan  # work not done yet; `buf` is missing until someone asks for it
+        if plan is None:
+            self.buf = Buffer(x * px * y, zero) if buf is None else buf
         self.cells = None  # views for single-pixel access, made on first use
         self.layout = storage.describe(x * px, y) if storage.watching else None
+
+    def __getattr__(self, name):
+        if name == "buf" and self.plan is not None:
+            return planner.run(self)
+        raise AttributeError(f"'ImagingCore' object has no attribute {name!r}")
+
+    def force(self) -> None:
+        """Does whatever work has been put off."""
+        if self.plan is not None:
+            planner.run(self)
 
     # -- memory ---------------------------------------------------------------
     @property
@@ -108,6 +122,9 @@ class ImagingCore:
 
     def overwrite(self) -> int:
         """`wptr` for a caller about to write every pixel: a shared buffer is dropped, not copied."""
+        if self.plan is not None:
+            self.plan.drop()
+            self.buf, self.plan = Buffer(self.nbytes), None
         buf = self.buf
         if buf.shares > 1:
             buf.shares -= 1
@@ -129,6 +146,10 @@ class ImagingCore:
         return memoryview((ctypes.c_char * self.nbytes).from_address(self.buf.ptr)).cast("B").toreadonly()
 
     def __del__(self):
+        plan = getattr(self, "plan", None)
+        if plan is not None:
+            plan.drop()
+            return
         buf = getattr(self, "buf", None)
         if buf is not None:
             buf.shares -= 1
