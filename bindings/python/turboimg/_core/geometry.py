@@ -80,8 +80,11 @@ def resize(self, size, resample=_NEAREST, box=None):
         return _cropped(self, (int(x0), int(y0), int(x1), int(y1)))
     if resample == _NEAREST:
         out = self.like(size=(xsize, ysize))
-        matrix = ((x1 - x0) / xsize, 0, x0, 0, (y1 - y0) / ysize, y0)
-        out.transform((0, 0, xsize, ysize), self, 0, matrix, _NEAREST, 1)
+        if self.palette is not None:
+            out.palette = self.palette.copy()
+        check(lib.ti_transform(
+            self.buf.ptr, self.nbytes, self.xsize, self.ysize, self.pixelsize, _kind(self), _KEEP[self.bands], 0, _NEAREST, True, True,
+            (x1 - x0) / xsize, 0.0, x0, 0.0, (y1 - y0) / ysize, y0, 0.0, 0.0, out.buf.ptr, out.nbytes, xsize, ysize, 0, 0, xsize, ysize))
         return out
     if self.mode in ("P", "1"):
         raise ValueError("image has wrong mode")
