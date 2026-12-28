@@ -47,9 +47,9 @@ def install() -> None:
         out = real.new(im.mode, im.size)
         if im.xsize and im.ysize:
             _copy(im, out, to_real=True)
-        if im.palette is not None:
+        if im.mode in ("P", "PA") and im.palette.size:
             pal = im.palette
-            out.putpalette(pal.mode, "RGBA" if pal.mode == "RGBA" else "RGBX", bytes(pal.data[: (pal.size or 256) * 4]))
+            out.putpalette(pal.mode, "RGBA" if pal.mode == "RGBA" else "RGBX", bytes(pal.data[: pal.size * 4]))
         return out
 
     get_ptr = ctypes.pythonapi.PyCapsule_GetPointer
@@ -72,7 +72,7 @@ def install() -> None:
         im = Core(core.mode, core.size)
         if im.xsize and im.ysize:
             _copy(im, core, to_real=False)
-        if im.palette is not None:
+        if im.mode in ("P", "PA"):
             sync_palette(im, core)
         return im
 

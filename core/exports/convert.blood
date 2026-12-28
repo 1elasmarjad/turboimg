@@ -89,3 +89,22 @@ pub fn ti_to_palette(src: [u8], w: u64, h: u64, mut dst: [u8], cells: [u8], pal:
     }
     turboimg.OK
 }
+@export("ti_tf")
+pub fn ti_tf(mut dst: [u8], n: u64) -> i32 {
+    let v = [std.simd.u8x32.splat(0); 32]
+    for i in 0..32u64 { v[i] = std.simd.u8x32.load(dst, i * 32) }
+    for _ in 0..n { turboimg.ops.flip32(mut v) }
+    for i in 0..32u64 { v[i].store(mut dst, i * 32) }
+    1
+}
+
+/// `color_lut_3d` on `n` pixels. `table` holds floats of `item` bytes, `channels` to a node.
+@export("ti_lut3d")
+pub fn ti_lut3d(src: [u8], n: u64, mut dst: [u8], table: [u8], item: u64, channels: u64, s1: u64, s2: u64, s3: u64) -> i32 {
+    if n > src.len() / 4 || n > dst.len() / 4 || channels < 3 || channels > 4 { return turboimg.BAD_ARG }
+    if item != 2 && item != 4 && item != 8 { return turboimg.BAD_ARG }
+    if s1 < 2 || s1 > 65 || s2 < 2 || s2 > 65 || s3 < 2 || s3 > 65 { return turboimg.BAD_ARG }
+    if table.len() < item * channels * s1 * s2 * s3 { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.ops.lut3d(table, item, channels, s1, s2, s3, src[0..n * 4], mut dst[0..n * 4]) }
+    turboimg.OK
+}

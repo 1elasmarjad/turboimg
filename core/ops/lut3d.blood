@@ -1,0 +1,156 @@
+/// 3D colour tables with trilinear interpolation, in the same 16-bit steps as `ColorLUT.c`.
+namespace turboimg.ops
+
+/// What an 8-bit value picks along one axis: where its cell starts, in bytes, and the two weights
+/// packed as `(share - 32768, -share)`. Both fit `i16`, and `vpmaddwd` then gives the negated sum.
+priv struct Axis { at: [u32; 256], mix: [u32; 256] }
+
+@overflow(wrap)
+priv fn axis_table(size: u64, stride: u64) -> Axis {
+    let r = Axis { at: [0u32; 256], mix: [0u32; 256] }
+    let scale = ((size - 1).to_f64() / 255.0 * 262144.0).to_u32()
+    for v in 0..256u64 {
+        let i = v.to_u32() * scale
+        let share = (i & 0x3ffff) >> 3
+        r.at[v] = (i >> 18) * stride.to_u32()
+        r.mix[v] = ((share - 32768) & 0xffff) | (((0 - share) & 0xffff) << 16)
+    }
+    r
+}
+
+/// The table's numbers as Pillow's 16-bit fixed point: 1.0 is `255 << 6`. The product is single
+/// precision and the rounding double, as in C.
+@inline
+priv fn fixed(item: f32) -> i16 {
+    let x = item.to_f64()
+    if x >= 32766.5 / 16320.0 { return 32767 }
+    if x <= -32767.5 / 16320.0 { return -32768 }
+    let y = (item * 16320.0).to_f64()
+    if x < 0.0 { (y - 0.5).to_i16() } else { (y + 0.5).to_i16() }
+}
+
+/// Half precision with subnormals read as zero, as Pillow does.
+@inline
+@overflow(wrap)
+priv fn half(v: u16) -> f32 {
+    let x = v.to_u32()
+    let size = if x & 0x7c00 == 0 { 0 } else { ((x & 0x7fff) << 13) + 0x3800_0000 }
+    std.f32.from_bits(size | ((x & 0x8000) << 16))
+}
+
+/// Cells of the table: each node's four channels interleaved with those of the next node along the
+/// first axis, so one 16-byte load brings both ends of the first interpolation.
+priv fn cells3d(raw: [u8], item: u64, channels: u64, s1: u64, s2: u64, s3: u64) -> Vec<u8> {
+    let n = s1 * s2 * s3
+    let flat = std.Vec.filled<i16>(n * 4, 0)
+    for i in 0..n {
+        for c in 0..channels {
+            let k = i * channels + c
+            flat[i * 4 + c] = fixed(if item == 4 {
+                std.f32.from_bits(std.bytes.load_u32_le(raw, k * 4))
+            } else if item == 8 {
+                std.f64.from_bits(std.bytes.load_u64_le(raw, k * 8)).to_f32()
+            } else {
+                half(raw[k * 2].to_u16() | (raw[k * 2 + 1].to_u16() << 8))
+            })
+        }
+    }
+    let out = std.Vec.filled<u8>(n * 16, 0)
+    for i in 0..n {
+        let next = if (i + 1) % s1 == 0 { i } else { i + 1 }
+        for c in 0..4u64 {
+            let a = (flat[i * 4 + c].to_i32() & 0xffff).to_u32()
+            let b = (flat[next * 4 + c].to_i32() & 0xffff).to_u32()
+            std.bytes.store_u32_le_slice(mut out, i * 16 + c * 4, a | (b << 16))
+        }
+    }
+    out
+}
+
+/// `(a * (32768 - s) + b * s) >> 15` for pairs `(a, b)` and weights from `Axis.mix`.
+@inline(always)
+@overflow(wrap)
+priv fn blend(pairs: simd<u32, 8>, mix: simd<u32, 8>) -> simd<i32, 8> {
+    let minus = std.simd.i16x16.madd(cs_i16_of_u32(pairs), cs_i16_of_u32(mix))
+    (std.simd.i32x8.splat(0) - minus) >> std.simd.i32x8.splat(15)
+}
+
+/// The low halves of `a` and `b` side by side in every lane.
+@inline(always)
+priv fn couple(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<u32, 8> {
+    (cs_u32_of_i32(a) & cs_u32x8(0xffff)) | (cs_u32_of_i32(b) << cs_u32x8(16))
+}
+
+/// The cells of two pixels, one per 16-byte half.
+@inline(always)
+priv fn two(cells: [u8], a: u64, b: u64) -> simd<u32, 8> {
+    let x = std.simd.u8x16.load(cells, a).to_array()
+    let y = std.simd.u8x16.load(cells, b).to_array()
+    cs_u32_of_u8(std.simd.u8x32.from_array([
+        x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15],
+        y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7], y[8], y[9], y[10], y[11], y[12], y[13], y[14], y[15],
+    ]))
+}
+
+@inline(always)
+priv fn both4(a: u32, b: u32) -> simd<u32, 8> { std.simd.u32x8.from_array([a, a, a, a, b, b, b, b]) }
+
+/// Two pixels as `i32` channels, already rounded and clipped to bytes.
+@inline(always)
+@overflow(wrap)
+priv fn pair3d(cells: [u8], ax: Axis, ay: Axis, az: Axis, dy: u64, dz: u64, p: u32, q: u32) -> simd<i32, 8> {
+    let (pr, pg, pb) = ((p & 255).to_u64(), ((p >> 8) & 255).to_u64(), ((p >> 16) & 255).to_u64())
+    let (qr, qg, qb) = ((q & 255).to_u64(), ((q >> 8) & 255).to_u64(), ((q >> 16) & 255).to_u64())
+    let a = (ax.at[pr] + ay.at[pg] + az.at[pb]).to_u64()
+    let b = (ax.at[qr] + ay.at[qg] + az.at[qb]).to_u64()
+    let mx = both4(ax.mix[pr], ax.mix[qr])
+    let my = both4(ay.mix[pg], ay.mix[qg])
+    let left = couple(blend(two(cells, a, b), mx), blend(two(cells, a + dy, b + dy), mx))
+    let right = couple(blend(two(cells, a + dz, b + dz), mx), blend(two(cells, a + dy + dz, b + dy + dz), mx))
+    let v = blend(couple(blend(left, my), blend(right, my)), both4(az.mix[pb], az.mix[qb]))
+    ((v + std.simd.i32x8.splat(32)) >> std.simd.i32x8.splat(6)).max(std.simd.i32x8.splat(0)).min(std.simd.i32x8.splat(255))
+}
+
+priv fn run3d(cells: [u8], ax: Axis, ay: Axis, az: Axis, dy: u64, dz: u64, keep_alpha: bool, s: [u8], mut d: [u8]) {
+    let keep = if keep_alpha { cs_u32x8(ALPHA) } else { cs_u32x8(0) }
+    let gather = cs_twice([0, 4, 8, 12, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16])
+    let n = std.num.min(s.len(), d.len()) / 4
+    let i: u64 = 0
+    while i + 8 <= n {
+        let src = std.simd.u32x8.load(s, i * 4)
+        let p = src.to_array()
+        let out = [0u32; 8]
+        for k in 0..4u64 {
+            let v = pair3d(cells, ax, ay, az, dy, dz, p[k * 2], p[k * 2 + 1])
+            let w = cs_u32_of_u8(std.simd.u8x32.swizzle(cs_u8_of_u32(cs_u32_of_i32(v)), gather)).to_array()
+            out[k * 2] = w[0]
+            out[k * 2 + 1] = w[4]
+        }
+        let r = std.simd.u32x8.from_array(out)
+        (((r ^ src) & keep) ^ r).store(mut d, i * 4)
+        i += 8
+    }
+    while i < n {
+        let p = std.bytes.load_u32_le(s, i * 4)
+        let v = pair3d(cells, ax, ay, az, dy, dz, p, p)
+        let w = cs_u32_of_u8(std.simd.u8x32.swizzle(cs_u8_of_u32(cs_u32_of_i32(v)), gather)).to_array()
+        std.bytes.store_u32_le_slice(mut d, i * 4, if keep_alpha { (w[0] & 0x00ff_ffff) | (p & ALPHA) } else { w[0] })
+        i += 1
+    }
+}
+
+/// `raw` holds `channels * s1 * s2 * s3` floats of `item` bytes (2, 4 or 8), first axis fastest.
+/// Three-channel tables copy the source's alpha.
+pub fn lut3d(raw: [u8], item: u64, channels: u64, s1: u64, s2: u64, s3: u64, s: [u8], mut d: [u8]) needs { std.tasks.Tasks } {
+    if d.len() == 0 { return }
+    let cells = cells3d(raw, item, channels, s1, s2, s3)
+    let dy = s1 * 16
+    let dz = s1 * s2 * 16
+    let ax = axis_table(s1, 16)
+    let ay = axis_table(s2, dy)
+    let az = axis_table(s3, dz)
+    let step = turboimg.par.chunk_bytes(BLOCK * 4, (d.len() / 4 + BLOCK - 1) / BLOCK, 8, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut d, step) { i, mut band =>
+        run3d(cells, ax, ay, az, dy, dz, channels == 3, s[i * step..i * step + band.len()], mut band)
+    }
+}
