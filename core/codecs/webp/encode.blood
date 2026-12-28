@@ -1,0 +1,211 @@
+/// Writing pictures: the chunks' contents only. Python puts the container around them.
+///
+/// Lossy frames come from `core/sharp/vp8_write.blood`, which sharp's front end uses as well, and
+/// lossless ones from Blood's own encoder. Both decode to the right pixels, but neither writes the same
+/// bytes as libwebp.
+namespace turboimg.webp
+
+/// How a picture is to be written.
+@derive(Copy)
+pub struct WebpHow {
+    pub quality: f64,
+    /// Below 100, alpha keeps fewer levels.
+    pub alpha: i64,
+    pub method: u64,
+    /// Strength of the loop filter, 0 to 100. An animation turns it off for frames that are blended.
+    pub smooth: i32,
+}
+
+/// RGBA pixels, ready to compress. Without `alpha` the fourth byte says nothing and becomes 255; without
+/// `exact` the colour of clear pixels is dropped, as nobody sees it.
+@overflow(wrap)
+pub fn webp_source(px: [u8], w: u64, h: u64, alpha: bool, exact: bool, mut out: [u8]) needs { std.tasks.Tasks } {
+    let stride = w * 4
+    let step = turboimg.par.chunk_bytes(stride, h, 1, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[0..stride * h], step) { i, mut band =>
+        let src = px[i * step..i * step + band.len()]
+        for k in 0..band.len() / 4 {
+            let v = std.bytes.load_u32_le(src, k * 4)
+            if !alpha { v |= 0xff00_0000 } else if !exact && v >> 24 == 0 { v = 0 }
+            std.bytes.store_u32_le_slice(mut band, k * 4, v)
+        }
+    }
+}
+
+/// Whether any pixel is not fully opaque.
+@overflow(wrap)
+pub fn webp_any_clear(px: [u8]) -> bool {
+    let at: u64 = 0
+    while at + 32 <= px.len() {
+        if (std.simd.u8x32.load(px, at) == std.simd.u8x32.splat(255)).bitmask() & 0x8888_8888 != 0x8888_8888 { return true }
+        at += 32
+    }
+    while at + 4 <= px.len() {
+        if px[at + 3] != 255 { return true }
+        at += 4
+    }
+    false
+}
+
+/// The `VP8L` payload for RGBA pixels, or None if they can't be encoded.
+pub fn webp_lossless(move px: Vec<u8>, w: u64, h: u64) -> Option<Vec<u8>> {
+    let pic = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move px }
+    let file = try { image.webp_encode(pic)? } catch { _ => { return .None } }
+    let at: u64 = 12
+    while at + 8 <= file.len() {
+        let n = std.bytes.load_u32_le(file, at + 4).to_u64()
+        if file[at..at + 4] == b"VP8L" {
+            let out: Vec<u8> = Vec.with_capacity(n)
+            out.push_bytes(file[at + 8..at + 8 + n])
+            return .Some(out)
+        }
+        at += 8 + n + (n & 1)
+    }
+    .None
+}
+
+/// The `ALPH` payload: alpha as the green of a lossless picture without its header. It is tried as it is
+/// and as differences from its neighbours, and stored plainly if neither is smaller than that.
+pub fn webp_alpha(px: [u8], w: u64, h: u64, quality: i64) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+    let table = webp_levels(px, w * h, quality)
+    let plane = std.Vec.zeroed_u8(w * h)
+    let step = turboimg.par.chunk_bytes(w, h, 4, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut plane[..], step) { i, mut band =>
+        for k in 0..band.len() { band[k] = table[px[(i * step + k) * 4 + 3].to_u64()] }
+    }
+    let flat: [u8] = plane
+    let filter = webp_best_filter(flat, w, h)
+    let tries: Vec<Vec<u8>> = []
+    tries.push([])
+    if filter != 0 { tries.push([]) }
+    std.tasks.par_for_chunks_mut(mut tries[..], 1) { i, mut slot =>
+        let green = std.Vec.zeroed_u8(w * h * 4)
+        let row = std.Vec.zeroed_u8(w)
+        for y in 0..h {
+            webp_filter_row(flat, w, y, if i == 0 { 0 } else { filter }, mut row)
+            for x in 0..w { std.bytes.store_u32_le_slice(mut green, (y * w + x) * 4, 0xff00_0000 | (row[x].to_u32() << 8)) }
+        }
+        slot[0] = webp_lossless(move green, w, h) ?? []
+    }
+    let levels: u8 = if quality < 100 { 16 } else { 0 }
+    let pick = if tries.len() > 1 && tries[1].len() > 0 && tries[1].len() < tries[0].len() { 1u64 } else { 0u64 }
+    if tries[pick].len() == 0 { return .None }
+    let out: Vec<u8> = Vec.with_capacity(w * h + 1)
+    if tries[pick].len() < w * h + 5 {
+        out.push(levels | 1 | (if pick == 1 { filter << 2 } else { 0 }))
+        out.push_bytes(tries[pick][5..])
+    } else {
+        out.push(levels)
+        out.push_bytes(flat)
+    }
+    .Some(out)
+}
+
+/// One row of alpha as differences: 0 none, 1 from the left, 2 from above, 3 from the plane through left,
+/// above and the corner. The first row and column have only one neighbour to go by.
+@overflow(wrap)
+priv fn webp_filter_row(a: [u8], w: u64, y: u64, filter: u8, mut out: [u8]) {
+    let now = a[y * w..(y + 1) * w]
+    if filter == 0 {
+        std.slice.copy_bytes(mut out[0..w], now)
+        return
+    }
+    if y == 0 || filter == 1 {
+        out[0] = if y == 0 { now[0] } else { now[0] - a[(y - 1) * w] }
+        for x in 1..w { out[x] = now[x] - now[x - 1] }
+        return
+    }
+    let up = a[(y - 1) * w..y * w]
+    if filter == 2 {
+        for x in 0..w { out[x] = now[x] - up[x] }
+        return
+    }
+    out[0] = now[0] - up[0]
+    for x in 1..w {
+        let g = now[x - 1].to_i16() + up[x].to_i16() - up[x - 1].to_i16()
+        out[x] = now[x] - std.num.min(std.num.max(g, 0), 255).to_u8()
+    }
+}
+
+/// The filter that leaves the least to say, judged on every eighth row.
+priv fn webp_best_filter(a: [u8], w: u64, h: u64) -> u8 {
+    let best: u8 = 0
+    let least = 1.0e300
+    let row = std.Vec.zeroed_u8(w)
+    for f in 0..4u8 {
+        let count = [0u64; 256]
+        let y: u64 = if h > 8 { 4 } else { 0 }
+        let n: u64 = 0
+        while y < h {
+            webp_filter_row(a, w, y, f, mut row)
+            for v in row { count[v.to_u64()] += 1 }
+            n += w
+            y += 8
+        }
+        let bits = 0.0
+        for c in count { if c > 0 { bits -= c.to_f64() * (c.to_f64() / n.to_f64()).log2() } }
+        if bits < least {
+            least = bits
+            best = f
+        }
+    }
+    best
+}
+
+/// What each alpha value becomes: itself, or below quality 100 the nearest of a few levels, placed by
+/// k-means over the values in use. The lowest and highest stay as they are. This is libwebp's
+/// `QuantizeLevels`.
+priv fn webp_levels(px: [u8], n: u64, quality: i64) -> [u8; 256] {
+    let table = [0u8; 256]
+    for v in 0..256u64 { table[v] = v.to_u8() }
+    if quality >= 100 { return table }
+    let levels = (if quality <= 70 { 2 + quality / 5 } else { 16 + (quality - 70) * 8 }).to_u64()
+    let freq = [0u64; 256]
+    let lo: u64 = 255
+    let hi: u64 = 0
+    let used: u64 = 0
+    for k in 0..n {
+        let v = px[k * 4 + 3].to_u64()
+        if freq[v] == 0 { used += 1 }
+        freq[v] += 1
+        lo = std.num.min(lo, v)
+        hi = std.num.max(hi, v)
+    }
+    if used <= levels || levels < 2 { return table }
+    let mid = [0.0f64; 256]
+    for i in 0..levels { mid[i] = lo.to_f64() + (hi - lo).to_f64() * i.to_f64() / (levels - 1).to_f64() }
+    let slot = [0u64; 256]
+    let last = 1.0e38
+    for _ in 0..6 {
+        let sum = [0.0f64; 256]
+        let count = [0.0f64; 256]
+        let s: u64 = 0
+        for v in lo..hi + 1 {
+            while s < levels - 1 && 2.0 * v.to_f64() > mid[s] + mid[s + 1] { s += 1 }
+            if freq[v] > 0 {
+                sum[s] += v.to_f64() * freq[v].to_f64()
+                count[s] += freq[v].to_f64()
+            }
+            slot[v] = s
+        }
+        if levels > 2 { for i in 1..levels - 1 { if count[i] > 0.0 { mid[i] = sum[i] / count[i] } } }
+        let err = 0.0
+        for v in lo..hi + 1 {
+            let d = v.to_f64() - mid[slot[v]]
+            err += freq[v].to_f64() * d * d
+        }
+        if last - err < 1.0e-4 * n.to_f64() { break }
+        last = err
+    }
+    for v in lo..hi + 1 { table[v] = (mid[slot[v]] + 0.5).to_u8() }
+    table
+}
+
+/// The `VP8 ` payload for RGBA pixels. `alpha` says that some are clear, and `exact` that their colours
+/// matter all the same.
+pub fn webp_lossy(px: [u8], w: u64, h: u64, alpha: bool, exact: bool, how: WebpHow) -> Vec<u8> needs { std.tasks.Tasks } {
+    turboimg.sharp.write_vp8(px, w, h, 4, turboimg.sharp.VpHow {
+        quality: how.quality, effort: how.method, shift: 50.0, smooth: how.smooth, sharpness: 0, segments: 4,
+        crisp: false, hush: alpha && !exact,
+    })
+}

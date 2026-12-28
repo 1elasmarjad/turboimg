@@ -1,0 +1,150 @@
+/// What changed between two frames of an animation, by the rules of libwebp's `anim_encode.c`. They
+/// decide which frames a file has and where, so they are kept to the letter.
+namespace turboimg.webp
+
+/// Whether two RGBA pixels look the same: equal alpha, and colours no further apart than `slack` allows.
+@inline(always)
+@overflow(wrap)
+priv fn webp_alike(s: u32, d: u32, slack: u32) -> bool {
+    if s == d { return true }
+    let a = d >> 24
+    if slack == 0 || s >> 24 != a { return false }
+    for i in 0..3u32 {
+        let p = (s >> (i * 8)) & 255
+        let q = (d >> (i * 8)) & 255
+        if (if p > q { p - q } else { q - p }) * a > slack { return false }
+    }
+    true
+}
+
+/// First and last pixel of a row that differ, or (`n`, 0) if none does.
+@overflow(wrap)
+priv fn webp_row_span(a: [u8], b: [u8], slack: u32) -> (u64, u64) {
+    let n = std.num.min(a.len(), b.len()) / 4
+    let x: u64 = 0
+    while x < n {
+        if x + 8 <= n && (std.simd.u8x32.load(a, x * 4) == std.simd.u8x32.load(b, x * 4)).all() {
+            x += 8
+            continue
+        }
+        if !webp_alike(std.bytes.load_u32_le(a, x * 4), std.bytes.load_u32_le(b, x * 4), slack) { break }
+        x += 1
+    }
+    if x == n { return (n, 0) }
+    let e = n
+    while e > x + 1 {
+        if e >= x + 9 && (std.simd.u8x32.load(a, (e - 8) * 4) == std.simd.u8x32.load(b, (e - 8) * 4)).all() {
+            e -= 8
+            continue
+        }
+        if !webp_alike(std.bytes.load_u32_le(a, e * 4 - 4), std.bytes.load_u32_le(b, e * 4 - 4), slack) { break }
+        e -= 1
+    }
+    (x, e)
+}
+
+/// The smallest rectangle inside `r` that holds every difference; all zero when there is none.
+pub fn webp_changed(prev: [u8], now: [u8], w: u64, r: WebpRect, slack: u32) -> WebpRect needs { std.tasks.Tasks } {
+    if r.w == 0 || r.h == 0 { return WebpRect { x: 0, y: 0, w: 0, h: 0 } }
+    let spans: Vec<[u64; 2]> = Vec.filled(r.h, [0u64; 2])
+    let step = turboimg.par.chunk_bytes(r.w * 4, r.h, 1, std.tasks.Tasks.width()) / (r.w * 4)
+    std.tasks.par_for_chunks_mut(mut spans[..], std.num.max(step, 1)) { i, mut band =>
+        for k in 0..band.len() {
+            let at = ((r.y + i * std.num.max(step, 1) + k) * w + r.x) * 4
+            let (a, b) = webp_row_span(prev[at..at + r.w * 4], now[at..at + r.w * 4], slack)
+            band[k] = [a, b]
+        }
+    }
+    let left = r.w
+    let right: u64 = 0
+    let top = r.h
+    let bottom: u64 = 0
+    for y in 0..r.h {
+        if spans[y][1] == 0 { continue }
+        left = std.num.min(left, spans[y][0])
+        right = std.num.max(right, spans[y][1])
+        top = std.num.min(top, y)
+        bottom = y + 1
+    }
+    if bottom == 0 { return WebpRect { x: 0, y: 0, w: 0, h: 0 } }
+    WebpRect { x: r.x + left, y: r.y + top, w: right - left, h: bottom - top }
+}
+
+/// Whether the new pixels can be had by blending over the old: where the old aren't opaque, nothing
+/// may change.
+pub fn webp_blendable(prev: [u8], now: [u8], w: u64, r: WebpRect, slack: u32) -> bool {
+    for y in r.y..r.y + r.h {
+        for x in r.x..r.x + r.w {
+            let at = (y * w + x) * 4
+            if now[at + 3] != 255 && !webp_alike(std.bytes.load_u32_le(prev, at), std.bytes.load_u32_le(now, at), slack) { return false }
+        }
+    }
+    true
+}
+
+/// Clears the pixels of `out`, the contents of `r`, that are already there.
+@overflow(wrap)
+pub fn webp_clear_same(prev: [u8], w: u64, r: WebpRect, mut out: [u8]) {
+    for y in 0..r.h {
+        let from = ((r.y + y) * w + r.x) * 4
+        let to = y * r.w * 4
+        for x in 0..r.w {
+            if std.bytes.load_u32_le(prev, from + x * 4) == std.bytes.load_u32_le(out, to + x * 4) {
+                std.bytes.store_u32_le_slice(mut out, to + x * 4, 0)
+            }
+        }
+    }
+}
+
+/// Clears whole 8x8 blocks, on the canvas's grid, that look the same as before. They keep their mean
+/// colour, for a flat block costs next to nothing.
+@overflow(wrap)
+pub fn webp_clear_blocks(prev: [u8], now: [u8], w: u64, r: WebpRect, slack: u32, mut out: [u8]) {
+    let y = (r.y + 8) & ~7u64
+    while y + 8 <= (r.y + r.h) & ~7u64 {
+        let x = (r.x + 8) & ~7u64
+        while x + 8 <= (r.x + r.w) & ~7u64 {
+            let sum = [0u32; 3]
+            let same = true
+            for k in 0..64u64 {
+                let at = ((y + (k >> 3)) * w + x + (k & 7)) * 4
+                if prev[at + 3] != 255 || !webp_alike(std.bytes.load_u32_le(prev, at), std.bytes.load_u32_le(now, at), slack) {
+                    same = false
+                    break
+                }
+                for c in 0..3 { sum[c] += prev[at + c].to_u32() }
+            }
+            if same {
+                let color = (sum[0] >> 6) | ((sum[1] >> 6) << 8) | ((sum[2] >> 6) << 16)
+                for k in 0..64u64 { std.bytes.store_u32_le_slice(mut out, ((y + (k >> 3) - r.y) * r.w + x + (k & 7) - r.x) * 4, color) }
+            }
+            x += 8
+        }
+        y += 8
+    }
+}
+
+/// Distinct colours in `r`, or 257 when there are more than 256.
+@overflow(wrap)
+pub fn webp_colors(px: [u8], w: u64, r: WebpRect) -> u64 {
+    let slots = [0u32; 1024]
+    let taken = [false; 1024]
+    let n: u64 = 0
+    for y in r.y..r.y + r.h {
+        let last: u32 = 0
+        for x in r.x..r.x + r.w {
+            let v = std.bytes.load_u32_le(px, (y * w + x) * 4)
+            if v == last && x > r.x { continue }
+            last = v
+            let at = ((v * 0x1e35_a7bd) >> 22).to_u64()
+            while taken[at & 1023] && slots[at & 1023] != v { at += 1 }
+            if !taken[at & 1023] {
+                if n == 256 { return 257 }
+                n += 1
+                taken[at & 1023] = true
+                slots[at & 1023] = v
+            }
+        }
+    }
+    n
+}

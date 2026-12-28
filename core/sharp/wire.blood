@@ -1,0 +1,10 @@
+/// The one helper `vp8_write.blood` needs from the sharp branch's `exif.blood`. Delete this file when
+/// that branch lands: it has the same function.
+namespace turboimg.sharp
+
+pub fn wr16(mut out: Vec<u8>, v: u64, big: bool) {
+    let lo = (v & 255).to_u8()
+    let hi = ((v >> 8) & 255).to_u8()
+    out.push(if big { hi } else { lo })
+    out.push(if big { lo } else { hi })
+}

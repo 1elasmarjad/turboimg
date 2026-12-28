@@ -1,0 +1,237 @@
+/// Two optional touches before a WebP frame is coded: chroma that keeps thin coloured lines sharp,
+/// and calm colours under clear pixels.
+///
+/// The first is libwebp's `sharp YUV` idea. Halving chroma and doubling it again changes how bright
+/// each pixel looks, so luma and chroma are nudged, a few rounds, until what a decoder will show is as
+/// bright and as coloured as the original.
+namespace turboimg.sharp
+
+const DEEP: i32 = 1023
+const ROUNDS: u64 = 4
+
+/// Ten-bit video gamma to sixteen-bit light, and back in 512 steps.
+priv struct Lights { up: Vec<i32>, down: Vec<i32> }
+
+priv fn Lights.new() -> Lights {
+    let a: f64 = 0.09929682680944
+    let l = Lights { up: [], down: [] }
+    for i in 0..1024u64 {
+        let g = i.to_f64() / 1023.0
+        let v = if g <= 0.0812428583 { g / 4.5 } else { ((g + a) / (1.0 + a)).pow(1.0 / 0.45) }
+        l.up.push((v * 65536.0 + 0.5).to_i32())
+    }
+    for i in 0..514u64 {
+        let v = std.num.min(i.to_f64() / 512.0, 1.0)
+        let g = if v <= 0.018053968510807 { v * 4.5 } else { (1.0 + a) * v.pow(0.45) - a }
+        l.down.push((g * 65536.0 + 0.5).to_i32())
+    }
+    l
+}
+
+@inline
+priv fn Lights.to_light(l: Lights, v: i32) -> i32 { l.up[std.num.clamp(v, 0, DEEP).to_u64()] }
+
+@inline
+priv fn Lights.to_deep(l: Lights, v: i32) -> i32 {
+    let i = (v >> 7).to_u64()
+    let x = (v & 127).to_i64()
+    let g = l.down[i].to_i64() * (128 - x) + l.down[i + 1].to_i64() * x
+    ((g * 1023 + (1i64 << 22)) >> 23).to_i32()
+}
+
+@inline
+priv fn grey_of(c: [i32; 3]) -> i32 { ((13933i64 * c[0].to_i64() + 46871i64 * c[1].to_i64() + 4732i64 * c[2].to_i64() + 32768) >> 16).to_i32() }
+
+/// How bright one pixel is, worked out in light.
+@inline
+priv fn Lights.bright(l: Lights, c: [i32; 3]) -> i32 {
+    l.to_deep(grey_of([l.to_light(c[0]), l.to_light(c[1]), l.to_light(c[2])]))
+}
+
+/// The colour of four pixels seen as one, less its own grey.
+@inline
+priv fn Lights.tint_of(l: Lights, p: [[i32; 3]; 4]) -> [i32; 3] {
+    let c = [0i32; 3]
+    for k in 0..3 { c[k] = l.to_deep((l.to_light(p[0][k]) + l.to_light(p[1][k]) + l.to_light(p[2][k]) + l.to_light(p[3][k]) + 2) >> 2) }
+    let g = grey_of(c)
+    [c[0] - g, c[1] - g, c[2] - g]
+}
+
+priv struct Source { px: [u8], w: u64, h: u64, n: u64 }
+
+@inline
+priv fn Source.at(s: Source, x: u64, y: u64) -> [i32; 3] {
+    let p = (std.num.min(y, s.h - 1) * s.w + std.num.min(x, s.w - 1)) * s.n
+    [s.px[p].to_i32() << 2, s.px[p + 1].to_i32() << 2, s.px[p + 2].to_i32() << 2]
+}
+
+/// What a decoder shows at (`x`, `y`): luma plus chroma stretched back to full size.
+@inline
+priv fn shown_at(grey: [i32], tint: [[i32; 3]], uw: u64, uh: u64, x: u64, y: u64) -> [i32; 3] {
+    let cx = x / 2
+    let cy = y / 2
+    let nx = if x % 2 == 1 { std.num.min(cx + 1, uw - 1) } else { std.num.max(cx, 1) - 1 }
+    let ny = if y % 2 == 1 { std.num.min(cy + 1, uh - 1) } else { std.num.max(cy, 1) - 1 }
+    let a = tint[cy * uw + cx]
+    let b = tint[cy * uw + nx]
+    let c = tint[ny * uw + cx]
+    let d = tint[ny * uw + nx]
+    let g = grey[y * uw * 2 + x]
+    let out = [0i32; 3]
+    for k in 0..3 { out[k] = std.num.clamp(g + ((9 * a[k] + 3 * b[k] + 3 * c[k] + d[k] + 8) >> 4), 0, DEEP) }
+    out
+}
+
+pub fn crisp_planes(px: [u8], w: u64, h: u64, n: u64) -> VPlanes needs { std.tasks.Tasks } {
+    let l = Lights.new()
+    let uw = (w + 1) / 2
+    let uh = (h + 1) / 2
+    let wide = uw * 2
+    let s = Source { px, w, h, n }
+    let threads = std.tasks.Tasks.width()
+    let step = turboimg.par.chunk_bytes(wide, uh * 2, 30, threads)
+    let part = turboimg.par.chunk_bytes(uw, uh, 60, threads)
+    let want: Vec<i32> = Vec.filled(wide * uh * 2, 0)
+    let grey: Vec<i32> = Vec.filled(wide * uh * 2, 0)
+    std.tasks.par_for_chunks_mut(mut want[..], step) { i, mut band =>
+        for k in 0..band.len() { band[k] = l.bright(s.at((i * step + k) % wide, (i * step + k) / wide)) }
+    }
+    std.tasks.par_for_chunks_mut(mut grey[..], step) { i, mut band =>
+        for k in 0..band.len() { band[k] = grey_of(s.at((i * step + k) % wide, (i * step + k) / wide)) }
+    }
+    let hue: Vec<[i32; 3]> = Vec.filled(uw * uh, [0i32; 3])
+    std.tasks.par_for_chunks_mut(mut hue[..], part) { i, mut band =>
+        for k in 0..band.len() {
+            let x = (i * part + k) % uw * 2
+            let y = (i * part + k) / uw * 2
+            band[k] = l.tint_of([s.at(x, y), s.at(x + 1, y), s.at(x, y + 1), s.at(x + 1, y + 1)])
+        }
+    }
+    let tint = hue.clone()
+    let before: u64 = 0xffffffffffff
+    for turn_ in 0..ROUNDS {
+        let g = grey.view_of()
+        let t = tint.view_of()
+        let ty = want.view_of()
+        let tc = hue.view_of()
+        let next: Vec<i32> = Vec.filled(g.len(), 0)
+        std.tasks.par_for_chunks_mut(mut next[..], step) { i, mut band =>
+            for k in 0..band.len() {
+                let at = i * step + k
+                band[k] = std.num.clamp(g[at] + ty[at] - l.bright(shown_at(g, t, uw, uh, at % wide, at / wide)), 0, DEEP)
+            }
+        }
+        let shift: Vec<[i32; 3]> = Vec.filled(t.len(), [0i32; 3])
+        std.tasks.par_for_chunks_mut(mut shift[..], part) { i, mut band =>
+            for k in 0..band.len() {
+                let at = i * part + k
+                let x = at % uw * 2
+                let y = at / uw * 2
+                let c = l.tint_of([shown_at(g, t, uw, uh, x, y), shown_at(g, t, uw, uh, x + 1, y), shown_at(g, t, uw, uh, x, y + 1), shown_at(g, t, uw, uh, x + 1, y + 1)])
+                for j in 0..3 { band[k][j] = t[at][j] + tc[at][j] - c[j] }
+            }
+        }
+        let moved: u64 = 0
+        for i in 0..next.len() { moved += (next[i] - g[i]).abs().to_u64() }
+        grey = move next
+        tint = move shift
+        if turn_ > 0 && (moved < 3 * w * h || moved > before) { break }
+        before = moved
+    }
+    to_planes(grey.view_of(), tint.view_of(), uw, uh, w, h)
+}
+
+/// Grey and tint to the planes VP8 codes, padded to whole macroblocks.
+priv fn to_planes(grey: [i32], tint: [[i32; 3]], uw: u64, uh: u64, w: u64, h: u64) -> VPlanes needs { std.tasks.Tasks } {
+    let mw = (w + 15) / 16
+    let mh = (h + 15) / 16
+    let stride = mw * 16
+    let half = stride / 2
+    let y: Vec<u8> = Vec.filled(stride * mh * 16, 0)
+    let uv: Vec<u8> = Vec.filled(stride * mh * 8, 0)
+    let step = turboimg.par.chunk_bytes(stride, mh * 16, 6, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut y[..], step) { i, mut band =>
+        for k in 0..band.len() {
+            let c = std.num.min((i * step + k) % stride, w - 1)
+            let r = std.num.min((i * step + k) / stride, h - 1)
+            let g = grey[r * uw * 2 + c]
+            let t = tint[r / 2 * uw + c / 2]
+            band[k] = std.num.clamp((16839 * (g + t[0]) + 33059 * (g + t[1]) + 6420 * (g + t[2]) + (1 << 17) + (16 << 18)) >> 18, 0, 255).to_u8()
+        }
+    }
+    let part = turboimg.par.chunk_bytes(stride, mh * 8, 6, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut uv[..], part) { i, mut band =>
+        for k in 0..band.len() {
+            let c = (i * part + k) % stride
+            let t = tint[std.num.min((i * part + k) / stride, uh - 1) * uw + std.num.min(c % half, uw - 1)]
+            let v = if c < half { -9719 * t[0] - 19081 * t[1] + 28800 * t[2] } else { 28800 * t[0] - 24116 * t[1] - 4684 * t[2] }
+            band[k] = std.num.clamp((v + (1 << 17) + (128 << 18)) >> 18, 0, 255).to_u8()
+        }
+    }
+    VPlanes { mw, mh, y: move y, uv: move uv }
+}
+
+/// Clear pixels take the average luma of the visible ones beside them, and blocks with nothing to see
+/// repeat their neighbour. Nobody sees either, and both cost far fewer bits.
+pub fn hush_planes(mut p: VPlanes, px: [u8], w: u64, h: u64) {
+    let stride = p.mw * 16
+    let by: u64 = 0
+    while by < h {
+        let bh = std.num.min(8, h - by)
+        let held: Option<[u8; 3]> = .None
+        let bx: u64 = 0
+        while bx < w {
+            let bw = std.num.min(8, w - bx)
+            let sum: u32 = 0
+            let count: u32 = 0
+            for y in by..by + bh {
+                for x in bx..bx + bw {
+                    if px[(y * w + x) * 4 + 3] != 0 {
+                        count += 1
+                        sum += p.y[y * stride + x].to_u32()
+                    }
+                }
+            }
+            if count > 0 && count.to_u64() < bw * bh {
+                for y in by..by + bh {
+                    for x in bx..bx + bw { if px[(y * w + x) * 4 + 3] == 0 { p.y[y * stride + x] = (sum / count).to_u8() } }
+                }
+            }
+            if count == 0 && bw == 8 && bh == 8 {
+                let u = by / 2 * stride + bx / 2
+                let c = held ?? [p.y[by * stride + bx], p.uv[u], p.uv[u + stride / 2]]
+                held = .Some(c)
+                for y in 0..8 { std.slice.fill(mut p.y[(by + y) * stride + bx..(by + y) * stride + bx + 8], c[0]) }
+                for y in 0..4 {
+                    std.slice.fill(mut p.uv[u + y * stride..u + y * stride + 4], c[1])
+                    std.slice.fill(mut p.uv[u + y * stride + stride / 2..u + y * stride + stride / 2 + 4], c[2])
+                }
+            } else {
+                held = .None
+            }
+            bx += 8
+        }
+        by += 8
+    }
+    repad(mut p, w, h)
+}
+
+/// Repeat the last column and row of the picture through the padding again.
+priv fn repad(mut p: VPlanes, w: u64, h: u64) {
+    let stride = p.mw * 16
+    for y in 0..h {
+        let v = p.y[y * stride + w - 1]
+        for x in w..stride { p.y[y * stride + x] = v }
+    }
+    for y in h..p.mh * 16 { for x in 0..stride { p.y[y * stride + x] = p.y[(h - 1) * stride + x] } }
+    let half = stride / 2
+    let uw = (w + 1) / 2
+    let uh = (h + 1) / 2
+    for y in 0..uh {
+        for k in 0..2 {
+            let v = p.uv[y * stride + k * half + uw - 1]
+            for x in uw..half { p.uv[y * stride + k * half + x] = v }
+        }
+    }
+    for y in uh..p.mh * 8 { for x in 0..stride { p.uv[y * stride + x] = p.uv[(uh - 1) * stride + x] } }
+}
