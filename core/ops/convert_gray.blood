@@ -1,0 +1,103 @@
+/// Conversions to and from the one-band modes, one `u32` lane per pixel. Modes with several bytes
+/// keep the first band in the low byte.
+namespace turboimg.ops
+
+pub const ALPHA: u32 = 0xff00_0000
+
+/// Pillow's luma, `(r * 19595 + g * 38470 + b * 7471 + 0x8000) >> 16`, left in bits 16..24.
+/// Two `vpmaddwd` per 8 pixels: 38470 doesn't fit `i16`, so green goes in doubled at half weight
+/// next to a constant 2 that brings the rounding term.
+@inline(always)
+@overflow(wrap)
+pub fn luma_hi(px: simd<u32, 8>) -> simd<u32, 8> {
+    let g = ((px >> cs_u32x8(7)) & cs_u32x8(0x1fe)) | cs_u32x8(0x0002_0000)
+    let sum = weigh(px & cs_u32x8(0x00ff_00ff), 19595, 7471) + weigh(g, 19235, 16384)
+    sum & cs_u32x8(0x00ff_0000)
+}
+
+/// `low half * a + high half * b` in every lane (`vpmaddwd`).
+@inline(always)
+priv fn weigh(v: simd<u32, 8>, a: i16, b: i16) -> simd<u32, 8> {
+    cs_u32_of_i32(std.simd.i16x16.madd(cs_i16_of_u32(v), std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b])))
+}
+
+/// The unrounded luma in thousandths that `1` and `F` are made from.
+@inline(always)
+@overflow(wrap)
+pub fn luma_1000(px: simd<u32, 8>) -> simd<u32, 8> {
+    let mask = cs_u32x8(0x00ff_00ff)
+    weigh(px & mask, 299, 114) + weigh((px >> cs_u32x8(8)) & mask, 587, 0)
+}
+
+@inline(always)
+pub fn px_luma(p: simd<u32, 8>) -> simd<u32, 8> { luma_hi(p) >> cs_u32x8(16) }
+
+/// Grey in three bands, taking the alpha bits from `a`.
+@inline(always)
+pub fn px_gray(v: simd<u32, 8>, a: simd<u32, 8>) -> simd<u32, 8> { v | (v << cs_u32x8(8)) | (v << cs_u32x8(16)) | a }
+
+@inline(always)
+pub fn px_opaque(p: simd<u32, 8>) -> simd<u32, 8> { p | cs_u32x8(ALPHA) }
+
+@inline(always)
+pub fn px_low(p: simd<u32, 8>) -> simd<u32, 8> { p & cs_u32x8(0xff) }
+
+@inline(always)
+pub fn px_alpha(p: simd<u32, 8>) -> simd<u32, 8> { p & cs_u32x8(ALPHA) }
+
+/// `LA` with its grey copied to all three bands, whatever the padding bytes held.
+@inline(always)
+pub fn px_la(p: simd<u32, 8>) -> simd<u32, 8> { px_gray(px_low(p), px_alpha(p)) }
+
+@inline(always)
+pub fn px_rgb_la(p: simd<u32, 8>) -> simd<u32, 8> {
+    let l = luma_hi(p)
+    l | (l >> cs_u32x8(8)) | (l >> cs_u32x8(16)) | px_alpha(p)
+}
+
+/// Mode `1` pixels: anything but 0 counts as white.
+@inline(always)
+pub fn px_bit(v: simd<u32, 8>) -> simd<u32, 8> { std.simd.u32x8.select(v == cs_u32x8(0), v, cs_u32x8(255)) }
+
+@inline(always)
+pub fn px_at_least(v: simd<u32, 8>, x: u32) -> simd<u32, 8> {
+    std.simd.u32x8.select(cs_i32_of_u32(v) > std.simd.i32x8.splat((x - 1).to_i32()), cs_u32x8(255), cs_u32x8(0))
+}
+
+@inline(always)
+pub fn px_rgb_f(p: simd<u32, 8>) -> simd<u32, 8> { cs_u32_of_f32(cs_to_f32(luma_1000(p)) / std.simd.f32x8.splat(1000.0)) }
+
+/// Grey as `YCbCr`: neutral chroma, opaque.
+@inline(always)
+pub fn px_gray_ycc(v: simd<u32, 8>, a: simd<u32, 8>) -> simd<u32, 8> { v | cs_u32x8(0x0080_8000) | a }
+
+/// Grey as `CMYK`: only the black plate.
+@inline(always)
+pub fn px_gray_cmyk(v: simd<u32, 8>) -> simd<u32, 8> { (v << cs_u32x8(24)) ^ cs_u32x8(ALPHA) }
+
+@inline(always)
+pub fn px_gray_hsv(v: simd<u32, 8>, a: simd<u32, 8>) -> simd<u32, 8> { (v << cs_u32x8(16)) | a }
+
+@inline(always)
+pub fn px_f_of(v: simd<u32, 8>) -> simd<u32, 8> { cs_u32_of_f32(cs_to_f32(v)) }
+
+/// An `I` pixel clamped to `0..=hi`.
+@inline(always)
+pub fn px_i_clamp(v: simd<u32, 8>, hi: i32) -> simd<u32, 8> { cs_u32_of_i32(cs_i32_of_u32(v).clamp(0, hi)) }
+
+@inline(always)
+pub fn px_f_l(v: simd<u32, 8>) -> simd<u32, 8> { cs_u32_of_i32(cs_f32_of_u32(v).to_i32().clamp(0, 255)) }
+
+/// C's cast on x86: what doesn't fit, NaN included, becomes `INT_MIN`.
+@inline(always)
+pub fn px_f_i(v: simd<u32, 8>) -> simd<u32, 8> {
+    let f = cs_f32_of_u32(v)
+    std.simd.u32x8.select(f < std.simd.f32x8.splat(2147483648.0), cs_trunc(f), cs_u32x8(0x8000_0000))
+}
+
+/// The two bytes of a 16-bit pixel exchanged, for `I;16B`.
+@inline(always)
+pub fn px_swap16(v: simd<u32, 8>) -> simd<u32, 8> { ((v & cs_u32x8(0xff)) << cs_u32x8(8)) | ((v >> cs_u32x8(8)) & cs_u32x8(0xff)) }
+
+@inline(always)
+pub fn px_16_l(v: simd<u32, 8>) -> simd<u32, 8> { v.min(cs_u32x8(255)) }

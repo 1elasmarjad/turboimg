@@ -1,0 +1,49 @@
+/// Colour conversions, lookup tables and quantisation.
+namespace turboimg.exports
+
+/// Converts `n` pixels with conversion number `op` (see `turboimg.ops.convert_run`).
+@export("ti_convert")
+pub fn ti_convert(op: u32, src: [u8], n: u64, mut dst: [u8]) -> i32 {
+    let (spx, dpx) = turboimg.ops.convert_sizes(op)
+    if spx == 0 || n > src.len() / spx || n > dst.len() / dpx { return turboimg.BAD_ARG }
+    let ok = provide { std.tasks.PoolTasks } { turboimg.ops.convert(op, src[0..n * spx], mut dst[0..n * dpx]) }
+    if ok { turboimg.OK } else { turboimg.BAD_ARG }
+}
+
+/// `convert_transparent`: also turns pixels of the colour `key` transparent.
+@export("ti_convert_keyed")
+pub fn ti_convert_keyed(op: u32, src: [u8], n: u64, mut dst: [u8], key: u32, with: u32, on_source: u32) -> i32 {
+    let (spx, dpx) = turboimg.ops.convert_sizes(op)
+    if spx == 0 || dpx != 4 || n > src.len() / spx || n > dst.len() / dpx { return turboimg.BAD_ARG }
+    let ok = provide { std.tasks.PoolTasks } {
+        turboimg.ops.convert_with_key(op, src[0..n * spx], mut dst[0..n * dpx], key, with, on_source != 0)
+    }
+    if ok { turboimg.OK } else { turboimg.BAD_ARG }
+}
+
+@export("ti_convert_matrix")
+pub fn ti_convert_matrix(src: [u8], n: u64, mut dst: [u8], m: [f32], to_l: u32) -> i32 {
+    let dpx: u64 = if to_l != 0 { 1 } else { 4 }
+    if m.len() < 12 || n > src.len() / 4 || n > dst.len() / dpx { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.ops.convert_matrix(src[0..n * 4], mut dst[0..n * dpx], m, to_l != 0) }
+    turboimg.OK
+}
+
+/// Looks up `n` pixels in a table; `turboimg.ops.Lut` lists the kinds.
+@export("ti_lut")
+pub fn ti_lut(kind: u32, src: [u8], n: u64, mut dst: [u8], table: [u8]) -> i32 {
+    let k = match turboimg.ops.lut_kind(kind) { .Some(v) => v, .None => { return turboimg.BAD_ARG } }
+    let (spx, dpx, size) = turboimg.ops.lut_sizes(k)
+    if table.len() < size || n > src.len() / spx || n > dst.len() / dpx { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.ops.lut_apply(k, table[0..size], src[0..n * spx], mut dst[0..n * dpx]) }
+    turboimg.OK
+}
+
+/// `point_transform` on `I` (kind 0), `F` (1) or `I;16` (2) pixels.
+@export("ti_point_transform")
+pub fn ti_point_transform(kind: u32, src: [u8], n: u64, mut dst: [u8], scale: f64, offset: f64) -> i32 {
+    let px: u64 = if kind == 2 { 2 } else { 4 }
+    if kind > 2 || n > src.len() / px || n > dst.len() / px { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.ops.point_transform(kind, px, src[0..n * px], mut dst[0..n * px], scale, offset) }
+    turboimg.OK
+}

@@ -1,0 +1,222 @@
+/// Lane helpers the colour kernels share. LLVM turns every array round trip here into plain shuffles.
+/// Kernels work on blocks of 32 pixels: four `u32x8` for 4-byte modes, one `u8x32` for 1-byte modes.
+namespace turboimg.ops
+
+pub const BLOCK: u64 = 32
+
+@inline(always)
+pub fn cs_u8_of_u32(v: simd<u32, 8>) -> simd<u8, 32> {
+    let b = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.u8x32.load(b, 0)
+}
+
+@inline(always)
+pub fn cs_u32_of_u8(v: simd<u8, 32>) -> simd<u32, 8> {
+    let b = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.u32x8.load(b, 0)
+}
+
+@inline(always)
+pub fn cs_u16_of_u32(v: simd<u32, 8>) -> simd<u16, 16> {
+    let b = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.u16x16.load(b, 0)
+}
+
+@inline(always)
+pub fn cs_u32_of_u16(v: simd<u16, 16>) -> simd<u32, 8> {
+    let b = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.u32x8.load(b, 0)
+}
+
+@inline(always)
+pub fn cs_i16_of_u32(v: simd<u32, 8>) -> simd<i16, 16> {
+    let b = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.i16x16.load(b, 0)
+}
+
+@inline(always)
+pub fn cs_i16_of_u16(v: simd<u16, 16>) -> simd<i16, 16> {
+    let b = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.i16x16.load(b, 0)
+}
+
+@inline(always)
+pub fn cs_u16_of_i16(v: simd<i16, 16>) -> simd<u16, 16> {
+    let b = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.u16x16.load(b, 0)
+}
+
+@inline(always)
+pub fn cs_u32_of_i32(v: simd<i32, 8>) -> simd<u32, 8> {
+    let b = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.u32x8.load(b, 0)
+}
+
+@inline(always)
+pub fn cs_i32_of_u32(v: simd<u32, 8>) -> simd<i32, 8> {
+    let b = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.i32x8.load(b, 0)
+}
+
+@inline(always)
+pub fn cs_f32_of_u32(v: simd<u32, 8>) -> simd<f32, 8> {
+    let b = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.f32x8.load(b, 0)
+}
+
+@inline(always)
+pub fn cs_u32_of_f32(v: simd<f32, 8>) -> simd<u32, 8> {
+    let b = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.u32x8.load(b, 0)
+}
+
+/// Lanes below 2^31 as floats (`vcvtdq2ps`).
+@inline(always)
+pub fn cs_to_f32(v: simd<u32, 8>) -> simd<f32, 8> { cs_i32_of_u32(v).to_f32() }
+
+/// Truncates towards zero; NaN becomes 0 and big values saturate, unlike C's cast.
+@inline(always)
+pub fn cs_trunc(v: simd<f32, 8>) -> simd<u32, 8> { cs_u32_of_i32(v.to_i32()) }
+
+@inline(always)
+pub fn cs_u32x8(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
+
+@inline(always)
+pub fn cs_f32x8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+/// One value per 16-byte half, repeated: the shape byte shuffles want.
+@inline(always)
+pub fn cs_twice(a: [u8; 16]) -> simd<u8, 32> {
+    std.simd.u8x32.from_array([
+        a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15],
+        a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15],
+    ])
+}
+
+/// High half of the 16x16-bit unsigned product (`vpmulhuw`).
+@inline(always)
+@overflow(wrap)
+pub fn cs_mulhi(a: simd<u16, 16>, b: u16) -> simd<u16, 16> {
+    let x = a.to_array()
+    let w = std.simd.u32x16.from_array([
+        x[0].to_u32(), x[1].to_u32(), x[2].to_u32(), x[3].to_u32(), x[4].to_u32(), x[5].to_u32(), x[6].to_u32(), x[7].to_u32(),
+        x[8].to_u32(), x[9].to_u32(), x[10].to_u32(), x[11].to_u32(), x[12].to_u32(), x[13].to_u32(), x[14].to_u32(), x[15].to_u32(),
+    ])
+    let p = ((w * std.simd.u32x16.splat(b.to_u32())) >> std.simd.u32x16.splat(16)).to_array()
+    std.simd.u16x16.from_array([
+        p[0].to_u16(), p[1].to_u16(), p[2].to_u16(), p[3].to_u16(), p[4].to_u16(), p[5].to_u16(), p[6].to_u16(), p[7].to_u16(),
+        p[8].to_u16(), p[9].to_u16(), p[10].to_u16(), p[11].to_u16(), p[12].to_u16(), p[13].to_u16(), p[14].to_u16(), p[15].to_u16(),
+    ])
+}
+
+/// Four vectors whose lanes hold `a | b << 8 | c << 16 | d << 24`, one byte from each group of 8
+/// pixels, put back in pixel order.
+@inline(always)
+pub fn cs_deal(v: simd<u32, 8>) -> simd<u8, 32> {
+    let t = std.simd.u8x32.swizzle(cs_u8_of_u32(v), cs_twice([0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]))
+    let w = cs_u32_of_u8(t).to_array()
+    cs_u8_of_u32(std.simd.u32x8.from_array([w[0], w[4], w[1], w[5], w[2], w[6], w[3], w[7]]))
+}
+
+/// The low byte of every lane of four vectors, in order. Lanes must be below 256.
+@inline(always)
+pub fn cs_narrow(a: simd<u32, 8>, b: simd<u32, 8>, c: simd<u32, 8>, d: simd<u32, 8>) -> simd<u8, 32> {
+    cs_deal(a | (b << cs_u32x8(8)) | (c << cs_u32x8(16)) | (d << cs_u32x8(24)))
+}
+
+/// Eight bytes from `v[at..]`, one per `u32` lane (`vpmovzxbd`). `at` is 0, 8, 16 or 24.
+@inline(always)
+pub fn cs_widen(v: simd<u8, 32>, at: u64) -> simd<u32, 8> {
+    let a = v.to_array()
+    std.simd.u32x8.from_array([
+        a[at].to_u32(), a[at + 1].to_u32(), a[at + 2].to_u32(), a[at + 3].to_u32(),
+        a[at + 4].to_u32(), a[at + 5].to_u32(), a[at + 6].to_u32(), a[at + 7].to_u32(),
+    ])
+}
+
+/// Runs `f` on blocks of 32 pixels. The last, partial block goes through a scratch copy, so a
+/// kernel has one code path and odd widths can't differ from even ones. `f` always writes to the
+/// scratch block; once it is inlined the copy out is the only store left.
+@inline(always)
+pub fn cs_blocks(s: [u8], mut d: [u8], spx: u64, dpx: u64, f: ([u8], mut [u8]) -> ()) {
+    let sb = spx * BLOCK
+    let db = dpx * BLOCK
+    let n = std.num.min(s.len() / spx, d.len() / dpx)
+    let whole = n / BLOCK
+    let rest = n % BLOCK
+    let a = [0u8; 128]
+    let b = [0u8; 128]
+    if rest > 0 {
+        let _ = std.slice.copy_bytes(mut a[0..rest * spx], s[whole * sb..whole * sb + rest * spx])
+    }
+    let total = if rest > 0 { whole + 1 } else { whole }
+    for g in 0..total {
+        let from: [u8] = if g < whole { s[g * sb..g * sb + sb] } else { a[0..sb] }
+        f(from, mut b[0..db])
+        if g < whole {
+            cs_put(b, mut d[g * db..g * db + db])
+        } else {
+            let _ = std.slice.copy_bytes(mut d[g * db..g * db + rest * dpx], b[0..rest * dpx])
+        }
+    }
+}
+
+@inline(always)
+priv fn cs_put(b: [u8], mut d: [u8]) {
+    let i: u64 = 0
+    while i + 32 <= d.len() {
+        std.simd.u8x32.load(b, i).store(mut d, i)
+        i += 32
+    }
+}
+
+/// Eight pixels of a 1, 2 or 4 byte mode as `u32` lanes.
+@inline(always)
+priv fn cs_load(s: [u8], px: u64, at: u64) -> simd<u32, 8> {
+    if px == 4 { return std.simd.u32x8.load(s, at * 4) }
+    if px == 2 {
+        let a = std.simd.u16x16.load(s, at / 16 * 32).to_array()
+        let i = at % 16
+        return std.simd.u32x8.from_array([
+            a[i].to_u32(), a[i + 1].to_u32(), a[i + 2].to_u32(), a[i + 3].to_u32(),
+            a[i + 4].to_u32(), a[i + 5].to_u32(), a[i + 6].to_u32(), a[i + 7].to_u32(),
+        ])
+    }
+    cs_widen(std.simd.u8x32.load(s, 0), at)
+}
+
+/// Applies a per-pixel function to rows of 1, 2 or 4 byte pixels, eight lanes at a time. For narrow
+/// outputs every lane must fit the pixel: no lane is masked here.
+@inline(always)
+pub fn cs_lanes(s: [u8], mut d: [u8], spx: u64, dpx: u64, f: (simd<u32, 8>) -> simd<u32, 8>) {
+    cs_blocks(s, mut d, spx, dpx, { a, mut b =>
+        let r = [cs_u32x8(0); 4]
+        for q in 0..4u64 { r[q] = f(cs_load(a, spx, q * 8)) }
+        if dpx == 4 {
+            for q in 0..4u64 { r[q].store(mut b, q * 32) }
+        } else if dpx == 2 {
+            cs_pairs(r[0], r[1]).store(mut b, 0)
+            cs_pairs(r[2], r[3]).store(mut b, 32)
+        } else {
+            cs_narrow(r[0], r[1], r[2], r[3]).store(mut b, 0)
+        }
+    })
+}
+
+/// The low halves of two vectors' lanes, in order.
+@inline(always)
+priv fn cs_pairs(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u16, 16> {
+    let x = cs_u16_of_u32(a | (b << cs_u32x8(16))).to_array()
+    std.simd.u16x16.from_array([x[0], x[2], x[4], x[6], x[8], x[10], x[12], x[14], x[1], x[3], x[5], x[7], x[9], x[11], x[13], x[15]])
+}
