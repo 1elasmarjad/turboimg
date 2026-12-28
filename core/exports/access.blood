@@ -32,14 +32,14 @@ pub fn ti_fill(kind: u32, px: u64, word: u32, mask: [u8], mask_stride: u64, mut 
     turboimg.OK
 }
 
-/// Splits `n` four-byte pixels into `planes` planes of `n` bytes, back to back in `dst`. Byte `k` of
+/// Splits `n` four-byte pixels into `planes` planes of `n` bytes, one every `gap` bytes. Byte `k` of
 /// `picks` says which source byte plane `k` takes.
 @export("ti_split")
-pub fn ti_split(src: [u8], n: u64, planes: u64, picks: u32, mut dst: [u8]) -> i32 {
+pub fn ti_split(src: [u8], n: u64, planes: u64, gap: u64, picks: u32, mut dst: [u8]) -> i32 {
     if n == 0 { return turboimg.OK }
     if planes == 0 || planes > 4 || (picks & 0xfcfcfcfc) != 0 { return turboimg.BAD_ARG }
-    if n >= 0x1000000000000 || src.len() < n * 4 || dst.len() < n * planes { return turboimg.BAD_ARG }
-    provide { std.tasks.PoolTasks } { turboimg.ops.split_bands(src[0..n * 4], n, planes, picks, mut dst) }
+    if n >= 0x1000000000000 || gap >= 0x1000000000000 || gap < n || src.len() < n * 4 || dst.len() < gap * (planes - 1) + n { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.ops.split_bands(src[0..n * 4], n, planes, gap, picks, mut dst) }
     turboimg.OK
 }
 

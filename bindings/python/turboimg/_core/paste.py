@@ -151,6 +151,14 @@ def _with_palette(out, im):
     return out
 
 
+def _blacken(im, x0: int, y0: int, x1: int, y1: int) -> None:
+    w, h = (x1 - x0) * im.pixelsize, y1 - y0
+    if w > 0 and h > 0:
+        line = im.linesize
+        check(lib.ti_fill(
+            _COPY, 1, 0, None, 0, 0, im.buf.ptr + y0 * line + x0 * im.pixelsize, (h - 1) * line + w, line, w, h))
+
+
 def crop(self, box) -> ImagingCore:
     x0, y0, x1, y1 = _box(box)
     w, h = max(0, x1 - x0), max(0, y1 - y0)
@@ -163,9 +171,17 @@ def crop(self, box) -> ImagingCore:
             # large image alive.
             part = self.buf.part(y0 * self.linesize, h * self.linesize)
             return _with_palette(ImagingCore(self.mode, (w, h), buf=part), self)
-    out = _with_palette(ImagingCore(self.mode, (w, h), zero=not inside), self)
+    out = _with_palette(ImagingCore(self.mode, (w, h), zero=False), self)
     sx, sy, dx, dy = max(0, x0), max(0, y0), max(0, -x0), max(0, -y0)
     w, h = min(w - dx, self.xsize - sx), min(h - dy, self.ysize - sy)
+    if w <= 0 or h <= 0:
+        _blacken(out, 0, 0, *out.size)
+        return out
+    if not inside:
+        _blacken(out, 0, 0, out.xsize, dy)
+        _blacken(out, 0, dy + h, out.xsize, out.ysize)
+        _blacken(out, 0, dy, dx, dy + h)
+        _blacken(out, dx + w, dy, out.xsize, dy + h)
     if w > 0 and h > 0:
         px, line, oline = self.pixelsize, self.linesize, out.linesize
         row = w * px
@@ -235,7 +251,7 @@ def getband(self, band: int) -> ImagingCore:
     band = _check_band(self, band)
     out = self.like("L")
     if out.nbytes:
-        check(lib.ti_split(self.buf.ptr, self.nbytes, out.nbytes, 1, _band_byte(self, band), out.buf.ptr, out.nbytes))
+        check(lib.ti_split(self.buf.ptr, self.nbytes, out.nbytes, 1, out.nbytes, _band_byte(self, band), out.buf.ptr, out.nbytes))
     return out
 
 
@@ -245,12 +261,14 @@ def split(self) -> tuple[ImagingCore, ...]:
     if self.bands == 1:
         return (self.copy(),)
     n = self.xsize * self.ysize
-    outs = tuple(self.like("L") for _ in range(self.bands))
-    if n:
-        # One pass over the source per band, straight into each band's own buffer.
-        for i, out in enumerate(outs):
-            check(lib.ti_split(self.buf.ptr, self.nbytes, n, 1, _band_byte(self, i), out.buf.ptr, n))
-    return outs
+    if not n:
+        return tuple(self.like("L") for _ in range(self.bands))
+    # All bands go into one buffer in one call; each result is a window onto its part.
+    gap = n + 63 & -64
+    planes = Buffer(gap * self.bands)
+    picks = sum(_band_byte(self, i) << 8 * i for i in range(self.bands))
+    check(lib.ti_split(self.buf.ptr, self.nbytes, n, self.bands, gap, picks, planes.ptr, planes.nbytes))
+    return tuple(ImagingCore("L", self.size, buf=planes.part(i * gap, n)) for i in range(self.bands))
 
 
 def putband(self, image: ImagingCore, band: int) -> None:

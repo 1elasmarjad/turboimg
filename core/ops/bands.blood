@@ -1,23 +1,23 @@
 /// Splitting images into bands, joining them, and changing one band in place.
 namespace turboimg.ops
 
-/// Copies bands into planes that sit one after another in `dst`, `n` bytes each. `picks` holds the
+/// Copies bands into planes of `n` bytes that start every `gap` bytes of `dst`. `picks` holds the
 /// source byte of each plane, eight bits apiece.
-pub fn split_bands(src: [u8], n: u64, planes: u64, picks: u32, mut dst: [u8]) needs { std.tasks.Tasks } {
-    let step = turboimg.par.chunk_bytes(1, n * planes, 5, std.tasks.Tasks.width())
-    // Chunks can't straddle two planes, so each plane is cut the same way.
-    let each = std.num.min(n, step)
-    let cuts = (n + each - 1) / each
-    if cuts == 1 {
-        std.tasks.par_for_chunks_mut(mut dst[0..n * planes], n) { p, mut band =>
-            turboimg.ops.take_every4(mut band, src, plane_pick(picks, p))
-        }
-        return
-    }
-    for p in 0..planes {
-        std.tasks.par_for_chunks_mut(mut dst[p * n..(p + 1) * n], each) { i, mut band =>
-            let from = i * each * 4
-            turboimg.ops.take_every4(mut band, src[from..from + band.len() * 4], plane_pick(picks, p))
+pub fn split_bands(src: [u8], n: u64, planes: u64, gap: u64, picks: u32, mut dst: [u8]) needs { std.tasks.Tasks } {
+    let total = gap * (planes - 1) + n
+    let step = turboimg.par.chunk_bytes(64, (total + 63) / 64, 5, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst[0..total], step) { i, mut band =>
+        // A chunk may end one plane and start the next.
+        let at: u64 = 0
+        while at < band.len() {
+            let p = (i * step + at) / gap
+            let x = (i * step + at) % gap
+            let room = std.num.min(gap - x, band.len() - at)
+            if x < n {
+                let count = std.num.min(n - x, room)
+                turboimg.ops.take_every4(mut band[at..at + count], src[x * 4..(x + count) * 4], plane_pick(picks, p))
+            }
+            at += room
         }
     }
 }

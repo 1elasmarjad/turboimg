@@ -16,10 +16,11 @@ from ctypes import c_char_p, c_ssize_t, c_void_p, py_object
 from itertools import chain
 from operator import index
 
-from .buffers import Lease
+from .buffers import Buffer, Lease
 from .image import FLOAT32, I16, INT32, UINT8
 from .native import check, lib
 from .pointers import Pinned, PyBufferStruct
+from .raw import find_packer
 
 _view_of = ctypes.pythonapi.PyMemoryView_FromBuffer
 _view_of.restype, _view_of.argtypes = py_object, (c_void_p,)
@@ -306,11 +307,6 @@ _SPLIT = {
     3: lambda v: (v & 255, v >> 8 & 255, v >> 16 & 255),
     4: lambda v: (v & 255, v >> 8 & 255, v >> 16 & 255, v >> 24),
 }
-_WORD = {
-    2: lambda v, a: _word(_pack(v, v, v, a))[0],
-    3: lambda r, g, b, a=255: _word(_pack(r, g, b, a))[0],
-    4: lambda r, g, b, a=255: _word(_pack(r, g, b, a))[0],
-}
 _KINDS = {2: _TwoBands, 3: _ThreeBands, 4: _FourBands}
 
 
@@ -343,8 +339,13 @@ def putpixel(self, xy, color) -> None:
     try:
         c = self.cells
         if c.buf.shares == 1:
-            if self.bands > 1 and color.__class__ is tuple:
-                c.grid[xy] = _WORD[self.bands](*color)
+            bands = self.bands
+            if bands > 2 and color.__class__ is tuple:
+                (c.grid[xy],) = _word(_pack(*color) if len(color) == 4 else _pack(*color, 255))
+                return
+            if bands == 2 and color.__class__ is tuple:
+                v, a = color
+                (c.grid[xy],) = _word(_pack(v, v, v, a))
                 return
             if color.__class__ is int and self.mode != "I;16B":
                 c.grid[xy] = color
@@ -368,15 +369,29 @@ def shared_view(im) -> memoryview:
     n = im.nbytes
     if not im.buf.stable or n == 0:
         return memoryview(ctypes.string_at(im.buf.ptr, n))
-    holder = (ctypes.c_ubyte * n).from_address(im.buf.ptr)
-    holder.lease = Lease(im.buf)
+    return _view(im.buf, Lease(im.buf))
+
+
+def _view(buf: Buffer, keep) -> memoryview:
+    """A buffer's bytes, read-only. `keep` lives as long as the view."""
+    holder = (ctypes.c_ubyte * buf.nbytes).from_address(buf.ptr)
+    holder.keep = keep
     return memoryview(holder).cast("B").toreadonly()
 
 
 def shared_bytes(im) -> memoryview | None:
     """`shared_view`, if the image's memory is laid out just as `tobytes()` would write it (or, for
     `1`, a byte a pixel)."""
-    return None if im.bands in (2, 3) else shared_view(im)
+    if im.bands != 2 and im.bands != 3:
+        return shared_view(im)
+    found, w, h = find_packer(im.mode, im.mode), im.xsize, im.ysize
+    row = w * im.bands
+    if found is None or not row * h:
+        return None
+    # Packed into a pooled buffer: touching new memory costs more than the packing.
+    buf = Buffer(row * h)
+    check(lib.ti_pack(found[0], im.buf.ptr, im.nbytes, im.linesize, buf.ptr, buf.nbytes, row, w, h, 0))
+    return _view(buf, buf)
 
 
 def length(self) -> int:
