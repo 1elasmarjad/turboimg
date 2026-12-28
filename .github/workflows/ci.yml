@@ -1,0 +1,54 @@
+name: ci
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+permissions:
+  contents: read
+env:
+  BLOOD_VERSION: 0.0.26
+  PILLOW_VERSION: 13.0.0
+  SHARP_VERSION: 0.35.6
+  TI_PYTHON: python3
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Install Blood, LLVM and the libraries we compare against
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang-18 lld-18
+          echo "BLOOD_CC=clang-18" >> "$GITHUB_ENV"
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o install.sh
+          sh install.sh --version "$BLOOD_VERSION"
+          pip install "pillow==$PILLOW_VERSION" numpy pytest pytest-xdist pytest-timeout packaging psutil
+          git clone -q --depth 1 -b "$PILLOW_VERSION" https://github.com/python-pillow/Pillow "$RUNNER_TEMP/pillow-src"
+          git clone -q --depth 1 -b "v$SHARP_VERSION" https://github.com/lovell/sharp "$RUNNER_TEMP/sharp-src"
+          echo "PILLOW_SRC=$RUNNER_TEMP/pillow-src" >> "$GITHUB_ENV"
+          echo "SHARP_SRC=$RUNNER_TEMP/sharp-src" >> "$GITHUB_ENV"
+      - run: tools/dev.sh build
+      - run: tools/dev.sh oracle -n 4
+      - run: tools/dev.sh pillow -n 4 --timeout 120
+      - run: tools/dev.sh py fuzz/fuzz.py --seconds 40
+      - run: tools/dev.sh node-build && tools/dev.sh sharp
+  windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile install.ps1
+          ./install.ps1 -Version $env:BLOOD_VERSION
+          pip install "pillow==$env:PILLOW_VERSION" numpy pytest pytest-xdist
+      - run: powershell -ExecutionPolicy Bypass -File tools\windows\build.ps1
+      - shell: pwsh
+        run: |
+          $env:PYTHONPATH = "$PWD\bindings\python"
+          python -m pytest -q -n 4 tests/oracle

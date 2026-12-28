@@ -1,0 +1,139 @@
+/// What changed between two animation frames, and packing that part for the GIF writer.
+///
+/// Frames are one byte a pixel. Two pixels match when their colours do, so frames with different
+/// palettes compare through colour tables of 256 packed RGBA values. Equal palettes compare bytes.
+namespace turboimg.animation
+
+/// Half-open box. Empty when `x0 >= x1`.
+@derive(Copy)
+pub struct Box {
+    x0: u64
+    y0: u64
+    x1: u64
+    y1: u64
+}
+
+/// Colour tables for a pair of frames, or neither when their palettes are equal.
+@derive(Copy)
+pub struct Tables {
+    before: [u32; 256]
+    after: [u32; 256]
+    used: bool
+}
+
+/// First index in `[from, to)` where the rows differ, or `to`.
+@overflow(wrap)
+priv fn first_change(a: [u8], b: [u8], t: Tables, from: u64, to: u64) -> u64 {
+    let i = from
+    if t.used {
+        while i < to && t.before[a[i]] == t.after[b[i]] { i += 1 }
+        return i
+    }
+    while i + 32 <= to {
+        let same = (std.simd.u8x32.load(a, i) == std.simd.u8x32.load(b, i)).bitmask()
+        if same != 0xffff_ffff { return i + (~same).trailing_zeros().to_u64() }
+        i += 32
+    }
+    while i < to && a[i] == b[i] { i += 1 }
+    i
+}
+
+/// One past the last index in `[from, to)` where the rows differ, or `from`.
+@overflow(wrap)
+priv fn last_change(a: [u8], b: [u8], t: Tables, from: u64, to: u64) -> u64 {
+    let i = to
+    if t.used {
+        while i > from && t.before[a[i - 1]] == t.after[b[i - 1]] { i -= 1 }
+        return i
+    }
+    while i >= from + 32 {
+        let same = (std.simd.u8x32.load(a, i - 32) == std.simd.u8x32.load(b, i - 32)).bitmask()
+        if same != 0xffff_ffff { return i - (~same).leading_zeros().to_u64() }
+        i -= 32
+    }
+    while i > from && a[i - 1] == b[i - 1] { i -= 1 }
+    i
+}
+
+/// The changed box within rows `[y0, y1)`. Once a row has changed, the rest only look outside the
+/// columns already known.
+@overflow(wrap)
+priv fn band_box(a: [u8], b: [u8], w: u64, y0: u64, y1: u64, t: Tables) -> Box {
+    let out = Box { x0: w, y0: y1, x1: 0, y1: y0 }
+    for y in y0..y1 {
+        let ra: [u8] = a[y * w..y * w + w]
+        let rb: [u8] = b[y * w..y * w + w]
+        let at = first_change(ra, rb, t, 0, w)
+        if at == w { continue }
+        if out.y0 == y1 { out.y0 = y }
+        out.y1 = y + 1
+        out.x0 = std.num.min(out.x0, at)
+        out.x1 = last_change(ra, rb, t, std.num.max(out.x1, at + 1), w)
+    }
+    out
+}
+
+/// The smallest box holding every pixel that differs between two `w` x `h` frames.
+@overflow(wrap)
+pub fn changed_box(a: [u8], b: [u8], w: u64, h: u64, t: Tables) -> Box needs { std.tasks.Tasks } {
+    let cost: u64 = if t.used { 8 } else { 1 }
+    let rows = turboimg.par.rows_per_chunk(w, h, cost, std.tasks.Tasks.width())
+    let starts: Vec<u64> = []
+    let y: u64 = 0
+    while y < h {
+        starts.push(y)
+        y += rows
+    }
+    let boxes = std.tasks.par_map(starts) { y0 => band_box(a, b, w, y0, std.num.min(y0 + rows, h), t) }
+    let out = Box { x0: w, y0: h, x1: 0, y1: 0 }
+    for r in boxes {
+        if r.x0 < r.x1 {
+            out = Box {
+                x0: std.num.min(out.x0, r.x0), y0: std.num.min(out.y0, r.y0),
+                x1: std.num.max(out.x1, r.x1), y1: std.num.max(out.y1, r.y1),
+            }
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn pack_row(mut dst: [u8], a: [u8], b: [u8], t: Tables, clear: u8) {
+    let n = dst.len()
+    let i: u64 = 0
+    if t.used {
+        while i < n {
+            dst[i] = if t.before[a[i]] == t.after[b[i]] { clear } else { b[i] }
+            i += 1
+        }
+        return
+    }
+    let fill = std.simd.u8x32.splat(clear)
+    while i + 32 <= n {
+        let v = std.simd.u8x32.load(b, i)
+        std.simd.u8x32.store(std.simd.u8x32.select(std.simd.u8x32.load(a, i) == v, fill, v), mut dst, i)
+        i += 32
+    }
+    while i < n {
+        dst[i] = if a[i] == b[i] { clear } else { b[i] }
+        i += 1
+    }
+}
+
+/// Copies box `r` of frame `b` to `dst`, packed. With `clear` set, pixels that match frame `a` become
+/// that index, which is what lets unchanged areas compress to nothing.
+@overflow(wrap)
+pub fn pack_changes(a: [u8], b: [u8], w: u64, r: Box, t: Tables, clear: Option<u8>, mut dst: [u8]) needs { std.tasks.Tasks } {
+    let row = r.x1 - r.x0
+    let cost: u64 = if t.used { 8 } else { 1 }
+    let step = turboimg.par.chunk_bytes(row, r.y1 - r.y0, cost, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst[0..row * (r.y1 - r.y0)], step) { n, mut band =>
+        let y0 = r.y0 + n * (step / row)
+        for k in 0..band.len() / row {
+            let at = (y0 + k) * w + r.x0
+            let to = k * row
+            if clear is .Some(c) { pack_row(mut band[to..to + row], a[at..at + row], b[at..at + row], t, c) }
+            else { let _ = std.slice.copy_bytes(mut band[to..to + row], b[at..at + row]) }
+        }
+    }
+}

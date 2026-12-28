@@ -1,0 +1,43 @@
+# Builds turboimg.dll on Windows with only Blood and LLVM installed.
+#   powershell -ExecutionPolicy Bypass -File tools\windows\build.ps1
+# Import libraries come from this machine's own system DLLs, so no Windows SDK is needed.
+param([string]$Out = "build\turboimg.dll")
+$ErrorActionPreference = "Stop"
+$root = (Resolve-Path "$PSScriptRoot\..\..").Path
+Set-Location $root
+$env:PATH = "$env:USERPROFILE\scoop\apps\llvm\current\bin;$env:ProgramFiles\LLVM\bin;$env:LOCALAPPDATA\Programs\Blood\bin;$env:PATH"
+$libs = "$root\build\winlib"
+New-Item -ItemType Directory -Force $libs, "$root\build" | Out-Null
+
+function New-ImportLibrary($dll, $lib) {
+    if (Test-Path "$libs\$lib.lib") { return }
+    $names = & llvm-readobj --coff-exports "$env:SystemRoot\System32\$dll" | ForEach-Object { if ($_ -match '^\s+Name: (\w+)$') { $Matches[1] } }
+    if (-not $names) { throw "no exports found in $dll" }
+    Set-Content -Encoding ascii "$libs\$lib.def" (@("LIBRARY $dll", "EXPORTS") + $names)
+    & llvm-dlltool -m i386:x86-64 -d "$libs\$lib.def" -l "$libs\$lib.lib"
+    if ($LASTEXITCODE) { throw "llvm-dlltool failed for $dll" }
+}
+foreach ($d in "kernel32", "ws2_32", "bcrypt", "advapi32", "ntdll", "shell32", "crypt32", "userenv") {
+    if (Test-Path "$env:SystemRoot\System32\$d.dll") { New-ImportLibrary "$d.dll" $d }
+}
+# An API set: the loader resolves the name, there is no such file to read exports from.
+if (-not (Test-Path "$libs\synchronization.lib")) {
+    Set-Content -Encoding ascii "$libs\synchronization.def" "LIBRARY api-ms-win-core-synch-l1-2-0.dll", "EXPORTS", "WaitOnAddress", "WakeByAddressSingle", "WakeByAddressAll"
+    & llvm-dlltool -m i386:x86-64 -d "$libs\synchronization.def" -l "$libs\synchronization.lib"
+}
+New-ImportLibrary "ucrtbase.dll" "ucrt"
+& clang --target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-builtin -c tools\windows\crt.c -o "$libs\crt.obj"
+if ($LASTEXITCODE) { throw "crt.c failed" }
+& llvm-lib /nologo "/out:$libs\msvcrt.lib" "$libs\crt.obj"
+foreach ($empty in "oldnames", "vcruntime", "libcmt", "uuid", "legacy_stdio_definitions") {
+    if (-not (Test-Path "$libs\$empty.lib")) {
+        Set-Content -Encoding ascii "$libs\empty.c" "int turboimg_$empty;"
+        & clang --target=x86_64-pc-windows-msvc -c "$libs\empty.c" -o "$libs\$empty.obj"
+        & llvm-lib /nologo "/out:$libs\$empty.lib" "$libs\$empty.obj"
+    }
+}
+$env:LIB = $libs
+& blood build turboimg --emit cdylib --emit-header build\turboimg.h -o $Out
+if ($LASTEXITCODE) { throw "blood build failed" }
+python tools\genabi.py build\turboimg.h bindings\python\turboimg\_abi.py bindings\node\lib\abi.json
+Copy-Item -Force $Out bindings\python\turboimg\turboimg.dll
