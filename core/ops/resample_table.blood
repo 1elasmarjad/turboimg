@@ -38,6 +38,10 @@ priv fn push_window(mut words: Vec<i32>, k: [i32], pad: u64, taps: u64, group: u
     }
 }
 
+pub fn no_table() -> Table {
+    Table { taps: 0, start: Vec.new(), at: Vec.new(), words: Vec.new(), low: false, usable: false }
+}
+
 /// `inside` keeps every padded window within `len` source positions by moving it left. The vertical
 /// pass doesn't need that: it can point a zero-weight tap at any row.
 pub fn table(a: Axis, len: u64, group: u64, inside: bool) -> Table {

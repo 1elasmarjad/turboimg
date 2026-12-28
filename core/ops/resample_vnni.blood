@@ -1,0 +1,134 @@
+/// Calls the AVX-VNNI loops in `core/asm/resample_vnni.S`, which do the work of [[squeeze4]] and
+/// [[blend_rows]] in about half the instructions.
+///
+/// A weight is written as one to three signed bytes, `k = d0 + d1 * 256 + d2 * 65536`, after dropping the
+/// zero bits all weights end in. Exact ratios such as 1/2 and 1/4 often need just one.
+namespace turboimg.geo
+
+pub shareable extern service Vnni {
+    fn has_vnni() -> i32 = "tiasm_has_vnni"
+    fn squeeze(@ptr src: [u8], @ptr windows: [u32], @ptr words: [i32], @ptr mut dst: [u8], s: Shape) = "tiasm_squeeze"
+    fn blend(@ptr src: [u8], @ptr rows: [u64], @ptr words: [i32], @ptr mut dst: [u8], s: Shape) = "tiasm_blend"
+}
+
+/// What the loops need to know. The assembly reads it by offset, so the order matters.
+@repr(C) @derive(Copy)
+pub struct Shape {
+    /// Where the two rows start in the source and in the output.
+    a: u64, b: u64, da: u64, db: u64
+    /// Pixels to write (squeeze) or bytes (blend).
+    n: u64
+    groups: u64, digits: u64, keep: u64, shift: u64, round: u64
+}
+
+/// Weights of one axis as signed bytes, four taps to a word: `d0 d1 d2` for taps 0-3, then for 4-7, ...
+pub struct Digits {
+    /// False when the CPU lacks AVX-VNNI, or the windows or weights don't fit.
+    pub usable: bool
+    /// Taps in every window, padded with zero weights to a multiple of 4.
+    pub taps: u64
+    /// For every window its first tap and where its words begin.
+    pub windows: Vec<u32>
+    pub words: Vec<i32>
+    /// Source positions there are.
+    len: u64
+    digits: u64, shift: u64, round: u64
+}
+
+pub fn no_digits() -> Digits {
+    Digits { usable: false, taps: 0, windows: Vec.new(), words: Vec.new(), len: 0, digits: 0, shift: 0, round: 0 }
+}
+
+@inline
+@overflow(wrap)
+priv fn push_digits(mut words: Vec<i32>, k: [i32], pad: u64, taps: u64, digits: u64, drop: i32) {
+    let t: u64 = 0
+    while t < taps {
+        let word = [0i32; 3]
+        for i in 0..4 {
+            let v = if t + i < pad || t + i - pad >= k.len() { 0 } else { k[t + i - pad] >> drop }
+            let at: i32 = i.to_i32() * 8
+            for d in 0..3 {
+                let low = (v << 24) >> 24
+                word[d] = word[d] | ((low & 255) << at)
+                v = (v - low) >> 8
+            }
+        }
+        for d in 0..digits { words.push(word[d]) }
+        t += 4
+    }
+}
+
+/// `inside` keeps every padded window within `len` source positions by moving it left. The vertical
+/// pass doesn't need that: it can point a zero-weight tap at any row.
+@overflow(wrap)
+pub fn digits(a: Axis, len: u64, inside: bool) -> Digits needs { Vnni } {
+    let taps = (std.num.max(a.widest.to_u64(), 1) + 3) / 4 * 4
+    if a.fixed.len() == 0 || (inside && taps > len) || Vnni.has_vnni() == 0 { return no_digits() }
+    let (low, high, bits): (i32, i32, i32) = (0, 0, 0)
+    for k in a.fixed {
+        low = std.num.min(low, k)
+        high = std.num.max(high, k)
+        bits = bits | k
+    }
+    let drop: i32 = 0
+    while drop < 21 && ((bits >> drop) & 1) == 0 { drop += 1 }
+    low = low >> drop
+    high = high >> drop
+    // The largest numbers one, two and three signed bytes can write.
+    if high > 8_355_711 || low < -8_355_711 { return no_digits() }
+    let n: u64 = if high <= 127 && low >= -128 { 1 } else if high <= 32_639 && low >= -32_639 { 2 } else { 3 }
+    let count = a.start.len()
+    let r = Digits {
+        usable: true, taps, windows: Vec.with_capacity(count * 2), words: Vec.with_capacity((a.fixed.len() / 4 + taps) * n),
+        len, digits: n, shift: (22 - drop).to_u64(), round: 1u64 << (21 - drop).to_u64(),
+    }
+    let seen: Vec<u32> = Vec.filled(a.fixed.len() + 1, std.u32.MAX)
+    let fixed = a.fixed.view_of()
+    for i in 0..count {
+        let s = a.start[i].to_u64()
+        let c = a.count[i].to_u64()
+        let k = a.at[i].to_u64()
+        let from = if inside { std.num.min(s, len - taps) } else { s }
+        r.windows.push(from.to_u32())
+        if from != s || c == 0 {
+            r.windows.push(r.words.len().to_u32())
+            push_digits(mut r.words, fixed[k..k + c], s - from, taps, n, drop)
+        } else {
+            if seen[k] == std.u32.MAX {
+                seen[k] = r.words.len().to_u32()
+                push_digits(mut r.words, fixed[k..k + c], 0, taps, n, drop)
+            }
+            r.windows.push(seen[k])
+        }
+    }
+    r
+}
+
+/// [[squeeze4]] for the rows at `a` and `b` in `src`. False if the row is too short for it.
+@inline
+pub fn squeeze_vnni(src: [u8], a: u64, b: u64, d: Digits, keep: u32, mut dst: [u8], da: u64, db: u64) -> bool needs { Vnni } {
+    let n = d.windows.len() / 2
+    if !d.usable || n < 4 { return false }
+    // The windows were kept inside `len` when they were made, so the ends of the rows are all there is to check.
+    assert std.num.max(a, b) + d.len * 4 <= src.len() && std.num.max(da, db) + n * 4 <= dst.len()
+    Vnni.squeeze(src, d.windows.view_of(), d.words.view_of(), mut dst, Shape {
+        a, b, da, db, n, groups: d.taps / 4, digits: d.digits, keep: keep.to_u64(), shift: d.shift, round: d.round,
+    })
+    true
+}
+
+/// [[blend_rows]] for output `y`. `rows` holds an offset for each of `d.taps` taps, and `dst` is one row
+/// of at least 32 bytes.
+@inline
+pub fn blend_vnni(src: [u8], rows: [u64], d: Digits, y: u64, keep: u32, mut dst: [u8]) needs { Vnni } {
+    let n = dst.len()
+    let far: u64 = 0
+    for r in rows { far = std.num.max(far, r) }
+    let at = d.windows[y * 2 + 1].to_u64()
+    let count = d.taps / 4 * d.digits
+    assert n >= 32 && d.usable && rows.len() == d.taps && far + n <= src.len()
+    Vnni.blend(src, rows, d.words.view_of()[at..at + count], mut dst, Shape {
+        a: 0, b: 0, da: 0, db: 0, n, groups: d.taps / 4, digits: d.digits, keep: keep.to_u64(), shift: d.shift, round: d.round,
+    })
+}

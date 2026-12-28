@@ -30,21 +30,27 @@ pub struct Job {
     pub kind: u32
     /// For bytes: which channels to keep, as a mask over a pixel. The others are written as zero.
     pub keep: u32
+    /// Stay with the kernels every CPU runs. For tests.
+    pub plain: bool
 }
 
-/// One pass: its weights, and for bytes the same weights packed for the vector kernels.
-priv struct Pass { axis: Axis, t: Table }
+/// One pass: its weights, and for bytes the same weights packed for the vector kernels: `d` where the CPU
+/// can use it, else `t`.
+priv struct Pass { axis: Axis, t: Table, d: Digits }
 
-priv fn across_pass(j: Job, lo: f32, hi: f32, filter: u32) -> Pass needs { Libm } {
+priv fn across_pass(j: Job, lo: f32, hi: f32, filter: u32) -> Pass needs { Libm, Vnni } {
     let axis = plan(j.w, lo, hi, j.out_w, filter, j.kind == BYTES)
-    let t = table(axis, j.w, if j.px == 4 { 4 } else { 8 }, true)
-    Pass { axis, t }
+    let d = if j.plain || j.px != 4 || j.out_w < 4 { no_digits() } else { digits(axis, j.w, true) }
+    let t = if d.usable { no_table() } else { table(axis, j.w, if j.px == 4 { 4 } else { 8 }, true) }
+    Pass { axis, t, d }
 }
 
-priv fn down_pass(j: Job, lo: f32, hi: f32, filter: u32) -> Pass needs { Libm } {
+priv fn down_pass(j: Job, lo: f32, hi: f32, filter: u32) -> Pass needs { Libm, Vnni } {
     let axis = plan(j.h, lo, hi, j.out_h, filter, j.kind == BYTES)
-    let t = table(axis, j.h, 2, false)
-    Pass { axis, t }
+    // The narrowest row it may be given is one of the output.
+    let d = if j.plain || j.out_w * j.px < 32 || j.w * j.px < 32 { no_digits() } else { digits(axis, j.h, false) }
+    let t = if d.usable { no_table() } else { table(axis, j.h, 2, false) }
+    Pass { axis, t, d }
 }
 
 /// Rows the horizontal kernel takes at once.
@@ -68,9 +74,10 @@ priv fn blend_cost(j: Job, n: u64, p: Pass) -> u64 {
 
 /// Squeezes one batch of rows from the byte offsets `from` in `src` to `to` in `dst`.
 @inline
-priv fn squeeze(src: [u8], from: [u64; 4], j: Job, p: Pass, keep: u32, mut woven: [u8], mut dst: [u8], to: [u64; 4]) {
+priv fn squeeze(src: [u8], from: [u64; 4], j: Job, p: Pass, keep: u32, mut woven: [u8], mut dst: [u8], to: [u64; 4]) needs { Vnni } {
     let n = j.w * j.px
     if j.kind != BYTES { squeeze_wide(src, from, j.w, p.axis, j.kind, mut woven, mut dst, to); return }
+    if squeeze_vnni(src, from[0], from[1], p.d, keep, mut dst, to[0], to[1]) { return }
     let a = src[from[0]..from[0] + n]
     let b = src[from[1]..from[1] + n]
     if !p.t.usable {
@@ -114,11 +121,17 @@ priv struct Shelf { pitch: u64, first: u64, last: u64, ring: u64 }
 
 /// Output row `y` of a vertical pass.
 @inline
-priv fn blend(src: [u8], at: Shelf, j: Job, p: Pass, y: u64, keep: u32, mut rows: Vec<u64>, mut dst: [u8]) {
+priv fn blend(src: [u8], at: Shelf, j: Job, p: Pass, y: u64, keep: u32, mut rows: Vec<u64>, mut dst: [u8]) needs { Vnni } {
     let axis = p.axis
     rows.clear()
-    if p.t.usable && j.kind == BYTES {
+    if p.d.usable {
         // Zero-weight padding taps may point past the end, or before the first row kept.
+        let s = p.d.windows[y * 2].to_u64()
+        for k in 0..p.d.taps { rows.push((std.num.clamp(s + k, at.first, at.last) - at.first) % at.ring * at.pitch) }
+        blend_vnni(src, rows.view_of(), p.d, y, keep, mut dst)
+        return
+    }
+    if p.t.usable && j.kind == BYTES {
         let s = p.t.start[y].to_u64()
         for k in 0..p.t.taps { rows.push((std.num.clamp(s + k, at.first, at.last) - at.first) % at.ring * at.pitch) }
         let k = p.t.at[y].to_u64()
@@ -134,7 +147,7 @@ priv fn blend(src: [u8], at: Shelf, j: Job, p: Pass, y: u64, keep: u32, mut rows
 }
 
 /// Squeezes the source rows from `first` on into `band`.
-priv fn squeeze_rows(src: [u8], first: u64, j: Job, p: Pass, keep: u32, mut band: [u8]) {
+priv fn squeeze_rows(src: [u8], first: u64, j: Job, p: Pass, keep: u32, mut band: [u8]) needs { Vnni } {
     let stride = j.w * j.px
     let pitch = j.out_w * j.px
     let n = band.len() / pitch
@@ -155,7 +168,7 @@ priv fn squeeze_rows(src: [u8], first: u64, j: Job, p: Pass, keep: u32, mut band
 }
 
 /// Only the width changes, or the first of two passes over the rows `first..first + count`.
-priv fn resample_width(src: [u8], first: u64, count: u64, j: Job, p: Pass, keep: u32, mut dst: [u8]) needs { std.tasks.Tasks } {
+priv fn resample_width(src: [u8], first: u64, count: u64, j: Job, p: Pass, keep: u32, mut dst: [u8]) needs { std.tasks.Tasks, Vnni } {
     let pitch = j.out_w * j.px
     let step = batch(j)
     let rows = (rows_each(count, count * squeeze_cost(j, p), 3, std.tasks.Tasks.width()) + step - 1) / step * step
@@ -165,11 +178,11 @@ priv fn resample_width(src: [u8], first: u64, count: u64, j: Job, p: Pass, keep:
 }
 
 /// Only the height changes, or the second of two passes. `src` holds rows of the output width.
-priv fn resample_height(src: [u8], at: Shelf, j: Job, p: Pass, mut dst: [u8]) needs { std.tasks.Tasks } {
+priv fn resample_height(src: [u8], at: Shelf, j: Job, p: Pass, mut dst: [u8]) needs { std.tasks.Tasks, Vnni } {
     let pitch = j.out_w * j.px
     let rows = rows_each(j.out_h, j.out_h * blend_cost(j, pitch, p), 3, std.tasks.Tasks.width())
     std.tasks.par_for_chunks_mut(mut dst[0..pitch * j.out_h], rows * pitch) { c, mut band =>
-        let offs: Vec<u64> = Vec.with_capacity(p.t.taps + p.axis.widest.to_u64())
+        let offs: Vec<u64> = Vec.with_capacity(p.axis.widest.to_u64() + 8)
         for y in 0..band.len() / pitch {
             blend(src, at, j, p, c * rows + y, j.keep, mut offs, mut band[y * pitch..(y + 1) * pitch])
         }
@@ -177,7 +190,7 @@ priv fn resample_height(src: [u8], at: Shelf, j: Job, p: Pass, mut dst: [u8]) ne
 }
 
 /// Height first, then width.
-priv fn resample_down_first(src: [u8], j: Job, across: Pass, down: Pass, mut dst: [u8]) needs { std.tasks.Tasks } {
+priv fn resample_down_first(src: [u8], j: Job, across: Pass, down: Pass, mut dst: [u8]) needs { std.tasks.Tasks, Vnni } {
     let stride = j.w * j.px
     let pitch = j.out_w * j.px
     let step = batch(j)
@@ -185,7 +198,7 @@ priv fn resample_down_first(src: [u8], j: Job, across: Pass, down: Pass, mut dst
     let rows = (rows_each(j.out_h, cost, 3, std.tasks.Tasks.width()) + step - 1) / step * step
     let at = Shelf { pitch: stride, first: 0, last: j.h - 1, ring: j.h }
     std.tasks.par_for_chunks_mut(mut dst[0..pitch * j.out_h], rows * pitch) { c, mut band =>
-        let offs: Vec<u64> = Vec.with_capacity(down.t.taps + down.axis.widest.to_u64())
+        let offs: Vec<u64> = Vec.with_capacity(down.axis.widest.to_u64() + 8)
         let tmp: Vec<u8> = Vec.filled(stride * step, 0)
         let woven: Vec<u8> = Vec.filled(weave_bytes(j), 0)
         let n = band.len() / pitch
@@ -206,14 +219,14 @@ priv fn resample_down_first(src: [u8], j: Job, across: Pass, down: Pass, mut dst
 }
 
 /// Width first, then height, each strip of output squeezing the rows it needs itself.
-priv fn resample_strips(src: [u8], j: Job, across: Pass, down: Pass, keep_rows: Live, rows: u64, mut dst: [u8]) needs { std.tasks.Tasks } {
+priv fn resample_strips(src: [u8], j: Job, across: Pass, down: Pass, keep_rows: Live, rows: u64, mut dst: [u8]) needs { std.tasks.Tasks, Vnni } {
     let stride = j.w * j.px
     let pitch = j.out_w * j.px
     let step = batch(j)
     let ring = keep_rows.span + step
     let at = Shelf { pitch, first: 0, last: j.h - 1, ring }
     std.tasks.par_for_chunks_mut(mut dst[0..pitch * j.out_h], rows * pitch) { c, mut band =>
-        let offs: Vec<u64> = Vec.with_capacity(down.t.taps + down.axis.widest.to_u64())
+        let offs: Vec<u64> = Vec.with_capacity(down.axis.widest.to_u64() + 8)
         let kept: Vec<u8> = Vec.filled(ring * pitch, 0)
         let woven: Vec<u8> = Vec.filled(weave_bytes(j), 0)
         let made: u64 = 0
@@ -239,7 +252,7 @@ priv fn resample_strips(src: [u8], j: Job, across: Pass, down: Pass, keep_rows: 
 
 /// Resizes the box `(x0, y0, x1, y1)` into `dst`. `scratch` may be empty, or hold `h` rows of the
 /// output width. False when there is nothing to resample.
-pub fn resample(src: [u8], j: Job, filter: u32, bx: [f32; 4], mut scratch: [u8], mut dst: [u8]) -> bool needs { std.tasks.Tasks, Libm } {
+pub fn resample(src: [u8], j: Job, filter: u32, bx: [f32; 4], mut scratch: [u8], mut dst: [u8]) -> bool needs { std.tasks.Tasks, Libm, Vnni } {
     let wide = j.out_w != j.w || bx[0] != 0.0 || bx[2] != j.out_w.to_f32()
     let tall = j.out_h != j.h || bx[1] != 0.0 || bx[3] != j.out_h.to_f32()
     let pitch = j.out_w * j.px
