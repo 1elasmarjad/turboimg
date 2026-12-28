@@ -9,6 +9,7 @@ _SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12
 _CODES = {1: "B", 3: "H", 4: "I", 6: "b", 8: "h", 9: "i", 11: "f", 12: "d", 13: "I", 16: "Q", 17: "q", 18: "Q"}
 # Entries libtiff needs before anything else. A damaged one is fatal; damage elsewhere is skipped.
 _VITAL = (256, 257, 259, 277, 278, 284, 322, 323, 338)
+_PER_SAMPLE = (258, 339)  # one value a sample; the rest must have exactly one
 _COLOR_CHANNELS = {0: 1, 1: 1, 2: 3, 3: 1, 4: 1, 5: 4, 6: 3, 8: 3, 9: 3, 10: 3, 32803: 1, 32844: 1, 32845: 3}
 
 
@@ -113,7 +114,7 @@ class Directory:
             if tag in _VITAL:
                 raise
             return default
-        if got is None:
+        if got is None or self.entries[tag][1] != 1 and tag not in _PER_SAMPLE and tag not in _VITAL:
             return default
         value = int(got[0])
         return default if value < 0 or (fine and value not in fine) else value

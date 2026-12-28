@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import mmap
+import os
 
 from .codec import BROKEN, MEMORY, Decoder
 from .native import MALFORMED, UNSUPPORTED, check, lib
@@ -149,14 +150,18 @@ def undo_foreign(d, view, offsets, counts, row, planes):
         import lzma
 
         def undo(raw, want):
-            out = lzma.LZMADecompressor().decompress(raw, want)
-            return out
+            try:
+                return lzma.LZMADecompressor().decompress(raw, want)
+            except lzma.LZMAError:
+                return _until_damage(lzma.LZMADecompressor(), raw, want)
     elif d.compression == 50000:
         from compression import zstd
 
         def undo(raw, want):
             return zstd.ZstdDecompressor().decompress(raw, want)
     else:
+        if d.compression == 50001:  # Pillow's libtiff has no WebP either, and says so here
+            os.write(2, b"tempfile.tif: WEBP compression support is not configured.\n")
         raise Broken
     per = d.across * d.down
     parts, spots, at = [], [], 0
@@ -174,10 +179,24 @@ def undo_foreign(d, view, offsets, counts, row, planes):
             raise Broken from e
         if len(out) < rows * row:
             raise Broken
-        parts.append(out)
+        parts.append(out[:rows * row])
         spots.append(at)
-        at += len(out)
+        at += rows * row
     return b"".join(parts), spots, [len(p) for p in parts]
+
+
+def _until_damage(codec, raw, want):
+    """What comes out before the damaged byte. libtiff never looks past the pixels it needs."""
+    parts, have = [], 0
+    try:
+        for i in range(len(raw)):
+            parts.append(codec.decompress(raw[i:i + 1]))
+            have += len(parts[-1])
+            if have >= want:
+                break
+    except Exception:
+        pass
+    return b"".join(parts)
 
 
 _REVERSED = bytes(int(f"{i:08b}"[::-1], 2) for i in range(256))
@@ -185,4 +204,4 @@ _REVERSED = bytes(int(f"{i:08b}"[::-1], 2) for i in range(256))
 
 def install(cls, module) -> None:
     module.libtiff_decoder = LibTiffDecoder
-    module.libtiff_version = "4.7.2"
+    module.libtiff_version = "LIBTIFF, Version 4.7.2"  # the one this follows; `features` cuts the number out

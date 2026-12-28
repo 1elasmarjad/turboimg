@@ -1,0 +1,107 @@
+"""TIFF through `libtiff_decoder` and `libtiff_encoder`: every fixture, damaged ones too, and whole
+files written with every compression and the tags people set."""
+import glob
+import io
+import os
+
+import PIL.Image as RI
+import PIL.TiffImagePlugin as RT
+import pytest
+import turboimg.Image as OI
+import turboimg.TiffImagePlugin as OT
+
+IMAGES = os.path.join(os.environ["PILLOW_SRC"], "Tests", "images")
+
+
+def tiffs():
+    for path in sorted(glob.glob(os.path.join(IMAGES, "**", "*"), recursive=True)):
+        if os.path.isfile(path):
+            with open(path, "rb") as f:
+                if f.read(2) in (b"II", b"MM"):
+                    yield os.path.relpath(path, IMAGES)
+
+
+def outcome(module, data, frame, path=None):
+    try:
+        with module.open(path or io.BytesIO(data)) as im:
+            if im.format != "TIFF":
+                return None
+            im.seek(frame)
+            # The tile loader alone: turning the image upright afterwards is the geometry code's work.
+            im.load()
+            return im.mode, im.size, im.tobytes()
+    except EOFError:
+        return None
+    except Exception as e:
+        return type(e).__name__, str(e).split(" <")[0]
+
+
+@pytest.fixture(params=[False, True], ids=["plain", "forced"])
+def libtiff(request, monkeypatch):
+    for module in (RT, OT):
+        monkeypatch.setattr(module, "READ_LIBTIFF", request.param)
+
+
+@pytest.mark.filterwarnings("ignore")
+@pytest.mark.parametrize("name", tiffs())
+def test_decode(name, libtiff):
+    path = os.path.join(IMAGES, name)
+    with open(path, "rb") as f:
+        data = f.read()
+    for frame in range(4):
+        want = outcome(RI, data, frame)
+        if want is None:
+            break
+        assert outcome(OI, data, frame) == want
+    assert outcome(OI, data, 0, path) == outcome(RI, data, 0, path)
+
+
+@pytest.mark.filterwarnings("ignore")
+@pytest.mark.parametrize("compression", ["tiff_lzw", "tiff_adobe_deflate", "packbits", "group3", "group4", "tiff_ccitt", "lzma"])
+def test_decode_damaged(compression):
+    """Single bytes changed inside the strips, and files cut short."""
+    im = RI.open(os.path.join(IMAGES, "hopper.ppm")).convert("1" if "g" in compression or "cc" in compression else "RGB")
+    b = io.BytesIO()
+    im.save(b, "TIFF", compression=compression, strip_size=4000)
+    data = b.getvalue()
+    for at in range(8, len(data) - 300, len(data) // 60):
+        hurt = data[:at] + bytes([data[at] ^ 0x55]) + data[at + 1:]
+        want, got = outcome(RI, hurt, 0), outcome(OI, hurt, 0)
+        assert got == want, at
+
+
+TAGS = {
+    292: 5, 266: 2, 270: "hello", 305: "odd", 33432: "c", 37000: 7, 65000: "abcd", 65001: (1, 2, 3), 65002: 1.7, 65003: b"xyz",
+    65004: (1.5, 2.5), 65005: -1.3, 65006: 0.1,
+}
+OPTIONS = [{}, {"dpi": (72.5, 200)}, {"tiffinfo": {317: 2}}, {"strip_size": 1000}, {"tiffinfo": TAGS}]
+CODECS = [
+    None, "raw", "tiff_lzw", "packbits", "group3", "group4", "tiff_ccitt", "tiff_raw_16", "lzma", "zstd", "tiff_adobe_deflate",
+    "webp", "tiff_thunderscan",
+]
+
+
+@pytest.mark.parametrize("compression", CODECS)
+@pytest.mark.parametrize("mode", ["1", "L", "LA", "P", "RGB", "RGBA", "RGBX", "CMYK", "YCbCr", "I", "F", "I;16", "I;16B"])
+def test_encode(mode, compression, monkeypatch):
+    for module in (RT, OT):
+        monkeypatch.setattr(module, "WRITE_LIBTIFF", True)
+    base = RI.open(os.path.join(IMAGES, "hopper.ppm"))
+    for size in ((128, 128), (37, 300), (1, 1), (9, 3)):
+        real = base.resize(size).convert(mode) if mode != "I;16B" else base.resize(size).convert("I;16").convert("I").convert("I;16B")
+        ours = OI.frombytes(mode, size, real.tobytes())
+        if mode == "P":
+            ours.putpalette(real.getpalette())
+        for options in OPTIONS:
+            files = []
+            for im in (real, ours):
+                b = io.BytesIO()
+                try:
+                    im.save(b, "TIFF", compression=compression, **options)
+                    files.append(b.getvalue())
+                except OSError as e:
+                    files.append(str(e))
+            want, got = files
+            if want != got and compression == "tiff_adobe_deflate":  # the engine's deflate is its own
+                want, got = (outcome(RI, f, 0) for f in files)
+            assert want == got, (size, options)
