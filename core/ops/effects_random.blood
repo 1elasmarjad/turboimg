@@ -1,0 +1,144 @@
+/// `effect_noise` and `effect_spread`. Pillow draws from C's `rand()` one pixel after another; here every
+/// pixel derives its own numbers from the seed and its position, so rows can run in any order and the
+/// result doesn't depend on the number of threads.
+namespace turboimg.ops
+
+/// 64 well-mixed bits for the counter `n` (SplitMix64).
+@inline(always) @overflow(wrap)
+priv fn random64(seed: u64, n: u64) -> u64 {
+    let z = seed + n * 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+/// The normal distribution's cumulative probability.
+priv fn normal_below(x: f64) -> f64 {
+    if x.is_nan() { return 0.5 }
+    if x > 9.0 { return 1.0 }
+    if x < -9.0 { return 0.0 }
+    let density = 0.3989422804014327 * (-0.5 * x * x).exp()
+    let a = x.abs()
+    if a < 3.0 {
+        // x + x^3/3 + x^5/(3*5) + ...
+        let term = x
+        let sum = x
+        let k: f64 = 1.0
+        while term.abs() > 0.00000000000000001 {
+            k += 2.0
+            term *= x * x / k
+            sum += term
+        }
+        return 0.5 + density * sum
+    }
+    // The tail as a continued fraction, from the inside out.
+    let f = a
+    let k: f64 = 40.0
+    while k > 0.0 {
+        f = a + k / f
+        k -= 1.0
+    }
+    if x > 0.0 { 1.0 - density / f } else { density / f }
+}
+
+const NOISE_ONE: u64 = 1 << 48
+const NOISE_INDEX: u64 = 14
+const NOISE_TABLE: u64 = 1 << 14
+const NOISE_REST: u64 = 48 - 14
+
+/// Maps a uniform number to a byte of the wanted distribution, instead of drawing a Gaussian and
+/// rounding it. `below[v]` is the chance of a byte up to `v`, in units of 2^-48.
+priv struct Noise {
+    below: [u64; 256]
+    /// The byte for the leading 14 bits, plus 256 where the bits after them can still change it.
+    quick: [u16; 16384]
+}
+
+priv fn noise_table(sigma: f32, mut t: Noise) {
+    // `CLIP8(128 + sigma * x)` truncates, so byte v covers v <= 128 + sigma * x < v + 1.
+    let s = sigma.to_f64().abs()
+    for v in 0..255 {
+        let edge = v.to_f64() + 1.0 - 128.0
+        let p = if s == 0.0 { if edge > 0.0 { 1.0 } else { 0.0 } } else { normal_below(edge / s) }
+        t.below[v] = std.num.min((p * NOISE_ONE.to_f64()).to_u64(), NOISE_ONE)
+    }
+    t.below[255] = NOISE_ONE
+    let v: u64 = 0
+    for i in 0..NOISE_TABLE {
+        while t.below[v & 255] <= i << NOISE_REST { v += 1 }
+        let split = t.below[v & 255] < (i + 1) << NOISE_REST
+        t.quick[i] = v.to_u16() | (if split { 256 } else { 0 })
+    }
+}
+
+/// The byte for an index that straddles an edge: draw the remaining bits and walk up.
+@inline(never)
+priv fn noise_slow(t: Noise, index: u64, rest: u64) -> u8 {
+    let u = (index << NOISE_REST) | (rest >> (64 - NOISE_REST))
+    let v = (t.quick[index & (NOISE_TABLE - 1)] & 255).to_u64()
+    while t.below[v & 255] <= u { v += 1 }
+    v.to_u8()
+}
+
+pub fn noise(sigma: f32, seed: u64, w: u64, h: u64, mut dst: [u8]) needs { std.tasks.Tasks } {
+    let t = Noise { below: [0; 256], quick: [0; 16384] }
+    noise_table(sigma, mut t)
+    let other = random64(seed, 0x5eed)
+    // A multiple of 4, because one draw serves four pixels.
+    let step = turboimg.par.chunk_bytes(w * 4, h, 8, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst[0..w * h], step) { i, mut band =>
+        let from = i * step
+        let k: u64 = 0
+        let n = band.len()
+        while k < n {
+            let bits = random64(seed, (from + k) / 4)
+            let m = std.num.min(n, k + 4)
+            while k < m {
+                let e = t.quick[bits & (NOISE_TABLE - 1)]
+                band[k] = if e < 256 { e.to_u8() } else { noise_slow(t, bits & (NOISE_TABLE - 1), random64(other, from + k)) }
+                bits >>= 16
+                k += 1
+            }
+        }
+    }
+}
+
+/// Every pixel takes the value of one nearby, up to about `distance / 2` away, or keeps its own when
+/// that lands outside. Pillow swaps pixels in place and overwrites half of those swaps later, which
+/// leaves offsets of either sign; a spare bit flips the sign here. A negative distance only ever
+/// reaches forward, and nothing is overwritten.
+pub fn spread_pixels(distance: i64, seed: u64, w: u64, h: u64, px: u64, src: [u8], mut dst: [u8]) needs { std.tasks.Tasks } {
+    let span = distance.abs().to_u64()
+    let low = distance / 2
+    let step = turboimg.par.chunk_bytes(w * px, h, if px == 4 { 8 } else { 24 }, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst[0..w * px * h], step) { i, mut band =>
+        let y0 = i * step / (w * px)
+        for k in 0..band.len() / (w * px) {
+            spread_row(span, low, seed, y0 + k, w, h, px, src, mut band[k * w * px..(k + 1) * w * px])
+        }
+    }
+}
+
+@inline(never)
+priv fn spread_row(span: u64, low: i64, seed: u64, y: u64, w: u64, h: u64, px: u64, src: [u8], mut out: [u8]) {
+    match px {
+        1 => for x in 0..w { out[x] = src[neighbour(span, low, seed, x, y, w, h)] }
+        4 => for x in 0..w { put32(mut out, x * 4, get32(src, neighbour(span, low, seed, x, y, w, h) * 4)) }
+        _ => for x in 0..w {
+            let at = neighbour(span, low, seed, x, y, w, h) * px
+            for b in 0..px { out[x * px + b] = src[at + b] }
+        }
+    }
+}
+
+/// Index of the pixel that lands on `(x, y)`.
+@inline(always) @overflow(wrap)
+priv fn neighbour(span: u64, low: i64, seed: u64, x: u64, y: u64, w: u64, h: u64) -> u64 {
+    let r = random64(seed, y * w + x)
+    let dx = (((r >> 32) * span) >> 32).to_i64() - low
+    let dy = (((r & 0xffff_ffff) * span) >> 32).to_i64() - low
+    let flip = if low > 0 { (r & 1).to_i64() } else { 0 }
+    let nx = (x.to_i64() + ((dx ^ -flip) + flip)).to_u64()
+    let ny = (y.to_i64() + ((dy ^ -flip) + flip)).to_u64()
+    if nx < w && ny < h { ny * w + nx } else { y * w + x }
+}

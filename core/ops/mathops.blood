@@ -1,0 +1,320 @@
+/// ImageMath's arithmetic (`_imagingmath.c`), run as a small program over tiles of pixels.
+///
+/// One Pillow call per operator writes a whole image each time, and most of that time goes to memory.
+/// Here an expression is a list of instructions over 16 registers that each hold a tile of 512 pixels.
+/// The registers fit in the L1 cache, so only the inputs and the final result touch memory.
+namespace turboimg.ops
+
+/// Instruction codes; `_imagingmath.py` uses the same. The f32 form of a binary operator is its i32
+/// code plus 32.
+pub const MATH_ADD: u32 = 0
+pub const MATH_SUB: u32 = 1
+pub const MATH_DIFF: u32 = 2
+pub const MATH_MUL: u32 = 3
+pub const MATH_DIV: u32 = 4
+pub const MATH_MOD: u32 = 5
+pub const MATH_MIN: u32 = 6
+pub const MATH_MAX: u32 = 7
+pub const MATH_POW: u32 = 8
+pub const MATH_AND: u32 = 9
+pub const MATH_OR: u32 = 10
+pub const MATH_XOR: u32 = 11
+pub const MATH_LSHIFT: u32 = 12
+pub const MATH_RSHIFT: u32 = 13
+pub const MATH_EQ: u32 = 14
+pub const MATH_NE: u32 = 15
+pub const MATH_LT: u32 = 16
+pub const MATH_LE: u32 = 17
+pub const MATH_GT: u32 = 18
+pub const MATH_GE: u32 = 19
+pub const MATH_ABS: u32 = 20
+pub const MATH_NEG: u32 = 21
+pub const MATH_INVERT: u32 = 22
+pub const MATH_F32: u32 = 32
+/// i32 to f32, f32 to i32, and either one clipped to 0..255.
+pub const MATH_TO_F32: u32 = 64
+pub const MATH_TO_I32: u32 = 65
+pub const MATH_CLIP_I32: u32 = 66
+pub const MATH_CLIP_F32: u32 = 67
+/// Reads the next pixels of input `a`: bytes widened to i32, or 4-byte pixels as they are.
+pub const MATH_LOAD8: u32 = 72
+pub const MATH_LOAD32: u32 = 73
+
+/// Pixels in a tile, and the bytes a register takes.
+const MATH_TILE: u64 = 512
+const MATH_REG: u64 = 2048
+/// 16 registers.
+const MATH_FILE: u64 = 32768
+pub const MATH_INPUTS: u64 = 4
+
+/// `op | dst << 8 | a << 16 | b << 24`
+pub struct MathProgram {
+    code: [u32]
+    /// Pairs of register and bits. Constants are set once and must not be overwritten.
+    consts: [u32]
+    out: u32
+    /// Bytes per output pixel: 4, or 1 to keep the low byte of each lane.
+    out_px: u64
+}
+
+@inline(always)
+priv fn i32s(v: i32) -> simd<i32, 8> { std.simd.i32x8.splat(v) }
+
+@inline(always)
+priv fn f32s(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
+
+/// `d[..n] = f(a, b)`, eight pixels at a time. Offsets are whole registers and `n <= MATH_REG`, and the
+/// masks let LLVM see that nothing here can leave the file.
+@inline(always)
+priv fn lanes_i(mut r: [u8; 32768], d: u64, a: u64, b: u64, n: u64, f: (simd<i32, 8>, simd<i32, 8>) -> simd<i32, 8>) {
+    let i: u64 = 0
+    while i < n {
+        let k = i & 2016
+        f(std.simd.i32x8.load(r, (a & 30720) | k), std.simd.i32x8.load(r, (b & 30720) | k)).store(mut r, (d & 30720) | k)
+        i += 32
+    }
+}
+
+@inline(always)
+priv fn lanes_f(mut r: [u8; 32768], d: u64, a: u64, b: u64, n: u64, f: (simd<f32, 8>, simd<f32, 8>) -> simd<f32, 8>) {
+    let i: u64 = 0
+    while i < n {
+        let k = i & 2016
+        f(std.simd.f32x8.load(r, (a & 30720) | k), std.simd.f32x8.load(r, (b & 30720) | k)).store(mut r, (d & 30720) | k)
+        i += 32
+    }
+}
+
+@inline(always)
+priv fn truth_i(m: simd<bool, 8>) -> simd<i32, 8> { std.simd.i32x8.select(m, i32s(1), i32s(0)) }
+
+@inline(always)
+priv fn truth_f(m: simd<bool, 8>) -> simd<f32, 8> { std.simd.f32x8.select(m, f32s(1.0), f32s(0.0)) }
+
+@inline(always)
+priv fn pick_i(m: simd<bool, 8>, x: simd<i32, 8>, y: simd<i32, 8>) -> simd<i32, 8> { std.simd.i32x8.select(m, x, y) }
+
+@inline(always)
+priv fn pick_f(m: simd<bool, 8>, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(m, x, y) }
+
+@inline(always) @overflow(wrap)
+priv fn abs_i(v: simd<i32, 8>) -> simd<i32, 8> { pick_i(v < i32s(0), i32s(0) - v, v) }
+
+/// i32 operators wrap, as gcc's do.
+@overflow(wrap)
+priv fn math_i32(op: u32, mut r: [u8; 32768], d: u64, a: u64, b: u64, n: u64) {
+    match op {
+        MATH_ADD => lanes_i(mut r, d, a, b, n, { x, y => x + y })
+        MATH_SUB => lanes_i(mut r, d, a, b, n, { x, y => x - y })
+        MATH_DIFF => lanes_i(mut r, d, a, b, n, { x, y => abs_i(x - y) })
+        MATH_MUL => lanes_i(mut r, d, a, b, n, { x, y => x * y })
+        MATH_DIV => lanes_i(mut r, d, a, b, n, { x, y => div_i(x, y) })
+        MATH_MOD => lanes_i(mut r, d, a, b, n, { x, y => pick_i(y == i32s(0), i32s(0), x - div_i(x, y) * y) })
+        MATH_MIN => lanes_i(mut r, d, a, b, n, { x, y => pick_i(x < y, x, y) })
+        MATH_MAX => lanes_i(mut r, d, a, b, n, { x, y => pick_i(x > y, x, y) })
+        MATH_POW => lanes_i(mut r, d, a, b, n, { x, y => pow_i(x, y) })
+        MATH_AND => lanes_i(mut r, d, a, b, n, { x, y => x & y })
+        MATH_OR => lanes_i(mut r, d, a, b, n, { x, y => x | y })
+        MATH_XOR => lanes_i(mut r, d, a, b, n, { x, y => x ^ y })
+        // x86 shifts look at five bits of the count.
+        MATH_LSHIFT => lanes_i(mut r, d, a, b, n, { x, y => x << (y & i32s(31)) })
+        MATH_RSHIFT => lanes_i(mut r, d, a, b, n, { x, y => x >> (y & i32s(31)) })
+        MATH_EQ => lanes_i(mut r, d, a, b, n, { x, y => truth_i(x == y) })
+        MATH_NE => lanes_i(mut r, d, a, b, n, { x, y => truth_i(x != y) })
+        MATH_LT => lanes_i(mut r, d, a, b, n, { x, y => truth_i(x < y) })
+        MATH_LE => lanes_i(mut r, d, a, b, n, { x, y => truth_i(x <= y) })
+        MATH_GT => lanes_i(mut r, d, a, b, n, { x, y => truth_i(x > y) })
+        MATH_GE => lanes_i(mut r, d, a, b, n, { x, y => truth_i(x >= y) })
+        MATH_ABS => lanes_i(mut r, d, a, a, n, { x, _y => abs_i(x) })
+        MATH_NEG => lanes_i(mut r, d, a, a, n, { x, _y => i32s(0) - x })
+        MATH_INVERT => lanes_i(mut r, d, a, a, n, { x, _y => x ^ i32s(-1) })
+        _ => {}
+    }
+}
+
+@overflow(wrap)
+priv fn math_f32(op: u32, mut r: [u8; 32768], d: u64, a: u64, b: u64, n: u64) {
+    match op {
+        MATH_ADD => lanes_f(mut r, d, a, b, n, { x, y => x + y })
+        MATH_SUB => lanes_f(mut r, d, a, b, n, { x, y => x - y })
+        MATH_DIFF => {
+            lanes_f(mut r, d, a, b, n, { x, y => x - y })
+            math_f32(MATH_ABS, mut r, d, d, d, n)
+        }
+        MATH_MUL => lanes_f(mut r, d, a, b, n, { x, y => x * y })
+        MATH_DIV => lanes_f(mut r, d, a, b, n, { x, y => pick_f(y != f32s(0.0), x / y, f32s(0.0)) })
+        MATH_MOD => lanes_f(mut r, d, a, b, n, { x, y => mod_f(x, y) })
+        MATH_MIN => lanes_f(mut r, d, a, b, n, { x, y => pick_f(x < y, x, y) })
+        MATH_MAX => lanes_f(mut r, d, a, b, n, { x, y => pick_f(x > y, x, y) })
+        MATH_POW => lanes_f(mut r, d, a, b, n, { x, y => pow_f(x, y) })
+        MATH_EQ => lanes_f(mut r, d, a, b, n, { x, y => truth_f(x == y) })
+        MATH_NE => lanes_f(mut r, d, a, b, n, { x, y => truth_f(x != y) })
+        MATH_LT => lanes_f(mut r, d, a, b, n, { x, y => truth_f(x < y) })
+        MATH_LE => lanes_f(mut r, d, a, b, n, { x, y => truth_f(x <= y) })
+        MATH_GT => lanes_f(mut r, d, a, b, n, { x, y => truth_f(x > y) })
+        MATH_GE => lanes_f(mut r, d, a, b, n, { x, y => truth_f(x >= y) })
+        // Sign bits, so they are integer work.
+        MATH_ABS => lanes_i(mut r, d, a, a, n, { x, _y => x & i32s(0x7fffffff) })
+        MATH_NEG => lanes_i(mut r, d, a, a, n, { x, _y => x ^ i32s(-0x80000000) })
+        _ => {}
+    }
+}
+
+priv fn math_convert(op: u32, mut r: [u8; 32768], d: u64, a: u64, n: u64) {
+    match op {
+        MATH_CLIP_I32 => lanes_i(mut r, d, a, a, n, { x, _y => x.max(i32s(0)).min(i32s(255)) })
+        _ => {
+            let i: u64 = 0
+            while i < n {
+                let k = i & 2016
+                let (from, to) = ((a & 30720) | k, (d & 30720) | k)
+                if op == MATH_TO_F32 {
+                    std.simd.i32x8.load(r, from).to_f32().store(mut r, to)
+                } else {
+                    let v = std.simd.f32x8.load(r, from)
+                    if op == MATH_TO_I32 { trunc_i(v).store(mut r, to) } else { clip_f(v).store(mut r, to) }
+                }
+                i += 32
+            }
+        }
+    }
+}
+
+/// Loads up to a tile. Whatever a short tile leaves in the rest of the register is never stored.
+priv fn math_load(op: u32, mut r: [u8; 32768], d: u64, src: [u8], at: u64, m: u64) {
+    let d = d & 30720
+    if op == MATH_LOAD32 {
+        let i: u64 = 0
+        while i + 32 <= m * 4 {
+            std.simd.u8x32.load(src, at * 4 + i).store(mut r, d | (i & 2016))
+            i += 32
+        }
+        while i < m * 4 {
+            r[d | (i & 2047)] = src[at * 4 + i]
+            i += 1
+        }
+        return
+    }
+    let i: u64 = 0
+    while i + 16 <= m {
+        let v = std.simd.i16x16.widen_u8(std.simd.u8x16.load(src, at + i)).to_array()
+        let k = i * 4 & 2016
+        std.simd.i32x8.from_array([
+            v[0].to_i32(), v[1].to_i32(), v[2].to_i32(), v[3].to_i32(), v[4].to_i32(), v[5].to_i32(), v[6].to_i32(), v[7].to_i32(),
+        ]).store(mut r, d | k)
+        std.simd.i32x8.from_array([
+            v[8].to_i32(), v[9].to_i32(), v[10].to_i32(), v[11].to_i32(), v[12].to_i32(), v[13].to_i32(), v[14].to_i32(), v[15].to_i32(),
+        ]).store(mut r, d | (k + 32 & 2016))
+        i += 16
+    }
+    while i < m {
+        put32(mut r, d | (i * 4 & 2044), src[at + i].to_u32())
+        i += 1
+    }
+}
+
+priv fn math_store(r: [u8; 32768], a: u64, px: u64, mut out: [u8]) {
+    let a = a & 30720
+    if px == 4 {
+        let i: u64 = 0
+        while i + 32 <= out.len() && i < MATH_REG {
+            std.simd.u8x32.load(r, a | (i & 2016)).store(mut out, i)
+            i += 32
+        }
+        while i < out.len() && i < MATH_REG {
+            out[i] = r[a | (i & 2047)]
+            i += 1
+        }
+        return
+    }
+    let i: u64 = 0
+    while i + 32 <= out.len() && i < MATH_TILE {
+        low_bytes(r, a | (i * 4 & 1920)).store(mut out, i)
+        i += 32
+    }
+    while i < out.len() && i < MATH_TILE {
+        out[i] = r[a | (i * 4 & 2044)]
+        i += 1
+    }
+}
+
+/// Picks bytes 0, 4, 8, 12 of each half into dword `K`, zeros elsewhere.
+priv fn pick_dword(k: u64) -> simd<u8, 32> {
+    let t: [u8; 32] = [255; 32]
+    for j in 0..4 {
+        t[k * 4 + j] = (j * 4).to_u8()
+        t[k * 4 + j + 16] = (j * 4).to_u8()
+    }
+    std.simd.u8x32.from_array(t)
+}
+
+/// The low byte of each of the 32 lanes at `r[at..at + 128]`.
+@inline(always)
+priv fn low_bytes(r: [u8; 32768], at: u64) -> simd<u8, 32> {
+    let at = at & 32640
+    let v = std.simd.u8x32.load(r, at).swizzle(pick_dword(0)) | std.simd.u8x32.load(r, at | 32).swizzle(pick_dword(1))
+        | std.simd.u8x32.load(r, at | 64).swizzle(pick_dword(2)) | std.simd.u8x32.load(r, at | 96).swizzle(pick_dword(3))
+    // Shuffles stay inside their half, so the dwords now read 0, 2, 4, 6 and 1, 3, 5, 7.
+    let bytes: [u8; 32] = v.to_array()
+    let d = std.simd.u32x8.load(bytes, 0).to_array()
+    let out: [u8; 32] = [0; 32]
+    std.simd.u32x8.from_array([d[0], d[4], d[1], d[5], d[2], d[6], d[3], d[7]]).store(mut out, 0)
+    std.simd.u8x32.from_array(out)
+}
+
+/// Rough cost of the program per output byte, for `turboimg.par`.
+priv fn math_cost(p: MathProgram) -> u64 {
+    let c: u64 = 8
+    for ins in p.code {
+        c += match ins & 31 {
+            MATH_POW => if ins & 255 < 64 { 160 } else { 2 }
+            MATH_DIV | MATH_MOD => 12
+            _ => 2
+        }
+    }
+    c / 4
+}
+
+/// Runs `p` over `n` pixels of every input. The caller has checked the codes and that each input holds
+/// `n` pixels of the size its load asks for.
+pub fn math_run(p: MathProgram, n: u64, s0: [u8], s1: [u8], s2: [u8], s3: [u8], mut dst: [u8]) needs { std.tasks.Tasks } {
+    let tile = MATH_TILE * p.out_px
+    let tiles = (n - 1) / MATH_TILE + 1
+    let step = turboimg.par.chunk_bytes(tile, tiles, math_cost(p) * 4 / p.out_px, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst[0..n * p.out_px], step) { i, mut band =>
+        let r: [u8; 32768] = [0; 32768]
+        for c in 0..p.consts.len() / 2 {
+            let base = (p.consts[c * 2] & 15).to_u64() * MATH_REG
+            for k in 0..MATH_TILE { put32(mut r, base + k * 4, p.consts[c * 2 + 1]) }
+        }
+        let at = i * step / p.out_px
+        let done: u64 = 0
+        while done < band.len() {
+            let end = std.num.min(band.len(), done + tile)
+            let m = (end - done) / p.out_px
+            let bytes = (m * 4 + 31) & 4064
+            for ins in p.code {
+                let op = ins & 255
+                let d = ((ins >> 8) & 15).to_u64() * MATH_REG
+                let a = ((ins >> 16) & 15).to_u64() * MATH_REG
+                let b = ((ins >> 24) & 15).to_u64() * MATH_REG
+                if op < MATH_F32 {
+                    math_i32(op, mut r, d, a, b, bytes)
+                } else if op < 64 {
+                    math_f32(op - MATH_F32, mut r, d, a, b, bytes)
+                } else if op < MATH_LOAD8 {
+                    math_convert(op, mut r, d, a, bytes)
+                } else {
+                    match (ins >> 16) & 255 {
+                        0 => math_load(op, mut r, d, s0, at + done / p.out_px, m)
+                        1 => math_load(op, mut r, d, s1, at + done / p.out_px, m)
+                        2 => math_load(op, mut r, d, s2, at + done / p.out_px, m)
+                        _ => math_load(op, mut r, d, s3, at + done / p.out_px, m)
+                    }
+                }
+            }
+            math_store(r, (p.out & 15).to_u64() * MATH_REG, p.out_px, mut band[done..end])
+            done = end
+        }
+    }
+}
