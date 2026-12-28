@@ -291,7 +291,7 @@ class ImagingEncoder:
             try:
                 base = _address(m)
                 status = lib.ti_jpeg_encode(
-                    im.rptr() + y0 * im.linesize + x0 * im.pixelsize, room, w, h, im.linesize, self.options, 12, tables, n,
+                    im.rptr + y0 * im.linesize + x0 * im.pixelsize, room, w, h, im.linesize, self.options, 12, tables, n,
                     self.extra, len(self.extra), base, sizes[0], base + at[1], sizes[1], base + at[2], sizes[2],
                     base + at[3], sizes[3], info, 5)
                 if status == 1:

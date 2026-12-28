@@ -139,3 +139,90 @@ def test_damaged(kw, truncated):
     data = encoded(picture(200, 150), quality=80, **kw)
     for seed in range(60):
         check(_damage(data, seed), f"seed {seed}", truncated=truncated)
+
+
+def check_encoded(im, what="", **kw):
+    """The same file from both, byte for byte."""
+    a = encoded(im, **kw)
+    b = encoded(OurImage.frombytes(im.mode, im.size, im.tobytes()), **kw)
+    if a != b:
+        at = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+        raise AssertionError(f"{what} {im.mode} {im.size} {kw}: {len(a)} and {len(b)} bytes, first difference at {at}")
+
+
+SIZES = ((1, 1), (7, 9), (16, 16), (17, 31), (64, 8), (257, 33), (640, 479))
+MODES = ("L", "RGB", "CMYK", "YCbCr")
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("subsampling", (-1, 0, 1, 2))
+@pytest.mark.parametrize("kw", ({}, {"optimize": True}, {"progressive": True}), ids=("plain", "optimize", "progressive"))
+def test_encode(mode, subsampling, kw):
+    for size in SIZES:
+        for quality in (1, 30, 75, 92, 100):
+            check_encoded(picture(*size, mode), subsampling=subsampling, quality=quality, **kw)
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("kw", ({}, {"optimize": True}, {"progressive": True}), ids=("plain", "optimize", "progressive"))
+def test_encode_restarts(mode, kw):
+    for size in SIZES:
+        for how in ({"restart_marker_blocks": 1}, {"restart_marker_blocks": 7}, {"restart_marker_rows": 1}, {"restart_marker_rows": 3}):
+            check_encoded(picture(*size, mode), **how, **kw)
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("smooth", (1, 30, 100))
+def test_encode_smooth(mode, smooth):
+    for size in SIZES:
+        for subsampling in (0, 1, 2):
+            check_encoded(picture(*size, mode), smooth=smooth, subsampling=subsampling)
+
+
+def test_encode_options():
+    im = picture(150, 90)
+    steep = [[min(65535, 1 + i * i * (t + 1)) for i in range(64)] for t in range(4)]
+    for n in range(1, 5):
+        for kw in ({}, {"quality": 60}, {"optimize": True}, {"progressive": True}):
+            check_encoded(im, qtables=steep[:n], **kw)
+            check_encoded(im.convert("CMYK"), qtables=steep[:n], **kw)
+    for kw in ({"dpi": (72, 300)}, {"comment": b"hello"}, {"exif": b"Exif\0\0II*\0"}, {"icc_profile": b"x" * 70000}, {"streamtype": 1},
+               {"streamtype": 2}, {"streamtype": 2, "optimize": True}, {"extra": b"\xff\xe5\0\4ab"}, {"keep_rgb": True},
+               {"keep_rgb": True, "progressive": True}, {"dpi": (10, 20), "keep_rgb": True}, {"quality": "web_high"}):
+        check_encoded(im, **kw)
+    with pytest.raises(OSError):
+        encoded(OurImage.new("RGB", (8, 8)), keep_rgb=True, subsampling=1)
+
+
+@pytest.mark.parametrize("fill", (0, 77, None), ids=("black", "flat", "noise"))
+@pytest.mark.parametrize("kw", ({}, {"optimize": True}, {"progressive": True}, {"progressive": True, "restart_marker_rows": 2}),
+                         ids=("plain", "optimize", "progressive", "progressive-restarts"))
+def test_encode_extremes(fill, kw, monkeypatch):
+    """Nothing at all to code, where runs of empty blocks span the image, and nothing but detail."""
+    # Pillow gives libjpeg one buffer and fails when the file outgrows it. Ours has no such limit.
+    monkeypatch.setattr(RealImageFile, "MAXBLOCK", 1 << 25)
+    size = (1700, 1400)
+    raw = np.random.default_rng(3).bytes(size[0] * size[1] * 3) if fill is None else bytes([fill]) * (size[0] * size[1] * 3)
+    im = RealImage.frombytes("RGB", size, raw)
+    for quality in (75, 100):
+        check_encoded(im, quality=quality, subsampling=0, **kw)
+
+
+@pytest.mark.parametrize("path", FILES[::7], ids=lambda p: os.path.basename(p))
+def test_encode_fixture(path):
+    try:
+        with RealImage.open(path) as im:
+            im.load()
+    except (OSError, SyntaxError):
+        pytest.skip("Pillow can't read it")
+    im = RealImage.frombytes(im.mode, im.size, im.tobytes())
+    for kw in ({}, {"quality": 95, "optimize": True}, {"progressive": True}):
+        check_encoded(im, **kw)
+
+
+def test_encode_to_file(tmp_path):
+    """A real file takes another way out of the encoder."""
+    im = picture(500, 300)
+    im.save(tmp_path / "a.jpg", quality=90)
+    OurImage.frombytes("RGB", im.size, im.tobytes()).save(tmp_path / "b.jpg", quality=90)
+    assert (tmp_path / "a.jpg").read_bytes() == (tmp_path / "b.jpg").read_bytes()
