@@ -416,7 +416,7 @@ priv fn rank_rows(src: [u8], v: Windows, of: RankOf, channels: u64, rank: u64, m
     let threads = std.tasks.Tasks.width()
     let last = v.size * v.size - 1
     let easy = rank == 0 || rank == last || v.size <= 5
-    let rows = turboimg.par.rows_per_chunk(bytes, h, if easy { 8 } else { 400 }, threads)
+    let rows = filter_rows(bytes, h, if !easy { 10_000 } else if v.size <= 5 { v.size * 100 } else { 400 }, threads)
     // Bands share `size` rows of work with their neighbours, so larger windows want thicker bands.
     // Histograms also start each band by counting a whole window.
     let share = (h + threads - 1) / threads

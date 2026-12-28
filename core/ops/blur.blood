@@ -191,10 +191,10 @@ priv fn fourth_likely(src: [u8], stride: u64, h: u64, fourth: u32) -> bool {
 priv fn blur_with(src: [u8], p: Plan, mut dst: [u8], mut scratch: [u8]) -> Option<BlurResult> needs { std.tasks.Tasks } {
     let total = p.stride * p.h
     let width = std.tasks.Tasks.width()
-    let cost = p.passes * 8
+    let cost = 200 + p.passes * 60
     let wrong = std.sync.Atomic.new(false)
     if !p.ya.on {
-        let rows = turboimg.par.rows_per_chunk(p.stride, p.h, cost, width)
+        let rows = filter_rows(p.stride, p.h, cost, width)
         let step = (rows + BAND - 1) / BAND * BAND
         std.tasks.par_for_chunks_mut(mut dst[0..total], step * p.stride) { i, mut band =>
             let sink = Sink { rows: band.len() / p.stride, width: p.stride, strip: p.stride, packed: false }
@@ -205,9 +205,11 @@ priv fn blur_with(src: [u8], p: Plan, mut dst: [u8], mut scratch: [u8]) -> Optio
         }
         return if wrong.load(std.sync.Ordering.Relaxed) { .None } else { .Some(.InDst) }
     }
-    let rows = turboimg.par.rows_per_chunk(p.stride, p.h, cost * 2, width)
+    let rows = filter_rows(p.stride, p.h, cost * 2, width)
     let margin = std.num.min(p.h, p.passes * (p.ya.w.radius + 1))
-    if rows >= p.h || scratch.len() < total || margin * 4 <= rows {
+    let thick = std.num.max(rows, (p.h + width - 1) / width)
+    if rows >= p.h || scratch.len() < total || margin * 2 <= thick {
+        let rows = if rows >= p.h { p.h } else { thick }
         std.tasks.par_for_chunks_mut(mut dst[0..total], rows * p.stride) { i, mut band =>
             if !wrong.load(std.sync.Ordering.Relaxed) && !blur_band(src, i * rows, p, mut band) {
                 wrong.store(true, std.sync.Ordering.Relaxed)

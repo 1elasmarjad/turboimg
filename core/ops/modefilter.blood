@@ -203,7 +203,7 @@ priv fn mode_band(src: [u8], v: Windows, channels: u64, y0: u64, mut band: [u8])
 /// `v.size` is odd. `channels` counts the bytes of a 4-byte pixel that mean something.
 pub fn mode_filter(src: [u8], v: Windows, channels: u64, mut dst: [u8]) needs { std.tasks.Tasks } {
     let bytes = v.w * v.px
-    let rows = turboimg.par.rows_per_chunk(bytes, v.h, if v.size <= 5 { 30 } else { 200 }, std.tasks.Tasks.width())
+    let rows = filter_rows(bytes, v.h, if v.size <= 5 { 1500 } else { 15_000 }, std.tasks.Tasks.width())
     std.tasks.par_for_chunks_mut(mut dst[0..bytes * v.h], rows * bytes) { i, mut band =>
         mode_band(src, v, channels, i * rows, mut band)
         if v.px == 4 { settle_padding(mut band, channels) }

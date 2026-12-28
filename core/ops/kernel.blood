@@ -149,7 +149,7 @@ priv fn integer_line(src: [u8], y: u64, stride: u64, px: u64, p: Kernel, k: Inte
 pub fn convolve(src: [u8], stride: u64, h: u64, px: u64, p: Kernel, mut dst: [u8]) needs { std.tasks.Tasks } {
     let whole: Option<IntegerKernel> = if p.cells == .Bytes { as_integers(p) } else { .None }
     let threads = std.tasks.Tasks.width()
-    let rows = turboimg.par.rows_per_chunk(stride, h, if whole is .Some(_) { 4 } else { 16 }, threads)
+    let rows = filter_rows(stride, h, p.size * p.size * (if whole is .Some(_) { 20 } else { 40 }), threads)
     // Float bands compute the sums of `size - 1` extra rows, so thin ones waste work.
     let rows = if rows < h && whole is .None { std.num.min(h, std.num.max(rows, (h + threads - 1) / threads)) } else { rows }
     std.tasks.par_for_chunks_mut(mut dst[0..stride * h], rows * stride) { i, mut band =>
