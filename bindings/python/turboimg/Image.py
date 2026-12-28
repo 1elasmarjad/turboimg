@@ -3015,7 +3015,13 @@ class Image:
             msg = "missing method data"
             raise ValueError(msg)
 
-        im = new(self.mode, size, fillcolor)
+        if fillcolor is None and method != Transform.MESH:
+            # the transform writes every pixel, so don't zero them first
+            _check_size(size)
+            self.load()
+            im = Image()._new(self.im.like(size=size))
+        else:
+            im = new(self.mode, size, fillcolor)
         if self.mode in ("P", "PA") and self.palette:
             im.palette = self.palette.copy()
         im.info = self._copy_info()

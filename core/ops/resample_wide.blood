@@ -1,0 +1,197 @@
+/// The resampling passes for 16- and 32-bit pixels.
+///
+/// Pillow adds these up in doubles, one tap after another, so the order of the additions shows in the
+/// result. Vectors therefore run across pixels (vertical) or across four rows (horizontal), never
+/// across taps.
+namespace turboimg.geo
+
+/// How a channel is stored.
+pub const BYTES: u32 = 0
+/// Little-endian 16-bit. Pillow also reads `I;16B` this way.
+pub const WORD: u32 = 1
+/// Big-endian 16-bit, which Pillow uses for `I;16N` only.
+pub const WORD_BE: u32 = 2
+pub const INT: u32 = 3
+pub const FLOAT: u32 = 4
+
+@inline(always)
+priv fn load_word(src: [u8], at: u64, kind: u32) -> i32 {
+    let (a, b) = (src[at].to_i32(), src[at + 1].to_i32())
+    if kind == WORD_BE { (a << 8) | b } else { a | (b << 8) }
+}
+
+/// Channel `at` (a byte offset) as a double.
+@inline(always)
+priv fn read_wide(src: [u8], at: u64, kind: u32) -> f64 {
+    if kind == FLOAT { std.f32.from_bits(std.bytes.load_u32_le(src, at)).to_f64() }
+    else if kind == INT { std.bytes.load_u32_le(src, at).to_i32().to_f64() }
+    else { load_word(src, at, kind).to_f64() }
+}
+
+/// Four channels in a row.
+@inline(always)
+priv fn read4(src: [u8], at: u64, kind: u32) -> simd<f64, 4> {
+    if kind == FLOAT {
+        let v = std.simd.f32x4.load(src, at).to_array()
+        std.simd.f64x4.from_array([v[0].to_f64(), v[1].to_f64(), v[2].to_f64(), v[3].to_f64()])
+    } else if kind == INT {
+        let v = std.simd.i32x4.load(src, at).to_array()
+        std.simd.f64x4.from_array([v[0].to_f64(), v[1].to_f64(), v[2].to_f64(), v[3].to_f64()])
+    } else {
+        let v = std.simd.i32x4.from_array([
+            load_word(src, at, kind), load_word(src, at + 2, kind), load_word(src, at + 4, kind), load_word(src, at + 6, kind),
+        ]).to_array()
+        std.simd.f64x4.from_array([v[0].to_f64(), v[1].to_f64(), v[2].to_f64(), v[3].to_f64()])
+    }
+}
+
+/// C's `(int)` cast: values above the range give the lowest int instead of the highest.
+@inline(always)
+pub fn c_int(v: f64) -> i32 { if v >= 2147483648.0 { std.i32.MIN } else { v.to_i32() } }
+
+@inline(always)
+pub fn round_up(v: f64) -> i32 { c_int(if v >= 0.0 { v + 0.5 } else { v - 0.5 }) }
+
+@inline(always)
+priv fn write_wide(v: f64, kind: u32, mut dst: [u8], at: u64) {
+    if kind == FLOAT { std.bytes.store_u32_le_slice(mut dst, at, v.to_f32().to_bits()); return }
+    let i = round_up(v)
+    if kind == INT { std.bytes.store_u32_le_slice(mut dst, at, i.to_u32()); return }
+    let w = std.num.max(0i32, std.num.min(i, 65535i32))
+    if kind == WORD_BE {
+        dst[at] = (w >> 8).to_u8()
+        dst[at + 1] = (w & 255).to_u8()
+    } else {
+        dst[at] = (w & 255).to_u8()
+        dst[at + 1] = (w >> 8).to_u8()
+    }
+}
+
+@inline(always)
+priv fn wide_size(kind: u32) -> u64 { if kind == WORD || kind == WORD_BE { 2 } else { 4 } }
+
+/// `round_up` on four lanes.
+@inline(always)
+pub fn round_up4(v: simd<f64, 4>) -> simd<i32, 4> {
+    let zero = std.simd.f64x4.splat(0.0)
+    let half = std.simd.f64x4.select(v >= zero, std.simd.f64x4.splat(0.5), std.simd.f64x4.splat(-0.5))
+    let r = v + half
+    let c = std.simd.f64x4.select(r >= std.simd.f64x4.splat(2147483648.0), std.simd.f64x4.splat(-2147483648.0), r).to_array()
+    std.simd.i32x4.from_array([c[0].to_i32(), c[1].to_i32(), c[2].to_i32(), c[3].to_i32()])
+}
+
+@inline(always)
+priv fn to_float4(v: simd<f64, 4>) -> simd<f32, 4> {
+    let c = v.to_array()
+    std.simd.f32x4.from_array([c[0].to_f32(), c[1].to_f32(), c[2].to_f32(), c[3].to_f32()])
+}
+
+@inline(always)
+priv fn write4(v: simd<f64, 4>, kind: u32, mut dst: [u8], at: u64) {
+    if kind == FLOAT { to_float4(v).store(mut dst, at); return }
+    let i = round_up4(v)
+    if kind == INT { i.store(mut dst, at); return }
+    let w = std.simd.i32x4.min(std.simd.i32x4.max(i, std.simd.i32x4.splat(0)), std.simd.i32x4.splat(65535)).to_array()
+    for k in 0..4 {
+        let (lo, hi) = ((w[k] & 255).to_u8(), (w[k] >> 8).to_u8())
+        dst[at + k * 2] = if kind == WORD_BE { hi } else { lo }
+        dst[at + k * 2 + 1] = if kind == WORD_BE { lo } else { hi }
+    }
+}
+
+@inline(always)
+priv fn blend_kind(src: [u8], rows: [u64], weights: [f64], kind: u32, mut dst: [u8]) {
+    let size = wide_size(kind)
+    let n = dst.len() / size
+    let taps = std.num.min(rows.len(), weights.len())
+    let x: u64 = 0
+    while x + 16 <= n {
+        let s0 = std.simd.f64x4.splat(0.0); let s1 = s0; let s2 = s0; let s3 = s0
+        for t in 0..taps {
+            let k = std.simd.f64x4.splat(weights[t])
+            let at = rows[t] + x * size
+            s0 = s0 + read4(src, at, kind) * k
+            s1 = s1 + read4(src, at + 4 * size, kind) * k
+            s2 = s2 + read4(src, at + 8 * size, kind) * k
+            s3 = s3 + read4(src, at + 12 * size, kind) * k
+        }
+        write4(s0, kind, mut dst, x * size)
+        write4(s1, kind, mut dst, (x + 4) * size)
+        write4(s2, kind, mut dst, (x + 8) * size)
+        write4(s3, kind, mut dst, (x + 12) * size)
+        x += 16
+    }
+    while x < n {
+        let s: f64 = 0.0
+        for t in 0..taps { s += read_wide(src, rows[t] + x * size, kind) * weights[t] }
+        write_wide(s, kind, mut dst, x * size)
+        x += 1
+    }
+}
+
+/// One output row from source rows at the byte offsets `rows`.
+pub fn blend_wide(src: [u8], rows: [u64], weights: [f64], kind: u32, mut dst: [u8]) {
+    if kind == FLOAT { blend_kind(src, rows, weights, FLOAT, mut dst) }
+    else if kind == INT { blend_kind(src, rows, weights, INT, mut dst) }
+    else if kind == WORD { blend_kind(src, rows, weights, WORD, mut dst) }
+    else { blend_kind(src, rows, weights, WORD_BE, mut dst) }
+}
+
+/// Lays pixels of four rows side by side, 16 bytes per column: ints, or floats as they are.
+@inline(always)
+priv fn weave(src: [u8], from: [u64; 4], w: u64, kind: u32, mut out: [u8]) {
+    let x: u64 = 0
+    if wide_size(kind) == 4 {
+        while x + 4 <= w {
+            let at = x * 4
+            let a = std.simd.i32x4.load(src, from[0] + at).to_array()
+            let b = std.simd.i32x4.load(src, from[1] + at).to_array()
+            let c = std.simd.i32x4.load(src, from[2] + at).to_array()
+            let d = std.simd.i32x4.load(src, from[3] + at).to_array()
+            std.simd.i32x8.from_array([a[0], b[0], c[0], d[0], a[1], b[1], c[1], d[1]]).store(mut out, x * 16)
+            std.simd.i32x8.from_array([a[2], b[2], c[2], d[2], a[3], b[3], c[3], d[3]]).store(mut out, x * 16 + 32)
+            x += 4
+        }
+    }
+    while x < w {
+        for r in 0..4 {
+            let v = if wide_size(kind) == 4 { std.bytes.load_u32_le(src, from[r] + x * 4) } else { load_word(src, from[r] + x * 2, kind).to_u32() }
+            std.bytes.store_u32_le_slice(mut out, x * 16 + r * 4, v)
+        }
+        x += 1
+    }
+}
+
+@inline(always)
+priv fn squeeze_kind(src: [u8], from: [u64; 4], w: u64, a: Axis, kind: u32, mut woven: [u8], mut dst: [u8], to: [u64; 4]) {
+    let size = wide_size(kind)
+    let as_read = if kind == FLOAT { FLOAT } else { INT }
+    weave(src, from, w, kind, mut woven)
+    let all = a.real.view_of()
+    for i in 0..a.start.len() {
+        let n = a.count[i].to_u64()
+        let k = all[a.at[i].to_u64()..a.at[i].to_u64() + n]
+        let s = a.start[i].to_u64() * 16
+        let px = woven[s..s + n * 16]
+        let sum = std.simd.f64x4.splat(0.0)
+        for t in 0..n { sum = sum + read4(px, t * 16, as_read) * std.simd.f64x4.splat(k[t]) }
+        let buf = [0u8; 16]
+        write4(sum, kind, mut buf, 0)
+        for r in 0..4 {
+            if size == 4 { std.bytes.store_u32_le_slice(mut dst, to[r] + i * 4, std.bytes.load_u32_le(buf, r * 4)) }
+            else {
+                dst[to[r] + i * 2] = buf[r * 2]
+                dst[to[r] + i * 2 + 1] = buf[r * 2 + 1]
+            }
+        }
+    }
+}
+
+/// Resamples the four rows of `w` pixels at `from` into `dst` at `to`. Rows may repeat. `woven` holds
+/// `w * 16` bytes of scratch.
+pub fn squeeze_wide(src: [u8], from: [u64; 4], w: u64, a: Axis, kind: u32, mut woven: [u8], mut dst: [u8], to: [u64; 4]) {
+    if kind == FLOAT { squeeze_kind(src, from, w, a, FLOAT, mut woven, mut dst, to) }
+    else if kind == INT { squeeze_kind(src, from, w, a, INT, mut woven, mut dst, to) }
+    else if kind == WORD { squeeze_kind(src, from, w, a, WORD, mut woven, mut dst, to) }
+    else { squeeze_kind(src, from, w, a, WORD_BE, mut woven, mut dst, to) }
+}

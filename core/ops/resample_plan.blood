@@ -1,0 +1,227 @@
+/// Filter weights for one axis, computed the way `precompute_coeffs` in Pillow's `Resample.c` does.
+namespace turboimg.geo
+
+/// The C library Pillow itself calls, so Lanczos and Hamming weights agree to the last bit.
+pub shareable extern service Libm {
+    fn sin(x: f64) -> f64 = "sin"
+    fn cos(x: f64) -> f64 = "cos"
+}
+
+pub const NEAREST: u32 = 0
+pub const LANCZOS: u32 = 1
+pub const BILINEAR: u32 = 2
+pub const BICUBIC: u32 = 3
+pub const BOX: u32 = 4
+pub const HAMMING: u32 = 5
+pub const MKS2013: u32 = 6
+pub const MKS2021: u32 = 7
+
+priv const PI: f64 = 3.14159265358979323846
+
+/// How far the filter reaches. Zero means there is no such filter.
+pub fn reach(filter: u32) -> f64 {
+    if filter == BOX { 0.5 }
+    else if filter == BILINEAR || filter == HAMMING { 1.0 }
+    else if filter == BICUBIC { 2.0 }
+    else if filter == LANCZOS { 3.0 }
+    else if filter == MKS2013 { 2.5 }
+    else if filter == MKS2021 { 4.5 }
+    else { 0.0 }
+}
+
+priv fn sinc(x: f64) -> f64 needs { Libm } {
+    if x == 0.0 { return 1.0 }
+    let a = x * PI
+    Libm.sin(a) / a
+}
+
+priv fn hamming(v: f64) -> f64 needs { Libm } {
+    let x = if v < 0.0 { -v } else { v }
+    if x == 0.0 { return 1.0 }
+    if x >= 1.0 { return 0.0 }
+    let a = x * PI
+    // The C constants are floats, widened.
+    Libm.sin(a) / a * (0.54f32.to_f64() + 0.46f32.to_f64() * Libm.cos(a))
+}
+
+priv fn weight(filter: u32, v: f64) -> f64 needs { Libm } {
+    if filter == BOX { return if v > -0.5 && v <= 0.5 { 1.0 } else { 0.0 } }
+    if filter == LANCZOS { return if v >= -3.0 && v < 3.0 { sinc(v) * sinc(v / 3.0) } else { 0.0 } }
+    if filter == HAMMING { return hamming(v) }
+    let x = if v < 0.0 { -v } else { v }
+    if filter == BILINEAR { return if x < 1.0 { 1.0 - x } else { 0.0 } }
+    if filter == BICUBIC {
+        if x < 1.0 { return ((-0.5 + 2.0) * x - (-0.5 + 3.0)) * x * x + 1.0 }
+        if x < 2.0 { return (((x - 5.0) * x + 8.0) * x - 4.0) * -0.5 }
+        return 0.0
+    }
+    if filter == MKS2013 {
+        if x < 0.5 { return 17.0 / 16.0 - 7.0 / 4.0 * (x * x) }
+        if x < 1.5 { return (1.0 - x) * (7.0 / 4.0 - x) }
+        if x < 2.5 { let d = x - 5.0 / 2.0; return -1.0 / 8.0 * (d * d) }
+        return 0.0
+    }
+    if x < 0.5 { return 577.0 / 576.0 - 239.0 / 144.0 * (x * x) }
+    if x < 1.5 { return 35.0 / 36.0 * (x - 1.0) * (x - 239.0 / 140.0) }
+    if x < 2.5 { return 1.0 / 6.0 * (x - 2.0) * (65.0 / 24.0 - x) }
+    if x < 3.5 { return 1.0 / 36.0 * (x - 3.0) * (x - 15.0 / 4.0) }
+    if x < 4.5 { let d = x - 9.0 / 2.0; return -1.0 / 288.0 * (d * d) }
+    0.0
+}
+
+/// The source window of every output position, and where its weights are. Positions with the same
+/// sub-pixel phase share weights.
+pub struct Axis {
+    pub start: Vec<u32>
+    pub count: Vec<u32>
+    pub at: Vec<u32>
+    /// Exact weights, kept for 16- and 32-bit pixels.
+    pub real: Vec<f64>
+    /// Weights in 1/2^22 units, for bytes.
+    pub fixed: Vec<i32>
+    /// The widest window.
+    pub widest: u32
+    /// Outputs `head..tail` have windows that lie wholly inside the source. At the ends the filter is cut
+    /// off and its weights are scaled up to add to one, which spoils round numbers like 1/4.
+    pub head: u64
+    pub tail: u64
+}
+
+/// [[Axis]]'s `head..tail`, narrowed so that kernels which write eight outputs at a time can do the ends
+/// on their own. Everything, if there are too few to bother.
+pub fn Axis.middle(a: Axis) -> (u64, u64) {
+    let n = a.start.len()
+    let left = (a.head + 7) / 8 * 8
+    let right = (n - a.tail + 7) / 8 * 8
+    if left + right + 16 > n { (0, n) } else { (left, n - right) }
+}
+
+/// The first source position any output reads, and one past the last.
+pub fn Axis.span(a: Axis) -> (u64, u64) {
+    let lo: u64 = std.u64.MAX
+    let hi: u64 = 0
+    for i in 0..a.start.len() {
+        let s = a.start[i].to_u64()
+        let e = s + a.count[i].to_u64()
+        if s < lo { lo = s }
+        if e > hi { hi = e }
+    }
+    if hi <= lo { (0, 0) } else { (lo, hi) }
+}
+
+priv const QUANTUM: f64 = 4194304.0
+
+/// Weights equal in exact arithmetic can differ by rounding noise when computed at two positions.
+/// A phase is shared if its offset agrees this closely and no weight sits near a rounding edge.
+priv const PHASE_NOISE: f64 = 0.00000000001
+priv const EDGE_MARGIN: f64 = 0.0005
+
+/// A window whose weights later outputs can reuse.
+@derive(Copy)
+priv struct Phase { used: bool, tolerant: bool, delta: f64, frac: f64, taps: u64, lead: u64, count: u32, at: u32 }
+
+priv fn gcd(a: u64, b: u64) -> u64 {
+    let x = a; let y = b
+    while y != 0 { let t = x % y; x = y; y = t }
+    x
+}
+
+/// Appends `row` in 1/2^22 units without the zeros at either end. Returns how many leading zeros it
+/// dropped, and whether every weight was clear of a rounding edge.
+priv fn push_fixed(mut out: Vec<i32>, row: [f64]) -> (u64, bool) {
+    let at = out.len()
+    let lead: u64 = 0
+    let last = at
+    let safe = true
+    for w in row {
+        let q = w * QUANTUM
+        let r = if q < 0.0 { q - 0.5 } else { q + 0.5 }
+        let k = r.to_i32()
+        let f = (r - k.to_f64()).abs()
+        if f < EDGE_MARGIN || f > 1.0 - EDGE_MARGIN { safe = false }
+        if k == 0 && out.len() == at { lead += 1; continue }
+        out.push(k)
+        if k != 0 { last = out.len() }
+    }
+    out.truncate(last)
+    (lead, safe)
+}
+
+/// `fixed` picks byte weights. Otherwise the exact ones are kept, and only identical phases shared.
+pub fn plan(in_len: u64, lo: f32, hi: f32, out_len: u64, filter: u32, fixed: bool) -> Axis needs { Libm } {
+    let scale = (hi - lo).to_f64() / out_len.to_f64()
+    let stretch = if scale < 1.0 { 1.0 } else { scale }
+    let support = reach(filter) * stretch
+    let inverse = 1.0 / stretch
+    let base = lo.to_f64()
+    let taps = support.ceil().to_u64() * 2 + 1
+    let whole = lo == 0.0 && hi.to_u64() == in_len
+    let period = if whole { out_len / gcd(in_len, out_len) } else { out_len }
+    let share = period * 2 <= out_len
+    let phases: Vec<Phase> = Vec.filled(if share { period } else { 0 },
+        Phase { used: false, tolerant: false, delta: 0.0, frac: 0.0, taps: 0, lead: 0, count: 0, at: 0 })
+    let guess = if share { std.num.min(period + 2 * taps, out_len) * taps } else { out_len * taps }
+    let a = Axis {
+        start: Vec.with_capacity(out_len), count: Vec.with_capacity(out_len), at: Vec.with_capacity(out_len),
+        real: Vec.with_capacity(if fixed { 0 } else { guess }), fixed: Vec.with_capacity(if fixed { guess } else { 0 }),
+        widest: 0, head: 0, tail: out_len,
+    }
+    let row: Vec<f64> = Vec.with_capacity(taps)
+    let slot: u64 = 0
+    for i in 0..out_len {
+        let center = base + (i.to_f64() + 0.5) * scale
+        let first = std.num.max<i32>((center - support + 0.5).to_i32(), 0).to_u64()
+        let end = std.num.max<i32>((center + support + 0.5).to_i32(), 0).to_u64()
+        let clipped = end > in_len || center - support + 0.5 < 0.0
+        if clipped {
+            if a.head == i { a.head += 1 } else if a.tail == out_len { a.tail = i }
+        }
+        let n = std.num.max(std.num.min(end, in_len), first) - first
+        let d = first.to_f64() - center
+        let frac = center - center.floor()
+        if share && !clipped && phases[slot].used && phases[slot].taps == n {
+            let p = phases[slot]
+            if (d == p.delta && frac == p.frac) || (p.tolerant && (d - p.delta).abs() < PHASE_NOISE) {
+                a.start.push((first + p.lead).to_u32())
+                a.count.push(p.count)
+                a.at.push(p.at)
+                slot += 1
+                if slot == period { slot = 0 }
+                continue
+            }
+        }
+        row.clear()
+        let total: f64 = 0.0
+        for x in 0..n {
+            let w = weight(filter, ((x + first).to_f64() - center + 0.5) * inverse)
+            row.push(w)
+            total += w
+        }
+        if total != 0.0 {
+            for x in 0..n { row[x] = row[x] / total }
+        }
+        let at = if fixed { a.fixed.len() } else { a.real.len() }
+        let lead: u64 = 0
+        let count = n
+        let safe = false
+        if fixed {
+            let (l, s) = push_fixed(mut a.fixed, row.view_of())
+            count = a.fixed.len() - at
+            lead = if count == 0 { 0 } else { l }
+            // The box filter jumps, so noise could flip a whole tap.
+            safe = s && filter != BOX
+        } else {
+            for w in row { a.real.push(w) }
+        }
+        if share && !clipped {
+            phases[slot] = Phase { used: true, tolerant: safe, delta: d, frac, taps: n, lead, count: count.to_u32(), at: at.to_u32() }
+        }
+        if count > a.widest.to_u64() { a.widest = count.to_u32() }
+        a.start.push((first + lead).to_u32())
+        a.count.push(count.to_u32())
+        a.at.push(at.to_u32())
+        slot += 1
+        if slot == period { slot = 0 }
+    }
+    a
+}
