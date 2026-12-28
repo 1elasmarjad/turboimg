@@ -6,6 +6,7 @@ import ctypes
 import operator
 import struct
 
+from . import plan as planner
 from .image import INT32, MODES, UINT8, ImagingCore
 from .native import check, lib
 
@@ -111,6 +112,12 @@ def point(self, lut, mode, /):
         table = _packed(_bands_table(self, table))[:self.bands * 256]
     if self.type == UINT8 and self.mode == target and table == _IDENTITY * self.bands:
         return self.copy()
+    if self.type == UINT8 and self.pixelsize == MODES[target][2]:
+        out = planner.look_up(self, table * 4 if self.pixelsize == 1 else _bands_table(self, table), target)
+        if out is not None:
+            if self.palette is not None and target in ("L", "LA", "P", "PA"):
+                out.palette = self.palette.copy()
+            return out
     out = self.like(target)
     if self.palette is not None and target in ("L", "LA", "P", "PA"):
         out.palette = self.palette.copy()
