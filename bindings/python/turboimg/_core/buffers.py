@@ -11,6 +11,8 @@ from .native import lib
 _LIMIT = int(os.environ.get("TURBOIMG_POOL_MB", "256")) << 20
 _MIN_POOLED = 1 << 14
 _THREADS_PAY = 3 << 20  # below this, one core copies faster than others wake up
+_new_block = ctypes.pythonapi.PyByteArray_FromStringAndSize
+_new_block.restype, _new_block.argtypes = ctypes.py_object, (ctypes.c_void_p, ctypes.c_ssize_t)
 _free: dict[int, list[tuple[bytearray, int]]] = {}
 _held = 0
 _lock = threading.Lock()
@@ -57,10 +59,13 @@ class Buffer:
                     _held -= cls
                 else:
                     bucket = None
-            if bucket is not None:
-                if zero:
-                    _clear(self.ptr, nbytes)
-                return
+            if bucket is None:
+                # `bytearray(n)` would clear the block on this thread, touching every new page.
+                raw = _new_block(None, cls + 64)
+                self._raw, self.ptr = raw, (ctypes.addressof(ctypes.c_char.from_buffer(raw)) + 63) & -64
+            if zero:
+                _clear(self.ptr, nbytes)
+            return
         raw = bytearray(cls + 64)
         base = ctypes.addressof(ctypes.c_char.from_buffer(raw))
         self._raw, self.ptr = raw, (base + 63) & -64

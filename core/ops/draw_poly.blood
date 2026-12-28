@@ -1,0 +1,393 @@
+/// Filled polygons: Pillow's scan line algorithm, with an active edge list instead of a walk over
+/// every edge on every row, and rows shared between threads.
+///
+/// The crossing arithmetic is `float` on purpose, with C's rounding macros copied as they are:
+/// `ROUND_UP` adds in single precision for positive values and in double for negative ones.
+namespace turboimg.ops.draw
+
+/// `ymin..=ymax` rows, `x0 + (y - y0) * dx` on row `y`. `id` is the edge's place in the outline:
+/// the corner rule looks only at earlier edges.
+@derive(Copy)
+pub struct Edge {
+    pub xmin: i32
+    pub xmax: i32
+    pub ymin: i32
+    pub ymax: i32
+    pub y0: i32
+    pub x0: f32
+    pub dx: f32
+    pub id: u32
+}
+
+pub const NO_EDGE: Edge = Edge { xmin: 0, xmax: 0, ymin: 0, ymax: 0, y0: 0, x0: 0.0, dx: 0.0, id: 0 }
+
+@overflow(wrap)
+pub fn edge(x0: i32, y0: i32, x1: i32, y1: i32, id: u32) -> Edge {
+    Edge {
+        xmin: if x0 <= x1 { x0 } else { x1 },
+        xmax: if x0 <= x1 { x1 } else { x0 },
+        ymin: if y0 <= y1 { y0 } else { y1 },
+        ymax: if y0 <= y1 { y1 } else { y0 },
+        y0: y0,
+        x0: x0.to_f32(),
+        dx: if y0 == y1 { 0.0 } else { (x1 - x0).to_f32() / (y1 - y0).to_f32() },
+        id: id,
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn edge_at(e: Edge, y: i32) -> f32 { (y - e.y0).to_f32() * e.dx + e.x0 }
+
+@inline(always)
+pub fn round_up(f: f32) -> i32 {
+    if f >= 0.0 { c_int((f + 0.5).to_f64().floor()) } else { c_int(-(((-f).to_f64() + 0.5).floor())) }
+}
+
+@inline(always)
+pub fn round_down(f: f32) -> i32 {
+    if f >= 0.0 { c_int((f - 0.5).to_f64().ceil()) } else { c_int(-(((-f).to_f64() - 0.5).ceil())) }
+}
+
+/// Where a row that touches an end of `e` starts or stops when an earlier edge meets `e` there:
+/// Pillow widens the point so that it connects with the next row.
+@overflow(wrap)
+priv fn corner(before: [Edge], e: Edge, y: i32, x: f32) -> f32 {
+    for o in before {
+        if (y != o.ymin && y != o.ymax) || o.dx == 0.0 { continue }
+        if x.round() != edge_at(o, y).round() { continue }
+        let next = if y == e.ymax { y - 1 } else { y + 1 }
+        if next < o.ymin || next > o.ymax { continue }
+        let a = edge_at(e, next)
+        let b = edge_at(o, next)
+        if x > a + 1.0 && x > b + 1.0 { return (if a > b { a } else { b }).round() + 1.0 }
+        if x < a - 1.0 && x < b - 1.0 { return (if a < b { a } else { b }).round() - 1.0 }
+        return x
+    }
+    x
+}
+
+/// Row `y`'s crossings, unsorted. `edges` holds at least the edges alive on this row, in outline
+/// order. An edge that ends here counts twice, unless this is the polygon's last row.
+@overflow(wrap)
+priv fn crossings(edges: [Edge], y: i32, last: i32, mut xx: [f32]) -> u64 {
+    let j: u64 = 0
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if y < e.ymin || y > e.ymax { continue }
+        let x = edge_at(e, y)
+        if y == e.ymax && y < last {
+            xx[j] = x
+            xx[j + 1] = x
+            j += 2
+        } else {
+            xx[j] = if (y == e.ymin || y == e.ymax) && e.dx != 0.0 { corner(edges[0..i], e, y, x) } else { x }
+            j += 1
+        }
+    }
+    j
+}
+
+@overflow(wrap)
+priv fn sort_few(mut xx: [f32], n: u64) {
+    if n > 40 {
+        std.slice.sort_f32(mut xx[0..n])
+        return
+    }
+    let i: u64 = 1
+    while i < n {
+        let v = xx[i]
+        let k = i
+        while k > 0 && xx[k - 1] > v {
+            xx[k] = xx[k - 1]
+            k -= 1
+        }
+        xx[k] = v
+        i += 1
+    }
+}
+
+@inline(always)
+priv fn paint(mut px: [u8], c: Canvas, x0: i32, y: i32, x1: i32, mask: [u8]) {
+    if mask.len() == 0 {
+        hline(mut px, c, x0.to_i64(), y.to_i64(), x1.to_i64())
+    } else {
+        hline_masked(mut px, c, x0.to_i64(), y.to_i64(), x1.to_i64(), mask)
+    }
+}
+
+/// The blended mode's horizontal edges on row `y`, from `at` on. `pos` is the first pixel this row
+/// hasn't painted, so nothing is blended twice; -1 means the row has no crossings.
+@overflow(wrap)
+priv fn blend_flats(mut px: [u8], c: Canvas, flats: [Edge], y: i32, at: i32, mask: [u8]) -> i32 {
+    let pos = at
+    for e in flats {
+        if pos != -1 && pos < e.xmin { continue }
+        let from = e.xmin
+        if pos > from {
+            from = pos
+            if e.xmax < from { continue }
+        }
+        paint(mut px, c, from, y, e.xmax, mask)
+        pos = e.xmax + 1
+    }
+    pos
+}
+
+@overflow(wrap)
+priv fn paint_row(mut px: [u8], c: Canvas, y: i32, xx: [f32], flats: [Edge], mask: [u8]) {
+    let n = xx.len()
+    let i: u64 = 1
+    if c.kind != BLEND {
+        while i < n {
+            paint(mut px, c, round_up(xx[i - 1]), y, round_down(xx[i]), mask)
+            i += 2
+        }
+        for e in flats { paint(mut px, c, e.xmin, y, e.xmax, mask) }
+        return
+    }
+    let pos: i32 = if n == 0 { -1 } else { 0 }
+    while i < n {
+        let end = round_down(xx[i])
+        if end >= pos {
+            pos = blend_flats(mut px, c, flats, y, pos, mask)
+            if end >= pos {
+                let start = round_up(xx[i - 1])
+                if pos > start { start = pos }
+                if end >= start {
+                    paint(mut px, c, start, y, end, mask)
+                    pos = end + 1
+                }
+            }
+        }
+        i += 2
+    }
+    let _ = blend_flats(mut px, c, flats, y, pos, mask)
+}
+
+/// The flat edges on row `y`, given that they are sorted by row and those before `at` are above it.
+priv fn flats_on(flats: [Edge], mut at: u64, y: i32) -> [Edge] {
+    while at < flats.len() && flats[at].ymin < y { at += 1 }
+    let to = at
+    while to < flats.len() && flats[to].ymin == y { to += 1 }
+    flats[at..to]
+}
+
+/// Rows `c.top..c.end` of a polygon with few edges. Between two rows where some edge starts, ends or
+/// lies flat, the same edges cross every row and no corner rule applies, so those rows need no search.
+@overflow(wrap)
+priv fn few_rows(mut px: [u8], c: Canvas, edges: [Edge], flats: [Edge], from: i32, last: i32, mask: [u8], mut xx: [f32]) {
+    let at: u64 = 0
+    let y = std.num.max(c.top, from.to_i64()).to_i32()
+    let stop = std.num.min(c.end, last.to_i64() + 1).to_i32()
+    let live: [Edge; 2] = [NO_EDGE; 2]
+    while y < stop {
+        let (k, plain) = (0u64, true)
+        let until = stop
+        for e in edges {
+            if e.ymax < y { continue }
+            if e.ymin > y {
+                if e.ymin < until { until = e.ymin }
+                continue
+            }
+            if e.ymin == y || e.ymax == y { plain = false }
+            if e.ymax < until { until = e.ymax }
+            if k < 2 { live[k] = e }
+            k += 1
+        }
+        let here = flats_on(flats, mut at, y)
+        if at + here.len() < flats.len() && flats[at + here.len()].ymin < until { until = flats[at + here.len()].ymin }
+        if !plain || k != 2 || here.len() != 0 {
+            let n = crossings(edges, y, last, mut xx)
+            sort_few(mut xx, n)
+            paint_row(mut px, c, y, xx[0..n], here, mask)
+            y += 1
+            continue
+        }
+        while y < until {
+            let a = edge_at(live[0], y)
+            let b = edge_at(live[1], y)
+            let (lo, hi) = if a > b { (b, a) } else { (a, b) }
+            paint(mut px, c, round_up(lo), y, round_down(hi), mask)
+            y += 1
+        }
+    }
+}
+
+/// Rows `c.top..c.end` of any polygon. `order` is the edges by first row, then outline order. The
+/// live ones are kept in outline order, because the corner rule depends on it.
+@overflow(wrap)
+priv fn many_rows(mut px: [u8], c: Canvas, order: [Edge], flats: [Edge], from: i32, last: i32, mask: [u8]) {
+    let first = std.num.max(c.top, from.to_i64()).to_i32()
+    let stop = std.num.min(c.end, last.to_i64() + 1).to_i32()
+    let live: Vec<Edge> = []
+    let next: u64 = 0
+    while next < order.len() && order[next].ymin < first {
+        if order[next].ymax >= first { live.push(order[next]) }
+        next += 1
+    }
+    live.sort_by { a, b => a.id.cmp(b.id) }
+    let xx: Vec<f32> = Vec.filled<f32>(2 * live.len() + 16, 0.0)
+    let at: u64 = 0
+    let y = first
+    while y < stop {
+        let had = live.len()
+        while next < order.len() && order[next].ymin == y {
+            live.push(order[next])
+            next += 1
+        }
+        if had > 0 && live.len() > had { merge_tail(mut live, had) }
+        while xx.len() < 2 * live.len() { xx.push(0.0) }
+        let n = crossings(live, y, last, mut xx)
+        sort_few(mut xx, n)
+        paint_row(mut px, c, y, xx.view_of()[0..n], flats_on(flats, mut at, y), mask)
+        live.retain { e => e.ymax > y }
+        y += 1
+    }
+}
+
+/// `live[..had]` and `live[had..]` are each in outline order; this merges them.
+@overflow(wrap)
+priv fn merge_tail(mut live: Vec<Edge>, had: u64) {
+    if live[had - 1].id < live[had].id { return }
+    let tail: Vec<Edge> = [e for e in live.view_of()[had..]]
+    let a = had
+    let b = tail.len()
+    while b > 0 {
+        if a > 0 && live[a - 1].id > tail[b - 1].id {
+            live[a + b - 1] = live[a - 1]
+            a -= 1
+        } else {
+            live[a + b - 1] = tail[b - 1]
+            b -= 1
+        }
+    }
+}
+
+/// The rows a polygon covers and a guess at the bytes it paints.
+@derive(Copy)
+pub struct Extent {
+    pub from: i32
+    pub last: i32
+    pub bytes: u64
+}
+
+@overflow(wrap)
+pub fn extent(edges: [Edge], c: Canvas) -> Extent {
+    let from: i32 = (c.h - 1).to_i32()
+    let last: i32 = 0
+    let lo: i32 = std.i32.MAX
+    let hi: i32 = std.i32.MIN
+    for e in edges {
+        if e.ymin < from { from = e.ymin }
+        if e.ymax > last { last = e.ymax }
+        if e.xmin < lo { lo = e.xmin }
+        if e.xmax > hi { hi = e.xmax }
+    }
+    if from < 0 { from = 0 }
+    if last.to_i64() > c.h { last = c.h.to_i32() }
+    let wide = std.num.min(hi.to_i64(), c.w - 1) - std.num.max(lo.to_i64(), 0) + 1
+    let tall = std.num.min(last.to_i64(), c.h - 1) - from.to_i64() + 1
+    let bytes = if wide <= 0 || tall <= 0 { 0 } else { wide.to_u64() * tall.to_u64() * c.px }
+    Extent { from: from, last: last, bytes: bytes }
+}
+
+/// Pixels inside the polygon through packed x, y pairs, if its sides don't cross.
+pub fn area(xy: [i32]) -> u64 {
+    let sum: f64 = 0.0
+    let j = xy.len() - 2
+    let i: u64 = 0
+    while i + 1 < xy.len() {
+        sum += xy[j].to_f64() * xy[i + 1].to_f64() - xy[i].to_f64() * xy[j + 1].to_f64()
+        j = i
+        i += 2
+    }
+    if sum.abs() > 1e15 { 1_000_000_000_000_000 } else { (sum.abs() / 2.0).to_u64() }
+}
+
+pub const FEW: u64 = 16
+
+/// A polygon of at most `FEW` edges, on the calling thread, without touching the heap.
+@overflow(wrap)
+pub fn small_polygon(mut px: [u8], c: Canvas, all: [Edge], x: Extent, mask: [u8]) {
+    let steep: [Edge; 16] = [NO_EDGE; 16]
+    let flat: [Edge; 16] = [NO_EDGE; 16]
+    let xx: [f32; 32] = [0.0; 32]
+    let s: u64 = 0
+    let f: u64 = 0
+    for e in all {
+        if e.ymin != e.ymax {
+            steep[s] = e
+            s += 1
+        } else {
+            let k = f
+            while k > 0 && flat[k - 1].ymin > e.ymin {
+                flat[k] = flat[k - 1]
+                k -= 1
+            }
+            flat[k] = e
+            f += 1
+        }
+    }
+    few_rows(mut px, c, steep[0..s], flat[0..f], x.from, x.last, mask, mut xx)
+}
+
+priv fn by_row(mut edges: Vec<Edge>) {
+    edges.sort_by { a, b => if a.ymin == b.ymin { a.id.cmp(b.id) } else { a.ymin.cmp(b.ymin) } }
+}
+
+/// Any polygon. Rows are shared between threads when there is enough to paint.
+pub fn polygon(mut px: [u8], c: Canvas, all: [Edge], x: Extent, mask: [u8]) needs { std.tasks.Tasks } {
+    let steep: Vec<Edge> = [e for e in all if e.ymin != e.ymax]
+    let flat: Vec<Edge> = [e for e in all if e.ymin == e.ymax]
+    by_row(mut steep)
+    by_row(mut flat)
+    let top = x.from.to_i64()
+    let end = std.num.min(x.last.to_i64() + 1, c.h)
+    if end <= top { return }
+    let rows = (end - top).to_u64()
+    let cost: u64 = if c.kind == BLEND { 3 } else { 1 }
+    let row_bytes = x.bytes / rows + 32 * all.len() + 64
+    let step = turboimg.par.rows_per_chunk(row_bytes, rows, cost, std.tasks.Tasks.width())
+    let order = steep.view_of()
+    let flats = flat.view_of()
+    let from = top.to_u64() * c.stride
+    std.tasks.par_for_chunks_mut(mut px[from..from + rows * c.stride], step * c.stride) { i, mut band =>
+        let y = top + (i * step).to_i64()
+        let part = Canvas { top: y, end: y + (band.len() / c.stride).to_i64(), ..c }
+        many_rows(mut band, part, order, flats, x.from, x.last, mask)
+    }
+}
+
+/// The sides of a polygon through packed x, y pairs, closed. Horizontal sides that continue the one
+/// before are joined to it. Returns how many edges were written.
+@overflow(wrap)
+pub fn polygon_edges(xy: [i32], mut e: [Edge]) -> u64 {
+    let count = xy.len() / 2
+    if count == 0 { return 0 }
+    let n: u64 = 0
+    for i in 0..count - 1 {
+        let x0 = xy[2 * i]
+        let y0 = xy[2 * i + 1]
+        let x1 = xy[2 * i + 2]
+        let y1 = xy[2 * i + 3]
+        if i != 0 && y0 == y1 && y0 == xy[2 * i - 1] {
+            let before = xy[2 * i - 2]
+            if x1 > x0 && x0 > before {
+                e[n - 1].xmax = x1
+                continue
+            }
+            if x1 < x0 && x0 < before {
+                e[n - 1].xmin = x1
+                continue
+            }
+        }
+        e[n] = edge(x0, y0, x1, y1, n.to_u32())
+        n += 1
+    }
+    let k = 2 * (count - 1)
+    if xy[k] != xy[0] || xy[k + 1] != xy[1] {
+        e[n] = edge(xy[k], xy[k + 1], xy[0], xy[1], n.to_u32())
+        n += 1
+    }
+    n
+}
