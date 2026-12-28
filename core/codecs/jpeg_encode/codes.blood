@@ -5,6 +5,7 @@ namespace turboimg.jpeg_encode
 /// is 0 and 1 for averages, 2 and 3 for detail.
 pub const SYMBOLS: u64 = 1024
 
+@repr(C)
 @derive(Copy)
 pub struct Codes {
     /// `code << 5 | length`. Length 0: the table has no such symbol.

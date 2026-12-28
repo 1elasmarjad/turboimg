@@ -138,11 +138,10 @@ fn put_block(blk: [i16], mask: u64, table: u32, t: Codes, mut p: BitPen, mut out
     }
 }
 
-/// Codes MCU rows `r0..r1` with fixed tables.
+/// Codes MCU rows `r0..r1` with fixed tables. `out[1]` ends up nonzero if it was too small.
 @overflow(wrap)
-pub fn write_strip(src: [u8], f: Frame, r0: u64, r1: u64, every: u64, t: Codes, pieces: u64, mut out: [u64]) needs { turboimg.asm.Kernels } {
+pub fn write_strip(src: [u8], f: Frame, r0: u64, r1: u64, every: u64, t: Codes, pieces: u64, mut b: Bench, mut out: [u64]) needs { turboimg.asm.Kernels } {
     for i in 0..bits_at(pieces) { out[i] = 0 }
-    let b = new_bench(f)
     let order = mcu_order(f)
     let m = r0 * f.mcu_w
     let pred = [0i32; 4]

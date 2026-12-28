@@ -77,7 +77,7 @@ pub fn ti_jpeg_encode(src: [u8], w: u64, h: u64, stride: u64, options: [i32], ta
     let row = if o.space == turboimg.jpeg_encode.IN_GREY { w } else { w * 4 }
     if stride < row || stride > 1 << 20 || (o.stream != 1 && src.len() < stride * (h - 1) + row) { return turboimg.BAD_ARG }
     let need = turboimg.jpeg_encode.Need { n: [0; 4] }
-    let (status, len) = provide { std.tasks.PoolTasks, turboimg.asm.Kernels } {
+    let (status, len) = provide { std.tasks.PoolTasks, turboimg.jpeg_encode.Inner, turboimg.asm.Kernels } {
         turboimg.jpeg_encode.encode_image(src, f, o, extra, mut store, mut tokens, mut bits, mut bytes, mut need)
     }
     info[0] = len

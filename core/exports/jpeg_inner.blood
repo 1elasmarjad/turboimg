@@ -1,4 +1,5 @@
-/// Entry points the JPEG decoder calls itself, see `core/codecs/jpeg/flow.blood`. Nothing else should.
+/// Entry points the JPEG codec calls itself, see `flow.blood` in `core/codecs/jpeg` and `jpeg_encode`. Nothing
+/// else should.
 ///
 /// Its threads write to separate stretches of buffers that others are reading elsewhere. Each stretch
 /// arrives here as a slice of its own, so inside these functions the usual rules hold.
@@ -42,4 +43,17 @@ pub fn ti_jpeg_inner_emit(p: turboimg.jpeg.Plan, mut planes: [u8], mut rows: [u8
     mut dst: [u8]) -> i32 {
     provide { turboimg.asm.Kernels } { turboimg.jpeg.emit_rows(p, mut planes, mut rows, row, mut sums, solid, from, to, from, stride, mut dst) }
     turboimg.OK
+}
+
+@export("ti_jpeg_inner_strip")
+pub fn ti_jpeg_inner_strip(src: [u8], f: turboimg.jpeg_encode.Frame, r0: u64, r1: u64, every: u64, t: turboimg.jpeg_encode.Codes, pieces: u64,
+    mut b: turboimg.jpeg_encode.Bench, mut out: [u64]) -> i32 {
+    provide { turboimg.asm.Kernels } { turboimg.jpeg_encode.write_strip(src, f, r0, r1, every, t, pieces, mut b, mut out) }
+    if out[1] == 0 { turboimg.OK } else { turboimg.TOO_SMALL }
+}
+
+@export("ti_jpeg_inner_append")
+pub fn ti_jpeg_inner_append(bits: [u64], padded: u32, mut end: [u64], mut out: [u8]) -> i32 {
+    if end.len() < 4 { return turboimg.BAD_ARG }
+    if turboimg.jpeg_encode.append_strip(bits, padded != 0, mut end, mut out) { turboimg.OK } else { turboimg.TOO_SMALL }
 }
