@@ -91,13 +91,27 @@ priv fn oct_mean_of(c: OctCell) -> u32 {
     r | (g << 8) | (b << 16) | (a << 24)
 }
 
-/// Cells from fullest to emptiest; equal ones keep their order.
+/// Cells from fullest to emptiest; equal ones keep their order. Counts compare as signed, like C's.
+/// Most cells of a photo are empty, so those skip the sort.
 priv fn oct_by_count(cells: [OctCell]) -> Vec<OctCell> {
     let keys: Vec<u64> = []
-    for i in 0..cells.len() { keys.push(((cells[i].count ^ 0x7fff_ffff).to_u64() << 32) | i) }
-    std.slice.sort_u64(mut keys)
+    let wrapped = false
+    for i in 0..cells.len() {
+        let n = cells[i].count
+        if n != 0 { keys.push(((n ^ 0x7fff_ffff).to_u64() << 32) | i) }
+        wrapped = wrapped || n >= 0x8000_0000
+    }
+    if !wrapped { std.slice.sort_u64(mut keys) }
     let out: Vec<OctCell> = []
-    for k in keys { out.push(cells[k & 0xffff_ffff]) }
+    if !wrapped { for k in keys { out.push(cells[k & 0xffff_ffff]) } }
+    if wrapped {
+        let all: Vec<u64> = []
+        for i in 0..cells.len() { all.push(((cells[i].count ^ 0x7fff_ffff).to_u64() << 32) | i) }
+        std.slice.sort_u64(mut all)
+        for k in all { out.push(cells[k & 0xffff_ffff]) }
+    } else {
+        for _ in out.len()..cells.len() { out.push(oct_no_cell()) }
+    }
     out
 }
 
@@ -189,7 +203,7 @@ pub fn octree(px: [u8], alpha: bool, entries: u64, mut dst: [u8]) -> Vec<u32> ne
     let grid = oct_fine_grid(alpha)
     let fine = std.Vec.filled<OctCell>(oct_grid_size(grid), oct_no_cell())
     // Few stretches, since each brings its own table to merge; short enough that no sum overflows.
-    let width = if n < 16384 { 1 } else { std.num.min(std.tasks.Tasks.width(), 16) }
+    let width = std.num.min(n / 40_000 + 1, std.num.min(std.tasks.Tasks.width(), 16))
     let span = std.num.min(n / width + 1, OCT_SPAN)
     let at = std.Vec.from_fn<u64>((n + span - 1) / span, { i => i * span })
     let parts = std.tasks.par_map_dynamic(at, 1, { i => oct_tally(px[i * 4..std.num.min(i + span, n) * 4], alpha) })
