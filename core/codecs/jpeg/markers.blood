@@ -64,10 +64,9 @@ fn read_sos(src: [u8], mut h: Header) -> i32 {
     let p = h.pos + 2
     let n = src[p].to_u32()
     if len != 2 * n.to_u64() + 4 || n < 1 || n > 4 { return turboimg.MALFORMED }
-    if st != turboimg.OK { return st }
-    h.scan_n = n
     let used = [false; 4]
     for i in 0..n {
+        if p + 2 + 2 * i.to_u64() >= src.len() { return turboimg.TRUNCATED }
         let cc = src[p + 1 + 2 * i.to_u64()].to_u32()
         let t = src[p + 2 + 2 * i.to_u64()].to_u32()
         let found: u32 = 4
@@ -81,6 +80,8 @@ fn read_sos(src: [u8], mut h: Header) -> i32 {
         h.comps[found].dc = t >> 4
         h.comps[found].ac = t & 15
     }
+    if st != turboimg.OK { return st }
+    h.scan_n = n
     let q = p + 1 + 2 * n.to_u64()
     h.ss = src[q].to_u32()
     h.se = src[q + 1].to_u32()
@@ -92,22 +93,29 @@ fn read_sos(src: [u8], mut h: Header) -> i32 {
     turboimg.OK
 }
 
+/// The length a table segment has left after its own two bytes. libjpeg reads such segments as it goes, so a
+/// bad entry counts even if the segment's end is missing, and a length below two is an error.
+fn table_length(src: [u8], h: Header) -> i64 {
+    if src.len() - h.pos < 2 { -1000 } else { u16_at(src, h.pos).to_i64() - 2 }
+}
+
 fn read_dht(src: [u8], mut h: Header) -> i32 {
-    let (st, len) = segment(src, h)
-    if st != turboimg.OK { return st }
+    let left = table_length(src, h)
+    if left == -1000 { return turboimg.TRUNCATED }
     let p = h.pos + 2
-    let left = len
     while left > 16 {
+        if src.len() - p < 17 { return turboimg.TRUNCATED }
         let index = src[p].to_u32()
         let spec = HuffSpec { set: true, bits: [0; 17], vals: [0; 256] }
         let count: u64 = 0
         for i in 1..17u64 { spec.bits[i] = src[p + i]; count += src[p + i].to_u64() }
         left -= 17
         p += 17
-        if count > 256 || count > left { return turboimg.MALFORMED }
+        if count > 256 || count.to_i64() > left { return turboimg.MALFORMED }
+        if src.len() - p < count { return turboimg.TRUNCATED }
         for i in 0..count { spec.vals[i] = src[p + i] }
         p += count
-        left -= count
+        left -= count.to_i64()
         let slot = index & 0xef
         if slot > 3 { return turboimg.MALFORMED }
         if (index & 0x10) != 0 { h.ac[slot] = spec } else { h.dc[slot] = spec }
@@ -118,24 +126,43 @@ fn read_dht(src: [u8], mut h: Header) -> i32 {
 }
 
 fn read_dqt(src: [u8], mut h: Header) -> i32 {
-    let (st, len) = segment(src, h)
-    if st != turboimg.OK { return st }
+    let left = table_length(src, h)
+    if left == -1000 { return turboimg.TRUNCATED }
     let p = h.pos + 2
-    let left = len
     while left > 0 {
+        if p >= src.len() { return turboimg.TRUNCATED }
         let n = src[p].to_u32() & 15
         let wide = (src[p] >> 4) != 0
         if n > 3 { return turboimg.MALFORMED }
         let need: u64 = if wide { 129 } else { 65 }
-        if left < need { return if src.len() - p < need { turboimg.TRUNCATED } else { turboimg.MALFORMED } }
+        if src.len() - p < need { return turboimg.TRUNCATED }
         for i in 0..64u64 {
             let v = if wide { u16_at(src, p + 1 + 2 * i) } else { src[p + 1 + i].to_u32() }
             h.q[n][NATURAL[i]] = v.to_u16()
         }
         h.q_set[n] = true
         p += need
-        left -= need
+        left -= need.to_i64()
     }
+    if left != 0 { return turboimg.MALFORMED }
+    h.pos = p
+    turboimg.OK
+}
+
+/// Conditioning for arithmetic coding. Nothing here uses it, but a bad one still ends the file.
+fn read_dac(src: [u8], mut h: Header) -> i32 {
+    let left = table_length(src, h)
+    if left == -1000 { return turboimg.TRUNCATED }
+    let p = h.pos + 2
+    while left > 0 {
+        if src.len() - p < 2 { return turboimg.TRUNCATED }
+        let index = src[p]
+        let v = src[p + 1]
+        if index >= 32 || (index < 16 && (v & 15) > (v >> 4)) { return turboimg.MALFORMED }
+        p += 2
+        left -= 2
+    }
+    if left != 0 { return turboimg.MALFORMED }
     h.pos = p
     turboimg.OK
 }
@@ -184,6 +211,8 @@ pub fn read_markers(src: [u8], mut h: Header) -> i32 {
             st = read_dht(src, mut h)
         } else if m == 0xdb {
             st = read_dqt(src, mut h)
+        } else if m == 0xcc {
+            st = read_dac(src, mut h)
         } else if m == 0xdd {
             let (s, len) = segment(src, h)
             if src.len() - h.pos >= 2 && len != 2 { return turboimg.MALFORMED }
@@ -198,7 +227,7 @@ pub fn read_markers(src: [u8], mut h: Header) -> i32 {
             st = read_sof(src, mut h)
         } else if m == 0xe0 || m == 0xee {
             st = read_app(src, mut h)
-        } else if (m >= 0xe1 && m <= 0xef) || m == 0xfe || m == 0xdc || m == 0xcc {
+        } else if (m >= 0xe1 && m <= 0xef) || m == 0xfe || m == 0xdc {
             let (s, len) = segment(src, h)
             if s == turboimg.OK { h.pos += 2 + len }
             st = s

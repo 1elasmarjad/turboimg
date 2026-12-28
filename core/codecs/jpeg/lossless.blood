@@ -57,7 +57,7 @@ fn lossless_scan(src: [u8], mut h: Header, mut out: [i16]) -> i32 {
     if !single && units > 10 { return turboimg.MALFORMED }
     let rows_apart = if h.restart == 0 { 0u64 } else { h.restart.to_u64() / across }
     let togo = rows_apart
-    let b = Bits { buf: 0, left: 0, dry: false, starved: false }
+    let b = Bits { buf: 0, left: 0, dry: false, starved: false, hasty: false }
     let fresh = [true; 4]
     let carry = Carry { pred: [0; 4], eobrun: 0, togo: 0 }
     for my in 0..h.mcu_h {

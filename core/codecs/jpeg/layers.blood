@@ -235,6 +235,22 @@ fn read_averages(src: [u8], h: Header, jobs: [ScanJob], mut out: [u64]) -> bool 
     true
 }
 
+const SHARED_BYTES: u64 = 16_384
+
+/// One region of the first buffer; its last word says whether all went well.
+fn first_region(src: [u8], h: Header, j: ScanJob, mut out: [u32]) {
+    let ok = read_first(src, h, j, mut out)
+    out[out.len() - 1] = if ok { 1 } else { 0 }
+}
+
+/// One region of the second buffer: component `c`, or the averages.
+fn second_region(src: [u8], h: Header, jobs: [ScanJob], p: Plan, c: u32, firsts: [FirstScan], first: [u32], mut out: [u64]) needs { turboimg.asm.Kernels } {
+    let ok = if c == h.n { read_averages(src, h, jobs, mut out) }
+        else if !p.comps[c & 3].needed || p.comps[c & 3].size == 1 { true }
+        else { read_added(src, h, jobs, c, firsts, first, mut out) }
+    out[out.len() - 1] = if ok { 1 } else { 0 }
+}
+
 /// Reads all scans of a progressive file. False leaves it to the careful decoder; `h` hasn't moved then.
 /// Components that `p` doesn't need, or needs only the averages of, cost nothing.
 pub fn read_layers(src: [u8], mut h: Header, p: Plan, mut first: [u32], mut second: [u64], mut l: Layers) -> bool needs { std.tasks.Tasks, turboimg.asm.Kernels } {
@@ -263,22 +279,17 @@ pub fn read_layers(src: [u8], mut h: Header, p: Plan, mut first: [u32], mut seco
     }
     let g: Header = h
     let mine = wanted.view_of()
+    // Small files are read before other cores would have woken up.
+    let alone = src.len() < SHARED_BYTES
     if mine.len() > 0 {
-        std.tasks.par_for_chunks_mut(mut first[0..a * mine.len()], a) { i, mut out =>
-            let ok = read_first(src, g, mine[i], mut out)
-            out[out.len() - 1] = if ok { 1 } else { 0 }
-        }
+        if alone { for i in 0..mine.len() { first_region(src, g, mine[i], mut first[i * a..(i + 1) * a]) } }
+        else { std.tasks.par_for_chunks_mut(mut first[0..a * mine.len()], a) { i, mut out => first_region(src, g, mine[i], mut out) } }
         for i in 0..mine.len() { if first[(i + 1) * a - 1] == 0 { return false } }
     }
     let firsts = l.firsts.view_of()
     let done: [u32] = first
-    std.tasks.par_for_chunks_mut(mut second[0..b * regions], b) { i, mut out =>
-        let c = i.to_u32()
-        let ok = if c == g.n { read_averages(src, g, all, mut out) }
-            else if !p.comps[c & 3].needed || p.comps[c & 3].size == 1 { true }
-            else { read_added(src, g, all, c, firsts, done, mut out) }
-        out[out.len() - 1] = if ok { 1 } else { 0 }
-    }
+    if alone { for i in 0..regions { second_region(src, g, all, p, i.to_u32(), firsts, done, mut second[i * b..(i + 1) * b]) } }
+    else { std.tasks.par_for_chunks_mut(mut second[0..b * regions], b) { i, mut out => second_region(src, g, all, p, i.to_u32(), firsts, done, mut out) } }
     for i in 0..regions { if second[(i + 1) * b - 1] == 0 { return false } }
     l.on = true
     l.len = b
@@ -311,7 +322,7 @@ pub fn layered_row(first: [u32], second: [u64], l: Layers, h: Header, p: Plan, q
                     let from = bat.n * 64
                     bat.n += 1
                     let seen = gather_block(first, own, l, c, b, blocks, set, qs[c], dc * pc.q[0], mut bat.blks[from..from + 64])
-                    if (seen & 0x24) != 0 { enqueue(mut bat.full, from, to, pc.stride) } else { enqueue(mut bat.corner, from, to, pc.stride) }
+                    queue_block(seen, from, to, pc.stride, mut bat, mut planes)
                 } else {
                     let blk = [0i16; 64]
                     gather_block(first, own, l, c, b, blocks, set, qs[c], dc * pc.q[0], mut blk)

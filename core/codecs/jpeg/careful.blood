@@ -12,6 +12,8 @@ struct Bits {
     dry: bool,
     /// The input ended in the middle of a segment: more bytes are needed, not a guess.
     starved: bool,
+    /// Take padding (0xff 0xff) for a marker, as libjpeg-turbo's quick reader does.
+    hasty: bool,
 }
 
 @overflow(wrap)
@@ -22,6 +24,7 @@ fn fill(src: [u8], mut h: Header, mut b: Bits, need: u32) {
             let c = src[h.pos].to_u32()
             let p = h.pos + 1
             if c == 0xff {
+                if b.hasty && p < src.len() && src[p] != 0 { h.marker = src[p].to_u32(); break }
                 while p < src.len() && src[p] == 0xff { p += 1 }
                 if p >= src.len() { b.starved = true; return }
                 let m = src[p].to_u32()
@@ -139,6 +142,42 @@ fn block_baseline(src: [u8], mut h: Header, mut b: Bits, dc: Canonical, ac: Cano
     }
 }
 
+/// Whether a padded stuffed byte (0xff 0xff 0x00) follows `from`. Not valid, but libjpeg takes it.
+fn has_padding(src: [u8], from: u64) -> bool {
+    let at = from
+    loop {
+        let p = find_pair(src, at, 0xff, 0xff)
+        if p == 0 || p >= src.len() { return false }
+        if src[p] == 0 { return true }
+        at = p - 1
+    }
+    false
+}
+
+/// libjpeg-turbo tries each MCU with a quick reader first. That one takes padding for the end of the data and
+/// reads zeros from there on; when it notices, the MCU is read again, but over what the first try left behind.
+/// This leaves the same.
+@overflow(wrap)
+fn ghost_mcu(src: [u8], mut h: Header, b: Bits, dc: [Canonical; 4], ac: [Canonical; 4], c: Carry, mx: u64, my: u64, mut coefs: [i16]) {
+    let pos = h.pos
+    let quick = Bits { buf: b.buf, left: b.left, dry: b.dry, starved: false, hasty: true }
+    let pred = c.pred
+    let single = h.scan_n == 1
+    for i in 0..h.scan_n {
+        let cp = h.comps[h.scan[i]]
+        let bw = if single { 1u64 } else { cp.h.to_u64() }
+        let bh = if single { 1u64 } else { cp.v.to_u64() }
+        for j in 0..bw * bh {
+            let at = (cp.off + (my * bh + j / bw) * cp.aw + mx * bw + j % bw) * 64
+            let p = pred[i]
+            block_baseline(src, mut h, mut quick, dc[i], ac[i], mut p, mut coefs[at..at + 64], true)
+            pred[i] = p
+        }
+    }
+    h.pos = pos
+    h.marker = 0
+}
+
 @overflow(wrap)
 fn block_ac_first(src: [u8], mut h: Header, mut b: Bits, ac: Canonical, mut eobrun: u32, mut blk: [i16]) {
     if eobrun > 0 { eobrun -= 1; return }
@@ -238,9 +277,12 @@ pub fn careful_scan(src: [u8], mut h: Header, mut coefs: [i16]) -> i32 {
     let c0 = h.comps[h.scan[0]]
     let across = if single { c0.wb } else { h.mcu_w }
     let down = if single { c0.hb } else { h.mcu_h }
-    let b = Bits { buf: 0, left: 0, dry: false, starved: false }
+    let b = Bits { buf: 0, left: 0, dry: false, starved: false, hasty: false }
     let c = Carry { pred: [0; 4], eobrun: 0, togo: h.restart }
     let tall = if single { c0.v.to_u64() } else { 1u64 }
+    let units: u64 = 0
+    for i in 0..h.scan_n { let cp = h.comps[h.scan[i]]; units += if single { 1u64 } else { (cp.h * cp.v).to_u64() } }
+    let ghosts = !h.progressive && h.restart == 0 && has_padding(src, h.pos)
     for my in 0..down { h.full = my; for mx in 0..across {
         if !b.dry { h.good = my / tall }
         if h.restart != 0 && c.togo == 0 {
@@ -256,6 +298,9 @@ pub fn careful_scan(src: [u8], mut h: Header, mut coefs: [i16]) -> i32 {
             for j in 0..bw * bh {
                 let at = (cp.off + (my * bh + j / bw) * cp.aw + mx * bw + j % bw) * 64
                 if !h.progressive {
+                    if ghosts && i == 0 && j == 0 && h.marker == 0 && src.len() - h.pos >= units * 512 {
+                        ghost_mcu(src, mut h, b, dc, ac, c, mx, my, mut coefs)
+                    }
                     let p = c.pred[i]
                     block_baseline(src, mut h, mut b, dc[i], ac[i], mut p, mut coefs[at..at + 64], true)
                     c.pred[i] = p

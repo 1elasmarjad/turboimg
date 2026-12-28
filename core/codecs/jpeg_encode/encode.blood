@@ -11,12 +11,18 @@ pub struct Need {
     n: [u64; 4],
 }
 
-/// Pixels that make a strip worth handing to another core.
-const STRIP_PIXELS: u64 = 16_384
+/// Blocks that make a strip worth handing to another core: some 40 us of work, about what waking one costs.
+const STRIP_BLOCKS: u64 = 768
+/// Images with fewer blocks than this are done sooner by one core. Many scans wake the others more often.
+const SHARED_BLOCKS: u64 = 2048
+const SHARED_BLOCKS_MANY: u64 = 8192
 
-fn strip_rows(f: Frame, width: u64, per_core: u64) -> u64 {
-    let mcu = f.max_h.to_u64() * f.max_v.to_u64() * 64
-    std.num.max(std.num.max(1, STRIP_PIXELS / (mcu * f.mcu_w)), (f.mcu_h + width * per_core - 1) / (width * per_core))
+fn alone(f: Frame, o: Options) -> bool { f.mcu_w * f.per * f.mcu_h < (if o.progressive { SHARED_BLOCKS_MANY } else { SHARED_BLOCKS }) }
+
+fn strip_rows(f: Frame, o: Options, width: u64, per_core: u64) -> u64 {
+    let row = f.mcu_w * f.per
+    if alone(f, o) { return f.mcu_h }
+    std.num.max(std.num.max(1, STRIP_BLOCKS / row), (f.mcu_h + width * per_core - 1) / (width * per_core))
 }
 
 /// Restart markers a strip of `mcus` can hold, plus its own start.
@@ -24,7 +30,7 @@ fn pieces_in(mcus: u64, every: u64) -> u64 { if every == 0 { 1 } else { mcus / e
 
 /// Guesses the memory a job needs. `level` 0 is for ordinary pictures; each one more doubles it.
 pub fn first_need(f: Frame, o: Options, extra: u64, width: u64, level: u32) -> Need {
-    let rows = strip_rows(f, width, 3)
+    let rows = strip_rows(f, o, width, 3)
     let strips = (f.mcu_h + rows - 1) / rows
     let blocks = rows * f.mcu_w * f.per << level.to_u64()
     let pieces = pieces_in(rows * f.mcu_w, restart_every(o, f.mcu_w))
@@ -53,7 +59,7 @@ pub fn encode_image(src: [u8], f: Frame, o: Options, extra: [u8], mut store: [u3
     file_head(mut head, f, o, extra)
     if o.optimize { return measured(src, f, o, mut head, mut store, mut tokens, mut bits, mut bytes, mut need) }
     let every = restart_every(o, f.mcu_w)
-    let rows = strip_rows(f, std.tasks.Tasks.width(), 3)
+    let rows = strip_rows(f, o, std.tasks.Tasks.width(), 3)
     let strips = (f.mcu_h + rows - 1) / rows
     let pieces = pieces_in(rows * f.mcu_w, every)
     let codes = new_codes()
@@ -90,6 +96,20 @@ fn one_part(head: [u8], mut bits: [u64], mut bytes: [u8]) -> (i32, u64) {
     (turboimg.OK, head.len())
 }
 
+/// Bytes that one core finishes before others would have woken up.
+const FINISH_ALONE: u64 = 65_536
+
+/// Strip `i`'s share of every scan. `out` starts with where each scan's bytes are.
+fn finish_strip(bits: [u64], i: u64, len: u64, strips: u64, scans: u64, all: [u64], first: [u64], mut out: [u8]) {
+    let mine = bits[i * len..(i + 1) * len]
+    let o = scans * 8
+    for s in 0..scans {
+        std.bytes.store_u64_le_slice(mut out, s * 8, o)
+        let u = s * strips + i
+        o = finish_part(mine[mine[s]..len], all[first[u]..first[u + 1]], mut out, o)
+    }
+}
+
 /// Turns regions of bits into finished bytes and lists the parts of the file. `ends` says where the
 /// headers of each scan stop in `head`; `len` is the size of a strip's region.
 fn assemble(head: [u8], ends: [u64], len: u64, strips: u64, mut bits: [u64], mut bytes: [u8], mut need: Need) -> (i32, u64) needs { std.tasks.Tasks } {
@@ -104,14 +124,11 @@ fn assemble(head: [u8], ends: [u64], len: u64, strips: u64, mut bits: [u64], mut
     bytes[head.len() + 1] = 0xd9
     let all = joints.all.view_of()
     let first = joints.first.view_of()
-    std.tasks.par_for_chunks_mut(mut bytes[front..front + strips * size], size) { i, mut out =>
-        let mine = bits[i * len..(i + 1) * len]
-        let o = scans * 8
-        for s in 0..scans {
-            std.bytes.store_u64_le_slice(mut out, s * 8, o)
-            let u = s * strips + i
-            o = finish_part(mine[mine[s]..len], all[first[u]..first[u + 1]], mut out, o)
-        }
+    let given: [u64] = bits
+    if strips * size < FINISH_ALONE {
+        for i in 0..strips { finish_strip(given, i, len, strips, scans, all, first, mut bytes[front + i * size..front + (i + 1) * size]) }
+    } else {
+        std.tasks.par_for_chunks_mut(mut bytes[front..front + strips * size], size) { i, mut out => finish_strip(given, i, len, strips, scans, all, first, mut out) }
     }
     // The bits are spent, so the list can take their place.
     let n: u64 = 0
@@ -167,13 +184,27 @@ fn bind(tokens: [u32], len: u64, strips: u64, s: u64, used: [bool; 4]) -> Book {
     b
 }
 
+/// The tables for one of `scans`.
+fn book_for(tokens: [u32], len: u64, strips: u64, scans: [Scan], scan: Scan, f: Frame) -> Book {
+    let two = tables_used(f) == 2
+    let used = [false; 4]
+    for t in 0..4u32 {
+        let dc = scan.from == 0 && scan.high == 0 && (t == 0 || (t == 1 && two))
+        let ac = scan.to > 0 && (if scan.comp == ALL { t == 2 || (t == 3 && two) } else { t == 2 + f.planes[scan.comp & 3].th })
+        used[t] = dc || ac
+    }
+    let s: u64 = 0
+    while s + 1 < scans.len() && (scans[s].comp != scan.comp || scans[s].from != scan.from || scans[s].low != scan.low) { s += 1 }
+    bind(tokens, len, strips, s, used)
+}
+
 /// A file whose Huffman tables are made to measure, in one scan or many.
 ///
 /// A strip writes the tokens of every scan before the next strip is looked at, while its coefficients are
 /// still in the core's own cache.
 fn measured(src: [u8], f: Frame, o: Options, mut head: Vec<u8>, mut store: [u32], mut tokens: [u32], mut bits: [u64], mut bytes: [u8], mut need: Need)
     -> (i32, u64) needs { std.tasks.Tasks, turboimg.asm.Kernels } {
-    let rows = strip_rows(f, std.tasks.Tasks.width(), 3)
+    let rows = strip_rows(f, o, std.tasks.Tasks.width(), 3)
     let strips = (f.mcu_h + rows - 1) / rows
     let kept = Store { len: store.len() / strips, rows }
     // Every strip's index is as long as a full one's, so that blocks are found by arithmetic alone.
@@ -215,17 +246,12 @@ fn measured(src: [u8], f: Frame, o: Options, mut head: Vec<u8>, mut store: [u32]
     }
     for i in 0..strips { if tokens[i * len + n] == 0 { return (turboimg.TOO_SMALL, 0) } }
     let done: [u32] = tokens
-    let two = tables_used(f) == 2
-    let books = std.tasks.par_map(scans) { scan =>
-        let used = [false; 4]
-        for t in 0..4u32 {
-            let dc = scan.from == 0 && scan.high == 0 && (t == 0 || (t == 1 && two))
-            let ac = scan.to > 0 && (if scan.comp == ALL { t == 2 || (t == 3 && two) } else { t == 2 + f.planes[scan.comp & 3].th })
-            used[t] = dc || ac
-        }
-        let s: u64 = 0
-        while s + 1 < n && (scans[s].comp != scan.comp || scans[s].from != scan.from || scans[s].low != scan.low) { s += 1 }
-        bind(done, len, strips, s, used)
+    let books = if alone(f, o) {
+        let made = Vec.with_capacity<Book>(n)
+        for s in 0..n { made.push(book_for(done, len, strips, scans, scans[s], f)) }
+        made
+    } else {
+        std.tasks.par_map(scans) { scan => book_for(done, len, strips, scans, scan, f) }
     }
     let ends = Vec.with_capacity<u64>(n)
     let last_every: u64 = 0
