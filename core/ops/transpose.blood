@@ -1,0 +1,212 @@
+/// Flips and quarter turns. Turns run on small SIMD tiles grouped into blocks that fit in L1, so each
+/// cache line is loaded and stored once.
+namespace turboimg.geo
+
+pub const FLIP_LEFT_RIGHT: u32 = 0
+pub const FLIP_TOP_BOTTOM: u32 = 1
+pub const ROTATE_90: u32 = 2
+pub const ROTATE_180: u32 = 3
+pub const ROTATE_270: u32 = 4
+pub const TRANSPOSE: u32 = 5
+pub const TRANSVERSE: u32 = 6
+
+/// Whether the operation swaps width and height.
+pub fn turns(op: u32) -> bool { op == ROTATE_90 || op >= ROTATE_270 }
+
+@inline(always)
+priv fn mirror_row(src: [u8], px: u64, mut dst: [u8]) {
+    let n = std.num.min(src.len(), dst.len())
+    let blocks = n / 32
+    for i in 0..blocks {
+        let at = n - (i + 1) * 32
+        if px == 4 {
+            let v = std.simd.i32x8.load(src, at).to_array()
+            std.simd.i32x8.from_array([v[7], v[6], v[5], v[4], v[3], v[2], v[1], v[0]]).store(mut dst, i * 32)
+        } else {
+            let order = if px == 1 {
+                std.simd.u8x32.from_array([
+                    15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+                ])
+            } else {
+                std.simd.u8x32.from_array([
+                    14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1, 14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1,
+                ])
+            }
+            let v = u8_as_u64(std.simd.u8x32.swizzle(std.simd.u8x32.load(src, at), order)).to_array()
+            std.simd.u64x4.from_array([v[2], v[3], v[0], v[1]]).store(mut dst, i * 32)
+        }
+    }
+    let left = (n - blocks * 32) / px
+    for i in 0..left { for b in 0..px { dst[(n / px - left + i) * px + b] = src[(left - 1 - i) * px + b] } }
+}
+
+/// Copies rows, mirrored if `across`, bottom row first if `down`.
+priv fn flip(src: [u8], w: u64, h: u64, px: u64, across: bool, down: bool, mut dst: [u8]) needs { std.tasks.Tasks } {
+    let stride = w * px
+    let step = std.num.max(1, stride * rows_each(h, stride * h / 20, 3, std.tasks.Tasks.width()))
+    std.tasks.par_for_chunks_mut(mut dst[0..stride * h], step) { c, mut band =>
+        let first = c * step / stride
+        for i in 0..band.len() / stride {
+            let y = if down { h - 1 - first - i } else { first + i }
+            let row = src[y * stride..(y + 1) * stride]
+            let (from, to) = (i * stride, (i + 1) * stride)
+            if !across { std.slice.copy_bytes(mut band[from..to], row) }
+            else if px == 4 { mirror_row(row, 4, mut band[from..to]) }
+            else if px == 2 { mirror_row(row, 2, mut band[from..to]) }
+            else { mirror_row(row, 1, mut band[from..to]) }
+        }
+    }
+}
+
+/// How a turn walks the source: output row `r` is column `r`, or `w - 1 - r` if `right`; output column
+/// `k` is row `k`, or `h - 1 - k` if `up`.
+@derive(Copy)
+priv struct Turn { w: u64, h: u64, right: bool, up: bool }
+
+@inline(always)
+priv fn half32(src: [u8], a: u64, b: u64) -> simd<i32, 8> {
+    let t = [0u8; 32]
+    std.simd.u8x16.load(src, a).store(mut t, 0)
+    std.simd.u8x16.load(src, b).store(mut t, 16)
+    std.simd.i32x8.load(t, 0)
+}
+
+/// 8x8 pixels of 4 bytes. `rows[k]` is where output column `k` starts in `src`; output row `to[c]` gets
+/// source column `c`.
+@inline(always)
+priv fn tile4(src: [u8], rows: [u64; 16], mut dst: [u8], to: [u64; 16]) {
+    for half in 0..2 {
+        let x = half * 16
+        let a = half32(src, rows[0] + x, rows[4] + x); let b = half32(src, rows[1] + x, rows[5] + x)
+        let c = half32(src, rows[2] + x, rows[6] + x); let d = half32(src, rows[3] + x, rows[7] + x)
+        let p = zip_lo32(a, b); let q = zip_hi32(a, b); let r = zip_lo32(c, d); let s = zip_hi32(c, d)
+        zip_lo64(p, r).store(mut dst, to[half * 4])
+        zip_hi64(p, r).store(mut dst, to[half * 4 + 1])
+        zip_lo64(q, s).store(mut dst, to[half * 4 + 2])
+        zip_hi64(q, s).store(mut dst, to[half * 4 + 3])
+    }
+}
+
+@inline(always)
+priv fn i16_as_i32(v: simd<i16, 16>) -> simd<i32, 8> {
+    let t = [0u8; 32]
+    v.store(mut t, 0)
+    std.simd.i32x8.load(t, 0)
+}
+
+/// 16 rows of 8 pixels of 2 bytes.
+@inline(always)
+priv fn tile2(src: [u8], rows: [u64; 16], mut dst: [u8], to: [u64; 16]) {
+    let v = [std.simd.i32x8.splat(0); 8]
+    for i in 0..8 { v[i] = half32(src, rows[i], rows[i + 8]) }
+    let w = [std.simd.i32x8.splat(0); 8]
+    for i in 0..4 {
+        let a = i32_as_i16(v[i * 2]); let b = i32_as_i16(v[i * 2 + 1])
+        w[i] = i16_as_i32(zip_lo16(a, b))
+        w[i + 4] = i16_as_i32(zip_hi16(a, b))
+    }
+    for half in 0..2 {
+        let p = zip_lo32(w[half * 4], w[half * 4 + 1]); let q = zip_hi32(w[half * 4], w[half * 4 + 1])
+        let r = zip_lo32(w[half * 4 + 2], w[half * 4 + 3]); let s = zip_hi32(w[half * 4 + 2], w[half * 4 + 3])
+        zip_lo64(p, r).store(mut dst, to[half * 4])
+        zip_hi64(p, r).store(mut dst, to[half * 4 + 1])
+        zip_lo64(q, s).store(mut dst, to[half * 4 + 2])
+        zip_hi64(q, s).store(mut dst, to[half * 4 + 3])
+    }
+}
+
+/// Stores the halves of `v` after putting its 64-bit parts in the order 0 2 | 1 3.
+@inline(always)
+priv fn store_columns(v: simd<i32, 8>, mut dst: [u8], a: u64, b: u64) {
+    let x = v.to_array()
+    std.simd.i32x4.from_array([x[0], x[1], x[4], x[5]]).store(mut dst, a)
+    std.simd.i32x4.from_array([x[2], x[3], x[6], x[7]]).store(mut dst, b)
+}
+
+/// 16x16 bytes.
+@inline(always)
+priv fn tile1(src: [u8], rows: [u64; 16], mut dst: [u8], to: [u64; 16]) {
+    let low = std.simd.u16x16.splat(255)
+    let e = std.simd.u16x16.splat(8)
+    // Pairs of rows, even columns in w[0..4], odd ones in w[4..8].
+    let w = [std.simd.i16x16.splat(0); 8]
+    for i in 0..4 {
+        let a = i32_as_u16(half32(src, rows[i * 2], rows[i * 2 + 8]))
+        let b = i32_as_u16(half32(src, rows[i * 2 + 1], rows[i * 2 + 9]))
+        w[i] = u16_as_i16((a & low) | (b << e))
+        w[i + 4] = u16_as_i16((a >> e) | (b & std.simd.u16x16.splat(0xff00)))
+    }
+    for odd in 0..2 {
+        let j = odd * 4
+        let p = i16_as_i32(zip_lo16(w[j], w[j + 1])); let q = i16_as_i32(zip_lo16(w[j + 2], w[j + 3]))
+        let r = i16_as_i32(zip_hi16(w[j], w[j + 1])); let s = i16_as_i32(zip_hi16(w[j + 2], w[j + 3]))
+        store_columns(zip_lo32(p, q), mut dst, to[odd], to[odd + 2])
+        store_columns(zip_hi32(p, q), mut dst, to[odd + 4], to[odd + 6])
+        store_columns(zip_lo32(r, s), mut dst, to[odd + 8], to[odd + 10])
+        store_columns(zip_hi32(r, s), mut dst, to[odd + 12], to[odd + 14])
+    }
+}
+
+@inline(always)
+priv fn i32_as_u16(v: simd<i32, 8>) -> simd<u16, 16> {
+    let t = [0u8; 32]
+    v.store(mut t, 0)
+    std.simd.u16x16.load(t, 0)
+}
+
+/// Fills output rows `first..` (the whole of `band`) of a turn.
+@inline(always)
+priv fn turn_band(src: [u8], t: Turn, px: u64, first: u64, mut band: [u8]) {
+    let stride = t.w * px
+    let pitch = t.h * px
+    let n = band.len() / pitch
+    let cols: u64 = if px == 1 { 16 } else { 8 }
+    let deep: u64 = if px == 4 { 8 } else { 16 }
+    let wide_n = n / cols * cols
+    let tall_h = t.h / deep * deep
+    let k0: u64 = 0
+    while k0 < tall_h {
+        let k1 = std.num.min(k0 + 64, tall_h)
+        let r: u64 = 0
+        while r < wide_n {
+            // Source column of the tile's first output row, or of its last when walking leftwards.
+            let col = if t.right { t.w - first - r - cols } else { first + r }
+            let k = k0
+            while k < k1 {
+                let rows = [0u64; 16]
+                let to = [0u64; 16]
+                for i in 0..deep { rows[i] = (if t.up { t.h - 1 - k - i } else { k + i }) * stride + col * px }
+                for i in 0..cols { to[i] = (if t.right { r + cols - 1 - i } else { r + i }) * pitch + k * px }
+                if px == 4 { tile4(src, rows, mut band, to) }
+                else if px == 2 { tile2(src, rows, mut band, to) }
+                else { tile1(src, rows, mut band, to) }
+                k += deep
+            }
+            r += cols
+        }
+        k0 = k1
+    }
+    for r in 0..n {
+        let col = if t.right { t.w - 1 - first - r } else { first + r }
+        for k in (if r < wide_n { tall_h } else { 0 })..t.h {
+            let at = (if t.up { t.h - 1 - k } else { k }) * stride + col * px
+            for b in 0..px { band[r * pitch + k * px + b] = src[at + b] }
+        }
+    }
+}
+
+/// Applies one of Pillow's seven operations to pixels of `px` bytes (1, 2 or 4).
+pub fn transpose(src: [u8], w: u64, h: u64, px: u64, op: u32, mut dst: [u8]) needs { std.tasks.Tasks } {
+    if !turns(op) {
+        flip(src, w, h, px, op != FLIP_TOP_BOTTOM, op != FLIP_LEFT_RIGHT, mut dst)
+        return
+    }
+    let t = Turn { w, h, right: op == ROTATE_90 || op == TRANSVERSE, up: op == ROTATE_270 || op == TRANSVERSE }
+    let pitch = h * px
+    let rows = (rows_each(w, pitch * w / 12, 3, std.tasks.Tasks.width()) + 15) / 16 * 16
+    std.tasks.par_for_chunks_mut(mut dst[0..pitch * w], rows * pitch) { c, mut band =>
+        if px == 4 { turn_band(src, t, 4, c * rows, mut band) }
+        else if px == 2 { turn_band(src, t, 2, c * rows, mut band) }
+        else { turn_band(src, t, 1, c * rows, mut band) }
+    }
+}

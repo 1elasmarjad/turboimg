@@ -1,0 +1,78 @@
+/// Affine, perspective and quad transforms with a blending filter, and the maps nearest-neighbour has
+/// no shortcut for. Rows are shared between threads and walked in tiles, so that a rotated source stays
+/// in cache.
+namespace turboimg.geo
+
+/// Pixels per tile. A tile reads a strip of the source about this wide.
+priv const TILE: u64 = 256
+
+/// Output pixels of row `j` that could land in the source, for affine maps: a few pixels too many
+/// rather than one too few.
+priv fn reachable(t: Warp, j: u64, n: u64) -> (u64, u64) {
+    if t.method != 0 { return (0, n) }
+    let y = j.to_f64() + 0.5
+    let (l0, h0) = crossing(t.a[1] * y + t.a[2], t.a[0], t.w.to_f64(), n.to_f64())
+    let (l1, h1) = crossing(t.a[4] * y + t.a[5], t.a[3], t.h.to_f64(), n.to_f64())
+    let lo = std.num.max(l0, l1)
+    let hi = std.num.min(h0, h1)
+    if hi <= lo { (0, 0) } else { (lo.to_u64(), hi.to_u64()) }
+}
+
+/// Where `0 <= at + step * x < limit` could hold for `x` in `0..n`, rounded outwards.
+priv fn crossing(at: f64, step: f64, limit: f64, n: f64) -> (f64, f64) {
+    if step == 0.0 { return if at >= -1.0 && at <= limit + 1.0 { (0.0, n) } else { (0.0, 0.0) } }
+    let p = -at / step
+    let q = (limit - at) / step
+    if p != p || q != q { return (0.0, n) }
+    let (a, b) = if p < q { (p, q) } else { (q, p) }
+    // Positions this large lose whole pixels to rounding.
+    if a > 1000000000.0 || b < -1000000000.0 { return (0.0, 0.0) }
+    let slack = 3.0 + (at.abs() + limit) / step.abs() * 0.000000000001
+    let lo = std.f64.min(std.f64.max(a - slack, 0.0), n).floor()
+    let hi = std.f64.min(std.f64.max(b + slack, 0.0), n).ceil()
+    (lo, hi)
+}
+
+/// Runs the transform. `filter` is NEAREST, BILINEAR or BICUBIC.
+pub fn warp(src: [u8], t: Warp, filter: u32, mut dst: [u8]) needs { std.tasks.Tasks } {
+    if t.x1 <= t.x0 || t.y1 <= t.y0 { return }
+    if filter == NEAREST && t.method == 0 && t.px != 2 {
+        if t.a[1] == 0.0 && t.a[3] == 0.0 { nearest_scale(src, t, mut dst) }
+        else if fits_fixed(t) { nearest_fixed(src, t, mut dst) }
+        else { nearest_double(src, t, mut dst) }
+        return
+    }
+    let (n, rows) = (t.x1 - t.x0, t.y1 - t.y0)
+    let weight: u64 = if filter == NEAREST { 3 } else if filter == BILINEAR { 4 } else { 8 }
+    let each = rows_each(rows, rows * n * weight, 4, std.tasks.Tasks.width())
+    let quick = steps(t, filter == BICUBIC)
+    let (pitch, inset, end) = (t.pitch, t.x0 * t.px, t.x1 * t.px)
+    std.tasks.par_for_chunks_mut(mut dst[t.y0 * pitch..t.y1 * pitch], each * pitch) { c, mut band =>
+        let m = band.len() / pitch
+        let spans: Vec<(u64, u64)> = Vec.with_capacity(m)
+        for i in 0..m {
+            let (lo, hi) = reachable(t, c * each + i, n)
+            spans.push((lo, hi))
+            if t.fill {
+                clear(mut band[i * pitch + inset..i * pitch + inset + lo * t.px])
+                clear(mut band[i * pitch + inset + hi * t.px..i * pitch + end])
+            }
+        }
+        let spots: Vec<u8> = Vec.filled(TILE / 8 * TRACK, 0)
+        let left: u64 = 0
+        while left < n {
+            let right = std.num.min(left + TILE, n)
+            for i in 0..m {
+                let (lo, hi) = spans[i]
+                let (a, b) = (std.num.max(lo, left), std.num.min(hi, right))
+                if a >= b { continue }
+                let (from, to) = (i * pitch + inset, i * pitch + end)
+                if filter == NEAREST { nearest_four(src, t, c * each + i, a, b, mut band[from..to]) }
+                else if t.kind == BYTES && quick.fits { blend_bytes(src, t, quick, c * each + i, a, b, filter == BICUBIC, mut spots.view_of_mut(), mut band[from..to]) }
+                else if t.kind == INT || t.kind == FLOAT { blend_wides(src, t, c * each + i, a, b, filter == BICUBIC, mut band[from..to]) }
+                else { exact_span(src, t, c * each + i, a, b, filter == BICUBIC, mut band[from..to]) }
+            }
+            left = right
+        }
+    }
+}

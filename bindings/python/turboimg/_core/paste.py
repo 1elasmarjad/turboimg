@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from operator import index
 
+from . import plan as planner
 from .access import getink
 from .buffers import Buffer
 from .image import I16, MODES, UINT8, ImagingCore
@@ -136,6 +137,9 @@ def _fill_box(im, ink, kind, mask, x, y, sx, sy, w, h, whole) -> None:
 
 def fill(mode: str, size=(256, 256), color=0) -> ImagingCore:
     size = index(size[0]), index(size[1])
+    if mode in MODES and MODES[mode][2] != 2 and min(size) > 0 and planner.worth(size[0] * size[1] * MODES[mode][2]):
+        one = ImagingCore(mode, (1, 1), zero=False)
+        return ImagingCore(mode, size, plan=planner.solid(_pixel_word(one, getink(one, color))))
     im = ImagingCore(mode, size, zero=False)
     ink = getink(im, color)
     if im.nbytes:

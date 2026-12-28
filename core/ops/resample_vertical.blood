@@ -1,0 +1,131 @@
+/// The vertical byte pass: each output row is a weighted sum of whole source rows.
+namespace turboimg.geo
+
+/// Running sums for 32 output bytes: `h` for the high parts of the weights, `l` for the low ones. Each
+/// vector holds eight lanes of the bytes 0 2 .., 8 10 .., 1 3 .. or 9 11 .. of each half.
+@derive(Copy)
+priv struct Sums {
+    h0: simd<i32, 8>, h1: simd<i32, 8>, h2: simd<i32, 8>, h3: simd<i32, 8>
+    l0: simd<i32, 8>, l1: simd<i32, 8>, l2: simd<i32, 8>, l3: simd<i32, 8>
+}
+
+@inline(always)
+priv fn no_sums() -> Sums {
+    let zero = std.simd.i32x8.splat(0)
+    let half = std.simd.i32x8.splat(1 << 21)
+    Sums { h0: zero, h1: zero, h2: zero, h3: zero, l0: half, l1: half, l2: half, l3: half }
+}
+
+/// Adds the rows `a` and `b` at `x`, weighted by the packed pairs `high` and `lows`.
+@inline(always)
+@overflow(wrap)
+priv fn add_pair(s: Sums, a: [u8], b: [u8], x: u64, high: i32, lows: i32, low: bool) -> Sums {
+    let m = std.simd.u16x16.splat(255)
+    let e = std.simd.u16x16.splat(8)
+    let u = std.simd.u16x16.load(a, x)
+    let v = std.simd.u16x16.load(b, x)
+    let ue = u16_as_i16(u & m); let ve = u16_as_i16(v & m)
+    let uo = u16_as_i16(u >> e); let vo = u16_as_i16(v >> e)
+    let p0 = zip_lo16(ue, ve); let p1 = zip_hi16(ue, ve)
+    let p2 = zip_lo16(uo, vo); let p3 = zip_hi16(uo, vo)
+    let wh = pair(high)
+    let (l0, l1, l2, l3) = (s.l0, s.l1, s.l2, s.l3)
+    if low {
+        let wl = pair(lows)
+        l0 = l0 + p0.madd(wl); l1 = l1 + p1.madd(wl)
+        l2 = l2 + p2.madd(wl); l3 = l3 + p3.madd(wl)
+    }
+    Sums { h0: s.h0 + p0.madd(wh), h1: s.h1 + p1.madd(wh), h2: s.h2 + p2.madd(wh), h3: s.h3 + p3.madd(wh), l0, l1, l2, l3 }
+}
+
+/// The finished bytes, in order.
+@inline(always)
+priv fn finish_sums(s: Sums) -> simd<u8, 32> {
+    let even = finish2(s.h0, s.l0, s.h1, s.l1)
+    let odd = finish2(s.h2, s.l2, s.h3, s.l3)
+    std.simd.u8x32.swizzle(i16_as_u8(even | (odd << std.simd.i16x16.splat(8))), std.simd.u8x32.from_array([
+        0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15, 0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15,
+    ]))
+}
+
+/// Up to eight rows. Each is a slice of the output's length, so that one check of `x` covers them all.
+@inline(always)
+priv fn blend_short(src: [u8], rows: [u64], words: [i32], taps: u64, low: bool, mask: simd<u8, 32>, mut dst: [u8]) {
+    let n = dst.len()
+    let w = words[0..taps]
+    let a = src[rows[0]..rows[0] + n]
+    let b = src[rows[1]..rows[1] + n]
+    let c = if taps > 2 { src[rows[2]..rows[2] + n] } else { a }
+    let d = if taps > 2 { src[rows[3]..rows[3] + n] } else { a }
+    let e = if taps > 4 { src[rows[4]..rows[4] + n] } else { a }
+    let f = if taps > 4 { src[rows[5]..rows[5] + n] } else { a }
+    let g = if taps > 6 { src[rows[6]..rows[6] + n] } else { a }
+    let h = if taps > 6 { src[rows[7]..rows[7] + n] } else { a }
+    for i in 0..(n + 31) / 32 {
+        let x = std.num.min(i * 32, n - 32)
+        let s = add_pair(no_sums(), a, b, x, w[0], w[1], low)
+        if taps > 2 { s = add_pair(s, c, d, x, w[2], w[3], low) }
+        if taps > 4 { s = add_pair(s, e, f, x, w[4], w[5], low) }
+        if taps > 6 { s = add_pair(s, g, h, x, w[6], w[7], low) }
+        (finish_sums(s) & mask).store(mut dst, x)
+    }
+}
+
+@inline(always)
+priv fn blend_long(src: [u8], rows: [u64], words: [i32], low: bool, mask: simd<u8, 32>, mut dst: [u8]) {
+    let n = dst.len()
+    let pairs = std.num.min(rows.len(), words.len()) / 2
+    for i in 0..(n + 31) / 32 {
+        let x = std.num.min(i * 32, n - 32)
+        let s = no_sums()
+        for p in 0..pairs {
+            // One check for two loads.
+            let (a, b) = (src[rows[p * 2] + x..rows[p * 2] + x + 32], src[rows[p * 2 + 1] + x..rows[p * 2 + 1] + x + 32])
+            s = add_pair(s, a, b, 0, words[p * 2], words[p * 2 + 1], low)
+        }
+        (finish_sums(s) & mask).store(mut dst, x)
+    }
+}
+
+@inline(always)
+priv fn blend_all(src: [u8], rows: [u64], words: [i32], low: bool, mask: simd<u8, 32>, mut dst: [u8]) {
+    let taps = rows.len()
+    if taps == 2 { blend_short(src, rows, words, 2, low, mask, mut dst) }
+    else if taps == 4 { blend_short(src, rows, words, 4, low, mask, mut dst) }
+    else if taps == 6 { blend_short(src, rows, words, 6, low, mask, mut dst) }
+    else if taps == 8 { blend_short(src, rows, words, 8, low, mask, mut dst) }
+    else { blend_long(src, rows, words, low, mask, mut dst) }
+}
+
+@inline
+@overflow(wrap)
+pub fn clip8(sum: i32) -> u8 {
+    let v = sum >> 22
+    if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() }
+}
+
+/// `rows[t]` is the offset in `src` of the row for tap `t`. `keep` is ANDed over every 4 output
+/// bytes, which clears the channels Pillow writes as zero.
+pub fn blend_rows(src: [u8], rows: [u64], words: [i32], low: bool, keep: u32, mut dst: [u8]) {
+    if dst.len() >= 32 {
+        let mask = i32_as_u8(std.simd.i32x8.splat(keep.to_i32()))
+        if low { blend_all(src, rows, words, true, mask, mut dst) } else { blend_all(src, rows, words, false, mask, mut dst) }
+        return
+    }
+    blend_few(src, rows, words, keep, mut dst)
+}
+
+@overflow(wrap)
+priv fn blend_few(src: [u8], rows: [u64], words: [i32], keep: u32, mut dst: [u8]) {
+    for x in 0..dst.len() {
+        let sum: i32 = 1 << 21
+        for t in 0..rows.len() {
+            let sh: i32 = if t % 2 == 0 { 16 } else { 0 }
+            let h = (words[t / 2 * 2] << sh) >> 16
+            let l = (words[t / 2 * 2 + 1] << sh) >> 16
+            sum += src[rows[t] + x].to_i32() * (h * 256 + l)
+        }
+        let shift: u32 = (x % 4).to_u32() * 8
+        dst[x] = clip8(sum) & (keep >> shift).to_u8()
+    }
+}

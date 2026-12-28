@@ -1,0 +1,182 @@
+/// Where the samples of a byte transform are: which pixels have their whole window inside the source, and
+/// for those the window's offset and the position within it, in single precision.
+namespace turboimg.geo
+
+/// An affine map prepared for one filter: steps from the first pixel of a block to each lane, in
+/// 2^-27 pixels. A block then needs one position in doubles.
+@derive(Copy)
+pub struct Steps {
+    pub x: simd<i32, 8>
+    pub y: simd<i32, 8>
+    /// Samples must lie in `from..=to_x` by `from..=to_y` for the whole window to be inside.
+    pub from: f64
+    pub to_x: f64
+    pub to_y: f64
+    /// False when the image or the steps are too large for this arithmetic.
+    pub fits: bool
+    /// Every position is a small fraction, so single precision is exact and needs no checks.
+    pub exact: bool
+}
+
+priv const FRACTION: f64 = 134217728.0
+
+pub fn steps(t: Warp, cubic: bool) -> Steps {
+    let affine = t.method == 0
+    let rows = (t.y1 - t.y0).to_f64() + 1.0
+    // Offsets below 10^7 keep the doubles here within 10^-8 of Pillow's, which add up in another order.
+    let mild = t.a[0].abs() < 1.9 && t.a[3].abs() < 1.9 && t.a[1].abs() * rows < 10000000.0 && t.a[4].abs() * rows < 10000000.0
+        && t.a[2].abs() < 10000000.0 && t.a[5].abs() < 10000000.0
+    let fits = t.w * t.px < 0x0400_0000 && t.w * t.px * t.h < 0x7000_0000 && (!affine || mild)
+    let x = [0i32; 8]
+    let y = [0i32; 8]
+    if affine && fits {
+        for i in 0u64..8 {
+            x[i] = (t.a[0] * i.to_f64() * FRACTION).round().to_i32()
+            y[i] = (t.a[3] * i.to_f64() * FRACTION).round().to_i32()
+        }
+    }
+    // Positions in 1/128 pixel (bilinear) or 1/4 (bicubic) leave every product within 24 bits.
+    let unit: f64 = if cubic { 2.0 } else { 64.0 }
+    let exact = affine
+    for i in 0..6 { if t.a[i].abs() > 1000000.0 || t.a[i] * unit != (t.a[i] * unit).floor() { exact = false } }
+    let from: f64 = if cubic { 1.001 } else { 0.001 }
+    let room: f64 = if cubic { 2.001 } else { 1.001 }
+    Steps {
+        x: std.simd.i32x8.from_array(x), y: std.simd.i32x8.from_array(y),
+        from, to_x: t.w.to_f64() - room, to_y: t.h.to_f64() - room, fits, exact,
+    }
+}
+
+@inline(always)
+priv fn fraction(v: simd<i32, 8>) -> simd<f32, 8> {
+    (v & std.simd.i32x8.splat(0x7ff_ffff)).to_f32() * std.simd.f32x8.splat(1.0 / 134217728.0)
+}
+
+/// The nearest integer to a value below 2^31, as an int and as a double, without a saturating cast.
+@inline(always)
+priv fn nearest_int(v: f64) -> (i32, f64) {
+    let m = v + 6755399441055744.0
+    (m.to_bits().to_u32().to_i32(), m - 6755399441055744.0)
+}
+
+/// Bytes that [[track]] writes for eight samples.
+pub const TRACK: u64 = 96
+
+/// Marks a block of which some window leaves the source.
+pub const ASTRAY: u32 = 4294967295
+
+/// Writes where the samples of the pixels from `first` to `end` are, eight pixels a block: the offsets of
+/// the upper left pixels of their windows, then the fractions across, then those down. The last block
+/// ends at `end`, so it may overlap the one before.
+///
+/// Finding positions is a long chain of short steps. Mixed with the blending it would fill the CPU's
+/// queue with waiting work, so that few pixels are in flight at once.
+@inline(always)
+@overflow(wrap)
+pub fn track(t: Warp, s: Steps, y: f64, first: u64, end: u64, cubic: bool, mapped: bool, mut out: [u8]) {
+    let (cx, cy) = (t.a[1] * y + t.a[2] - 0.5, t.a[4] * y + t.a[5] - 0.5)
+    let (ax, ay) = (t.a[0], t.a[3])
+    let blocks = std.num.min((end - first + 7) / 8, out.len() / TRACK)
+    for k in 0..blocks {
+        let xin = std.num.min(first + k * 8, end - 8).to_u32().to_i32().to_f64() + 0.5
+        if mapped { place_mapped(t, s, xin, y, cubic, mut out[k * TRACK..k * TRACK + TRACK]) }
+        else { place_affine(t, s, ax * xin + cx, ay * xin + cy, cubic, mut out[k * TRACK..k * TRACK + TRACK]) }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn place_affine(t: Warp, s: Steps, x: f64, y: f64, cubic: bool, mut out: [u8]) {
+    let (u, ux) = nearest_int(x)
+    let (v, vy) = nearest_int(y)
+    let xs = std.simd.i32x8.splat(nearest_int((x - ux) * FRACTION).0) + s.x
+    let ys = std.simd.i32x8.splat(nearest_int((y - vy) * FRACTION).0) + s.y
+    let e = std.simd.i32x8.splat(27)
+    let (px, stride) = (t.px.to_i32(), (t.w * t.px).to_i32())
+    let back: i32 = if cubic { 1 } else { 0 }
+    let base = (v - back) * stride + (u - back) * px
+    ((ys >> e) * std.simd.i32x8.splat(stride) + (xs >> e) * std.simd.i32x8.splat(px) + std.simd.i32x8.splat(base)).store(mut out, 0)
+    fraction(xs).store(mut out, 32)
+    fraction(ys).store(mut out, 64)
+}
+
+/// The pixels among `lo..hi` whose whole window is inside the source, for affine maps. The limits leave
+/// a thousandth of a pixel to spare, far more than the divisions can be off by.
+@inline(always)
+pub fn interior(t: Warp, s: Steps, y: f64, lo: u64, hi: u64) -> (u64, u64) {
+    let (cx, cy) = (t.a[1] * y + t.a[2] - 0.5, t.a[4] * y + t.a[5] - 0.5)
+    let (a, b) = inside(cx, t.a[0], s.from, s.to_x, lo.to_f64(), hi.to_f64())
+    let (c, d) = inside(cy, t.a[3], s.from, s.to_y, a, b)
+    (c.to_u64(), d.to_u64())
+}
+
+@inline(always)
+priv fn inside(at: f64, step: f64, from: f64, to: f64, lo: f64, hi: f64) -> (f64, f64) {
+    if step == 0.0 { return if at >= from && at <= to { (lo, hi) } else { (lo, lo) } }
+    let p = (from - at) / step - 0.5
+    let q = (to - at) / step - 0.5
+    let first = std.f64.max(std.f64.min(p, q).ceil(), lo)
+    let end = std.f64.min(std.f64.max(p, q).floor() + 1.0, hi)
+    if end > first { (first, end) } else { (lo, lo) }
+}
+
+/// Positions of eight pixels of a perspective or quad map.
+@inline(always)
+priv fn place_mapped(t: Warp, s: Steps, x: f64, y: f64, cubic: bool, mut out: [u8]) {
+    let base = std.simd.f64x4.splat(x)
+    let (xa, ya) = map4(t, base + std.simd.f64x4.from_array([0.0, 1.0, 2.0, 3.0]), y)
+    let (xb, yb) = map4(t, base + std.simd.f64x4.from_array([4.0, 5.0, 6.0, 7.0]), y)
+    let from = std.simd.f64x4.splat(s.from)
+    let (tx, ty) = (std.simd.f64x4.splat(s.to_x), std.simd.f64x4.splat(s.to_y))
+    let lowest = std.simd.f64x4.min(std.simd.f64x4.min(xa, xb), std.simd.f64x4.min(ya, yb))
+    let inside = (std.simd.f64x4.max(xa, xb) <= tx) & (std.simd.f64x4.max(ya, yb) <= ty) & (lowest >= from)
+    if !inside.all() { std.bytes.store_u32_le_slice(mut out, 0, ASTRAY); return }
+    let (ua, fxa) = part4(xa); let (ub, fxb) = part4(xb)
+    let (va, fya) = part4(ya); let (vb, fyb) = part4(yb)
+    let back = std.simd.f64x4.splat(if cubic { 1.0 } else { 0.0 })
+    let (step, stride) = (std.simd.f64x4.splat(t.px.to_f64()), std.simd.f64x4.splat((t.w * t.px).to_f64()))
+    let magic = std.simd.f64x4.splat(6755399441055744.0)
+    let a = f64_as_u32((va - back) * stride + (ua - back) * step + magic).to_array()
+    let b = f64_as_u32((vb - back) * stride + (ub - back) * step + magic).to_array()
+    std.simd.u32x8.from_array([a[0], a[2], a[4], a[6], b[0], b[2], b[4], b[6]]).store(mut out, 0)
+    join_floats(fxa, fxb).store(mut out, 32)
+    join_floats(fya, fyb).store(mut out, 64)
+}
+
+@inline(always)
+priv fn f64_as_u32(v: simd<f64, 4>) -> simd<u32, 8> {
+    let t = [0u8; 32]
+    v.store(mut t, 0)
+    std.simd.u32x8.load(t, 0)
+}
+
+@inline(always)
+priv fn join_floats(a: [f32; 4], b: [f32; 4]) -> simd<f32, 8> { std.simd.f32x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]) }
+
+/// Whole and fractional parts of positions known to be in range. A position on a pixel boundary may
+/// count as the end of the pixel before it, which blends to the same value.
+@inline(always)
+priv fn part4(v: simd<f64, 4>) -> (simd<f64, 4>, [f32; 4]) {
+    let magic = std.simd.f64x4.splat(6755399441055744.0)
+    let whole = (v - std.simd.f64x4.splat(0.5) + magic) - magic
+    let f = (v - whole).to_array()
+    (whole, [f[0].to_f32(), f[1].to_f32(), f[2].to_f32(), f[3].to_f32()])
+}
+
+/// Source positions, half a pixel up and left, of four pixels of row `y`. The sums run in Pillow's
+/// order: any other could differ badly where large terms cancel.
+@inline(always)
+priv fn map4(t: Warp, x: simd<f64, 4>, y: f64) -> (simd<f64, 4>, simd<f64, 4>) {
+    let a = t.a
+    let half = std.simd.f64x4.splat(0.5)
+    let ys = std.simd.f64x4.splat(y)
+    if t.method == 3 {
+        let u = std.simd.f64x4.splat(a[0]) + std.simd.f64x4.splat(a[1]) * x + std.simd.f64x4.splat(a[2] * y) + std.simd.f64x4.splat(a[3]) * x * ys
+        let v = std.simd.f64x4.splat(a[4]) + std.simd.f64x4.splat(a[5]) * x + std.simd.f64x4.splat(a[6] * y) + std.simd.f64x4.splat(a[7]) * x * ys
+        return (u - half, v - half)
+    }
+    let over = std.simd.f64x4.splat(1.0) / (std.simd.f64x4.splat(a[6]) * x + std.simd.f64x4.splat(a[7] * y) + std.simd.f64x4.splat(1.0))
+    let u = (std.simd.f64x4.splat(a[0]) * x + std.simd.f64x4.splat(a[1] * y) + std.simd.f64x4.splat(a[2])) * over
+    let v = (std.simd.f64x4.splat(a[3]) * x + std.simd.f64x4.splat(a[4] * y) + std.simd.f64x4.splat(a[5])) * over
+    (u - half, v - half)
+}

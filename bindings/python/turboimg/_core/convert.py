@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 
 from . import lut, quantize
+from . import plan as planner
 from .image import ImagingCore, Palette
 from .native import check, lib
 from .quantize import target_image
@@ -110,6 +111,10 @@ def _convert_core(im: ImagingCore, mode: str, palette: Palette | None, dither: i
     op = OPS.get(im.mode, {}).get(mode)
     if op is None:
         raise ValueError(f"conversion from {im.mode} to {mode} not supported")
+    if out is None and im.plan is not None:
+        plain = planner.recolour(im, lambda one: _run(op, one, target_image(one, mode, None)))
+        if plain is not None:
+            return plain
     return _run(op, im, target_image(im, mode, out))
 
 
