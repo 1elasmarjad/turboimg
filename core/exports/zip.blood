@@ -16,3 +16,11 @@ pub fn ti_png_filter(im: [u8], kind: u32, px: u64, linesize: u64, w: u64, h: u64
     }
     turboimg.OK
 }
+
+@export("ti_zlib_compress")
+pub fn ti_zlib_compress(src: [u8], dict: u64, level: i32, strategy: i32, prefix: [u8], mut out: [u8]) -> i64 {
+    if dict > src.len() || level < 0 || level > 9 || prefix.len() > 64 { return -1 }
+    let n = provide { std.tasks.PoolTasks } { turboimg.deflate.write_zlib(src, dict, level, strategy, prefix, mut out) }
+    if n == 0 { return -5 }
+    n.to_i64()
+}
