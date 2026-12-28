@@ -13,3 +13,24 @@ pub fn ti_webp_lossless_decode(chunk: [u8], w: u64, h: u64, opaque: i32, mut dst
     let ok = provide { std.tasks.PoolTasks } { turboimg.webp.vp8l_decode(chunk, w, h, kind, mut dst) }
     if ok { turboimg.OK } else { turboimg.MALFORMED }
 }
+
+/// Lines of room `ti_webp_lossy_decode` needs above the picture.
+@export("ti_webp_headroom")
+pub fn ti_webp_headroom() -> u64 { turboimg.webp.VP8_HEADROOM }
+
+/// Decodes a `VP8 ` chunk to RGBA rows, with the alpha of `alph` unless that is empty. The picture
+/// starts `ti_webp_headroom()` lines into `out`; what is above it is scratch.
+@export("ti_webp_lossy_decode")
+pub fn ti_webp_lossy_decode(chunk: [u8], alph: [u8], w: u64, h: u64, mut out: [u8]) -> i32 {
+    if !webp_size_ok(w, h) || out.len() < (h + turboimg.webp.VP8_HEADROOM) * w * 4 { return turboimg.BAD_ARG }
+    let ok = provide { std.tasks.PoolTasks } {
+        let alpha: Vec<u8> = Vec.new()
+        let fine = true
+        if alph.len() > 0 {
+            alpha = std.Vec.zeroed_u8(w * h)
+            fine = turboimg.webp.alph_decode(alph, w, h, mut alpha)
+        }
+        fine && turboimg.webp.vp8_decode(chunk, w, h, alpha, mut out)
+    }
+    if ok { turboimg.OK } else { turboimg.MALFORMED }
+}

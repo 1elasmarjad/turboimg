@@ -1,0 +1,76 @@
+/// VP8's arithmetic decoder.
+namespace turboimg.webp
+
+/// `range` is one less than the real range, 126 to 254. `value` holds `bits + 8` bits still to use.
+/// `eof` turns on when a read needed a byte past the end, which is how libwebp notices short data.
+@derive(Copy)
+pub struct Vp8Bool {
+    value: u64 = 0
+    range: u64 = 254
+    bits: i64 = -8
+    pos: u64 = 0
+    end: u64 = 0
+    eof: bool = false
+}
+
+@overflow(wrap)
+pub fn vp8_open(data: [u8], from: u64, to: u64) -> Vp8Bool {
+    let end = std.num.min(to, data.len())
+    let b = Vp8Bool { pos: std.num.min(from, end), end }
+    vp8_refill(data, mut b)
+    b
+}
+
+@inline(never)
+@overflow(wrap)
+pub fn vp8_refill(data: [u8], mut b: Vp8Bool) {
+    if b.pos + 8 <= b.end && b.end <= data.len() {
+        b.value = (b.value << 56) | (std.bytes.load_u64_be(data, b.pos) >> 8)
+        b.pos += 7
+        b.bits += 56
+    } else if b.pos < b.end {
+        b.value = (b.value << 8) | data[b.pos].to_u64()
+        b.pos += 1
+        b.bits += 8
+    } else if !b.eof {
+        b.value <<= 8
+        b.bits += 8
+        b.eof = true
+    } else { b.bits = 0 }
+}
+
+/// The next bit, which is 0 with probability `prob / 256`.
+@inline(always)
+@overflow(wrap)
+pub fn vp8_bit(data: [u8], mut b: Vp8Bool, prob: u64) -> bool {
+    if b.bits < 0 { vp8_refill(data, mut b) }
+    let at = b.bits.to_u64()
+    let split = (b.range * prob) >> 8
+    let one = (b.value >> (at & 63)) > split
+    let range = if one { b.range - split } else { split + 1 }
+    if one { b.value -= (split + 1) << (at & 63) }
+    let shift = range.leading_zeros() - 56
+    b.range = (range << (shift & 63)) - 1
+    b.bits -= shift.to_i64()
+    one
+}
+
+pub fn vp8_flag(data: [u8], mut b: Vp8Bool) -> bool { vp8_bit(data, mut b, 128) }
+
+/// An `n`-bit number, highest bit first.
+@overflow(wrap)
+pub fn vp8_number(data: [u8], mut b: Vp8Bool, n: u64) -> i32 {
+    let v: i32 = 0
+    for _ in 0..n { v = v * 2 + (if vp8_flag(data, mut b) { 1 } else { 0 }) }
+    v
+}
+
+/// A number followed by its sign.
+@overflow(wrap)
+pub fn vp8_signed(data: [u8], mut b: Vp8Bool, n: u64) -> i32 {
+    let v = vp8_number(data, mut b, n)
+    if vp8_flag(data, mut b) { -v } else { v }
+}
+
+/// A flag, then a signed number when it is set; 0 when it isn't.
+pub fn vp8_optional(data: [u8], mut b: Vp8Bool, n: u64) -> i32 { if vp8_flag(data, mut b) { vp8_signed(data, mut b, n) } else { 0 } }
