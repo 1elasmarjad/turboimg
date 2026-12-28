@@ -183,6 +183,9 @@ priv fn part_size(n: u64, width: u64) -> u64 {
     std.num.clamp(n / (width * 2) + 1, 131_072, 524_288)
 }
 
+/// The bytes a whole stream of `n` input bytes can never outgrow, frame included.
+pub fn whole_bound(n: u64) -> u64 { bound(n) + (n / 131_072 + 1) * 700 + 128 }
+
 /// Compresses `src[dict..]` with `src[..dict]` as the preset dictionary.
 pub fn deflate_parts(src: [u8], dict: u64, level: i32, strategy: i32) -> Vec<Part> needs { std.tasks.Tasks } {
     let n = src.len() - dict

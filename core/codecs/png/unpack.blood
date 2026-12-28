@@ -16,6 +16,8 @@ pub const TO_LA: u32 = 4
 pub const TO_RGB_HIGH: u32 = 5
 pub const TO_RGBA_HIGH: u32 = 6
 pub const TO_LA_HIGH: u32 = 7
+/// The samples as they are, whole bytes, for someone else to unpack.
+pub const TO_FLAT: u32 = 8
 
 /// How samples in the file become pixels in memory.
 @derive(Copy)
@@ -41,6 +43,7 @@ pub fn Format.valid(f: Format) -> bool {
         TO_RGB_HIGH => f.bits == 48 && f.px == 4,
         TO_RGBA_HIGH => f.bits == 64 && f.px == 4,
         TO_LA_HIGH => f.bits == 32 && f.px == 4,
+        TO_FLAT => f.bits == f.px * 8 && f.px <= 8,
         _ => false,
     }
 }
@@ -117,6 +120,6 @@ pub fn unpack(f: Format, src: [u8], mut dst: [u8], n: u64) {
                 dst[4 * i + 3] = src[8 * i + 6]
             }
         },
-        _ => {},
+        _ => { let _ = std.slice.copy_bytes(mut dst[0..n * f.px], src[0..n * f.px]) },
     }
 }

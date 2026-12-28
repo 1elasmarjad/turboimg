@@ -100,10 +100,10 @@ pub fn Resume.new() -> Resume {
     }
 }
 
-/// Decodes a whole zlib stream that should give exactly `limit` bytes.
+/// Decodes a zlib stream that must take all of `input` and give exactly `limit` bytes.
 pub fn inflate_whole(input: [u8], mut out: [u8], limit: u64) -> bool {
     let r = Resume.new()
     let t = Tables.new()
     let consumed: u64 = 0
-    inflate_run(input, mut r, mut t, mut out, limit, mut consumed) == ENDED && r.pos == limit
+    inflate_run(input, mut r, mut t, mut out, limit, mut consumed) == ENDED && r.pos == limit && consumed == input.len()
 }
