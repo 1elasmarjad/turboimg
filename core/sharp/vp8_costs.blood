@@ -1,0 +1,300 @@
+/// What VP8 symbols cost in bits, and the arithmetic coder that writes them.
+namespace turboimg.sharp
+
+/// Cost tables for one set of probabilities, in 1/256 bit.
+pub struct VCosts {
+    /// By type, band, context: end of block, "not the end", then one per class of level.
+    pub t: Vec<[i32; 13]>,
+    /// Sign and extra bits of each level.
+    pub fixed: Vec<i32>,
+    /// Cost of each 4x4 mode, by mode above and to the left.
+    pub modes: Vec<[i32; 10]>,
+    pub bit: Vec<i32>,
+}
+
+priv const CAT3: [u8; 3] = [173, 148, 140]
+priv const CAT4: [u8; 4] = [176, 155, 140, 135]
+priv const CAT5: [u8; 5] = [180, 157, 141, 134, 130]
+priv const CAT6: [u8; 11] = [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129]
+
+/// Levels fall into ten classes; within a class only the extra bits differ.
+@inline(always)
+pub fn level_class(v: u64) -> u64 {
+    if v <= 4 { return v }
+    if v <= 6 { return 5 }
+    if v <= 10 { return 6 }
+    if v <= 18 { return 7 }
+    if v <= 34 { return 8 }
+    if v <= 66 { return 9 }
+    10
+}
+
+@inline(always)
+priv fn bit_cost(bit: [i32], one: bool, p: u8) -> i32 { bit[(if one { 256 - p.to_u64() } else { p.to_u64() })] }
+
+priv fn extra_bits(bit: [i32], v: u64, probs: [u8]) -> i32 {
+    let sum: i32 = 0
+    for i in 0..probs.len() { sum += bit_cost(bit, (v >> (probs.len() - 1 - i)) & 1 == 1, probs[i]) }
+    sum
+}
+
+pub fn VCosts.new(probs: [u8]) -> VCosts {
+    // bit[p] is the cost of an event with probability p / 256.
+    let bit: Vec<i32> = [2048]
+    for p in 1..257 { bit.push((-256.0 * (p.to_f64() / 256.0).log2()).round().to_i32()) }
+    let b = bit.view_of()
+    let t: Vec<[i32; 13]> = Vec.filled(96, [0i32; 13])
+    for i in 0..96 {
+        let p = probs[i * 11..i * 11 + 11]
+        let c = [0i32; 13]
+        c[0] = bit_cost(b, false, p[0])
+        c[1] = bit_cost(b, true, p[0])
+        c[2] = bit_cost(b, false, p[1])
+        let one = bit_cost(b, true, p[1])
+        c[3] = one + bit_cost(b, false, p[2])
+        let more = one + bit_cost(b, true, p[2])
+        let low = more + bit_cost(b, false, p[3])
+        c[4] = low + bit_cost(b, false, p[4])
+        c[5] = low + bit_cost(b, true, p[4]) + bit_cost(b, false, p[5])
+        c[6] = low + bit_cost(b, true, p[4]) + bit_cost(b, true, p[5])
+        let high = more + bit_cost(b, true, p[3])
+        c[7] = high + bit_cost(b, false, p[6]) + bit_cost(b, false, p[7])
+        c[8] = high + bit_cost(b, false, p[6]) + bit_cost(b, true, p[7])
+        let big = high + bit_cost(b, true, p[6])
+        c[9] = big + bit_cost(b, false, p[8]) + bit_cost(b, false, p[9])
+        c[10] = big + bit_cost(b, false, p[8]) + bit_cost(b, true, p[9])
+        c[11] = big + bit_cost(b, true, p[8]) + bit_cost(b, false, p[10])
+        c[12] = big + bit_cost(b, true, p[8]) + bit_cost(b, true, p[10])
+        t[i] = c
+    }
+    let fixed: Vec<i32> = [0]
+    for v in 1..2048u64 {
+        let sign: i32 = 256
+        fixed.push(sign + match level_class(v) {
+            5 => bit_cost(b, v == 6, 159),
+            6 => bit_cost(b, v >= 9, 165) + bit_cost(b, v % 2 == 0, 145),
+            7 => extra_bits(b, v - 11, CAT3),
+            8 => extra_bits(b, v - 19, CAT4),
+            9 => extra_bits(b, v - 35, CAT5),
+            10 => extra_bits(b, v - 67, CAT6),
+            _ => 0,
+        })
+    }
+    let modes: Vec<[i32; 10]> = []
+    for i in 0..100 {
+        let p = VP_MODES[i * 9..i * 9 + 9]
+        let m = [0i32; 10]
+        for k in 0..10 {
+            let (n, path) = mode_path(k)
+            for s in 0..n {
+                let (which, one) = path[s]
+                m[k] += bit_cost(b, one, p[which])
+            }
+        }
+        modes.push(m)
+    }
+    VCosts { t: move t, fixed: move fixed, modes: move modes, bit: move bit }
+}
+
+/// The branches that spell a 4x4 mode: which probability, and which way.
+pub fn mode_path(mode: u64) -> (u64, [(u64, bool); 7]) {
+    let z = (0u64, false)
+    let a = (0u64, true)
+    let b = (1u64, true)
+    let c = (2u64, true)
+    match mode {
+        0 => (1, [(0, false), z, z, z, z, z, z]),
+        1 => (2, [a, (1, false), z, z, z, z, z]),
+        2 => (3, [a, b, (2, false), z, z, z, z]),
+        3 => (5, [a, b, c, (3, false), (4, false), z, z]),
+        4 => (6, [a, b, c, (3, false), (4, true), (5, false), z]),
+        5 => (6, [a, b, c, (3, false), (4, true), (5, true), z]),
+        6 => (5, [a, b, c, (3, true), (6, false), z, z]),
+        7 => (6, [a, b, c, (3, true), (6, true), (7, false), z]),
+        8 => (7, [a, b, c, (3, true), (6, true), (7, true), (8, false)]),
+        _ => (7, [a, b, c, (3, true), (6, true), (7, true), (8, true)]),
+    }
+}
+
+/// The cost of a block's levels, which come in zigzag order. `start` is the table row for the
+/// block's type, `first` is 1 when its DC is stored elsewhere.
+@inline
+@overflow(wrap)
+pub fn VCosts.block(c: VCosts, lev: [i16; 16], start: u64, first: u64, ctx: u64) -> i32 {
+    let last: u64 = 16
+    while last > first && lev[last - 1] == 0 { last -= 1 }
+    let row = start + VP_BANDS[first].to_u64() * 3 + ctx
+    if last == first { return c.t[row][0] }
+    let sum = c.t[row][1]
+    let i = first
+    while true {
+        let v = (if lev[i] < 0 { -lev[i] } else { lev[i] }).to_u64()
+        sum += c.t[row][2 + level_class(v)] + c.fixed[v & 2047]
+        i += 1
+        if i == 16 { return sum }
+        row = start + VP_BANDS[i].to_u64() * 3 + std.num.min(v, 2)
+        if i == last { return sum + c.t[row][0] }
+        if v > 0 { sum += c.t[row][1] }
+    }
+    sum
+}
+
+/// Counts of the branches taken, two numbers each: ones, then all.
+@overflow(wrap)
+pub fn count_levels(mut n: [u32], lev: [i16], start: u64, first: u64, ctx: u64) {
+    let last: u64 = 16
+    while last > first && lev[last - 1] == 0 { last -= 1 }
+    let i = first
+    let at = (start + VP_BANDS[i].to_u64() * 3 + ctx) * 22
+    tick(mut n, at, last > first)
+    while i < last {
+        let v = (if lev[i] < 0 { -lev[i] } else { lev[i] }).to_u64()
+        i += 1
+        tick(mut n, at + 2, v > 0)
+        if v > 0 {
+            tick(mut n, at + 4, v > 1)
+            if v > 1 {
+                tick(mut n, at + 6, v > 4)
+                if v <= 4 {
+                    tick(mut n, at + 8, v > 2)
+                    if v > 2 { tick(mut n, at + 10, v > 3) }
+                } else {
+                    tick(mut n, at + 12, v > 10)
+                    if v <= 10 {
+                        tick(mut n, at + 14, v > 6)
+                    } else {
+                        tick(mut n, at + 16, v > 34)
+                        if v <= 34 { tick(mut n, at + 18, v > 18) } else { tick(mut n, at + 20, v > 66) }
+                    }
+                }
+            }
+        }
+        at = (start + VP_BANDS[i].to_u64() * 3 + std.num.min(v, 2)) * 22
+        if v > 0 && i < 16 { tick(mut n, at, i < last) }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn tick(mut n: [u32], at: u64, one: bool) {
+    if one { n[at] += 1 }
+    n[at + 1] += 1
+}
+
+/// The boolean coder of RFC 6386. `low` keeps bits not yet sure; a carry walks back over the output.
+pub struct VWriter { pub out: Vec<u8>, range: u32, low: u64, have: i32 }
+
+pub fn VWriter.new() -> VWriter { VWriter { out: [], range: 254, low: 0, have: -8 } }
+
+@inline
+@overflow(wrap)
+pub fn VWriter.put(mut w: VWriter, one: bool, p: u8) {
+    let split = (w.range * p.to_u32()) >> 8
+    if one {
+        w.low += (split + 1).to_u64()
+        w.range -= split + 1
+    } else {
+        w.range = split
+    }
+    if w.range < 127 {
+        let n = (w.range + 1).leading_zeros() - 24
+        w.range = ((w.range + 1) << n) - 1
+        w.low = w.low << n.to_u64()
+        w.have += n.to_i32()
+        if w.have > 0 { w.spill() }
+    }
+}
+
+@overflow(wrap)
+priv fn VWriter.spill(mut w: VWriter) {
+    let s = (8 + w.have).to_u64()
+    let bits = w.low >> s
+    w.low = w.low & ((1u64 << s) - 1)
+    w.have -= 8
+    if bits & 256 != 0 {
+        let i = w.out.len()
+        while i > 0 {
+            i -= 1
+            if w.out[i] != 255 {
+                w.out[i] = w.out[i] + 1
+                break
+            }
+            w.out[i] = 0
+        }
+    }
+    w.out.push((bits & 255).to_u8())
+}
+
+/// `n` bits, high first, each as likely as not.
+pub fn VWriter.plain(mut w: VWriter, v: u64, n: u64) {
+    for i in 0..n { w.put((v >> (n - 1 - i)) & 1 == 1, 128) }
+}
+
+/// An optional signed number: a flag, `n` bits, then the sign.
+pub fn VWriter.signed(mut w: VWriter, v: i32, n: u64) {
+    w.plain(if v != 0 { 1 } else { 0 }, 1)
+    if v == 0 { return }
+    w.plain((if v < 0 { -v } else { v }).to_u64(), n)
+    w.plain(if v < 0 { 1 } else { 0 }, 1)
+}
+
+pub fn VWriter.finish(move w: VWriter) -> Vec<u8> {
+    w.plain(0, (9 - w.have).to_u64())
+    w.have = 0
+    w.spill()
+    move w.out
+}
+
+@overflow(wrap)
+pub fn VWriter.block(mut w: VWriter, probs: [u8], lev: [i16], start: u64, first: u64, ctx: u64) {
+    let last: u64 = 16
+    while last > first && lev[last - 1] == 0 { last -= 1 }
+    let i = first
+    let p = probs[(start + VP_BANDS[i].to_u64() * 3 + ctx) * 11..]
+    w.put(last > first, p[0])
+    while i < last {
+        let v = (if lev[i] < 0 { -lev[i] } else { lev[i] }).to_u64()
+        let neg = lev[i] < 0
+        i += 1
+        w.put(v > 0, p[1])
+        if v > 0 {
+            w.put(v > 1, p[2])
+            if v > 1 { w.large(p, v) }
+            w.put(neg, 128)
+        }
+        p = probs[(start + VP_BANDS[i].to_u64() * 3 + std.num.min(v, 2)) * 11..]
+        if v > 0 && i < 16 { w.put(i < last, p[0]) }
+    }
+}
+
+priv fn VWriter.large(mut w: VWriter, p: [u8], v: u64) {
+    w.put(v > 4, p[3])
+    if v <= 4 {
+        w.put(v > 2, p[4])
+        if v > 2 { w.put(v > 3, p[5]) }
+        return
+    }
+    w.put(v > 10, p[6])
+    if v <= 10 {
+        w.put(v > 6, p[7])
+        if v <= 6 {
+            w.put(v == 6, 159)
+        } else {
+            w.put(v >= 9, 165)
+            w.put(v % 2 == 0, 145)
+        }
+        return
+    }
+    w.put(v > 34, p[8])
+    if v <= 34 {
+        w.put(v > 18, p[9])
+        if v <= 18 { w.extra(v - 11, CAT3) } else { w.extra(v - 19, CAT4) }
+    } else {
+        w.put(v > 66, p[10])
+        if v <= 66 { w.extra(v - 35, CAT5) } else { w.extra(v - 67, CAT6) }
+    }
+}
+
+priv fn VWriter.extra(mut w: VWriter, v: u64, probs: [u8]) {
+    for i in 0..probs.len() { w.put((v >> (probs.len() - 1 - i)) & 1 == 1, probs[i]) }
+}

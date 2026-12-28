@@ -1,0 +1,396 @@
+/// Writes a VP8 key frame. The method is libwebp's at its usual effort: group macroblocks into four
+/// segments by how busy they are, choose modes by error against bits, then fit the coefficient
+/// probabilities to the picture. Macroblocks are coded in parallel along diagonals, since each needs
+/// its neighbours to the left, above, and above to the right.
+namespace turboimg.sharp
+
+pub struct VpHow {
+    pub quality: f64,
+    pub effort: u64,
+    /// How strongly quality shifts from busy areas to calm ones, and how strong the smoothing filter
+    /// is, both 0 to 100.
+    pub shift: f64,
+    pub smooth: i32,
+    pub sharpness: i32,
+    pub segments: u64,
+}
+
+priv struct VPlan { segs: Vec<VSeg>, map: Vec<u8>, dq_uv_dc: i32, dq_uv_ac: i32 }
+
+priv fn step_dc(q: i32, most: i32) -> i32 { VP_DC[std.num.min(std.num.max(q, 0), most).to_u64()].to_i32() }
+priv fn step_ac(q: i32) -> i32 { VP_AC[std.num.min(std.num.max(q, 0), 127).to_u64()].to_i32() }
+
+priv fn segment_of(q: i32, busy: i32, how: VpHow, dc: i32, ac: i32) -> VSeg {
+    let y1 = VQuant.new(step_dc(q, 127), step_ac(q), 96, 110, true)
+    let y2 = VQuant.new(step_dc(q, 127) * 2, std.num.max(step_ac(q) * 155 / 100, 8), 96, 108, false)
+    let uv = VQuant.new(step_dc(q + dc, 117), step_ac(q + ac), 110, 115, false)
+    let a = y1.mean()
+    let b = y2.mean()
+    let c = uv.mean()
+    let base = std.num.min(step_ac(q) >> 2, 63)
+    let level = base * 5 * how.smooth / (256 + busy)
+    VSeg {
+        quant: q,
+        y1,
+        y2,
+        uv,
+        l16: 3 * b * b,
+        l4: std.num.max((3 * a * a) >> 7, 1),
+        luv: std.num.max((3 * c * c) >> 6, 1),
+        lmode: std.num.max((a * a) >> 7, 1),
+        texture: if how.effort >= 4 { (how.shift.to_i32() * a) >> 5 } else { 0 },
+        level: if level < 2 { 0 } else { std.num.min(level, 63) },
+        min_error: 20 * y1.q[0],
+    }
+}
+
+/// Sort macroblocks into segments by a few rounds of k-means on their ease, and give each its steps.
+priv fn plan(ease: [u8], ease_uv: i32, how: VpHow) -> VPlan {
+    let count = [0u64; 256]
+    for v in ease { count[v.to_u64()] += 1 }
+    let lo: u64 = 0
+    let hi: u64 = 255
+    while lo < 255 && count[lo] == 0 { lo += 1 }
+    while hi > lo && count[hi] == 0 { hi -= 1 }
+    let nb = how.segments
+    let mid = [0i64; 4]
+    for k in 0..nb { mid[k] = (lo + (2 * k + 1) * (hi - lo) / (2 * nb)).to_i64() }
+    let group = [0u8; 256]
+    let mean: i64 = 0
+    for _ in 0..6 {
+        let n: u64 = 0
+        let have = [0i64; 4]
+        let sum = [0i64; 4]
+        for a in lo..hi + 1 {
+            if count[a] == 0 { continue }
+            let v = a.to_i64()
+            while n + 1 < nb && (v - mid[n + 1]).abs() < (v - mid[n]).abs() { n += 1 }
+            group[a] = n.to_u8()
+            sum[n] += v * count[a].to_i64()
+            have[n] += count[a].to_i64()
+        }
+        let moved: i64 = 0
+        let total: i64 = 0
+        let all: i64 = 0
+        for k in 0..nb {
+            if have[k] == 0 { continue }
+            let c = (sum[k] + have[k] / 2) / have[k]
+            moved += (c - mid[k]).abs()
+            mid[k] = c
+            total += c * have[k]
+            all += have[k]
+        }
+        mean = (total + all / 2) / all
+        if moved < 5 { break }
+    }
+    let least = mid[0]
+    let most = mid[0]
+    for k in 0..nb {
+        least = std.num.min(least, mid[k])
+        most = std.num.max(most, mid[k])
+    }
+    if most == least { most = least + 1 }
+    let c = how.quality / 100.0
+    let linear = if c < 0.75 { c * 2.0 / 3.0 } else { 2.0 * c - 1.0 }
+    let base = linear.cbrt()
+    let amp = 0.9 * how.shift / 100.0 / 128.0
+    let ac = ((ease_uv - 64).to_f64() * 10.0 / 70.0).to_i32()
+    ac = std.num.min(std.num.max((ac.to_f64() * how.shift / 100.0).to_i32(), -4), 6)
+    let dc = std.num.min(std.num.max((-4.0 * how.shift / 100.0).to_i32(), -15), 15)
+    let out = VPlan { segs: [], map: [], dq_uv_dc: dc, dq_uv_ac: ac }
+    // Segments that end up with the same settings are one.
+    let into = [0u8; 4]
+    for k in 0..nb {
+        let calm = std.num.min(std.num.max(255 * (mid[k] - mean) / (most - least), -127), 127)
+        let busy = std.num.min(std.num.max(255 * (mid[k] - least) / (most - least), 0), 255)
+        let q = (127.0 * (1.0 - base.pow(1.0 - amp * calm.to_f64()))).to_i32()
+        let s = segment_of(std.num.min(std.num.max(q, 0), 127), busy.to_i32(), how, dc, ac)
+        let same = out.segs.len()
+        for j in 0..out.segs.len() { if out.segs[j].quant == s.quant && out.segs[j].level == s.level { same = j } }
+        if same == out.segs.len() { out.segs.push(s) }
+        into[k] = same.to_u8()
+    }
+    for v in ease { out.map.push(into[group[v.to_u64()].to_u64()]) }
+    out
+}
+
+/// What each column hands down and each row hands along while macroblocks are coded.
+priv struct VWave { near: Vec<VNear>, mbs: Vec<VMb> }
+
+/// Pixels a macroblock leaves for the ones below it.
+priv struct VBelow { y: Vec<u8>, u: Vec<u8>, v: Vec<u8>, nz: Vec<u32>, modes: Vec<[u8; 4]>, err: Vec<[i32; 4]> }
+
+@derive(Copy)
+priv struct VBeside { y: [u8; 16], u: [u8; 8], v: [u8; 8], corner: [u8; 3], nz: u32, modes: [u8; 4], err: [i32; 4] }
+
+priv fn code_blocks(p: VPlanes, plan: VPlan, c: VCosts, small: bool) -> Vec<VMb> needs { std.tasks.Tasks } {
+    let mw = p.mw
+    let mh = p.mh
+    let done: Vec<VMb> = Vec.filled(mw * mh, VMb.new())
+    let below = VBelow { y: Vec.filled(mw * 16 + 4, 127), u: Vec.filled(mw * 8, 127), v: Vec.filled(mw * 8, 127), nz: Vec.filled(mw, 0), modes: Vec.filled(mw, [0u8; 4]), err: Vec.filled(mw, [0i32; 4]) }
+    let beside: Vec<VBeside> = Vec.filled(mh, VBeside { y: [129u8; 16], u: [129u8; 8], v: [129u8; 8], corner: [129u8; 3], nz: 0, modes: [0u8; 4], err: [0i32; 4] })
+    beside[0].corner = [127u8; 3]
+    let wave: Vec<VMb> = Vec.filled(std.num.min(mh, (mw + 1) / 2 + 1), VMb.new())
+    for d in 0..mw + 2 * (mh - 1) {
+        let y0 = if d >= mw { (d - mw + 2) / 2 } else { 0 }
+        let y1 = std.num.min(d / 2, mh - 1)
+        let n = y1 + 1 - y0
+        std.tasks.par_for_chunks_mut(mut wave[0..n], 2) { i, mut band =>
+            for k in 0..band.len() {
+                let my = y0 + i * 2 + k
+                let mx = d - 2 * my
+                let near = surroundings(below, beside[my], mx, my, mw)
+                let y = [0u8; 256]
+                let uv = [0u8; 128]
+                cut_block(p, mx, my, mut y, mut uv)
+                let seg = plan.map[my * mw + mx]
+                band[k].seg = seg
+                choose_block(y, uv, near, my > 0, mx > 0, plan.segs[seg.to_u64()], c, small, mut band[k])
+            }
+        }
+        for k in 0..n {
+            let my = y0 + k
+            let mx = d - 2 * my
+            pass_on(mut below, mut beside[my], wave[k], mx)
+            done[my * mw + mx] = wave[k]
+        }
+    }
+    done
+}
+
+priv fn surroundings(b: VBelow, s: VBeside, mx: u64, my: u64, mw: u64) -> VNear {
+    let n = VNear.edge(my > 0, mx > 0)
+    for i in 0..16 { n.ty[1 + i] = b.y[mx * 16 + i] }
+    for i in 0..4 { n.ty[17 + i] = if mx + 1 < mw { b.y[mx * 16 + 16 + i] } else { b.y[mx * 16 + 15] } }
+    for i in 0..8 {
+        n.tu[1 + i] = b.u[mx * 8 + i]
+        n.tv[1 + i] = b.v[mx * 8 + i]
+    }
+    n.ty[0] = s.corner[0]
+    n.tu[0] = s.corner[1]
+    n.tv[0] = s.corner[2]
+    n.ly = s.y
+    n.lu = s.u
+    n.lv = s.v
+    n.nz_top = b.nz[mx]
+    n.nz_left = s.nz
+    n.modes_top = b.modes[mx]
+    n.modes_left = s.modes
+    n.err_top = b.err[mx]
+    n.err_left = s.err
+    n
+}
+
+priv fn pass_on(mut b: VBelow, mut s: VBeside, m: VMb, mx: u64) {
+    s.corner = [b.y[mx * 16 + 15], b.u[mx * 8 + 7], b.v[mx * 8 + 7]]
+    for i in 0..16 {
+        b.y[mx * 16 + i] = m.bottom[i]
+        s.y[i] = m.right[i]
+    }
+    for i in 0..8 {
+        b.u[mx * 8 + i] = m.bottom[16 + i]
+        b.v[mx * 8 + i] = m.bottom[24 + i]
+        s.u[i] = m.right[16 + i]
+        s.v[i] = m.right[24 + i]
+    }
+    // A macroblock without a DC block leaves the note about the last one alone.
+    let dc: u32 = 1 << 24
+    b.nz[mx] = if m.whole { m.nz } else { m.nz | (b.nz[mx] & dc) }
+    s.nz = if m.whole { m.nz } else { m.nz | (s.nz & dc) }
+    b.modes[mx] = [m.modes[12], m.modes[13], m.modes[14], m.modes[15]]
+    s.modes = [m.modes[3], m.modes[7], m.modes[11], m.modes[15]]
+    b.err[mx] = m.err_top
+    s.err = m.err_left
+}
+
+/// Count the branches taken by all coefficients of a macroblock, or write them.
+priv fn tally_levels(m: VMb, mut n: [u32]) {
+    if m.nz == 0 { return }
+    if m.whole {
+        count_levels(mut n, m.lev[384..400], 24, 0, (((m.nz_top >> 24) & 1) + ((m.nz_left >> 24) & 1)).to_u64())
+        for b in 0..16 { count_levels(mut n, m.lev[b * 16..b * 16 + 16], 0, 1, ctx_of(m.nz, m.nz_top, m.nz_left, b)) }
+    } else {
+        for b in 0..16 { count_levels(mut n, m.lev[b * 16..b * 16 + 16], 72, 0, ctx_of(m.nz, m.nz_top, m.nz_left, b)) }
+    }
+    for b in 0..8 { count_levels(mut n, m.lev[256 + b * 16..272 + b * 16], 48, 0, ctx_uv(m.nz, m.nz_top, m.nz_left, b)) }
+}
+
+priv fn spell(mut w: VWriter, probs: [u8], m: VMb) {
+    if m.whole {
+        w.block(probs, m.lev[384..400], 24, 0, (((m.nz_top >> 24) & 1) + ((m.nz_left >> 24) & 1)).to_u64())
+        for b in 0..16 { w.block(probs, m.lev[b * 16..b * 16 + 16], 0, 1, ctx_of(m.nz, m.nz_top, m.nz_left, b)) }
+    } else {
+        for b in 0..16 { w.block(probs, m.lev[b * 16..b * 16 + 16], 72, 0, ctx_of(m.nz, m.nz_top, m.nz_left, b)) }
+    }
+    for b in 0..8 { w.block(probs, m.lev[256 + b * 16..272 + b * 16], 48, 0, ctx_uv(m.nz, m.nz_top, m.nz_left, b)) }
+}
+
+priv fn branch_totals(mbs: [VMb], mw: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let parts = std.num.min(std.tasks.Tasks.width(), mbs.len() / mw)
+    let per = (mbs.len() + parts - 1) / parts
+    let some: Vec<Vec<u32>> = []
+    for _ in 0..parts { some.push([]) }
+    std.tasks.par_for_chunks_mut(mut some[..], 1) { i, mut slot =>
+        let n: Vec<u32> = Vec.filled(2112, 0)
+        for k in i * per..std.num.min((i + 1) * per, mbs.len()) { tally_levels(mbs[k], mut n[..]) }
+        slot[0] = move n
+    }
+    let out: Vec<u32> = Vec.filled(2112, 0)
+    for s in some { for i in 0..2112 { out[i] += s[i] } }
+    out
+}
+
+/// Probabilities fitted to the counts, and which of them are worth sending.
+priv fn fit(n: [u32]) -> (Vec<u8>, Vec<bool>) {
+    let cost: Vec<f64> = [8.0]
+    for p in 1..257 { cost.push(-(p.to_f64() / 256.0).log2()) }
+    let probs: Vec<u8> = []
+    let sent: Vec<bool> = []
+    for i in 0..1056 {
+        let ones = n[i * 2].to_f64()
+        let all = n[i * 2 + 1].to_f64()
+        let old = VP_DEFAULT[i]
+        let new: u8 = if n[i * 2] > 0 { (255 - n[i * 2].to_u64() * 255 / n[i * 2 + 1].to_u64()).to_u8() } else { 255 }
+        let u = VP_UPDATE[i].to_u64()
+        let was = ones * cost[256 - old.to_u64()] + (all - ones) * cost[old.to_u64()] + cost[u]
+        let will = if new == 0 { 1.0e30 } else { ones * cost[256 - new.to_u64()] + (all - ones) * cost[new.to_u64()] + cost[256 - u] + 8.0 }
+        sent.push(was > will)
+        probs.push(if was > will { new } else { old })
+    }
+    (move probs, move sent)
+}
+
+priv fn mode_bits(mut w: VWriter, m: VMb) {
+    w.put(m.whole, 145)
+    if m.whole {
+        let k = m.modes[0]
+        w.put(k == 1 || k == 3, 156)
+        if k == 1 || k == 3 { w.put(k == 1, 128) } else { w.put(k == 2, 163) }
+    } else {
+        for b in 0..16 {
+            let up = if b < 4 { m.near_top[b] } else { m.modes[b - 4] }
+            let left = if b % 4 == 0 { m.near_left[b / 4] } else { m.modes[b - 1] }
+            let p = (up.to_u64() * 10 + left.to_u64()) * 9
+            let (n, path) = mode_path(m.modes[b].to_u64())
+            for s in 0..n {
+                let (which, one) = path[s]
+                w.put(one, VP_MODES[p + which])
+            }
+        }
+    }
+    w.put(m.uv != 0, 142)
+    if m.uv != 0 {
+        w.put(m.uv != 2, 114)
+        if m.uv != 2 { w.put(m.uv != 3, 183) }
+    }
+}
+
+/// The frame, ready to go in a `VP8 ` chunk. `px` has 3 or 4 bands; the fourth only weighs colours.
+pub fn write_vp8(px: [u8], w: u64, h: u64, bands: u64, how: VpHow) -> Vec<u8> needs { std.tasks.Tasks } {
+    let p = vp8_planes(px, w, h, bands)
+    let (ease, ease_uv) = survey(p)
+    let pl = plan(ease.view_of(), ease_uv, how)
+    let costs = VCosts.new(VP_DEFAULT)
+    let mbs = code_blocks(p, pl, costs, how.effort >= 2)
+    let (probs, sent) = fit(branch_totals(mbs.view_of(), p.mw).view_of())
+    if how.effort >= 5 {
+        // A second round, now that the cost of each level in this picture is known.
+        mbs = code_blocks(p, pl, VCosts.new(probs.view_of()), true)
+        let again = fit(branch_totals(mbs.view_of(), p.mw).view_of())
+        probs = move again.0
+        sent = move again.1
+    }
+    let empty: u64 = 0
+    let seen = [0u64; 4]
+    let edge = [0i32; 4]
+    for i in 0..mbs.len() {
+        if mbs[i].nz == 0 { empty += 1 }
+        let s = mbs[i].seg.to_u64()
+        seen[s] += 1
+        edge[s] = std.num.max(edge[s], mbs[i].edge)
+    }
+    let skip_p = ((mbs.len() - empty) * 255 / mbs.len()).to_u8()
+    let skips = skip_p < 250
+    let logs: u64 = if p.mh >= 16 { 3 } else if p.mh >= 4 { 2 } else { 0 }
+    let parts: Vec<Vec<u8>> = []
+    for _ in 0..(1u64 << logs) { parts.push([]) }
+    let all = mbs.view_of()
+    let mw = p.mw
+    std.tasks.par_for_chunks_mut(mut parts[..], 1) { i, mut slot =>
+        let b = VWriter.new()
+        let my = i
+        while my < all.len() / mw {
+            for mx in 0..mw {
+                if !(skips && all[my * mw + mx].nz == 0) { spell(mut b, probs.view_of(), all[my * mw + mx]) }
+            }
+            my += 1u64 << logs
+        }
+        slot[0] = b.finish()
+    }
+    let b = VWriter.new()
+    b.plain(0, 2)
+    // Segments.
+    let tree = [255u8; 3]
+    let n = pl.segs.len()
+    b.plain(if n > 1 { 1 } else { 0 }, 1)
+    if n > 1 {
+        tree = [share_of(seen[0] + seen[1], seen[2] + seen[3]), share_of(seen[0], seen[1]), share_of(seen[2], seen[3])]
+        b.plain(3, 2)
+        b.plain(1, 1)
+        for k in 0..4 { b.signed(if k < n { pl.segs[k].quant } else { 0 }, 7) }
+        for k in 0..4 { b.signed(if k < n { filter_level(pl.segs[k], edge[k], how) } else { 0 }, 6) }
+        for t in tree {
+            b.plain(if t != 255 { 1 } else { 0 }, 1)
+            if t != 255 { b.plain(t.to_u64(), 8) }
+        }
+    }
+    let level: i32 = 0
+    for k in 0..n { level = std.num.max(level, filter_level(pl.segs[k], edge[k], how)) }
+    b.plain(0, 1)
+    b.plain(level.to_u64(), 6)
+    b.plain(how.sharpness.to_u64(), 3)
+    b.plain(0, 1)
+    b.plain(logs, 2)
+    b.plain(pl.segs[0].quant.to_u64(), 7)
+    b.signed(0, 4)
+    b.signed(0, 4)
+    b.signed(0, 4)
+    b.signed(pl.dq_uv_dc, 4)
+    b.signed(pl.dq_uv_ac, 4)
+    b.plain(0, 1)
+    for i in 0..1056 {
+        b.put(sent[i], VP_UPDATE[i])
+        if sent[i] { b.plain(probs[i].to_u64(), 8) }
+    }
+    b.plain(if skips { 1 } else { 0 }, 1)
+    if skips { b.plain(skip_p.to_u64(), 8) }
+    for i in 0..mbs.len() {
+        if n > 1 {
+            let s = mbs[i].seg
+            b.put(s >= 2, tree[0])
+            b.put(s & 1 == 1, tree[if s >= 2 { 2u64 } else { 1u64 }])
+        }
+        if skips { b.put(mbs[i].nz == 0, skip_p) }
+        mode_bits(mut b, mbs[i])
+    }
+    let first = b.finish()
+    let out: Vec<u8> = []
+    let tag = 16 | (first.len() << 5)
+    for i in 0..3u64 { out.push(((tag >> (i * 8)) & 255).to_u8()) }
+    out.push_bytes(b"\x9d\x01\x2a")
+    wr16(mut out, w, false)
+    wr16(mut out, h, false)
+    out.push_bytes(first.view_of())
+    for i in 0..parts.len() - 1 {
+        for k in 0..3u64 { out.push(((parts[i].len() >> (k * 8)) & 255).to_u8()) }
+    }
+    for part in parts { out.push_bytes(part.view_of()) }
+    out
+}
+
+priv fn share_of(x: u64, y: u64) -> u8 { if x + y == 0 { 255 } else { ((255 * x + (x + y) / 2) / (x + y)).to_u8() } }
+
+priv fn filter_level(s: VSeg, edge: i32, how: VpHow) -> i32 {
+    if how.smooth == 0 { return 0 }
+    std.num.max(s.level, std.num.min((edge * s.y2.q[1]) >> 3, 63))
+}

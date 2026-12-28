@@ -1,8 +1,0 @@
-namespace turboimg.sharp
-pub fn save_webp(move im: Img, o: Opts, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks } fails { Fault } {
-    let s = settle_for(move im, false, 4)
-    let w = s.w; let h = s.h
-    let px = to_rgba(move s)
-    let pic = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move px }
-    try { image.webp_encode(pic)? } catch { _ => { fail Fault { msg: "webp" } } }
-}
