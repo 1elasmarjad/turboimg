@@ -128,6 +128,12 @@ const format = () => {
       output: { file: can, buffer: can, stream: can }
     };
   }
+  // libvips' own files are read and written on disk only.
+  formats.vips = {
+    id: 'vips',
+    input: { file: true, buffer: false, stream: false, fileSuffix: ['.v', '.vips'] },
+    output: { file: true, buffer: false, stream: false }
+  };
   formats.raw = {
     id: 'raw',
     input: { file: false, buffer: true, stream: true },

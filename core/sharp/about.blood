@@ -8,7 +8,7 @@ pub fn about(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Info fails { Fault
     let i = Info.new()
     let kind = h.kind.nick()
     i.text("format", kind)
-    if kind != "raw" { i.text("mediaType", "image/$kind") }
+    if kind != "raw" && kind != "vips" { i.text("mediaType", "image/$kind") }
     if !input.has("file") && !input.has("createChannels") { i.int("size", input_bytes(input.int("slot", 0).to_u64(), main, aux, table).len().to_i64()) }
     let height = l.height().to_i64()
     i.int("width", h.w.to_i64())

@@ -64,6 +64,7 @@ priv fn pick_format(o: Opts, from: Kind) -> str fails { Fault } {
     }
     let pick = if asked == "input" { format_of(file) } else { asked }
     if pick == "" { pick = from.nick() }
+    if pick == "v" || pick == "vips" { return "v" }
     for ok in ["jpeg", "png", "webp", "gif", "tiff"] {
         if pick == ok { return pick }
     }
@@ -184,6 +185,8 @@ pub fn save(move j: Job, o: Opts) -> Reply needs { std.tasks.Tasks } fails { Fau
         data = save_png(move j.im, o, keep)?
     } else if format == "webp" {
         data = save_webp(move j.im, o, keep)?
+    } else if format == "v" {
+        data = save_vips(move j.im, keep, o.child("input") is .Some(input) && input.on("sequentialRead", false))
     } else if format == "gif" {
         data = save_gif(move j.im, o, keep)?
     } else {

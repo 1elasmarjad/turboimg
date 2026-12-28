@@ -163,6 +163,7 @@ pub fn pixels(d: [u8], h: Head, page: u64, pages: u64, shrink: u64, care: Care) 
             }
             stack(move parts)
         },
+        .Vips => vips_pixels(d, h),
         .Raw => { fail Fault { msg: "raw pixels need no decoder" } },
     }
 }

@@ -85,6 +85,7 @@ priv fn look_data(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Look fails { 
     }
     let who = if from_file { "file" } else { "buffer" }
     let .Some(kind) = sniff(d) else { fail Fault { msg: "Input $who contains unsupported image format" } }
+    if kind == .Vips && !from_file { fail Fault { msg: "Input $who contains unsupported image format" } }
     let sub = o.int("tiffSubifd", -1)
     let from = std.num.max(o.int("page", 0), 0).to_u64()
     let h = try { if kind == .Tiff && sub >= 0 { head_subifd(d, from, sub.to_u64())? } else { head(d, kind)? } } catch { Fault { msg } => { fail Fault { msg: "Input $who has corrupt header: $msg" } } }
@@ -139,7 +140,7 @@ pub fn load(o: Opts, l: Look, shrink: u64, main: [u8], aux: [u8], table: [u64]) 
     pixels(d, l.head, l.page, l.pages, shrink, Care { strict: o.text("failOn", "warning") != "none" })?
 }
 
-priv fn raw_pixels(d: [u8], w: u64, h: u64, bands: u64, fmt: Fmt, space: Space) -> Img needs { std.tasks.Tasks } {
+pub fn raw_pixels(d: [u8], w: u64, h: u64, bands: u64, fmt: Fmt, space: Space) -> Img needs { std.tasks.Tasks } {
     let n = w * h * bands
     if fmt == .U8 { return Img.of_u8(w, h, bands, space, copy_bytes(d[0..n])) }
     let out: Vec<f32> = Vec.filled(n, 0.0)
