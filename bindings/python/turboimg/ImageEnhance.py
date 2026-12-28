@@ -22,6 +22,17 @@ from __future__ import annotations
 from . import Image, ImageFilter, ImageStat
 
 
+def _with_alpha_of(image: Image.Image, plain: Image.Image, level: int) -> Image.Image:
+    """`plain`, a single grey `level`, with the alpha of `image`. turboimg: written as a look-up over
+    `image`, which the engine merges with the blend that follows."""
+    if image.mode in ("LA", "RGBA"):
+        out = image.point([level] * (256 * (len(image.mode) - 1)) + list(range(256)))
+        out.info = {}
+        return out
+    plain.putalpha(image.getchannel("A"))
+    return plain
+
+
 class _Enhance:
     image: Image.Image
     degenerate: Image.Image
@@ -77,7 +88,7 @@ class Contrast(_Enhance):
             self.degenerate = self.degenerate.convert(self.image.mode)
 
         if "A" in self.image.getbands():
-            self.degenerate.putalpha(self.image.getchannel("A"))
+            self.degenerate = _with_alpha_of(self.image, self.degenerate, mean)
 
 
 class Brightness(_Enhance):
@@ -93,7 +104,7 @@ class Brightness(_Enhance):
         self.degenerate = Image.new(image.mode, image.size, 0)
 
         if "A" in image.getbands():
-            self.degenerate.putalpha(image.getchannel("A"))
+            self.degenerate = _with_alpha_of(image, self.degenerate, 0)
 
 
 class Sharpness(_Enhance):

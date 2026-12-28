@@ -1,0 +1,336 @@
+/// Bilinear and bicubic byte samples, eight output pixels at a time, in single precision.
+///
+/// Pillow works in doubles and drops the fraction. The result here is within `UNSURE` of Pillow's, so it
+/// can only differ when a whole number lies that close. Such pixels are redone by `transform_exact`,
+/// unless all the source pixels are equal: then both sides are exact.
+namespace turboimg.geo
+
+/// Every source value is at most 255 and exact. Weights are off by 2^-24 or less plus the position's
+/// error (2^-26 of a pixel), and each of the few additions rounds by at most 2^-17. Bicubic weights add
+/// up to 1.6 per axis at most. The sum stays under a third of this.
+pub const UNSURE: f32 = 0.0005
+
+@inline(always)
+priv fn byte_lane(v: simd<u32, 8>, shift: u32) -> simd<f32, 8> {
+    let b = ((v >> std.simd.u32x8.splat(shift)) & std.simd.u32x8.splat(255)).to_array()
+    std.simd.f32x8.from_array([
+        b[0].to_i32().to_f32(), b[1].to_i32().to_f32(), b[2].to_i32().to_f32(), b[3].to_i32().to_f32(),
+        b[4].to_i32().to_f32(), b[5].to_i32().to_f32(), b[6].to_i32().to_f32(), b[7].to_i32().to_f32(),
+    ])
+}
+
+@inline(always)
+priv fn mix(a: simd<f32, 8>, b: simd<f32, 8>, d: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.fma(b - a, d, a) }
+
+/// A sample rounded down to a byte, in the low bits of each lane under the bits of 2^23, and how far the
+/// rounding moved it. Truncating is rounding half a unit lower. The two part only at exact ties, and
+/// `UNSURE` keeps those away from any true value. (Saturating casts would cost a compare per lane.)
+@inline(always)
+priv fn floor_byte(v: simd<f32, 8>) -> (simd<u32, 8>, simd<f32, 8>) {
+    let w = v + std.simd.f32x8.splat(UNSURE - 0.5)
+    let c = std.simd.f32x8.min(std.simd.f32x8.max(w, std.simd.f32x8.splat(0.0)), std.simd.f32x8.splat(255.0))
+    let m = c + std.simd.f32x8.splat(8388608.0)
+    let t = [0u8; 32]
+    m.store(mut t, 0)
+    (std.simd.u32x8.load(t, 0), m - std.simd.f32x8.splat(8388608.0) - c)
+}
+
+/// The 2x2 windows of eight samples, a corner per vector.
+@inline(always)
+priv fn corners(a: [u8], b: [u8], at: [u64; 8]) -> (simd<u32, 8>, simd<u32, 8>, simd<u32, 8>, simd<u32, 8>) {
+    let (tl, tr) = part_pairs(a, at)
+    let (bl, br) = part_pairs(b, at)
+    (tl, tr, bl, br)
+}
+
+/// The pixels at eight offsets, and the ones right of them.
+@inline(always)
+priv fn part_pairs(row: [u8], at: [u64; 8]) -> (simd<u32, 8>, simd<u32, 8>) {
+    let x = u64_as_u32(std.simd.u64x4.from_array([
+        std.bytes.load_u64_le(row, at[0]), std.bytes.load_u64_le(row, at[1]), std.bytes.load_u64_le(row, at[4]), std.bytes.load_u64_le(row, at[5]),
+    ])).to_array()
+    let y = u64_as_u32(std.simd.u64x4.from_array([
+        std.bytes.load_u64_le(row, at[2]), std.bytes.load_u64_le(row, at[3]), std.bytes.load_u64_le(row, at[6]), std.bytes.load_u64_le(row, at[7]),
+    ])).to_array()
+    (std.simd.u32x8.from_array([x[0], x[2], y[0], y[2], x[4], x[6], y[4], y[6]]),
+     std.simd.u32x8.from_array([x[1], x[3], y[1], y[3], x[5], x[7], y[5], y[7]]))
+}
+
+@inline(always)
+pub fn u64_as_u32(v: simd<u64, 4>) -> simd<u32, 8> {
+    let t = [0u8; 32]
+    v.store(mut t, 0)
+    std.simd.u32x8.load(t, 0)
+}
+
+/// [[floor_byte]] for values that can't leave 0..=255. The larger constant keeps results just below
+/// zero on whole numbers.
+@inline(always)
+priv fn floor_mix(v: simd<f32, 8>) -> (simd<u32, 8>, simd<f32, 8>) {
+    let w = v + std.simd.f32x8.splat(UNSURE - 0.5)
+    let m = w + std.simd.f32x8.splat(12582912.0)
+    let t = [0u8; 32]
+    m.store(mut t, 0)
+    (std.simd.u32x8.load(t, 0), m - std.simd.f32x8.splat(12582912.0) - w)
+}
+
+/// A copy to pass to a function that isn't inlined. Such arguments go by address, and taking the address
+/// of a value the loop works on would keep that value in memory for good.
+@inline(always)
+priv fn own(v: simd<f32, 8>) -> simd<f32, 8> { v * std.simd.f32x8.splat(1.0) }
+
+/// Bilinear samples of 4-byte pixels, packed, with marks for the doubtful ones. `a` and `b` are the
+/// source from the first and second row of each window on, `at` the offsets of the upper left pixels,
+/// `fx` and `fy` the fractions. Doubt starts above `limit`.
+@inline(always)
+priv fn bilinear4(a: [u8], b: [u8], at: [u64; 8], fx: simd<f32, 8>, fy: simd<f32, 8>, bands: u32, limit: f32) -> (simd<u32, 8>, u32) {
+    let (tl, tr, bl, br) = corners(a, b, at)
+    let v = std.simd.u32x8.splat(0)
+    let most = std.simd.f32x8.splat(0.0)
+    let moved = [most; 4]
+    for c in 0u32..bands {
+        let s: u32 = c * 8
+        let top = mix(byte_lane(tl, s), byte_lane(tr, s), fx)
+        let bottom = mix(byte_lane(bl, s), byte_lane(br, s), fx)
+        let (w, m) = floor_mix(mix(top, bottom, fy))
+        v = v | ((w & std.simd.u32x8.splat(255)) << std.simd.u32x8.splat(s))
+        moved[c.to_u64()] = m
+        most = std.simd.f32x8.max(most, m)
+    }
+    if !(most > std.simd.f32x8.splat(limit)).any() { return (v, 0) }
+    (v, doubt_bilinear4(own(moved[0]), own(moved[1]), own(moved[2]), own(moved[3]), (tl ^ tr) | (tl ^ bl) | (tl ^ br), own(fx), own(fy)))
+}
+
+/// The 2x2 windows at `p` and `q`. Packing in general registers is cheaper than inserting 16 pieces
+/// into a vector, which all wait for the one shuffle port.
+@inline(always)
+priv fn two_corners(a: [u8], b: [u8], p: u64, q: u64) -> u64 {
+    let v = std.bytes.load_u16_le(a, p).to_u64() | (std.bytes.load_u16_le(b, p).to_u64() << 16)
+    let w = std.bytes.load_u16_le(a, q).to_u64() | (std.bytes.load_u16_le(b, q).to_u64() << 16)
+    v | (w << 32)
+}
+
+/// The same for bytes. Results are in the low byte of each lane.
+@inline(always)
+priv fn bilinear1(a: [u8], b: [u8], at: [u64; 8], fx: simd<f32, 8>, fy: simd<f32, 8>, limit: f32) -> (simd<u32, 8>, u32) {
+    let v = u64_as_u32(std.simd.u64x4.from_array([
+        two_corners(a, b, at[0], at[1]), two_corners(a, b, at[2], at[3]), two_corners(a, b, at[4], at[5]), two_corners(a, b, at[6], at[7]),
+    ]))
+    let (r, m) = floor_mix(mix(mix(byte_lane(v, 0), byte_lane(v, 8), fx), mix(byte_lane(v, 16), byte_lane(v, 24), fx), fy))
+    if !(m > std.simd.f32x8.splat(limit)).any() { return (r, 0) }
+    (r, doubt_bilinear1(own(m), v | std.simd.u32x8.splat(0), own(fx), own(fy)))
+}
+
+/// The four bicubic weights for a fraction, from Pillow's polynomial (a = -1).
+@inline(always)
+priv fn cubic_weights(d: simd<f32, 8>) -> [simd<f32, 8>; 4] {
+    let one = std.simd.f32x8.splat(1.0)
+    let two = std.simd.f32x8.splat(2.0)
+    let dd = d * d
+    // -d + 2d^2 - d^3, 1 - 2d^2 + d^3, d + d^2 - d^3, -d^2 + d^3
+    [std.simd.f32x8.fma(dd, two - d, -d), std.simd.f32x8.fma(dd, d - two, one), std.simd.f32x8.fma(dd, one - d, d), dd * (d - one)]
+}
+
+/// Weight `n` of two pixels, each over four channels: pixel `k` in the low half, `k + 4` in the high.
+@inline(always)
+priv fn spread2(w: simd<f32, 8>, k: u64) -> simd<f32, 8> {
+    let a = w.to_array()
+    std.simd.f32x8.from_array([a[k], a[k], a[k], a[k], a[k + 4], a[k + 4], a[k + 4], a[k + 4]])
+}
+
+/// One row of two bicubic windows, one window a half.
+@inline(always)
+priv fn two_rows(row: [u8], p: u64, q: u64) -> simd<u8, 32> { join16(std.simd.u8x16.load(row, p), std.simd.u8x16.load(row, q)) }
+
+/// Column `4 * from` of two window rows as floats, a channel per lane.
+@inline(always)
+priv fn column(v: simd<u8, 32>, from: u8) -> simd<f32, 8> {
+    let (a, b, c, d) = (from, from + 1, from + 2, from + 3)
+    let pick = std.simd.u8x32.from_array([
+        a, 16, 16, 16, b, 16, 16, 16, c, 16, 16, 16, d, 16, 16, 16, a, 16, 16, 16, b, 16, 16, 16, c, 16, 16, 16, d, 16, 16, 16,
+    ])
+    u8_as_i32(std.simd.u8x32.swizzle(v, pick)).to_f32()
+}
+
+/// Bicubic samples `k` and `k + 4`, a channel per lane. Keeping one of them in each half of every vector
+/// means no shuffle has to cross halves: those can only run on one port, and there would be 40.
+@inline(always)
+priv fn cubic_two(a: [u8], b: [u8], c: [u8], d: [u8], at: [u64; 8], wx: [simd<f32, 8>; 4], wy: [simd<f32, 8>; 4], k: u64) -> (simd<u32, 8>, simd<f32, 8>) {
+    let (p, q) = (at[k], at[k + 4])
+    let (ra, rb, rc, rd) = (two_rows(a, p, q), two_rows(b, p, q), two_rows(c, p, q), two_rows(d, p, q))
+    let (wa, wb, wc, wd) = (spread2(wy[0], k), spread2(wy[1], k), spread2(wy[2], k), spread2(wy[3], k))
+    let sum = down_column(ra, rb, rc, rd, wa, wb, wc, wd, 0) * spread2(wx[0], k)
+    sum = std.simd.f32x8.fma(down_column(ra, rb, rc, rd, wa, wb, wc, wd, 4), spread2(wx[1], k), sum)
+    sum = std.simd.f32x8.fma(down_column(ra, rb, rc, rd, wa, wb, wc, wd, 8), spread2(wx[2], k), sum)
+    let (r, m) = floor_byte(std.simd.f32x8.fma(down_column(ra, rb, rc, rd, wa, wb, wc, wd, 12), spread2(wx[3], k), sum))
+    ((r & std.simd.u32x8.splat(255)) << std.simd.u32x8.splat(k.to_u32() * 8), m)
+}
+
+/// One column of two windows, summed over the rows.
+@inline(always)
+priv fn down_column(
+    a: simd<u8, 32>, b: simd<u8, 32>, c: simd<u8, 32>, d: simd<u8, 32>,
+    wa: simd<f32, 8>, wb: simd<f32, 8>, wc: simd<f32, 8>, wd: simd<f32, 8>, from: u8,
+) -> simd<f32, 8> {
+    let sum = std.simd.f32x8.fma(column(b, from), wb, column(a, from) * wa)
+    std.simd.f32x8.fma(column(d, from), wd, std.simd.f32x8.fma(column(c, from), wc, sum))
+}
+
+@inline(always)
+priv fn u8_as_i32(v: simd<u8, 32>) -> simd<i32, 8> {
+    let t = [0u8; 32]
+    v.store(mut t, 0)
+    std.simd.i32x8.load(t, 0)
+}
+
+/// Bicubic samples of 4-byte pixels, packed, with marks for the doubtful ones. `a` to `d` are the source
+/// from each row of a window on, and `at` holds the offsets of the upper left pixels.
+@inline(always)
+priv fn bicubic4(a: [u8], b: [u8], c: [u8], d: [u8], at: [u64; 8], fx: simd<f32, 8>, fy: simd<f32, 8>, keep: u32, limit: f32) -> (simd<u32, 8>, u32) {
+    let wx = cubic_weights(fx)
+    let wy = cubic_weights(fy)
+    let (p, mp) = cubic_two(a, b, c, d, at, wx, wy, 0)
+    let (q, mq) = cubic_two(a, b, c, d, at, wx, wy, 1)
+    let (r, mr) = cubic_two(a, b, c, d, at, wx, wy, 2)
+    let (s, ms) = cubic_two(a, b, c, d, at, wx, wy, 3)
+    // Lanes are channels and bytes are pixels: turn that around.
+    let v = u8_as_u32(std.simd.u8x32.swizzle(u32_as_u8(p | q | r | s), std.simd.u8x32.from_array([
+        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15, 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+    ])))
+    // RGB has a fourth channel of 255s that nobody asked for. Doubts about it don't count.
+    let most = std.simd.f32x8.max(std.simd.f32x8.max(mp, mq), std.simd.f32x8.max(mr, ms))
+    let asked = if keep >> 24 == 0 { 0x77u32 } else { 0xffu32 }
+    if ((most > std.simd.f32x8.splat(limit)).bitmask() & asked) == 0 { return (v, 0) }
+    (v, doubt_bicubic4(own(mp), own(mq), own(mr), own(ms), a, b, c, d, [at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7]], own(fx), own(fy)) & (asked * 0x0101_0101))
+}
+
+/// Bicubic samples of bytes.
+@inline(always)
+priv fn bicubic1(a: [u8], b: [u8], c: [u8], d: [u8], at: [u64; 8], fx: simd<f32, 8>, fy: simd<f32, 8>, limit: f32) -> (simd<u32, 8>, u32) {
+    let wx = cubic_weights(fx)
+    let wy = cubic_weights(fy)
+    let (va, vb, vc, vd) = (fours(a, at), fours(b, at), fours(c, at), fours(d, at))
+    let sum = row_of_four(va, wx) * wy[0]
+    sum = std.simd.f32x8.fma(row_of_four(vb, wx), wy[1], sum)
+    sum = std.simd.f32x8.fma(row_of_four(vc, wx), wy[2], sum)
+    sum = std.simd.f32x8.fma(row_of_four(vd, wx), wy[3], sum)
+    let (r, m) = floor_byte(sum)
+    if !(m > std.simd.f32x8.splat(limit)).any() { return (r, 0) }
+    (r, doubt_bicubic1(own(m), va | std.simd.u32x8.splat(0), vb | std.simd.u32x8.splat(0), vc | std.simd.u32x8.splat(0), vd | std.simd.u32x8.splat(0), own(fx), own(fy)))
+}
+
+/// The four bytes at each of eight offsets.
+@inline(always)
+priv fn fours(row: [u8], at: [u64; 8]) -> simd<u32, 8> {
+    std.simd.u32x8.from_array([
+        std.bytes.load_u32_le(row, at[0]), std.bytes.load_u32_le(row, at[1]), std.bytes.load_u32_le(row, at[2]), std.bytes.load_u32_le(row, at[3]),
+        std.bytes.load_u32_le(row, at[4]), std.bytes.load_u32_le(row, at[5]), std.bytes.load_u32_le(row, at[6]), std.bytes.load_u32_le(row, at[7]),
+    ])
+}
+
+@inline(always)
+priv fn row_of_four(v: simd<u32, 8>, w: [simd<f32, 8>; 4]) -> simd<f32, 8> {
+    let row = std.simd.f32x8.fma(byte_lane(v, 0), w[0], byte_lane(v, 8) * w[1])
+    std.simd.f32x8.fma(byte_lane(v, 24), w[3], std.simd.f32x8.fma(byte_lane(v, 16), w[2], row))
+}
+
+@inline(always)
+pub fn u8_as_u32(v: simd<u8, 32>) -> simd<u32, 8> {
+    let t = [0u8; 32]
+    v.store(mut t, 0)
+    std.simd.u32x8.load(t, 0)
+}
+
+/// Puts eight packed results into the output, keeping bytes the mode doesn't have.
+@inline(always)
+priv fn put8(v: simd<u32, 8>, t: Warp, mut row: [u8], i: u64) {
+    let p = v
+    if t.px == 1 {
+        let b = u8_as_u32(std.simd.u8x32.swizzle(u32_as_u8(p), std.simd.u8x32.from_array([
+            0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12,
+        ]))).to_array()
+        std.bytes.store_u64_le_slice(mut row, i, b[0].to_u64() | (b[4].to_u64() << 32))
+        return
+    }
+    if t.gray {
+        p = u8_as_u32(std.simd.u8x32.swizzle(u32_as_u8(p), std.simd.u8x32.from_array([
+            0, 0, 0, 3, 4, 4, 4, 7, 8, 8, 8, 11, 12, 12, 12, 15, 0, 0, 0, 3, 4, 4, 4, 7, 8, 8, 8, 11, 12, 12, 12, 15,
+        ])))
+    } else if t.keep != std.u32.MAX {
+        p = p & std.simd.u32x8.splat(t.keep)
+        if !t.fresh { p = p | (std.simd.u32x8.load(row, i * 4) & std.simd.u32x8.splat(~t.keep)) }
+    }
+    p.store(mut row, i * 4)
+}
+
+/// Pixels `lo..hi` of output row `j` of a byte image. Only pixels near the source's edges go one at a
+/// time. `spots` is room for [[track]].
+@inline(always)
+priv fn fast_span(src: [u8], t: Warp, s: Steps, j: u64, lo: u64, hi: u64, px: u64, cubic: bool, bands: u32, mapped: bool, mut spots: [u8], mut row: [u8]) {
+    let stride = t.w * px
+    let y = j.to_f64() + 0.5
+    let (first, end) = if mapped { (lo, hi) } else { interior(t, s, y, lo, hi) }
+    if end - first < 8 { exact_span(src, t, j, lo, hi, cubic, mut row); return }
+    if lo < first { exact_span(src, t, j, lo, first, cubic, mut row) }
+    if end < hi { exact_span(src, t, j, end, hi, cubic, mut row) }
+    track(t, s, y, first, end, cubic, mapped, mut spots)
+    // The source from each row of a window on, all cut to one length: an offset checked against one is
+    // good for the others, which leaves one bounds check a window.
+    let n = src.len() - stride * (if cubic { 3 } else { 1 })
+    let (a, b) = (src[0..n], src[stride..stride + n])
+    let (c, d) = if cubic { (src[stride * 2..stride * 2 + n], src[stride * 3..stride * 3 + n]) } else { (a, b) }
+    let asked = if px == 1 { std.u32.MAX } else { channel_bits(t.keep) * 0x1111_1111 }
+    let limit = if s.exact { 1.0f32 } else { LIMIT }
+    for k in 0..(end - first + 7) / 8 {
+        let i = std.num.min(first + k * 8, end - 8)
+        let spot = spots[k * TRACK..k * TRACK + TRACK]
+        if mapped && std.bytes.load_u32_le(spot, 0) == ASTRAY {
+            edge_block(src, t, j, i, cubic, mut row)
+            continue
+        }
+        let at = [
+            offset(spot, 0), offset(spot, 4), offset(spot, 8), offset(spot, 12),
+            offset(spot, 16), offset(spot, 20), offset(spot, 24), offset(spot, 28),
+        ]
+        let (fx, fy) = (std.simd.f32x8.load(spot, 32), std.simd.f32x8.load(spot, 64))
+        let (v, marks) = if px == 4 {
+            if cubic { bicubic4(a, b, c, d, at, fx, fy, t.keep, limit) } else { bilinear4(a, b, at, fx, fy, bands, limit) }
+        } else if cubic { bicubic1(a, b, c, d, at, fx, fy, limit) } else { bilinear1(a, b, at, fx, fy, limit) }
+        put8(v, t, mut row, i)
+        let left = marks & asked
+        while left != 0 {
+            let q = left.trailing_zeros() / 4
+            left = left & ~(15u32 << (q * 4))
+            redo_one([a, b, c, d], t, j, i + q.to_u64(), cubic, mut row)
+        }
+    }
+}
+
+@inline(always)
+priv fn offset(spot: [u8], i: u64) -> u64 { std.bytes.load_u32_le(spot, i).to_u64() }
+
+/// Eight pixels of which some window leaves the source.
+priv fn edge_block(src: [u8], t: Warp, j: u64, i: u64, cubic: bool, mut row: [u8]) {
+    for k in [i, i + 4] {
+        if any_inside(t, j, k) { exact_span(src, t, j, k, k + 4, cubic, mut row) }
+        else if t.fill { clear(mut row[k * t.px..(k + 4) * t.px]) }
+    }
+}
+
+/// Picks the kernel for one stretch of a row, so that the choice stays out of the loops.
+pub fn blend_bytes(src: [u8], t: Warp, s: Steps, j: u64, lo: u64, hi: u64, cubic: bool, mut spots: [u8], mut row: [u8]) {
+    if t.w < 4 || t.h < 4 { exact_span(src, t, j, lo, hi, cubic, mut row) }
+    else if t.method != 0 { blend_mapped(src, t, s, j, lo, hi, cubic, mut spots, mut row) }
+    else if t.px == 1 { if cubic { fast_span(src, t, s, j, lo, hi, 1, true, 1, false, mut spots, mut row) } else { fast_span(src, t, s, j, lo, hi, 1, false, 1, false, mut spots, mut row) } }
+    else if cubic { fast_span(src, t, s, j, lo, hi, 4, true, 4, false, mut spots, mut row) }
+    else if t.keep == 0x00ff_ffff { fast_span(src, t, s, j, lo, hi, 4, false, 3, false, mut spots, mut row) }
+    else { fast_span(src, t, s, j, lo, hi, 4, false, 4, false, mut spots, mut row) }
+}
+
+@inline(never)
+priv fn blend_mapped(src: [u8], t: Warp, s: Steps, j: u64, lo: u64, hi: u64, cubic: bool, mut spots: [u8], mut row: [u8]) {
+    if t.px == 1 { if cubic { fast_span(src, t, s, j, lo, hi, 1, true, 1, true, mut spots, mut row) } else { fast_span(src, t, s, j, lo, hi, 1, false, 1, true, mut spots, mut row) } }
+    else if cubic { fast_span(src, t, s, j, lo, hi, 4, true, 4, true, mut spots, mut row) }
+    else if t.keep == 0x00ff_ffff { fast_span(src, t, s, j, lo, hi, 4, false, 3, true, mut spots, mut row) }
+    else { fast_span(src, t, s, j, lo, hi, 4, false, 4, true, mut spots, mut row) }
+}

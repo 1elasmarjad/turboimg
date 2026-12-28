@@ -1,0 +1,361 @@
+/// Shrinking by whole factors: every output byte is the rounded average of a box of source bytes.
+///
+/// Pillow computes `(sum + n / 2) * (2^32 / 256n) >> 24`, and so does this. Sums run through
+/// `usdot` with weights of one, which adds four bytes per lane at once; the weights past the end of a
+/// box are zero, so any width works.
+namespace turboimg.geo
+
+/// The source box and the factors. `left` and `top` are in pixels.
+pub struct Reduction {
+    pub w: u64
+    pub h: u64
+    pub left: u64
+    pub top: u64
+    pub box_w: u64
+    pub box_h: u64
+    pub xs: u64
+    pub ys: u64
+}
+
+pub fn Reduction.out_w(r: Reduction) -> u64 { (r.box_w - 1) / r.xs + 1 }
+pub fn Reduction.out_h(r: Reduction) -> u64 { (r.box_h - 1) / r.ys + 1 }
+
+/// Pillow divides in single precision, with a 32-bit divisor.
+@overflow(wrap)
+priv fn share(n: u32) -> u32 {
+    let scaled: u32 = n * 256
+    (4294967296.0f32 / scaled.to_f32()).to_u32()
+}
+
+/// How sums over `n` pixels turn into averages.
+@derive(Copy)
+priv struct Mean { half: u32, by: u32 }
+
+@overflow(wrap)
+priv fn mean(cols: u64, rows: u64) -> Mean {
+    let n = (cols * rows).to_u32()
+    Mean { half: n / 2, by: share(n) }
+}
+
+/// One output pixel, a byte at a time. Used where a vector load could run off the end.
+@overflow(wrap)
+priv fn cell_slow(src: [u8], at: u64, stride: u64, px: u64, cols: u64, rows: u64, m: Mean, mut dst: [u8], to: u64) {
+    for c in 0..px {
+        let sum: u32 = m.half
+        for y in 0..rows {
+            for x in 0..cols { sum += src[at + y * stride + x * px + c].to_u32() }
+        }
+        dst[to + c] = ((sum * m.by) >> 24).to_u8()
+    }
+}
+
+/// Weights for each 16-byte step across a box of `n` bytes: ones, then zeros past the end.
+priv fn ones(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.filled((n + 15) / 16 * 16, 0)
+    for i in 0..n { v[i] = 1 }
+    v
+}
+
+@inline(always)
+priv fn signed(v: simd<u8, 16>) -> simd<i8, 16> {
+    let b = [0u8; 16]
+    v.store(mut b, 0)
+    std.simd.i8x16.load(b, 0)
+}
+
+/// Sums each channel of `cols` 4-byte pixels over `rows` rows.
+@inline(always)
+@overflow(wrap)
+priv fn box_sum4(src: [u8], at: u64, stride: u64, rows: u64, steps: u64, tail: simd<i8, 16>) -> simd<i32, 4> {
+    let by_channel = std.simd.u8x16.from_array([0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15])
+    let one = std.simd.i8x16.splat(1)
+    let sum = std.simd.i32x4.splat(0)
+    let p = at
+    for y in 0..rows {
+        for k in 0..steps - 1 { sum = std.simd.u8x16.usdot(sum, std.simd.u8x16.swizzle(std.simd.u8x16.load(src, p + k * 16), by_channel), one) }
+        sum = std.simd.u8x16.usdot(sum, std.simd.u8x16.swizzle(std.simd.u8x16.load(src, p + (steps - 1) * 16), by_channel), tail)
+        p += stride
+    }
+    sum
+}
+
+@inline(always)
+priv fn as_u32x8(a: simd<i32, 4>, b: simd<i32, 4>) -> simd<u32, 8> {
+    let t = [0u8; 32]
+    a.store(mut t, 0)
+    b.store(mut t, 16)
+    std.simd.u32x8.load(t, 0)
+}
+
+@inline(always)
+priv fn u32_as_u8(v: simd<u32, 8>) -> simd<u8, 32> {
+    let t = [0u8; 32]
+    v.store(mut t, 0)
+    std.simd.u8x32.load(t, 0)
+}
+
+/// Averages of eight sums, one byte in the low end of each lane.
+@inline(always)
+@overflow(wrap)
+priv fn average8(sum: simd<u32, 8>, m: Mean) -> simd<u32, 8> {
+    ((sum + std.simd.u32x8.splat(m.half)) * std.simd.u32x8.splat(m.by)) >> std.simd.u32x8.splat(24)
+}
+
+@inline(always)
+priv fn row4(src: [u8], at: u64, stride: u64, xs: u64, rows: u64, m: Mean, keep: u32, mut dst: [u8]) {
+    let n = dst.len() / 4
+    let steps = (xs + 3) / 4
+    let mask = [0u8; 16]
+    for c in 0..4 { for k in 0..xs - (steps - 1) * 4 { mask[c * 4 + k] = 1 } }
+    let tail = signed(std.simd.u8x16.load(mask, 0))
+    let to_bytes = std.simd.u8x32.from_array([
+        0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12,
+    ])
+    let both = (keep.to_u64() << 32) | keep.to_u64()
+    let x: u64 = 0
+    // The last row's vectors must end inside the image.
+    let reach = at + (rows - 1) * stride + steps * 16
+    while x + 2 <= n && reach + (x + 1) * xs * 4 <= src.len() {
+        let a = box_sum4(src, at + x * xs * 4, stride, rows, steps, tail)
+        let b = box_sum4(src, at + (x + 1) * xs * 4, stride, rows, steps, tail)
+        let v = std.simd.u8x32.swizzle(u32_as_u8(average8(as_u32x8(a, b), m)), to_bytes)
+        let t = [0u8; 32]
+        v.store(mut t, 0)
+        let lo = std.bytes.load_u32_le(t, 0).to_u64()
+        let hi = std.bytes.load_u32_le(t, 16).to_u64()
+        std.bytes.store_u64_le_slice(mut dst, x * 4, (lo | (hi << 32)) & both)
+        x += 2
+    }
+    while x < n {
+        cell_slow(src, at + x * xs * 4, stride, 4, xs, rows, m, mut dst, x * 4)
+        std.bytes.store_u32_le_slice(mut dst, x * 4, std.bytes.load_u32_le(dst, x * 4) & keep)
+        x += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn box_sum1(src: [u8], at: u64, stride: u64, rows: u64, steps: u64, tail: simd<i8, 16>) -> simd<i32, 4> {
+    let one = std.simd.i8x16.splat(1)
+    let sum = std.simd.i32x4.splat(0)
+    let p = at
+    for y in 0..rows {
+        for k in 0..steps - 1 { sum = std.simd.u8x16.usdot(sum, std.simd.u8x16.load(src, p + k * 16), one) }
+        sum = std.simd.u8x16.usdot(sum, std.simd.u8x16.load(src, p + (steps - 1) * 16), tail)
+        p += stride
+    }
+    sum
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn row1(src: [u8], at: u64, stride: u64, xs: u64, rows: u64, m: Mean, mut dst: [u8]) {
+    let n = dst.len()
+    let steps = (xs + 15) / 16
+    let tail = signed(std.simd.u8x16.load(ones(xs).view_of(), (steps - 1) * 16))
+    let x: u64 = 0
+    let reach = at + (rows - 1) * stride + steps * 16
+    while x + 8 <= n && reach + (x + 7) * xs <= src.len() {
+        let v = [std.simd.i32x4.splat(0); 8]
+        for i in 0..8 { v[i] = box_sum1(src, at + (x + i) * xs, stride, rows, steps, tail) }
+        let ab = as_i32x8(v[0], v[4]); let cd = as_i32x8(v[1], v[5])
+        let ef = as_i32x8(v[2], v[6]); let gh = as_i32x8(v[3], v[7])
+        let p = zip_lo32(ab, cd) + zip_hi32(ab, cd)
+        let q = zip_lo32(ef, gh) + zip_hi32(ef, gh)
+        let r = average8(i32_as_u32(zip_lo64(p, q) + zip_hi64(p, q)), m).to_array()
+        for i in 0..8 { dst[x + i] = r[i].to_u8() }
+        x += 8
+    }
+    while x < n {
+        cell_slow(src, at + x * xs, stride, 1, xs, rows, m, mut dst, x)
+        x += 1
+    }
+}
+
+@inline(always)
+priv fn as_i32x8(a: simd<i32, 4>, b: simd<i32, 4>) -> simd<i32, 8> {
+    let t = [0u8; 32]
+    a.store(mut t, 0)
+    b.store(mut t, 16)
+    std.simd.i32x8.load(t, 0)
+}
+
+@inline(always)
+priv fn i32_as_u32(v: simd<i32, 8>) -> simd<u32, 8> {
+    let t = [0u8; 32]
+    v.store(mut t, 0)
+    std.simd.u32x8.load(t, 0)
+}
+
+/// Whole boxes of one output row, 4-byte pixels. Constant sizes let the compiler unroll the box.
+priv fn boxes4(src: [u8], at: u64, stride: u64, xs: u64, rows: u64, m: Mean, keep: u32, mut dst: [u8]) {
+    if xs == 2 && rows == 2 { halve4(src, at, stride, keep, mut dst) }
+    else if xs == 4 && rows == 4 { row4(src, at, stride, 4, 4, m, keep, mut dst) }
+    else if xs == 3 && rows == 3 { row4(src, at, stride, 3, 3, m, keep, mut dst) }
+    else if xs <= 4 { row4(src, at, stride, xs, rows, m, keep, mut dst) }
+    else if xs <= 8 { row4(src, at, stride, xs, rows, m, keep, mut dst) }
+    else { row4(src, at, stride, xs, rows, m, keep, mut dst) }
+}
+
+priv fn boxes1(src: [u8], at: u64, stride: u64, xs: u64, rows: u64, m: Mean, mut dst: [u8]) {
+    if xs == 2 && rows == 2 { halve1(src, at, stride, mut dst) }
+    else if xs == 4 && rows == 4 { quarter1(src, at, stride, mut dst) }
+    else if xs <= 16 { row1(src, at, stride, xs, rows, m, mut dst) }
+    else { row1(src, at, stride, xs, rows, m, mut dst) }
+}
+
+/// 2x2 boxes of 4-byte pixels, 8 at a time.
+@overflow(wrap)
+priv fn halve4(src: [u8], at: u64, stride: u64, keep: u32, mut dst: [u8]) {
+    let n = dst.len() / 4
+    let a = src[at..at + n * 8]
+    let b = src[at + stride..at + stride + n * 8]
+    let mask = i32_as_u8(std.simd.i32x8.splat(keep.to_i32()))
+    let blocks = n / 8
+    for i in 0..blocks {
+        let (e0, o0) = split_add(std.simd.u16x16.load(a, i * 64), std.simd.u16x16.load(b, i * 64))
+        let (e1, o1) = split_add(std.simd.u16x16.load(a, i * 64 + 32), std.simd.u16x16.load(b, i * 64 + 32))
+        let v = quarter_of(side_by_side(e0, e1)) | (quarter_of(side_by_side(o0, o1)) << std.simd.u16x16.splat(8))
+        // Pixels are in the order 0 1 4 5 | 2 3 6 7 in 64-bit pairs.
+        let q = u16_as_u64(v).to_array()
+        (u64_as_u8(std.simd.u64x4.from_array([q[0], q[2], q[1], q[3]])) & mask).store(mut dst, i * 32)
+    }
+    let two = Mean { half: 2, by: share(4) }
+    for x in blocks * 8..n {
+        cell_slow(src, at + x * 8, stride, 4, 2, 2, two, mut dst, x * 4)
+        std.bytes.store_u32_le_slice(mut dst, x * 4, std.bytes.load_u32_le(dst, x * 4) & keep)
+    }
+}
+
+/// Sums of two rows: channels 0 and 2 of every pixel, then 1 and 3.
+@inline(always)
+@overflow(wrap)
+priv fn split_add(a: simd<u16, 16>, b: simd<u16, 16>) -> (simd<u16, 16>, simd<u16, 16>) {
+    let m = std.simd.u16x16.splat(255)
+    let e = std.simd.u16x16.splat(8)
+    ((a & m) + (b & m), (a >> e) + (b >> e))
+}
+
+/// Adds neighbouring pixels (32-bit lanes) of `a`, and of `b`.
+@inline(always)
+@overflow(wrap)
+priv fn side_by_side(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> {
+    let x = u16_as_u32(a).to_array(); let y = u16_as_u32(b).to_array()
+    let even = std.simd.u32x8.from_array([x[0], x[2], y[0], y[2], x[4], x[6], y[4], y[6]])
+    let odd = std.simd.u32x8.from_array([x[1], x[3], y[1], y[3], x[5], x[7], y[5], y[7]])
+    u32_as_u16(even) + u32_as_u16(odd)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn quarter_of(v: simd<u16, 16>) -> simd<u16, 16> { (v + std.simd.u16x16.splat(2)) >> std.simd.u16x16.splat(2) }
+
+@inline(always)
+pub fn u16_as_u32(v: simd<u16, 16>) -> simd<u32, 8> {
+    let t = [0u8; 32]
+    v.store(mut t, 0)
+    std.simd.u32x8.load(t, 0)
+}
+
+@inline(always)
+pub fn u32_as_u16(v: simd<u32, 8>) -> simd<u16, 16> {
+    let t = [0u8; 32]
+    v.store(mut t, 0)
+    std.simd.u16x16.load(t, 0)
+}
+
+@inline(always)
+pub fn u16_as_u64(v: simd<u16, 16>) -> simd<u64, 4> {
+    let t = [0u8; 32]
+    v.store(mut t, 0)
+    std.simd.u64x4.load(t, 0)
+}
+
+@inline(always)
+pub fn u64_as_u8(v: simd<u64, 4>) -> simd<u8, 32> {
+    let t = [0u8; 32]
+    v.store(mut t, 0)
+    std.simd.u8x32.load(t, 0)
+}
+
+/// 2x2 boxes of bytes, 32 at a time.
+@overflow(wrap)
+priv fn halve1(src: [u8], at: u64, stride: u64, mut dst: [u8]) {
+    let n = dst.len()
+    let a = src[at..at + n * 2]
+    let b = src[at + stride..at + stride + n * 2]
+    let blocks = n / 32
+    for i in 0..blocks {
+        let (e0, o0) = split_add(std.simd.u16x16.load(a, i * 64), std.simd.u16x16.load(b, i * 64))
+        let (e1, o1) = split_add(std.simd.u16x16.load(a, i * 64 + 32), std.simd.u16x16.load(b, i * 64 + 32))
+        let v = quarter_of(e0 + o0) | (quarter_of(e1 + o1) << std.simd.u16x16.splat(8))
+        let s = std.simd.u8x32.swizzle(u16_as_u8(v), std.simd.u8x32.from_array([
+            0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15, 0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15,
+        ]))
+        let q = u8_as_u64(s).to_array()
+        std.simd.u64x4.from_array([q[0], q[2], q[1], q[3]]).store(mut dst, i * 32)
+    }
+    let two = Mean { half: 2, by: share(4) }
+    for x in blocks * 32..n { cell_slow(src, at + x * 2, stride, 1, 2, 2, two, mut dst, x) }
+}
+
+@inline(always)
+pub fn u16_as_u8(v: simd<u16, 16>) -> simd<u8, 32> {
+    let t = [0u8; 32]
+    v.store(mut t, 0)
+    std.simd.u8x32.load(t, 0)
+}
+
+@inline(always)
+pub fn u8_as_u64(v: simd<u8, 32>) -> simd<u64, 4> {
+    let t = [0u8; 32]
+    v.store(mut t, 0)
+    std.simd.u64x4.load(t, 0)
+}
+
+/// 4x4 boxes of bytes, 8 at a time.
+@overflow(wrap)
+priv fn quarter1(src: [u8], at: u64, stride: u64, mut dst: [u8]) {
+    let n = dst.len()
+    let one = std.simd.i8x32.splat(1)
+    let blocks = n / 8
+    let rows = src[at..at + stride * 3 + n * 4]
+    for i in 0..blocks {
+        let sum = std.simd.i32x8.splat(8)
+        for y in 0..4 { sum = std.simd.u8x32.usdot(sum, std.simd.u8x32.load(rows, y * stride + i * 32), one) }
+        let r = (sum >> std.simd.i32x8.splat(4)).to_array()
+        for k in 0..8 { dst[i * 8 + k] = r[k].to_u8() }
+    }
+    let m = mean(4, 4)
+    for x in blocks * 8..n { cell_slow(src, at + x * 4, stride, 1, 4, 4, m, mut dst, x) }
+}
+
+/// Reduces a box of a byte image of `px` 1 or 4. `keep` clears channels Pillow writes as zero, which it
+/// does for whole boxes only: partial ones at the right and bottom edges average all four bytes.
+pub fn reduce_bytes(src: [u8], r: Reduction, px: u64, keep: u32, mut dst: [u8]) needs { std.tasks.Tasks } {
+    let stride = r.w * px
+    let out_w = r.out_w()
+    let pitch = out_w * px
+    let out_h = r.out_h()
+    let whole = r.box_w / r.xs
+    let spare = r.box_w - whole * r.xs
+    let full = r.box_h / r.ys
+    let origin = r.top * stride + r.left * px
+    let (xs, ys, tall) = (r.xs, r.ys, r.box_h)
+    let cost = r.box_h * r.box_w * px / 36 + out_h * out_w / 8
+    let rows = rows_each(out_h, cost, 3, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst[0..pitch * out_h], rows * pitch) { c, mut band =>
+        for i in 0..band.len() / pitch {
+            let y = c * rows + i
+            let deep = if y < full { ys } else { tall - full * ys }
+            let mask = if y < full { keep } else { std.u32.MAX }
+            let at = origin + y * ys * stride
+            if whole > 0 {
+                let (from, to) = (i * pitch, i * pitch + whole * px)
+                if px == 4 { boxes4(src, at, stride, xs, deep, mean(xs, deep), mask, mut band[from..to]) }
+                else { boxes1(src, at, stride, xs, deep, mean(xs, deep), mut band[from..to]) }
+            }
+            if spare > 0 { cell_slow(src, at + whole * xs * px, stride, px, spare, deep, mean(spare, deep), mut band, i * pitch + whole * px) }
+        }
+    }
+}
