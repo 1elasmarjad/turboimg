@@ -80,6 +80,11 @@ class ImagingCore:
         return self.linesize * self.ysize
 
     @property
+    def swapped(self) -> bool:
+        """Whether 16-bit pixels are stored high byte first."""
+        return self.mode == "I;16B"
+
+    @property
     def rptr(self) -> int:
         """Address for reading."""
         return self.buf.ptr

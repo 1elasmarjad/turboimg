@@ -15,29 +15,18 @@ from struct import Struct, error as struct_error
 from . import font, path
 from .cargs import parse
 from .ink import getink
-from .native import _dll, check
+from .native import as_pointer, as_size, check, quick
 from .path import Outline, Path, failed, flatten, packed
 
-# Drawing holds the GIL, as in Pillow: two threads drawing on one image never interleave. Pointers
-# and lengths are `from_param` results, which ctypes passes on as they are; anything else, argtypes
-# included, costs a conversion on every call.
-_gil = ctypes.PyDLL(None, handle=_dll._handle)
-_shape = _gil.ti_draw_shape
-_arc = _gil.ti_draw_arc
-_path = _gil.ti_draw_path
-_list = _gil.ti_draw_list
-_edges = _gil.ti_draw_edges
-_through = _gil.ti_draw_stencil
-for _f in (_shape, _arc, _path, _list, _edges, _through):
-    _f.restype = ctypes.c_int
-del _f
+# Drawing holds the GIL, as in Pillow: two threads drawing on one image never interleave.
+_shape, _arc, _path, _list, _edges, _through = (
+    quick(f"ti_draw_{n}") for n in ("shape", "arc", "path", "list", "edges", "stencil"))
 
 _from_bytes = int.from_bytes
 _pack = Struct("<4d4i").pack
 _mask_pack = Struct("<QqqiIII").pack
 _target = Struct("<QII").pack
-_size_t = ctypes.c_size_t.from_param
-_pointer = ctypes.c_void_p.from_param
+_size_t, _pointer = as_size, as_pointer
 _SIZES = [_size_t(n) for n in range(256)]
 _ZERO = _SIZES[0]
 
