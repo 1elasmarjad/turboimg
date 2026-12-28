@@ -4,18 +4,16 @@
 /// into place later. A restart marker starts a new piece, because the bits before it are padded to a byte.
 namespace turboimg.jpeg_encode
 
-/// A region of 64-bit words: how many pieces, whether it ran out of room, two words per piece (where it
-/// starts, with the top bit set if a restart marker comes first, and its length in bits), then the bits.
-@derive(Copy)
-pub struct BitRoom {
-    len: u64,
-    pieces: u64,
-}
-
+/// The bits of one scan in one strip: how many pieces, whether it ran out of room, two words per piece
+/// (where it starts, with the top bit set if a restart marker comes first, and its length in bits), room for
+/// `pieces` of those, then the bits.
+///
+/// A strip's region starts with a list: where in the region each scan's part is. Tokens and finished bytes
+/// are kept the same way.
 pub const AFTER_RESTART: u64 = 1 << 63
 
 @inline(always)
-pub fn bits_at(r: BitRoom) -> u64 { 2 + r.pieces * 2 }
+pub fn bits_at(pieces: u64) -> u64 { 2 + pieces * 2 }
 
 /// The writer's place: `n` bits wait at the top of `acc`, whole words go to `o`.
 @derive(Copy)
@@ -27,7 +25,7 @@ pub struct BitPen {
     piece: u64,
 }
 
-pub fn new_pen(r: BitRoom) -> BitPen { BitPen { acc: 0, n: 0, o: bits_at(r), start: bits_at(r), piece: 0 } }
+pub fn new_pen(pieces: u64) -> BitPen { BitPen { acc: 0, n: 0, o: bits_at(pieces), start: bits_at(pieces), piece: 0 } }
 
 /// Appends the low `len` bits of `v`; the rest of `v` must be zero, and `len` 1 to 32.
 @inline(always)
@@ -142,8 +140,8 @@ fn put_block(blk: [i16], mask: u64, table: u32, t: Codes, mut p: BitPen, mut out
 
 /// Codes MCU rows `r0..r1` with fixed tables.
 @overflow(wrap)
-pub fn write_strip(src: [u8], f: Frame, r0: u64, r1: u64, every: u64, t: Codes, room: BitRoom, mut out: [u64]) needs { turboimg.asm.Kernels } {
-    for i in 0..bits_at(room) { out[i] = 0 }
+pub fn write_strip(src: [u8], f: Frame, r0: u64, r1: u64, every: u64, t: Codes, pieces: u64, mut out: [u64]) needs { turboimg.asm.Kernels } {
+    for i in 0..bits_at(pieces) { out[i] = 0 }
     let b = new_bench(f)
     let order = mcu_order(f)
     let m = r0 * f.mcu_w
@@ -154,7 +152,7 @@ pub fn write_strip(src: [u8], f: Frame, r0: u64, r1: u64, every: u64, t: Codes, 
         pred = averages_before(src, f, r0, mut b)
     }
     let to_go = if every > 0 { every - m % every } else { 0xffff_ffff_ffff }
-    let p = new_pen(room)
+    let p = new_pen(pieces)
     for r in r0..r1 {
         let m0: u64 = 0
         while m0 < f.mcu_w {

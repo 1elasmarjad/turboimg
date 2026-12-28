@@ -169,8 +169,8 @@ fn dense_row(coefs: [i16], h: Header, p: Plan, k: u64, edge: bool, smooth: bool,
 
 /// MCU rows per band: enough bands to share out evenly, few enough that repeated chroma stays cheap.
 pub fn band_rows(mcu_h: u64, px: u64, width: u64) -> u64 {
-    if width <= 1 || px < 40_000 { return std.num.max(1, mcu_h) }
-    let bands = std.num.min(width * 2, px / 16_384 + 1)
+    if width <= 1 || px < 100_000 { return std.num.max(1, mcu_h) }
+    let bands = std.num.min(width * 2, px / 32_768 + 1)
     std.num.max(1, div_up(mcu_h, bands))
 }
 

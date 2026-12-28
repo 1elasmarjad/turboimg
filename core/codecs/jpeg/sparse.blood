@@ -100,8 +100,13 @@ fn zigzag_tables(p: Plan) -> [[i32; 128]; 4] {
     out
 }
 
-/// Renders the first `rows` rows. `dst` holds rows `stride` bytes apart.
-pub fn render_sparse(words: [u32], s: Sparse, h: Header, p: Plan, rows: u64, stride: u64, mut dst: [u8]) needs { std.tasks.Tasks, turboimg.asm.Kernels } {
+fn next_row(words: [u32], s: Sparse, second: [u64], l: Layers, h: Header, p: Plan, qs: [[i32; 128]; 4], k: u64, edge: bool, mut b: Batch, mut planes: [u8]) needs { turboimg.asm.Kernels } {
+    if l.on { layered_row(words, second, l, h, p, qs, k, edge, mut b, mut planes) } else { sparse_row(words, s, h, p, qs, k, edge, mut b, mut planes) }
+}
+
+/// Renders the first `rows` rows, from `l` if it is on and otherwise from `s`. `dst` holds rows `stride` bytes
+/// apart.
+pub fn render_sparse(words: [u32], s: Sparse, second: [u64], l: Layers, h: Header, p: Plan, rows: u64, stride: u64, mut dst: [u8]) needs { std.tasks.Tasks, turboimg.asm.Kernels } {
     let qs = zigzag_tables(p)
     let step = band_rows(h.mcu_h, p.w * p.h, std.tasks.Tasks.width())
     let end = std.num.min(dst.len(), rows * stride)
@@ -112,16 +117,16 @@ pub fn render_sparse(words: [u32], s: Sparse, h: Header, p: Plan, rows: u64, str
         let k1 = std.num.min(k0 + step, h.mcu_h)
         let done = k0 * p.rows
         let first = done
-        if p.context && k0 > 0 { sparse_row(words, s, h, p, qs, k0 - 1, true, mut bat, mut w.planes) }
+        if p.context && k0 > 0 { next_row(words, s, second, l, h, p, qs, k0 - 1, true, mut bat, mut w.planes) }
         for k in k0..k1 {
-            sparse_row(words, s, h, p, qs, k, false, mut bat, mut w.planes)
+            next_row(words, s, second, l, h, p, qs, k, false, mut bat, mut w.planes)
             let to = std.num.min(rows, if k + 1 == h.mcu_h { p.h } else { (k + 1) * p.rows - (if p.context { 1u64 } else { 0u64 }) })
             if to <= done { break }
             emit_rows(p, mut w, done, to, first, stride, mut band)
             done = to
         }
         if p.context && k1 < h.mcu_h && done < rows {
-            sparse_row(words, s, h, p, qs, k1, true, mut bat, mut w.planes)
+            next_row(words, s, second, l, h, p, qs, k1, true, mut bat, mut w.planes)
             emit_rows(p, mut w, done, done + 1, first, stride, mut band)
         }
     }

@@ -1,0 +1,175 @@
+/// Scans that add one bit to every known coefficient and announce new ones. They make up most of a
+/// progressive file, and nothing in them can be read ahead of time: how many bits a block takes depends on
+/// what earlier scans found there. So this has a hand-written kernel, and here is its Blood twin.
+///
+/// Both read the file's bits lowest first, from bytes turned around by `flip_bytes`.
+namespace turboimg.jpeg
+
+const SPECIAL: u32 = 0x8000
+const KIND_ZEROS: u32 = 1
+const KIND_BAD: u32 = 2
+const KIND_LONG: u32 = 3
+const LARGEST_AT: u32 = 1024
+const OFFSETS_AT: u32 = 1042
+const RANKS_AT: u32 = 1060
+
+/// The code table; `jpeg_refine.S` describes the entries.
+@derive(Copy)
+pub struct RefineCodes {
+    t: [u32; 1316],
+}
+
+/// What a symbol means, without the length of its code.
+fn meaning(sym: u32) -> u32 {
+    let zeros = sym >> 4
+    match sym & 15 {
+        1 => 1u32 << (zeros + 16),
+        0 => SPECIAL | (if zeros == 15 { KIND_ZEROS << 8 } else { zeros << 16 }),
+        _ => SPECIAL | (KIND_BAD << 8),
+    }
+}
+
+@overflow(wrap)
+fn with_length(entry: u32, l: u32) -> u32 { entry | l | (if (entry & SPECIAL) == 0 { (l + 1) << 8 } else { 0 }) }
+
+@overflow(wrap)
+pub fn refine_codes(c: Canonical) -> RefineCodes {
+    let r = RefineCodes { t: [SPECIAL | (KIND_LONG << 8); 1316] }
+    let codes = short_codes(c)
+    for w in 0..1024u32 {
+        let e = codes[w].to_u32()
+        if e != 0 { r.t[(w.reverse_bits() >> 22) & 1023] = with_length(meaning(e >> 8), e & 255) }
+    }
+    for l in 0..18u32 { r.t[LARGEST_AT + l] = c.maxcode[l].to_u32(); r.t[OFFSETS_AT + l] = c.valoff[l].to_u32() }
+    for i in 0..256u32 { r.t[RANKS_AT + i] = meaning(c.vals[i].to_u32()) }
+    r
+}
+
+/// Reverses the bits of every byte.
+@overflow(wrap)
+pub fn flip_bytes(mut b: [u8]) {
+    let half = [0u8, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15, 0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15]
+    let table = std.simd.u8x32.from_array(half)
+    let low = std.simd.u8x32.splat(15)
+    let i: u64 = 0
+    let end = b.len()
+    while i + 32 <= end {
+        let v = std.simd.u8x32.load_slice(b, i)
+        let a = table.swizzle(v & low)
+        let c = table.swizzle((v >> std.simd.u8x32.splat(4)) & low)
+        ((a << std.simd.u8x32.splat(4)) | c).store_slice(mut b, i)
+        i += 32
+    }
+    while i < end { b[i] = b[i].reverse_bits(); i += 1 }
+}
+
+/// The 57 bits or more at `bit`, first one lowest.
+@inline(always)
+@overflow(wrap)
+fn bits_at(bytes: [u8], bit: u64) -> u64 {
+    let p = bit >> 3
+    if bytes.len() < 8 || p > bytes.len() - 8 { return 0 }
+    std.bytes.load_u64_le(bytes, p) >> (bit & 7)
+}
+
+/// Gives each position in `to` the next bit of the file, and returns those that got a one.
+@inline(always)
+@overflow(wrap)
+fn deal(bytes: [u8], mut bit: u64, to: u64) -> u64 {
+    let left = to
+    let got: u64 = 0
+    let have: u64 = 0
+    let n: u64 = 0
+    while left != 0 {
+        if n == 0 { have = bits_at(bytes, bit); n = 56 }
+        got |= (left & (~left + 1)) & (~(have & 1) + 1)
+        have >>= 1
+        n -= 1
+        bit += 1
+        left &= left - 1
+    }
+    got
+}
+
+/// Reads one block. False if the bits make no sense.
+@inline(always)
+@overflow(wrap)
+fn refine_one(bytes: [u8], codes: RefineCodes, mut bit: u64, mut run: u64, band: u64, mut set: u64, mut neg: u64, mut added: u64) -> bool {
+    let known = set & band
+    let left = band
+    if run == 0 {
+        while left != 0 {
+            let window = bits_at(bytes, bit)
+            let e = codes.t[(window & 1023).to_u32()]
+            if (e & 0x8300) == (SPECIAL | (KIND_LONG << 8)) {
+                let code = window.to_u32().reverse_bits() >> 16
+                e = SPECIAL | (KIND_BAD << 8)
+                for l in 11..17u32 {
+                    let c = (code >> (16 - l)).to_i32()
+                    if c <= codes.t[LARGEST_AT + l].to_i32() {
+                        e = with_length(codes.t[RANKS_AT + ((c + codes.t[OFFSETS_AT + l].to_i32()).to_u32() & 255)], l)
+                        break
+                    }
+                }
+            }
+            let l = (e & 63).to_u64()
+            window >>= l
+            bit += l
+            let zeros: u64 = 15
+            if (e & SPECIAL) == 0 { zeros = (e >> 16).trailing_zeros().to_u64() } else {
+                let kind = (e >> 8) & 3
+                if kind == KIND_BAD { return false }
+                if kind == 0 {
+                    // The end of this block and maybe of many more: a one, then the count's lower bits.
+                    run = 1
+                    for _ in 0..e >> 16 & 15 { run = run * 2 + (window & 1); window >>= 1; bit += 1 }
+                    break
+                }
+            }
+            // The symbol lands on the zero after the next `zeros` of them; known values on the way get a bit.
+            let free = left & ~known
+            for _ in 0..zeros { free &= free - 1 }
+            if free == 0 { return false }
+            let to = free & (~free + 1)
+            if (e & SPECIAL) == 0 {
+                bit += 1
+                if (window & 1) == 0 { neg |= to }
+                set |= to
+                added |= to
+            }
+            added |= deal(bytes, mut bit, left & known & (to - 1))
+            left &= ~(to | (to - 1))
+        }
+    }
+    if run > 0 {
+        added |= deal(bytes, mut bit, left & known)
+        run -= 1
+    }
+    true
+}
+
+/// One segment of a scan, for `n` blocks from `b0`. Words of `out`: every block's set, `blocks` further on
+/// their negative values, and from `added` on the bits this scan adds. `start` is the segment's first byte
+/// and `bits` its length.
+@overflow(wrap)
+pub fn refine(bytes: [u8], start: u64, bits: u64, codes: RefineCodes, band: u64, blocks: u64, added: u64, b0: u64, n: u64, mut out: [u64]) -> bool needs { turboimg.asm.Kernels } {
+    let len = (bits + 7) / 8
+    let end = bytes.len()
+    if start > end || len + 256 > end - start || added + b0 + n > out.len() || blocks + b0 + n > added { return false }
+    let status = [0u64; 2]
+    let top = out.len()
+    if turboimg.asm.Kernels.refine(bytes[start..end], codes.t, [len, band, blocks * 8, added * 8], mut out[b0..top], n, mut status) != 0 {
+        return status[0] == 1 && status[1] <= bits
+    }
+    let bit = start * 8
+    let last = bit + bits
+    let run: u64 = 0
+    for b in b0..b0 + n {
+        let set = out[b]; let neg = out[blocks + b]; let more = out[added + b]
+        if bit > last || !refine_one(bytes, codes, mut bit, mut run, band, mut set, mut neg, mut more) { return false }
+        out[b] = set
+        out[blocks + b] = neg
+        out[added + b] = more
+    }
+    bit <= last
+}

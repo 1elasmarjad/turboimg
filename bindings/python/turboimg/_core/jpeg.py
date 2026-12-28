@@ -42,7 +42,11 @@ class _Scratch:
                     return m
         n = max(n, 1 << 20)
         # The default on Unix is shared memory, whose pages cost more to get.
-        return mmap.mmap(-1, n, flags=_PRIVATE) if _PRIVATE else mmap.mmap(-1, n)
+        m = mmap.mmap(-1, n, flags=_PRIVATE) if _PRIVATE else mmap.mmap(-1, n)
+        # Large pages would make every part a task never reaches real after all.
+        if hasattr(mmap, "MADV_NOHUGEPAGE"):
+            m.madvise(mmap.MADV_NOHUGEPAGE)
+        return m
 
     def give(self, m):
         if len(m) <= self.KEEP:
@@ -145,14 +149,15 @@ class ImagingDecoder:
             ptr = ctypes.addressof(target)
         room = stride * (h - 1) + (im.xsize - x0) * im.pixelsize if self.direct else len(target)
         # The parallel decoder first; it hands anything unusual to the careful one, which keeps whole blocks.
-        for careful in (info[3], 1):
-            words, coefs = (0, info[5]) if careful else (info[4], 0)
-            m = _scratch.take(words * 4 + coefs * 2)
+        for careful in (info[4] == 0, True):
+            words, layers, coefs = (0, 0, info[5]) if careful else (info[4], info[7], 0)
+            words += words & 1
+            m = _scratch.take(words * 4 + layers * 8 + coefs * 2)
             try:
                 at = _address(m)
                 status = lib.ti_jpeg_decode(
                     src, len(src), self.space, self.out, max(1, self.scale), 0 if self.draft else 1, whole, w, h, stride,
-                    at, words, at, coefs, ptr, room)
+                    at, words, at + words * 4, layers, at, coefs, ptr, room)
             finally:
                 _scratch.give(m)
             if status != TOO_SMALL:
@@ -274,7 +279,7 @@ class ImagingEncoder:
         need, info = (ctypes.c_uint64 * 4)(), (ctypes.c_uint64 * 5)()
         tables, n = self.tables, len(self.tables or ())
         room = im.linesize * (h - 1) + w * im.pixelsize
-        for level in (0, 1, 1):
+        for level in range(5):
             status = lib.ti_jpeg_encode_need(w, h, self.options, 12, tables, n, len(self.extra), level, need, 4)
             if status == MALFORMED:
                 return BROKEN
@@ -287,7 +292,7 @@ class ImagingEncoder:
             try:
                 base = _address(m)
                 status = lib.ti_jpeg_encode(
-                    im.buf.ptr + y0 * im.linesize + x0 * im.pixelsize, room, w, h, im.linesize, self.options, 12, tables, n,
+                    im.rptr + y0 * im.linesize + x0 * im.pixelsize, room, w, h, im.linesize, self.options, 12, tables, n,
                     self.extra, len(self.extra), base, sizes[0], base + at[1], sizes[1], base + at[2], sizes[2],
                     base + at[3], sizes[3], info, 5)
                 if status == 1:
