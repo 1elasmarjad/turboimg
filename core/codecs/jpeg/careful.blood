@@ -154,7 +154,10 @@ fn has_padding(src: [u8], from: u64) -> bool {
     false
 }
 
-/// libjpeg-turbo tries each MCU with a quick reader first. That one takes padding for the end of the data and
+/// Bytes libjpeg would still have at hand: Pillow feeds it 64 KB at a time.
+fn in_buffer(src: [u8], at: u64) -> u64 { std.num.min(src.len(), (at | 65_535) + 1).saturating_sub(at) }
+
+/// libjpeg-turbo tries each MCU with a quick reader first, given 512 bytes a block. That one takes padding for the end of the data and
 /// reads zeros from there on; when it notices, the MCU is read again, but over what the first try left behind.
 /// This leaves the same.
 @overflow(wrap)
@@ -298,7 +301,7 @@ pub fn careful_scan(src: [u8], mut h: Header, mut coefs: [i16]) -> i32 {
             for j in 0..bw * bh {
                 let at = (cp.off + (my * bh + j / bw) * cp.aw + mx * bw + j % bw) * 64
                 if !h.progressive {
-                    if ghosts && i == 0 && j == 0 && h.marker == 0 && src.len() - h.pos >= units * 512 {
+                    if ghosts && i == 0 && j == 0 && h.marker == 0 && in_buffer(src, h.pos) >= units * 512 {
                         ghost_mcu(src, mut h, b, dc, ac, c, mx, my, mut coefs)
                     }
                     let p = c.pred[i]
