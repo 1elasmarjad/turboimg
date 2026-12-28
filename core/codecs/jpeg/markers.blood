@@ -1,0 +1,274 @@
+/// Reads JPEG markers with libjpeg's rules: the same files are accepted, and refused, for the same reasons.
+/// Every reader returns `OK`, `MALFORMED`, or `TRUNCATED` when the bytes run out before the marker does.
+namespace turboimg.jpeg
+
+/// `read_markers` answers: a scan follows, or the image is over.
+pub const AT_SCAN: i32 = 2
+pub const AT_END: i32 = 3
+
+@inline
+fn u16_at(src: [u8], at: u64) -> u32 { (src[at].to_u32() << 8) | src[at + 1].to_u32() }
+
+/// Moves to the next marker, skipping anything that isn't one.
+pub fn next_marker(src: [u8], mut h: Header) -> i32 {
+    let p = h.pos
+    loop {
+        while p < src.len() && src[p] != 0xff { p += 1 }
+        while p < src.len() && src[p] == 0xff { p += 1 }
+        if p >= src.len() { return turboimg.TRUNCATED }
+        let c = src[p].to_u32()
+        p += 1
+        if c != 0 { h.marker = c; h.pos = p; return turboimg.OK }
+    }
+    turboimg.TRUNCATED
+}
+
+/// The declared length at `h.pos` and whether the whole segment is here. `len` excludes its own two bytes.
+fn segment(src: [u8], h: Header) -> (i32, u64) {
+    if src.len() - h.pos < 2 { return (turboimg.TRUNCATED, 0) }
+    let len = u16_at(src, h.pos).to_u64()
+    let body = if len < 2 { 0u64 } else { len - 2 }
+    if src.len() - h.pos - 2 < body { return (turboimg.TRUNCATED, body) }
+    (turboimg.OK, body)
+}
+
+fn read_sof(src: [u8], mut h: Header) -> i32 {
+    if h.sof { return turboimg.MALFORMED }
+    let (st, len) = segment(src, h)
+    let p = h.pos + 2
+    if src.len() - h.pos < 8 { return turboimg.TRUNCATED }
+    h.precision = src[p].to_u32()
+    h.h = u16_at(src, p + 1).to_u64()
+    h.w = u16_at(src, p + 3).to_u64()
+    h.n = src[p + 5].to_u32()
+    if h.h == 0 || h.w == 0 || h.n == 0 { return turboimg.MALFORMED }
+    if len != 6 + 3 * h.n.to_u64() { return turboimg.MALFORMED }
+    if st != turboimg.OK { return st }
+    if h.n > 4 { return if h.n > 10 { turboimg.MALFORMED } else { turboimg.UNSUPPORTED } }
+    for i in 0..h.n {
+        let at = p + 6 + 3 * i.to_u64()
+        h.comps[i].id = src[at].to_u32()
+        h.comps[i].h = src[at + 1].to_u32() >> 4
+        h.comps[i].v = src[at + 1].to_u32() & 15
+        h.comps[i].tq = src[at + 2].to_u32()
+    }
+    h.sof = true
+    h.pos = p + len
+    turboimg.OK
+}
+
+fn read_sos(src: [u8], mut h: Header) -> i32 {
+    if !h.sof { return turboimg.MALFORMED }
+    let (st, len) = segment(src, h)
+    if src.len() - h.pos < 3 { return turboimg.TRUNCATED }
+    let p = h.pos + 2
+    let n = src[p].to_u32()
+    if len != 2 * n.to_u64() + 4 || n < 1 || n > 4 { return turboimg.MALFORMED }
+    if st != turboimg.OK { return st }
+    h.scan_n = n
+    let used = [false; 4]
+    for i in 0..n {
+        let cc = src[p + 1 + 2 * i.to_u64()].to_u32()
+        let t = src[p + 2 + 2 * i.to_u64()].to_u32()
+        let found: u32 = 4
+        for ci in 0..h.n {
+            // libjpeg skips a component when the scan's slot of that number is already filled.
+            if found == 4 && h.comps[ci].id == cc && ci >= i { found = ci }
+        }
+        if found == 4 || used[found] { return turboimg.MALFORMED }
+        used[found] = true
+        h.scan[i] = found
+        h.comps[found].dc = t >> 4
+        h.comps[found].ac = t & 15
+    }
+    let q = p + 1 + 2 * n.to_u64()
+    h.ss = src[q].to_u32()
+    h.se = src[q + 1].to_u32()
+    h.ah = src[q + 2].to_u32() >> 4
+    h.al = src[q + 2].to_u32() & 15
+    h.next_restart = 0
+    h.scans = h.scans.saturating_add(1)
+    h.pos = p + len
+    turboimg.OK
+}
+
+fn read_dht(src: [u8], mut h: Header) -> i32 {
+    let (st, len) = segment(src, h)
+    if st != turboimg.OK { return st }
+    let p = h.pos + 2
+    let left = len
+    while left > 16 {
+        let index = src[p].to_u32()
+        let spec = HuffSpec { set: true, bits: [0; 17], vals: [0; 256] }
+        let count: u64 = 0
+        for i in 1..17u64 { spec.bits[i] = src[p + i]; count += src[p + i].to_u64() }
+        left -= 17
+        p += 17
+        if count > 256 || count > left { return turboimg.MALFORMED }
+        for i in 0..count { spec.vals[i] = src[p + i] }
+        p += count
+        left -= count
+        let slot = index & 0xef
+        if slot > 3 { return turboimg.MALFORMED }
+        if (index & 0x10) != 0 { h.ac[slot] = spec } else { h.dc[slot] = spec }
+    }
+    if left != 0 { return turboimg.MALFORMED }
+    h.pos = p
+    turboimg.OK
+}
+
+fn read_dqt(src: [u8], mut h: Header) -> i32 {
+    let (st, len) = segment(src, h)
+    if st != turboimg.OK { return st }
+    let p = h.pos + 2
+    let left = len
+    while left > 0 {
+        let n = src[p].to_u32() & 15
+        let wide = (src[p] >> 4) != 0
+        if n > 3 { return turboimg.MALFORMED }
+        let need: u64 = if wide { 129 } else { 65 }
+        if left < need { return if src.len() - p < need { turboimg.TRUNCATED } else { turboimg.MALFORMED } }
+        for i in 0..64u64 {
+            let v = if wide { u16_at(src, p + 1 + 2 * i) } else { src[p + 1 + i].to_u32() }
+            h.q[n][NATURAL[i]] = v.to_u16()
+        }
+        h.q_set[n] = true
+        p += need
+        left -= need
+    }
+    h.pos = p
+    turboimg.OK
+}
+
+fn read_app(src: [u8], mut h: Header) -> i32 {
+    let (st, len) = segment(src, h)
+    if st != turboimg.OK { return st }
+    let b = src[h.pos + 2..h.pos + 2 + len]
+    if h.marker == 0xe0 && len >= 14 && b[0] == 0x4a && b[1] == 0x46 && b[2] == 0x49 && b[3] == 0x46 && b[4] == 0 {
+        h.jfif = true
+    }
+    if h.marker == 0xee && len >= 12 && b[0] == 0x41 && b[1] == 0x64 && b[2] == 0x6f && b[3] == 0x62 && b[4] == 0x65 {
+        h.adobe = true
+        h.transform = b[11].to_u32()
+    }
+    h.pos += 2 + len
+    turboimg.OK
+}
+
+/// Reads markers up to the next scan or the end of the image.
+pub fn read_markers(src: [u8], mut h: Header) -> i32 {
+    loop {
+        if h.marker == 0 {
+            if !h.soi {
+                if src.len() < 2 { return turboimg.TRUNCATED }
+                if src[0] != 0xff || src[1] != 0xd8 { return turboimg.MALFORMED }
+                h.marker = 0xd8
+                h.pos = 2
+            } else {
+                let st = next_marker(src, mut h)
+                if st != turboimg.OK { return st }
+            }
+        }
+        let m = h.marker
+        let st: i32 = turboimg.OK
+        if m == 0xd8 {
+            if h.soi { return turboimg.MALFORMED }
+            h.soi = true
+        } else if m == 0xda {
+            st = read_sos(src, mut h)
+            if st == turboimg.OK { h.marker = 0; return AT_SCAN }
+        } else if m == 0xd9 {
+            h.marker = 0
+            return AT_END
+        } else if m == 0xc4 {
+            st = read_dht(src, mut h)
+        } else if m == 0xdb {
+            st = read_dqt(src, mut h)
+        } else if m == 0xdd {
+            let (s, len) = segment(src, h)
+            if src.len() - h.pos >= 2 && len != 2 { return turboimg.MALFORMED }
+            if s == turboimg.OK { h.restart = u16_at(src, h.pos + 2); h.pos += 4 }
+            st = s
+        } else if m >= 0xc0 && m <= 0xcf && m != 0xcc {
+            if (m >= 0xc5 && m <= 0xc8) || m >= 0xcd { return turboimg.MALFORMED }
+            if h.sof { return turboimg.MALFORMED }
+            h.progressive = m == 0xc2 || m == 0xca
+            h.unsupported = m > 0xc2
+            st = read_sof(src, mut h)
+        } else if m == 0xe0 || m == 0xee {
+            st = read_app(src, mut h)
+        } else if (m >= 0xe1 && m <= 0xef) || m == 0xfe || m == 0xdc || m == 0xcc {
+            let (s, len) = segment(src, h)
+            if s == turboimg.OK { h.pos += 2 + len }
+            st = s
+        } else if (m >= 0xd0 && m <= 0xd7) || m == 0x01 {
+            // Restart markers and TEM stand alone.
+        } else {
+            return turboimg.MALFORMED
+        }
+        if st != turboimg.OK { return st }
+        h.marker = 0
+    }
+    turboimg.MALFORMED
+}
+
+/// Works out block and MCU counts once the first scan header is in.
+pub fn setup(mut h: Header) -> i32 {
+    if h.w > 65500 || h.h > 65500 { return turboimg.MALFORMED }
+    if h.unsupported || h.precision == 12 { return turboimg.UNSUPPORTED }
+    if h.precision != 8 { return turboimg.MALFORMED }
+    h.many = h.progressive || h.scan_n < h.n
+    h.max_h = 1
+    h.max_v = 1
+    for i in 0..h.n {
+        let c = h.comps[i]
+        if c.h < 1 || c.h > 4 || c.v < 1 || c.v > 4 { return turboimg.MALFORMED }
+        h.max_h = std.num.max(h.max_h, c.h)
+        h.max_v = std.num.max(h.max_v, c.v)
+    }
+    h.mcu_w = div_up(h.w, 8 * h.max_h.to_u64())
+    h.mcu_h = div_up(h.h, 8 * h.max_v.to_u64())
+    let off: u64 = 0
+    for i in 0..h.n {
+        let ch = h.comps[i].h.to_u64()
+        let cv = h.comps[i].v.to_u64()
+        h.comps[i].wb = div_up(h.w * ch, 8 * h.max_h.to_u64())
+        h.comps[i].hb = div_up(h.h * cv, 8 * h.max_v.to_u64())
+        h.comps[i].aw = h.mcu_w * ch
+        h.comps[i].ah = h.mcu_h * cv
+        h.comps[i].off = off
+        off += h.comps[i].aw * h.comps[i].ah
+    }
+    h.blocks = off
+    turboimg.OK
+}
+
+/// Checks a scan header and fixes the quantisers of components seen for the first time.
+pub fn start_scan(mut h: Header) -> i32 {
+    if h.scan_n > 1 {
+        let blocks: u32 = 0
+        for i in 0..h.scan_n { let c = h.comps[h.scan[i]]; blocks += c.h * c.v }
+        if blocks > 10 { return turboimg.MALFORMED }
+    }
+    for i in 0..h.scan_n {
+        let ci = h.scan[i]
+        if h.comps[ci].latched { continue }
+        let t = h.comps[ci].tq
+        if t > 3 || !h.q_set[t] { return turboimg.MALFORMED }
+        h.comps[ci].q = h.q[t]
+        h.comps[ci].latched = true
+    }
+    if !h.progressive { return turboimg.OK }
+    let dc = h.ss == 0
+    if dc && h.se != 0 { return turboimg.MALFORMED }
+    if !dc && (h.ss > h.se || h.se > 63 || h.scan_n != 1) { return turboimg.MALFORMED }
+    if (h.ah != 0 && h.al + 1 != h.ah) || h.al > 13 { return turboimg.MALFORMED }
+    for i in 0..h.scan_n {
+        let ci = h.scan[i]
+        for k in std.num.min(h.ss, 1)..std.num.max(h.se, 9) + 1 {
+            h.comps[ci].prev_bits[k] = if h.scans > 1 { h.comps[ci].bits[k] } else { 0 }
+        }
+        for k in h.ss..h.se + 1 { h.comps[ci].bits[k] = h.al.to_i32() }
+    }
+    turboimg.OK
+}

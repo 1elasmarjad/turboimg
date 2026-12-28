@@ -1,0 +1,95 @@
+/// Inverse DCTs that give a block at half, quarter or eighth size, for draft mode. The 4x4 and 2x2 forms
+/// reproduce libjpeg-turbo's SSE2 code, clamps included; the 1x1 form reproduces its C code.
+namespace turboimg.jpeg
+
+@inline(always)
+@overflow(wrap)
+fn row4(blk: [i16], q: [i16], r: u64) -> [i32; 8] {
+    let out = [0i32; 8]
+    for i in 0..8u64 { out[i] = (blk[r * 8 + i] * q[r * 8 + i]).to_i32() }
+    out
+}
+
+@inline(always)
+fn clamp16(v: i32) -> i32 { std.num.max(-32768, std.num.min(32767, v)) }
+
+/// One 4-point output from the seven rows that matter (row 4 is ignored), without rounding or shifting.
+@inline(always)
+@overflow(wrap)
+fn four(v0: i32, v1: i32, v2: i32, v3: i32, v5: i32, v6: i32, v7: i32) -> (i32, i32, i32, i32) {
+    let even = v0 << 14
+    let bend = v2 * 15137 - v6 * 6270
+    let outer = v1 * 20995 + v3 * 7373 - v5 * 4926 - v7 * 4176
+    let inner = v1 * 8697 - v3 * 17799 + v5 * 11893 - v7 * 1730
+    (even + bend + outer, even - bend + inner, even - bend - inner, even + bend - outer)
+}
+
+@overflow(wrap)
+pub fn idct4(blk: [i16], q: [i16], mut dst: [u8], at: u64, stride: u64) {
+    if blk.len() < 64 || q.len() < 64 || stride > 0xffff_ffff || dst.len() < stride * 3 + 4 || at > dst.len() - (stride * 3 + 4) { return }
+    let any = std.simd.i16x8.load_slice(blk, 8) | std.simd.i16x8.load_slice(blk, 16) | std.simd.i16x8.load_slice(blk, 24)
+        | std.simd.i16x8.load_slice(blk, 40) | std.simd.i16x8.load_slice(blk, 48) | std.simd.i16x8.load_slice(blk, 56)
+    let r0 = row4(blk, q, 0)
+    let w = [[0i32; 8]; 4]
+    if std.simd.boolx8.any(any != std.simd.i16x8.splat(0)) {
+        let r1 = row4(blk, q, 1); let r2 = row4(blk, q, 2); let r3 = row4(blk, q, 3)
+        let r5 = row4(blk, q, 5); let r6 = row4(blk, q, 6); let r7 = row4(blk, q, 7)
+        for c in 0..8u32 {
+            let (a, b, d, e) = four(r0[c], r1[c], r2[c], r3[c], r5[c], r6[c], r7[c])
+            w[0][c] = clamp16((a + 2048) >> 12)
+            w[1][c] = clamp16((b + 2048) >> 12)
+            w[2][c] = clamp16((d + 2048) >> 12)
+            w[3][c] = clamp16((e + 2048) >> 12)
+        }
+    } else {
+        for c in 0..8u32 {
+            let v = (r0[c].to_i16() << 2i16).to_i32()
+            for y in 0..4u32 { w[y][c] = v }
+        }
+    }
+    for y in 0..4u32 {
+        let r = w[y]
+        let (a, b, d, e) = four(r[0], r[1], r[2], r[3], r[5], r[6], r[7])
+        let p = at + y.to_u64() * stride
+        dst[p] = clamp_sample((a + 262144) >> 19)
+        dst[p + 1] = clamp_sample((b + 262144) >> 19)
+        dst[p + 2] = clamp_sample((d + 262144) >> 19)
+        dst[p + 3] = clamp_sample((e + 262144) >> 19)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn odd2(v1: i32, v3: i32, v5: i32, v7: i32) -> i32 { v1 * 29692 - v3 * 10426 + v5 * 6967 - v7 * 5906 }
+
+@overflow(wrap)
+pub fn idct2(blk: [i16], q: [i16], mut dst: [u8], at: u64, stride: u64) {
+    if blk.len() < 64 || q.len() < 64 || stride > 0xffff_ffff || dst.len() < stride + 2 || at > dst.len() - (stride + 2) { return }
+    let r0 = row4(blk, q, 0); let r1 = row4(blk, q, 1); let r3 = row4(blk, q, 3)
+    let r5 = row4(blk, q, 5); let r7 = row4(blk, q, 7)
+    let a = [0i32; 8]
+    let b = [0i32; 8]
+    for c in 0..8u32 {
+        let odd = odd2(r1[c], r3[c], r5[c], r7[c])
+        let even = r0[c] << 15
+        a[c] = (even + odd + 4096) >> 13
+        b[c] = (even - odd + 4096) >> 13
+    }
+    // libjpeg clamps the odd columns to 16 bits between passes, but not the first.
+    let up = a[0] << 15
+    let odd = odd2(clamp16(a[1]), clamp16(a[3]), clamp16(a[5]), clamp16(a[7]))
+    dst[at] = clamp_sample((up + odd + 524288) >> 20)
+    dst[at + 1] = clamp_sample((up - odd + 524288) >> 20)
+    up = b[0] << 15
+    odd = odd2(clamp16(b[1]), clamp16(b[3]), clamp16(b[5]), clamp16(b[7]))
+    dst[at + stride] = clamp_sample((up + odd + 524288) >> 20)
+    dst[at + stride + 1] = clamp_sample((up - odd + 524288) >> 20)
+}
+
+/// The block's average. libjpeg looks the result up in a 1024-entry table, so far overflows wrap round.
+@inline(always)
+@overflow(wrap)
+pub fn idct1(dc: i16, q: i16) -> u8 {
+    let v = ((dc.to_i32() * q.to_i32() + 4) >> 3) & 1023
+    if v < 128 { (v + 128).to_u8() } else if v < 512 { 255 } else if v < 896 { 0 } else { (v - 896).to_u8() }
+}
