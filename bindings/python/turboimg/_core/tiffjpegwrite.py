@@ -46,7 +46,7 @@ def _encoder(space, tables, stream):
 def _tables(space, tables) -> bytes:
     e = _encoder(space, tables, 1)
     spot = Buffer(4)
-    e.im, e.box = SimpleNamespace(buf=spot, linesize=4, pixelsize=4), (0, 0, 1, 1)
+    e.im, e.box = SimpleNamespace(rptr=spot.ptr, linesize=4, pixelsize=4), (0, 0, 1, 1)
     data = e.encode()[2][:-2] + b"\xff\xda\0\0"  # a scan in place of the end marker, to stop at
     keep = 1 + (space == _YCC)
     kept = [data[a:b] for code, a, b in _segments(data) if code in (0xDB, 0xC4) and data[a + 4] & 15 < keep]
@@ -103,7 +103,7 @@ def strips(codec, row: int, rows: int, per: int):
     tables = _quantisers(getattr(t, "quality", 75), photo == 6)
     if t.known.get(347, bytes(8))[:8] == bytes(8):
         t.known[347] = _tables(_YCC if photo == 6 else space, tables)
-    im = SimpleNamespace(buf=SimpleNamespace(ptr=ptr), linesize=stride, pixelsize=px)
+    im = SimpleNamespace(rptr=ptr, linesize=stride, pixelsize=px)
 
     def one(y):
         e = _encoder(space, tables, 2)

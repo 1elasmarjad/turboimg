@@ -19,7 +19,7 @@ pub struct VpHow {
     /// Free to change colours under clear pixels.
     pub hush: bool,
     /// Find the smoothing filter's strength by trying.
-    pub try_smooth: bool,
+    pub try_smooth: bool = false,
 }
 
 priv struct VPlan { segs: Vec<VSeg>, map: Vec<u8>, dq_uv_dc: i32, dq_uv_ac: i32 }
@@ -323,6 +323,7 @@ priv fn mode_bits(mut w: VWriter, m: VMb) {
 }
 
 /// The frame, ready to go in a `VP8 ` chunk. `px` has 3 or 4 bands; the fourth only weighs colours.
+/// Empty when the picture is too big for the format.
 pub fn write_vp8(px: [u8], w: u64, h: u64, bands: u64, how: VpHow) -> Vec<u8> needs { std.tasks.Tasks } {
     let p = if how.crisp { crisp_planes(px, w, h, bands) } else { vp8_planes(px, w, h, bands) }
     if bands == 4 && how.hush { hush_planes(mut p, px, w, h) }
@@ -386,6 +387,9 @@ priv fn pack_frame(frame: VFrame, all: [Vec<VMb>], w: u64, h: u64) -> Vec<u8> ne
             slot[0] = b.finish()
         }
     }
+    // The format has 19 bits for the size of the first part and 24 for the others.
+    if parts[0].len() >= 1 << 19 { return [] }
+    for i in 1..parts.len() { if parts[i].len() >= 1 << 24 { return [] } }
     let out: Vec<u8> = []
     let tag = 16 | (parts[0].len() << 5)
     for i in 0..3u64 { out.push(((tag >> (i * 8)) & 255).to_u8()) }

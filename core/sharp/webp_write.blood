@@ -123,7 +123,9 @@ priv fn frame_chunks(move px: Vec<u8>, w: u64, h: u64, bands: u64, how: WebpHow)
     }
     let vp = how.vp
     vp.hush = vp.hush && clear
-    riff(mut out, b"VP8 ", write_vp8(px.view_of(), w, h, bands, vp).view_of())
+    let frame = write_vp8(px.view_of(), w, h, bands, vp)
+    if frame.len() == 0 { fail Fault { msg: "webpsave: unable to encode" } }
+    riff(mut out, b"VP8 ", frame.view_of())
     (move out, clear)
 }
 

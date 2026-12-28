@@ -57,11 +57,13 @@ def decode_stream(src: bytes, space: int, out: int, w: int, rows: int, stride: i
     if lib.ti_jpeg_header(src, len(src), info, 8) != 1:
         raise Broken
     status = TOO_SMALL
-    for careful in (info[3], 1):
-        words, coefs = (0, info[5]) if careful else (info[4], 0)
-        m = mmap.mmap(-1, max(words * 4 + coefs * 2, 1))
+    for careful in (info[4] == 0, True):
+        words, layers, coefs = (0, 0, info[5]) if careful else (info[4], info[7], 0)
+        words += words & 1
+        m = mmap.mmap(-1, max(words * 4 + layers * 8 + coefs * 2, 1))
         at = ctypes.addressof(ctypes.c_char.from_buffer(m))
-        status = lib.ti_jpeg_decode(src, len(src), space, out, 1, fancy, 1, w, rows, stride, at, words, at, coefs, ptr, room)
+        status = lib.ti_jpeg_decode(src, len(src), space, out, 1, fancy, 1, w, rows, stride,
+                                    at, words, at + words * 4, layers, at, coefs, ptr, room)
         if status != TOO_SMALL:
             break
     if status not in (MALFORMED, TRUNCATED):

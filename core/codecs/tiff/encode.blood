@@ -53,7 +53,7 @@ priv fn encode_strip(src: [u8], s: Strips, rows: u64, mut out: [u8]) -> u64 need
 priv fn press(src: [u8], s: Strips, rows: u64, stride: u64, mut out: [u8]) -> u64 needs { std.tasks.Tasks } {
     let total = rows * stride
     if s.compression == C_LZW { return lzw_encode(src[0..total], mut out) }
-    if s.compression == C_DEFLATE { return turboimg.deflate.write_zlib(src[0..total], 0, s.level, 0, 0, [], mut out) }
+    if s.compression == C_DEFLATE { return turboimg.deflate.write_zlib(src[0..total], 0, s.level, 0, stride, [], mut out) }
     if s.compression == C_NONE { return std.slice.copy_bytes(mut out[0..total], src[0..total]) }
     let two_d = s.fax_options & 1 != 0
     let f = FaxOut {
