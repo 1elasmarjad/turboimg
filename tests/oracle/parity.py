@@ -1,6 +1,8 @@
 """Compares turboimg with the installed Pillow, byte for byte, in one process."""
 from __future__ import annotations
 
+import sys
+
 import numpy as np
 import PIL.Image as RealImage
 import turboimg.Image as OurImage
@@ -25,6 +27,16 @@ def raster(mode: str, size, seed: int = 0) -> bytes:
     elif seed % 3 == 2:
         a[:] = a[: h // 4 + 1].repeat(4, 0)[:h] // 64 * 64
     return a.tobytes()
+
+
+_REFERENCE = sys.version_info[:2] == (3, 14) and sys.platform != "win32"
+
+
+def words(e: BaseException) -> str:
+    """An error's text, to compare. CPython writes the TypeErrors and OverflowErrors about arguments
+    itself, and its words change between versions and on Windows. Ours are those of 3.14 on Unix;
+    elsewhere only the type of such an error has to agree."""
+    return str(e) if _REFERENCE or not isinstance(e, (TypeError, OverflowError)) else ""
 
 
 def both(mode: str, size, seed: int = 0):

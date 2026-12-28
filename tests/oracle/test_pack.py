@@ -5,7 +5,7 @@ import numpy as np
 import PIL.Image as RealImage
 import pytest
 import turboimg.Image as OurImage
-from parity import MODES, SIZES, both, raster, same
+from parity import both, MODES, raster, same, SIZES, words
 from turboimg._core import raw
 
 real, ours = RealImage.core, OurImage.core
@@ -50,7 +50,7 @@ def test_same_table():
                         getattr(core, make)(mode, name)
                         got.append(None)
                     except ValueError as e:
-                        got.append(str(e))
+                        got.append(words(e))
                 assert got[0] == got[1], (make, mode, name)
 
 
@@ -167,7 +167,7 @@ def test_errors():
                     try:
                         got.append(c.setimage(core.new("L", size), extents))
                     except Exception as e:  # noqa: BLE001
-                        got.append((type(e), str(e)))
+                        got.append((type(e), words(e)))
                 assert got[0] == got[1], (extents, make, size)
     for P in (RealImage, OurImage):
         with pytest.raises(ValueError, match="not enough image data"):
