@@ -1,0 +1,16 @@
+[build-system]
+requires = []
+build-backend = "wheel_backend"
+backend-path = ["."]
+
+[project]
+name = "turboimg"
+version = "0.1.0"
+description = "Pillow's API on a parallel, vectorized image engine"
+readme = "README.md"
+requires-python = ">=3.10"
+license-files = ["LICENSE*", "NOTICE*"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Topic :: Multimedia :: Graphics",
+]

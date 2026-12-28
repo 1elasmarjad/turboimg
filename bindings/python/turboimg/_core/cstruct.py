@@ -9,6 +9,8 @@ import ctypes
 import itertools
 from ctypes import c_char, c_char_p, c_int, c_uint8, c_void_p
 
+from .native import connector
+
 MODE_IDS = {m: i for i, m in enumerate((
     "", "1", "CMYK", "F", "HSV", "I", "L", "LA", "LAB", "La", "P", "PA", "RGB", "RGBA", "RGBX", "RGBa", "YCbCr",
     "I;16", "I;16L", "I;16B", "I;16N",
@@ -36,11 +38,12 @@ _NAME = b"Pillow Imaging"
 
 
 def capsule(im) -> object:
-    """A capsule C code can read and write `im` through, for as long as `im` lives.
+    """A capsule C code can read and write `im` through.
 
-    That is Pillow's own rule, and FreeType text depends on it: it drops the capsule first and
-    draws afterwards. An image keeps one struct for life, so an older capsule sees new memory too.
-    A destructor written in Python can't be used: C may drop a capsule with an exception pending.
+    The struct lives as long as `im`, because FreeType text drops the capsule first and draws
+    afterwards. An image keeps one struct for life, so an older capsule sees new memory too.
+    Like Pillow's, the capsule keeps `im` alive, but only the C connector can do that: a destructor
+    written in Python fails when C drops a capsule with an exception pending.
     """
     base, n, h = im.wptr(), im.linesize, im.ysize
     view = getattr(im, "cview", None)
@@ -64,4 +67,6 @@ def capsule(im) -> object:
         pal.mode, pal.size = MODE_IDS[im.palette.mode], im.palette.size
         ctypes.memmove(pal.palette, bytes(im.palette.data), 1024)
         s.palette = ctypes.addressof(pal)
+    if connector is not None:
+        return connector.capsule(ctypes.addressof(s), im)
     return _new(ctypes.addressof(s), _NAME, None)

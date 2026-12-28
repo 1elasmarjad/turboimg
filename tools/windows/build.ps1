@@ -41,3 +41,13 @@ $env:LIB = $libs
 if ($LASTEXITCODE) { throw "blood build failed" }
 python tools\genabi.py build\turboimg.h bindings\python\turboimg\_abi.py bindings\node\lib\abi.json
 Copy-Item -Force $Out bindings\python\turboimg\turboimg.dll
+
+# The connector uses only Python's stable ABI, so its import library can be written from the source.
+$source = Get-Content -Raw bindings\python\src\connector.c
+$data = "PyTuple_Type", "PyLong_Type", "PyBytes_Type", "PyByteArray_Type", "PyFloat_Type", "PyList_Type", "_Py_NoneStruct", "PyExc_TypeError", "PyExc_ValueError"
+$calls = [regex]::Matches($source, '(?m)^API [^;(]*?(\w+)\(') | ForEach-Object { $_.Groups[1].Value }
+Set-Content -Encoding ascii "$libs\python3.def" (@("LIBRARY python3.dll", "EXPORTS") + ($data | ForEach-Object { "$_ DATA" }) + $calls)
+& llvm-dlltool -m i386:x86-64 -d "$libs\python3.def" -l "$libs\python3.lib"
+& clang --target=x86_64-pc-windows-msvc -O2 -fuse-ld=lld -shared -nostdlib -fno-strict-aliasing "-Wl,-noentry" bindings\python\src\connector.c "$libs\python3.lib" "$libs\ucrt.lib" -o build\_connector.pyd
+if ($LASTEXITCODE) { throw "connector.c failed" }
+Copy-Item -Force build\_connector.pyd bindings\python\turboimg\_connector.pyd

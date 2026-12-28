@@ -64,6 +64,8 @@ def decode(Image, data):
         im.load()
         return im.mode, im.size, im.tobytes()
     except RuntimeError as e:
+        if "engine trap" not in str(e):
+            return type(e).__name__
         return f"TRAP {e}"
     except Exception as e:  # noqa: BLE001
         return type(e).__name__
@@ -140,7 +142,7 @@ def main():
         for line in out.splitlines():
             if line.startswith("TALLY"):
                 total.update(eval(line[6:]))  # noqa: S307 - our own worker's dict
-            else:
+            elif line.startswith(("trap-", "accepts-", "rejects-", "pixels-", "Traceback", " ")):  # not libtiff's chatter
                 print(line)
         if p.returncode and p.returncode > 0 or p.returncode < 0:
             bad += 1
