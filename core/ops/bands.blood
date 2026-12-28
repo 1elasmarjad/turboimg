@@ -1,0 +1,114 @@
+/// Splitting images into bands, joining them, and changing one band in place.
+namespace turboimg.ops
+
+/// Copies bands into planes of `n` bytes that start every `gap` bytes of `dst`. `picks` holds the
+/// source byte of each plane, eight bits apiece.
+pub fn split_bands(src: [u8], n: u64, planes: u64, gap: u64, picks: u32, mut dst: [u8]) needs { std.tasks.Tasks } {
+    let total = gap * (planes - 1) + n
+    let step = turboimg.par.chunk_bytes(64, (total + 63) / 64, 5, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst[0..total], step) { i, mut band =>
+        // A chunk may end one plane and start the next.
+        let at: u64 = 0
+        while at < band.len() {
+            let p = (i * step + at) / gap
+            let x = (i * step + at) % gap
+            let room = std.num.min(gap - x, band.len() - at)
+            if x < n {
+                let count = std.num.min(n - x, room)
+                turboimg.ops.take_every4(mut band[at..at + count], src[x * 4..(x + count) * 4], plane_pick(picks, p))
+            }
+            at += room
+        }
+    }
+}
+
+@inline(always)
+priv fn plane_pick(picks: u32, p: u64) -> u64 { ((picks >> (p * 8).to_u32()) & 255).to_u64() }
+
+/// Joins two to four planes of `n` bytes into four-byte pixels. Two make L,0,0,A; three leave the
+/// fourth byte zero, as Pillow's merge does.
+pub fn merge_bands(a: [u8], b: [u8], c: [u8], d: [u8], planes: u64, n: u64, mut dst: [u8]) needs { std.tasks.Tasks } {
+    let step = turboimg.par.chunk_bytes(4, n, 2, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst[0..n * 4], step) { i, mut band =>
+        let from = i * (step / 4)
+        let to = from + band.len() / 4
+        if planes == 4 {
+            turboimg.ops.interleave4(mut band, a[from..to], b[from..to], c[from..to], d[from..to], to - from)
+        } else if planes == 3 {
+            turboimg.ops.interleave3(mut band, a[from..to], b[from..to], c[from..to], to - from, 0)
+        } else {
+            interleave_ends(mut band, a[from..to], b[from..to], to - from)
+        }
+    }
+}
+
+/// `a, 0, 0, b, ..`
+priv fn interleave_ends(mut out: [u8], a: [u8], b: [u8], n: u64) {
+    let i: u64 = 0
+    let first = std.simd.u8x32.from_array([0, 128, 128, 128, 1, 128, 128, 128, 2, 128, 128, 128, 3, 128, 128, 128,
+        4, 128, 128, 128, 5, 128, 128, 128, 6, 128, 128, 128, 7, 128, 128, 128])
+    let last = std.simd.u8x32.from_array([128, 128, 128, 0, 128, 128, 128, 1, 128, 128, 128, 2, 128, 128, 128, 3,
+        128, 128, 128, 4, 128, 128, 128, 5, 128, 128, 128, 6, 128, 128, 128, 7])
+    while i + 16 <= n {
+        let va = std.simd.u8x32.swizzle(turboimg.ops.doubled(a, i), first)
+        let vb = std.simd.u8x32.swizzle(turboimg.ops.doubled(b, i), last)
+        (va | vb).store(mut out, i * 4)
+        i += 8
+    }
+    while i < n {
+        std.bytes.store_u32_le_slice(mut out, i * 4, a[i].to_u32() | (b[i].to_u32() << 24))
+        i += 1
+    }
+}
+
+/// Writes a plane into one band of four-byte pixels.
+pub fn put_band(mut dst: [u8], band: u64, src: [u8], n: u64) needs { std.tasks.Tasks } {
+    let step = turboimg.par.chunk_bytes(4, n, 2, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst[0..n * 4], step) { i, mut part =>
+        let from = i * (step / 4)
+        let count = part.len() / 4
+        turboimg.ops.put_every4(mut part, band, src[from..from + count], 1, 0, 0, count)
+    }
+}
+
+/// Copies four-byte pixels with `keep` ANDed and `set` ORed in: a constant band.
+pub fn set_bits(src: [u8], mut dst: [u8], keep: u32, set: u32) needs { std.tasks.Tasks } {
+    let step = turboimg.par.chunk_bytes(4, dst.len() / 4, 1, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst, step) { i, mut part =>
+        let from = i * step
+        set_bits_run(mut part, src[from..from + part.len()], keep, set)
+    }
+}
+
+/// The same in place.
+pub fn set_bits_inplace(mut dst: [u8], keep: u32, set: u32) needs { std.tasks.Tasks } {
+    let step = turboimg.par.chunk_bytes(4, dst.len() / 4, 1, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst, step) { i, mut part =>
+        let k = turboimg.ops.word_bytes32(keep)
+        let v = turboimg.ops.word_bytes32(set)
+        let at: u64 = 0
+        while at + 32 <= part.len() {
+            ((std.simd.u8x32.load(part, at) & k) | v).store(mut part, at)
+            at += 32
+        }
+        while at + 4 <= part.len() {
+            std.bytes.store_u32_le_slice(mut part, at, (std.bytes.load_u32_le(part, at) & keep) | set)
+            at += 4
+        }
+    }
+}
+
+priv fn set_bits_run(mut d: [u8], s: [u8], keep: u32, set: u32) {
+    let k = turboimg.ops.word_bytes32(keep)
+    let v = turboimg.ops.word_bytes32(set)
+    let n = d.len()
+    let at: u64 = 0
+    while at + 32 <= n {
+        ((std.simd.u8x32.load(s, at) & k) | v).store(mut d, at)
+        at += 32
+    }
+    while at + 4 <= n {
+        std.bytes.store_u32_le_slice(mut d, at, (std.bytes.load_u32_le(s, at) & keep) | set)
+        at += 4
+    }
+}

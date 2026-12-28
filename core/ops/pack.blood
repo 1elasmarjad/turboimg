@@ -1,0 +1,211 @@
+/// Pixels to raw file bytes: every packer in Pillow's `Pack.c`, picked by op id. The mirror of
+/// `unpack.blood`; `_core/raw.py` maps (mode, rawmode) pairs to these ids.
+namespace turboimg.ops
+
+// Bits: non-zero is 1. `I` inverts, `R` fills from the low end.
+pub const PACK_1: u32 = 1
+pub const PACK_1I: u32 = 2
+pub const PACK_1R: u32 = 3
+pub const PACK_1IR: u32 = 4
+pub const PACK_BOOL: u32 = 5
+pub const PACK_2: u32 = 6
+pub const PACK_4: u32 = 7
+pub const PACK_L16: u32 = 8
+pub const PACK_L16B: u32 = 9
+pub const PACK_COPY1: u32 = 10
+pub const PACK_COPY2: u32 = 11
+pub const PACK_COPY4: u32 = 12
+pub const PACK_COPY4I: u32 = 13
+pub const PACK_SWAP2: u32 = 14
+pub const PACK_I16B: u32 = 15
+pub const PACK_LA_L: u32 = 16
+pub const PACK_RGB_L: u32 = 17
+pub const PACK_RGBA_L: u32 = 18
+// One band. Add the band number, 0 to 3.
+pub const PACK_BAND: u32 = 20
+pub const PACK_LA: u32 = 30
+pub const PACK_RGB: u32 = 31
+pub const PACK_BGR: u32 = 32
+pub const PACK_LAB: u32 = 33
+pub const PACK_XRGB: u32 = 34
+pub const PACK_BGRX: u32 = 35
+pub const PACK_XBGR: u32 = 36
+pub const PACK_BGRA: u32 = 37
+pub const PACK_ABGR: u32 = 38
+pub const PACK_BGRa: u32 = 39
+pub const PACK_CMYK2RGB: u32 = 40
+
+/// Bytes a pixel takes in memory, or 0 for an id that doesn't exist.
+pub fn pack_pixel_bytes(op: u32) -> u64 {
+    if op == 0 || op > PACK_CMYK2RGB { return 0 }
+    if op <= PACK_COPY1 { return 1 }
+    if op == PACK_COPY2 || op == PACK_SWAP2 { return 2 }
+    if op == 19 || (op > PACK_BAND + 3 && op < PACK_LA) { return 0 }
+    4
+}
+
+/// Bits a pixel takes in the file.
+pub fn pack_bits(op: u32) -> u64 {
+    match op {
+        1 | 2 | 3 | 4 => 1
+        5 | 10 | 20 | 21 | 22 | 23 => 8
+        6 => 2
+        7 => 4
+        8 | 9 | 11 | 14 | 15 | 16 | 30 => 16
+        17 | 31 | 32 | 33 | 40 => 24
+        _ => 32
+    }
+}
+
+/// Bytes in one packed row of `pixels`.
+pub fn pack_row_bytes(op: u32, pixels: u64) -> u64 { (pixels * turboimg.ops.pack_bits(op) + 7) / 8 }
+
+priv fn pack_layout(op: u32) -> Layout {
+    match op {
+        30 => Layout { step: 2, a: 0, b: 3, c: 0, d: 0, flip: 0, set: 0 }
+        31 => Layout { step: 3, a: 0, b: 1, c: 2, d: 0, flip: 0, set: 0 }
+        32 => Layout { step: 3, a: 2, b: 1, c: 0, d: 0, flip: 0, set: 0 }
+        33 => Layout { step: 3, a: 0, b: 1, c: 2, d: 0, flip: 0x00808000, set: 0 }
+        34 => Layout { step: 4, a: 255, b: 0, c: 1, d: 2, flip: 0, set: 0 }
+        35 => Layout { step: 4, a: 2, b: 1, c: 0, d: 255, flip: 0, set: 0 }
+        36 => Layout { step: 4, a: 255, b: 2, c: 1, d: 0, flip: 0, set: 0 }
+        37 => Layout { step: 4, a: 2, b: 1, c: 0, d: 3, flip: 0, set: 0 }
+        _ => Layout { step: 4, a: 3, b: 2, c: 1, d: 0, flip: 0, set: 0 }
+    }
+}
+
+/// Packs one row of `n` pixels into `pack_row_bytes(op, n)` bytes.
+pub fn pack_row(op: u32, mut d: [u8], s: [u8], n: u64) {
+    if op >= PACK_BAND && op < PACK_LA { turboimg.ops.take_every4(mut d[0..n], s[0..n * 4], (op - PACK_BAND).to_u64()); return }
+    if op >= PACK_LA && op <= PACK_ABGR { turboimg.ops.shuffle_from4(pack_layout(op), mut d, s, n); return }
+    match op {
+        1 | 2 | 3 | 4 => pack_bits_row(op, mut d, s, n)
+        5 => turboimg.ops.nonzero_run(mut d[0..n], s[0..n])
+        6 => pack_pairs(mut d, s, n)
+        7 => pack_nibbles(mut d, s, n)
+        8 => { for i in 0..n { d[i * 2] = 0; d[i * 2 + 1] = s[i] } }
+        9 => { for i in 0..n { d[i * 2] = s[i]; d[i * 2 + 1] = 0 } }
+        10 => { let _ = std.slice.copy_bytes(mut d[0..n], s[0..n]) }
+        11 => { let _ = std.slice.copy_bytes(mut d[0..n * 2], s[0..n * 2]) }
+        12 => { let _ = std.slice.copy_bytes(mut d[0..n * 4], s[0..n * 4]) }
+        13 => turboimg.ops.invert_run(mut d[0..n * 4], s[0..n * 4])
+        14 => turboimg.ops.swap2_run(mut d[0..n * 2], s[0..n * 2])
+        15 => {
+            for i in 0..n {
+                let v = std.num.max(0, std.num.min(65535, std.bytes.load_i32_le(s, i * 4)))
+                d[i * 2] = (v >> 8).to_u8()
+                d[i * 2 + 1] = (v & 255).to_u8()
+            }
+        }
+        16 => pack_planes(mut d, s, n, 2)
+        17 => pack_planes(mut d, s, n, 3)
+        18 => pack_planes(mut d, s, n, 4)
+        39 => pack_premultiplied(mut d, s, n)
+        40 => pack_cmyk2rgb(mut d, s, n)
+        _ => {}
+    }
+}
+
+/// LA planes come from bytes 0 and 3, colour planes from bytes in order.
+priv fn pack_planes(mut d: [u8], s: [u8], n: u64, planes: u64) {
+    for k in 0..planes {
+        let from = if planes == 2 { k * 3 } else { k }
+        turboimg.ops.take_every4(mut d[k * n..(k + 1) * n], s[0..n * 4], from)
+    }
+}
+
+priv fn pack_bits_row(op: u32, mut d: [u8], s: [u8], n: u64) {
+    let low_first = op >= PACK_1R
+    let flip: u32 = if op == PACK_1I || op == PACK_1IR { 0 } else { 0xffffffff }
+    let zero = std.simd.u8x32.splat(0)
+    let i: u64 = 0
+    while i + 32 <= n {
+        // One bit per lane, lane 0 lowest. High-first order is that with each byte reversed.
+        let m = (std.simd.u8x32.load(s, i) == zero).bitmask() ^ flip
+        let w = if low_first { m } else { flip_word_bytes(m) }
+        std.bytes.store_u32_le_slice(mut d, i / 8, w)
+        i += 32
+    }
+    while i < n {
+        let v: u32 = 0
+        let end = std.num.min(n, i + 8)
+        for j in i..end {
+            let on = (s[j] != 0) == (flip != 0)
+            if on { v = v | (if low_first { 1u32 << (j - i).to_u32() } else { 128u32 >> (j - i).to_u32() }) }
+        }
+        d[i / 8] = v.to_u8()
+        i += 8
+    }
+}
+
+/// Reverses the bits inside each byte of a word.
+@inline(always)
+priv fn flip_word_bytes(v: u32) -> u32 {
+    let a = ((v >> 1) & 0x55555555) | ((v & 0x55555555) << 1)
+    let b = ((a >> 2) & 0x33333333) | ((a & 0x33333333) << 2)
+    ((b >> 4) & 0x0f0f0f0f) | ((b & 0x0f0f0f0f) << 4)
+}
+
+/// Four pixels a byte. Only the first keeps its high bits out by shifting; the rest are masked.
+@overflow(wrap)
+priv fn pack_pairs(mut d: [u8], s: [u8], n: u64) {
+    let whole = n / 4
+    for i in 0..whole {
+        d[i] = (s[i * 4] << 6) | ((s[i * 4 + 1] & 3) << 4) | ((s[i * 4 + 2] & 3) << 2) | (s[i * 4 + 3] & 3)
+    }
+    let left = n % 4
+    if left == 0 { return }
+    let v = s[whole * 4] << 6
+    if left > 1 { v = v | ((s[whole * 4 + 1] & 3) << 4) }
+    if left > 2 { v = v | ((s[whole * 4 + 2] & 3) << 2) }
+    d[whole] = v
+}
+
+@overflow(wrap)
+priv fn pack_nibbles(mut d: [u8], s: [u8], n: u64) {
+    for i in 0..n / 2 { d[i] = (s[i * 2] << 4) | (s[i * 2 + 1] & 15) }
+    if n % 2 == 1 { d[n / 2] = s[n - 1] << 4 }
+}
+
+priv fn pack_premultiplied(mut d: [u8], s: [u8], n: u64) {
+    for i in 0..n {
+        let p = std.bytes.load_u32_le(s, i * 4)
+        let a = p >> 24
+        let v = turboimg.ops.muldiv255((p >> 16) & 255, a) | (turboimg.ops.muldiv255((p >> 8) & 255, a) << 8)
+            | (turboimg.ops.muldiv255(p & 255, a) << 16) | (a << 24)
+        std.bytes.store_u32_le_slice(mut d, i * 4, v)
+    }
+}
+
+priv fn pack_cmyk2rgb(mut d: [u8], s: [u8], n: u64) {
+    for i in 0..n {
+        let v = turboimg.ops.cmyk_word(std.bytes.load_u32_le(s, i * 4))
+        d[i * 3] = (v & 255).to_u8()
+        d[i * 3 + 1] = ((v >> 8) & 255).to_u8()
+        d[i * 3 + 2] = ((v >> 16) & 255).to_u8()
+    }
+}
+
+/// Packs `h` rows of `w` pixels. Row `y` goes to `y * dst_stride`; padding in between is zeroed.
+/// `flip` writes the bottom row first.
+pub fn pack(op: u32, src: [u8], src_stride: u64, mut dst: [u8], dst_stride: u64, w: u64, h: u64, flip: bool) needs { std.tasks.Tasks } {
+    let need = turboimg.ops.pack_row_bytes(op, w)
+    let px = turboimg.ops.pack_pixel_bytes(op)
+    let joined = !flip && need == dst_stride && w * px == src_stride && op >= PACK_L16 && (op < PACK_LA_L || op > PACK_RGBA_L)
+    let cost: u64 = if op == PACK_COPY1 || op == PACK_COPY2 || op == PACK_COPY4 { 1 } else { 2 }
+    let step = turboimg.par.chunk_bytes(dst_stride, h, cost, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst[0..dst_stride * h], step) { i, mut band =>
+        let y0 = i * (step / dst_stride)
+        let rows = band.len() / dst_stride
+        if joined {
+            turboimg.ops.pack_row(op, mut band, src[y0 * src_stride..(y0 + rows) * src_stride], w * rows)
+        } else {
+            for r in 0..rows {
+                let y = if flip { h - 1 - (y0 + r) } else { y0 + r }
+                let at = r * dst_stride
+                turboimg.ops.pack_row(op, mut band[at..at + need], src[y * src_stride..y * src_stride + w * px], w)
+                if need < dst_stride { std.slice.fill(mut band[at + need..at + dst_stride], 0) }
+            }
+        }
+    }
+}

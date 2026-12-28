@@ -1,0 +1,198 @@
+/// Combining a source with what's underneath through a mask, 32 bytes at a time.
+///
+/// `blend` is `(a * (255 - m) + b * m) / 255`, rounded the way Pillow's `BLEND` rounds it, and
+/// `add_premultiplied` is its `PREBLEND`. Even and odd bytes are worked separately in 16-bit
+/// lanes, which saves widening and packing.
+namespace turboimg.ops
+
+/// The same 32 bytes seen as 16-bit lanes. Compiles to nothing.
+@inline(always)
+pub fn as_u16(v: simd<u8, 32>) -> simd<u16, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.u16x16.load(t, 0)
+}
+
+/// 16 bytes in both halves, so an in-lane shuffle can reach any of them from either half.
+@inline(always)
+pub fn doubled(s: [u8], at: u64) -> simd<u8, 32> {
+    let v = std.simd.u8x16.load(s, at).to_array()
+    std.simd.u8x32.from_array([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15],
+        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]])
+}
+
+/// Adds the rounding and divides by 255. The answer is in the high byte of each lane.
+@inline(always) @overflow(wrap)
+priv fn over255(t: simd<u16, 16>) -> simd<u16, 16> {
+    let r = t + std.simd.u16x16.splat(128)
+    (r >> std.simd.u16x16.splat(8)) + r
+}
+
+@inline(always) @overflow(wrap)
+pub fn blend(a: simd<u16, 16>, b: simd<u16, 16>, m: simd<u16, 16>) -> simd<u16, 16> {
+    let low = std.simd.u16x16.splat(255)
+    let eight = std.simd.u16x16.splat(8)
+    let me = m & low
+    let mo = m >> eight
+    let even = over255((a & low) * (low - me) + (b & low) * me)
+    let odd = over255((a >> eight) * (low - mo) + (b >> eight) * mo)
+    (even >> eight) | (odd & std.simd.u16x16.splat(0xff00))
+}
+
+/// `a * (255 - m) / 255 + b`, wrapping at 256 as Pillow's does.
+@inline(always) @overflow(wrap)
+pub fn add_premultiplied(a: simd<u16, 16>, b: simd<u16, 16>, m: simd<u16, 16>) -> simd<u16, 16> {
+    let low = std.simd.u16x16.splat(255)
+    let high = std.simd.u16x16.splat(0xff00)
+    let eight = std.simd.u16x16.splat(8)
+    let even = (over255((a & low) * (low - (m & low))) >> eight) + (b & low)
+    let odd = (over255((a >> eight) * (low - (m >> eight))) & high) + (b & high)
+    (even & low) | (odd & high)
+}
+
+@inline(always)
+priv fn blend1(a: u8, b: u8, m: u8) -> u8 {
+    let t = a.to_u32() * (255 - m.to_u32()) + b.to_u32() * m.to_u32() + 128
+    (((t >> 8) + t) >> 8).to_u8()
+}
+
+@inline(always)
+priv fn add1(a: u8, b: u8, m: u8) -> u8 {
+    ((turboimg.ops.muldiv255(a.to_u32(), 255 - m.to_u32()) + b.to_u32()) & 255).to_u8()
+}
+
+// How a mask applies. These cross from Python; see `_core/paste.py`.
+pub const MASK_NONE: u32 = 0
+/// Any non-zero mask byte copies the pixel.
+pub const MASK_BITS: u32 = 1
+/// One mask byte a pixel, blended.
+pub const MASK_L: u32 = 2
+/// The fourth byte of a four-byte pixel, blended.
+pub const MASK_ALPHA: u32 = 3
+/// The same, for a source that is already multiplied by it.
+pub const MASK_PREMULTIPLIED: u32 = 4
+/// As `MASK_L`, for a colour going onto a mode with alpha: where the image is clear and the mask is
+/// not, the colour replaces whatever invisible colour was there.
+pub const MASK_L_OVER_ALPHA: u32 = 5
+
+/// Mask bytes per pixel.
+pub fn mask_step(kind: u32) -> u64 { if kind == MASK_ALPHA || kind == MASK_PREMULTIPLIED { 4 } else { 1 } }
+
+/// Runs one stretch of `n` pixels of `px` bytes each. `s` is the source, `m` the mask.
+pub fn paste_run(kind: u32, px: u64, mut d: [u8], s: [u8], m: [u8], n: u64) {
+    match kind {
+        0 => { let _ = std.slice.copy_bytes(mut d[0..n * px], s[0..n * px]) }
+        1 => select_run(px, mut d, s, m, n)
+        2 => if px == 4 { blend_four(mut d, s, m, n, false) } else if px == 2 { blend_two(mut d, s, m, n) } else { blend_one(mut d, s, m, n) }
+        5 => blend_four(mut d, s, m, n, true)
+        _ => if px == 4 { alpha_four(mut d, s, m, n, kind == MASK_PREMULTIPLIED) } else { alpha_one(mut d, s, m, n, kind == MASK_PREMULTIPLIED) }
+    }
+}
+
+priv fn select_run(px: u64, mut d: [u8], s: [u8], m: [u8], n: u64) {
+    let i: u64 = 0
+    let zero = std.simd.u8x32.splat(0)
+    if px == 1 {
+        while i + 32 <= n {
+            let off = std.simd.u8x32.load(m, i) == zero
+            std.simd.u8x32.select(off, std.simd.u8x32.load(d, i), std.simd.u8x32.load(s, i)).store(mut d, i)
+            i += 32
+        }
+    } else {
+        // `each` mask bytes cover one vector; the shuffle repeats each of them `px` times.
+        let each = 32 / px
+        let t: [u8; 32] = [0; 32]
+        for k in 0..32 { t[k] = (k / px).to_u8() }
+        let pick = std.simd.u8x32.from_array(t)
+        while i + 16 <= n {
+            let off = std.simd.u8x32.swizzle(doubled(m, i), pick) == zero
+            let at = i * px
+            std.simd.u8x32.select(off, std.simd.u8x32.load(d, at), std.simd.u8x32.load(s, at)).store(mut d, at)
+            i += each
+        }
+    }
+    while i < n {
+        if m[i] != 0 { for k in 0..px { d[i * px + k] = s[i * px + k] } }
+        i += 1
+    }
+}
+
+priv fn blend_one(mut d: [u8], s: [u8], m: [u8], n: u64) {
+    let i: u64 = 0
+    while i + 32 <= n {
+        blend(std.simd.u16x16.load(d, i), std.simd.u16x16.load(s, i), std.simd.u16x16.load(m, i)).store(mut d, i)
+        i += 32
+    }
+    while i < n {
+        d[i] = blend1(d[i], s[i], m[i])
+        i += 1
+    }
+}
+
+/// 16-bit pixels, blended byte by byte: that's what Pillow does with `I;16`.
+priv fn blend_two(mut d: [u8], s: [u8], m: [u8], n: u64) {
+    for i in 0..n {
+        d[i * 2] = blend1(d[i * 2], s[i * 2], m[i])
+        d[i * 2 + 1] = blend1(d[i * 2 + 1], s[i * 2 + 1], m[i])
+    }
+}
+
+priv fn blend_four(mut d: [u8], s: [u8], m: [u8], n: u64, over_alpha: bool) {
+    let i: u64 = 0
+    let pick = std.simd.u8x32.from_array([0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7])
+    if over_alpha {
+        let zero = std.simd.u8x32.splat(0)
+        let ones = std.simd.u8x32.splat(255)
+        let alpha = std.simd.u8x32.from_array([3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15, 3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15])
+        let colour = std.simd.u8x32.from_array([255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0,
+            255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0])
+        while i + 16 <= n {
+            let mask = std.simd.u8x32.swizzle(doubled(m, i), pick)
+            let under = std.simd.u8x32.load(d, i * 4)
+            let clear = std.simd.u8x32.select(std.simd.u8x32.swizzle(under, alpha) == zero, colour, zero)
+            let force = std.simd.u8x32.select(mask == zero, zero, clear & ones)
+            blend(std.simd.u16x16.load(d, i * 4), std.simd.u16x16.load(s, i * 4), as_u16(mask | force)).store(mut d, i * 4)
+            i += 8
+        }
+    } else {
+        while i + 16 <= n {
+            let mask = as_u16(std.simd.u8x32.swizzle(doubled(m, i), pick))
+            blend(std.simd.u16x16.load(d, i * 4), std.simd.u16x16.load(s, i * 4), mask).store(mut d, i * 4)
+            i += 8
+        }
+    }
+    while i < n {
+        let at = i * 4
+        let v = m[i]
+        let rgb: u8 = if over_alpha && v != 0 && d[at + 3] == 0 { 255 } else { v }
+        for k in 0..3 { d[at + k] = blend1(d[at + k], s[at + k], rgb) }
+        d[at + 3] = blend1(d[at + 3], s[at + 3], v)
+        i += 1
+    }
+}
+
+priv fn alpha_four(mut d: [u8], s: [u8], m: [u8], n: u64, premultiplied: bool) {
+    let i: u64 = 0
+    let pick = std.simd.u8x32.from_array([3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15, 3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15])
+    while i + 8 <= n {
+        let at = i * 4
+        let mask = as_u16(std.simd.u8x32.swizzle(std.simd.u8x32.load(m, at), pick))
+        let a = std.simd.u16x16.load(d, at)
+        let b = std.simd.u16x16.load(s, at)
+        let v = if premultiplied { add_premultiplied(a, b, mask) } else { blend(a, b, mask) }
+        v.store(mut d, at)
+        i += 8
+    }
+    while i < n {
+        let v = m[i * 4 + 3]
+        for k in i * 4..i * 4 + 4 { d[k] = if premultiplied { add1(d[k], s[k], v) } else { blend1(d[k], s[k], v) } }
+        i += 1
+    }
+}
+
+priv fn alpha_one(mut d: [u8], s: [u8], m: [u8], n: u64, premultiplied: bool) {
+    for i in 0..n {
+        let v = m[i * 4 + 3]
+        d[i] = if premultiplied { add1(d[i], s[i], v) } else { blend1(d[i], s[i], v) }
+    }
+}
