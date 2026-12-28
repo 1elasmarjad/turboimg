@@ -1,0 +1,126 @@
+/// Rows with less than a byte a pixel, spread to one byte each.
+///
+/// Multiplying a byte by a constant with one bit per output byte lays copies of it end to end, so
+/// that each output byte's top bits are the ones it needs. A mask and a shift finish the job, and
+/// a last multiply scales 0..max to 0..255.
+namespace turboimg.ops
+
+struct BitPlan { bits: u64, spread: u64, mask: u64, down: u32, scale: u64, xor: u64, reverse: bool }
+
+priv fn bit_plan(op: u32) -> BitPlan {
+    let bits: u64 = if op <= 4 || op == 13 { 1 } else if op <= 8 || op == 14 { 2 } else { 4 }
+    let kind = (op - 1) % 4
+    let palette = op >= 13
+    let ones: u64 = if bits == 1 { 0x0101010101010101 } else if bits == 2 { 0x01010101 } else { 0x0101 }
+    let top: u64 = if bits == 1 { 0x80 } else if bits == 2 { 0xc0 } else { 0xf0 }
+    BitPlan {
+        bits: bits,
+        spread: if bits == 1 { 0x8040201008040201 } else if bits == 2 { 0x40100401 } else { 0x1001 },
+        mask: ones * top,
+        down: (8 - bits).to_u32(),
+        scale: if palette { 1 } else if bits == 1 { 255 } else if bits == 2 { 0x55 } else { 0x11 },
+        xor: if !palette && (kind == 1 || kind == 3) { ones * 255 } else { 0 },
+        reverse: !palette && kind >= 2,
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn spread_byte(p: BitPlan, b: u8) -> u64 {
+    let v = if p.reverse { flip_bits(b).to_u64() } else { b.to_u64() }
+    ((((v * p.spread) & p.mask) >> p.down.to_u64()) * p.scale) ^ p.xor
+}
+
+/// Reverses the bits of one byte.
+@inline(always) @overflow(wrap)
+pub fn flip_bits(b: u8) -> u8 {
+    let v = b.to_u32()
+    let a = ((v >> 1) & 0x55) | ((v & 0x55) << 1)
+    let c = ((a >> 2) & 0x33) | ((a & 0x33) << 2)
+    (((c >> 4) & 0x0f) | ((c & 0x0f) << 4)).to_u8()
+}
+
+@inline
+priv fn spread1(p: BitPlan, mut d: [u8], s: [u8], n: u64) {
+    let i: u64 = 0
+    let at: u64 = 0
+    while at + 8 <= n && i < s.len() && at + 8 <= d.len() {
+        std.bytes.store_u64_le_slice(mut d, at, spread_byte(p, s[i]))
+        i += 1
+        at += 8
+    }
+    spread_tail(p, mut d, s, n, i, at)
+}
+
+@inline
+priv fn spread2(p: BitPlan, mut d: [u8], s: [u8], n: u64) {
+    let i: u64 = 0
+    let at: u64 = 0
+    while at + 4 <= n && i < s.len() && at + 4 <= d.len() {
+        std.bytes.store_u32_le_slice(mut d, at, spread_byte(p, s[i]).to_u32())
+        i += 1
+        at += 4
+    }
+    spread_tail(p, mut d, s, n, i, at)
+}
+
+@inline
+priv fn spread4(p: BitPlan, mut d: [u8], s: [u8], n: u64) {
+    let i: u64 = 0
+    let at: u64 = 0
+    while at + 2 <= n && i < s.len() && at + 2 <= d.len() {
+        std.bytes.store_u16_le_slice(mut d, at, spread_byte(p, s[i]).to_u16())
+        i += 1
+        at += 2
+    }
+    spread_tail(p, mut d, s, n, i, at)
+}
+
+priv fn spread_tail(p: BitPlan, mut d: [u8], s: [u8], n: u64, i: u64, at: u64) {
+    if at >= n { return }
+    let v = spread_byte(p, s[i])
+    for k in at..n {
+        d[k] = (v & 255).to_u8()
+        v = v >> 8
+    }
+}
+
+/// Bit planes: plane `k` holds bit `k` of each palette index, one plane after another.
+priv fn unpack_planes(mut d: [u8], s: [u8], n: u64, planes: u64) {
+    let each = (n + 7) / 8
+    let p = bit_plan(13)
+    for i in 0..each {
+        let v: u64 = 0
+        for k in 0..planes { v = v | (spread_byte(p, s[i + k * each]) << k) }
+        let end = std.num.min(n, i * 8 + 8)
+        for at in i * 8..end {
+            d[at] = (v & 255).to_u8()
+            v = v >> 8
+        }
+    }
+}
+
+/// Two 12-bit samples in three bytes, high bits first, to little-endian 16-bit.
+priv fn unpack_i12(mut d: [u8], s: [u8], n: u64) {
+    for i in 0..n / 2 {
+        let a = s[i * 3].to_u32()
+        let b = s[i * 3 + 1].to_u32()
+        let c = s[i * 3 + 2].to_u32()
+        let two = (a << 4) | (b >> 4) | (((b & 15) << 8 | c) << 16)
+        std.bytes.store_u32_le_slice(mut d, i * 4, two)
+    }
+    if n % 2 == 1 {
+        let i = n / 2 * 3
+        let v = (s[i].to_u32() << 4) | (s[i + 1].to_u32() >> 4)
+        d[n * 2 - 2] = (v & 255).to_u8()
+        d[n * 2 - 1] = (v >> 8).to_u8()
+    }
+}
+
+/// Runs the ops numbered up to `UNPACK_I12`.
+pub fn unpack_bits_row(op: u32, mut d: [u8], s: [u8], n: u64) {
+    if op == UNPACK_I12 { unpack_i12(mut d, s, n); return }
+    if op == UNPACK_P2L { unpack_planes(mut d, s, n, 2); return }
+    if op == UNPACK_P4L { unpack_planes(mut d, s, n, 4); return }
+    let p = bit_plan(op)
+    if p.bits == 1 { spread1(p, mut d, s, n) } else if p.bits == 2 { spread2(p, mut d, s, n) } else { spread4(p, mut d, s, n) }
+}

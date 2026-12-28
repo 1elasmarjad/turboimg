@@ -6,6 +6,8 @@ import ctypes
 import os
 import threading
 
+from .native import lib
+
 _LIMIT = int(os.environ.get("TURBOIMG_POOL_MB", "256")) << 20
 _MIN_POOLED = 1 << 14
 _free: dict[int, list[tuple[bytearray, int]]] = {}
@@ -21,16 +23,30 @@ def _size_class(n: int) -> int:
     return (n + step - 1) & -step
 
 
+class Lease:
+    """One share of a buffer, given back when this object dies."""
+
+    __slots__ = ("buf",)
+
+    def __init__(self, buf: Buffer):
+        buf.shares += 1
+        self.buf = buf
+
+    def __del__(self):
+        self.buf.shares -= 1
+
+
 class Buffer:
     """A 64-byte aligned block. `ptr` is stable for its lifetime."""
 
-    __slots__ = ("ptr", "nbytes", "shares", "_raw", "_cls", "owner")
+    __slots__ = ("ptr", "nbytes", "shares", "stable", "_raw", "_cls", "owner")
 
     def __init__(self, nbytes: int, zero: bool = False):
         global _held
         self.nbytes = nbytes
         self.shares = 1  # images that point here; see ImagingCore.wptr
         self.owner = None
+        self.stable = True  # False when someone else can write this memory
         cls = self._cls = _size_class(nbytes)
         if cls > _MIN_POOLED:
             with _lock:
@@ -42,7 +58,7 @@ class Buffer:
                     bucket = None
             if bucket is not None:
                 if zero:
-                    ctypes.memset(self.ptr, 0, nbytes)
+                    _clear(self.ptr, nbytes)
                 return
         raw = bytearray(cls + 64)
         base = ctypes.addressof(ctypes.c_char.from_buffer(raw))
@@ -53,7 +69,15 @@ class Buffer:
         """Wraps memory someone else owns (an mmap, an arrow array); `owner` keeps it alive."""
         self = object.__new__(cls)
         self.ptr, self.nbytes, self.shares, self._raw, self._cls, self.owner = ptr, nbytes, 2, None, 0, owner
+        self.stable = False
         return self
+
+    def part(self, offset: int, nbytes: int) -> Buffer:
+        """A window onto this buffer, for images that are some of its rows. Whoever writes first
+        gets their own copy."""
+        part = Buffer.borrowed(self.ptr + offset, nbytes, Lease(self))
+        part.stable = True
+        return part
 
     def __del__(self):
         global _held
@@ -66,6 +90,14 @@ class Buffer:
                     _held += cls
                 finally:
                     _lock.release()
+
+
+def _clear(ptr: int, n: int) -> None:
+    if n < 1 << 18:
+        ctypes.memset(ptr, 0, n)
+    else:
+        lib.ti_fill(0, 1, 0, None, 0, 0, ptr, n, 4096, 4096, n // 4096)
+        ctypes.memset(ptr + n // 4096 * 4096, 0, n % 4096)
 
 
 def clear() -> None:

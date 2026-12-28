@@ -881,6 +881,14 @@ class Image:
         if self.width == 0 or self.height == 0:
             return b""
 
+        if encoder_name == "raw" and "raw" not in ENCODERS:
+            # one pass straight into the result
+            rawmode = encoder_args[0] if type(encoder_args) is tuple and len(encoder_args) == 1 else encoder_args
+            if type(rawmode) is str:
+                packed = core.raw_pack(self.im, rawmode)
+                if packed is not None:
+                    return packed
+
         # unpack data
         e = _getencoder(self.mode, encoder_name, encoder_args)
         try:
@@ -3285,6 +3293,14 @@ def frombytes(
     """
 
     _check_size(size)
+
+    if decoder_name == "raw" and "raw" not in DECODERS:
+        # one pass straight into fresh memory
+        raw_args = args[0] if len(args) == 1 and isinstance(args[0], tuple) else args
+        if raw_args == () or len(raw_args) == 1 or raw_args[1:] == (0, 1):
+            unpacked = core.raw_unpack(mode, size, data, raw_args[0] if raw_args else mode)
+            if unpacked is not None:
+                return Image()._new(unpacked)
 
     im = new(mode, size)
     if im.width != 0 and im.height != 0:
