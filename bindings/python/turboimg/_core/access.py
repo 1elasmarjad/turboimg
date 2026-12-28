@@ -591,3 +591,6 @@ def install(cls, module) -> None:
     cls.__len__, cls.__getitem__, cls.__iter__ = length, item, iterate
     for part in (storage, palettes, paste, foreign):
         part.install(cls, module)
+    if connector is not None:
+        im = cls("L", (1, 1))
+        connector.learn(im, cls.__basicsize__, im.buf, Buffer.__basicsize__)

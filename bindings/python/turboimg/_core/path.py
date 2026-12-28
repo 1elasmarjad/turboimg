@@ -10,7 +10,7 @@ from marshal import dumps
 from struct import error as struct_error, iter_unpack, pack
 
 from .cargs import is_number, is_sequence, parse
-from .native import check, lib
+from .native import check, connector, lib
 
 _f32 = ctypes.c_float
 
@@ -105,6 +105,9 @@ def flatten(data) -> tuple[array, Exception | None]:
     """Any coordinate argument as x, y doubles, with Pillow's rules, quirks and errors. The second
     value is an error C goes on from, with -1 for the number: raise `failed(it)` when done."""
     if type(data) is list or type(data) is tuple:
+        raw = connector.coords(data) if connector is not None else None
+        if raw is not None:
+            return array("d", raw), None
         try:
             raw = dumps(data, 2)
         except ValueError:
