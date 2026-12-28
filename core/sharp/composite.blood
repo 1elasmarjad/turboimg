@@ -195,34 +195,80 @@ priv fn blend_row(mut out: [f32], list: [Spot], src: [f32], y: i64, n: u64, top:
     }
 }
 
-/// The everyday case: one RGBA layer over an RGBA base.
+/// The everyday case: one RGBA layer over an RGBA base. The divisions stay in libvips' order, since
+/// the result is cut, not rounded, and a hair's difference shows.
 priv fn over_row(mut out: [u8], src: [u8]) {
     let n = std.num.min(out.len(), src.len()) / 4
     let s = src[0..n * 4]
-    for x in 0..n {
-        let p = x * 4
+    let p = over_quads(mut out[0..n * 4], s)
+    while p < s.len() {
         let sa = s[p + 3]
-        if sa == 0 { continue }
         let ba = out[p + 3]
-        if sa == 255 {
-            out[p] = s[p]
-            out[p + 1] = s[p + 1]
-            out[p + 2] = s[p + 2]
-            out[p + 3] = 255
+        if sa == 0 && ba == 255 {
+            p += 4
             continue
         }
         let a = sa.to_f32() / 255.0
         let b = ba.to_f32() / 255.0
         let t = 1.0 - a
         let r = a + b * t
-        let ka = a / 255.0
-        let kb = b * t / 255.0
-        let k = 255.0 / r
-        out[p] = trunc_u8((s[p].to_f32() * ka + out[p].to_f32() * kb) * k)
-        out[p + 1] = trunc_u8((s[p + 1].to_f32() * ka + out[p + 1].to_f32() * kb) * k)
-        out[p + 2] = trunc_u8((s[p + 2].to_f32() * ka + out[p + 2].to_f32() * kb) * k)
+        for k in 0..3 {
+            let v = s[p + k].to_f32() / 255.0 * a + t * (out[p + k].to_f32() / 255.0 * b)
+            out[p + k] = if r == 0.0 { 0 } else { trunc_u8(v / r * 255.0) }
+        }
         out[p + 3] = trunc_u8(r * 255.0)
+        p += 4
     }
+}
+
+@inline(always)
+priv fn unit(v: simd<u32, 8>) -> simd<f32, 8> {
+    std.simd.u32x8.to_f32(v & std.simd.u32x8.splat(255)) / std.simd.f32x8.splat(255.0)
+}
+
+@inline(always)
+priv fn over_lane(s: simd<u32, 8>, d: simd<u32, 8>, a: simd<f32, 8>, b: simd<f32, 8>, t: simd<f32, 8>, r: simd<f32, 8>) -> simd<u32, 8> {
+    let full = std.simd.f32x8.splat(255.0)
+    let none = std.simd.f32x8.splat(0.0)
+    let v = (unit(s) * a + t * (unit(d) * b)) / r * full
+    std.simd.f32x8.to_u32(std.simd.f32x8.select(r == none, none, std.simd.f32x8.min(v, full)))
+}
+
+/// Eight pixels at a time. Runs where the layer is clear or solid need no sums.
+@overflow(wrap)
+priv fn over_quads(mut out: [u8], src: [u8]) -> u64 {
+    let one = std.simd.f32x8.splat(1.0)
+    let by8 = std.simd.u32x8.splat(8)
+    let by16 = std.simd.u32x8.splat(16)
+    let by24 = std.simd.u32x8.splat(24)
+    let p: u64 = 0
+    while p + 32 <= src.len() && p + 32 <= out.len() {
+        let s = std.simd.u32x8.load(src, p)
+        let d = std.simd.u32x8.load(out, p)
+        let sa = s >> by24
+        let da = d >> by24
+        let most = std.simd.u32x8.reduce_max(sa)
+        if most == 0 && std.simd.u32x8.reduce_min(da) == 255 {
+            p += 32
+            continue
+        }
+        if std.simd.u32x8.reduce_min(sa) == 255 {
+            std.simd.u32x8.store(s, mut out, p)
+            p += 32
+            continue
+        }
+        let a = unit(sa)
+        let b = unit(da)
+        let t = one - a
+        let r = a + b * t
+        let x = over_lane(s, d, a, b, t, r)
+        let y = over_lane(s >> by8, d >> by8, a, b, t, r)
+        let z = over_lane(s >> by16, d >> by16, a, b, t, r)
+        let top = std.simd.f32x8.to_u32(std.simd.f32x8.min(r * std.simd.f32x8.splat(255.0), std.simd.f32x8.splat(255.0)))
+        std.simd.u32x8.store(x | (y << by8) | (z << by16) | (top << by24), mut out, p)
+        p += 32
+    }
+    p
 }
 
 /// Blend one layer pixel `a` (not yet multiplied by its alpha) on to `b`, which already is.

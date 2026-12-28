@@ -1,0 +1,167 @@
+/// The `approximate` blur: a Gaussian drawn as a stack of box averages, each kept as a running sum.
+///
+/// The way the boxes are found and counted is libvips' own, slips included. For a very small sigma
+/// its count comes out too high and the picture goes dark, and callers see that from sharp too.
+namespace turboimg.sharp
+
+@derive(Copy)
+priv struct Line { from: i64, to: i64, times: i64 }
+
+priv struct Lines { v: Vec<Line>, width: u64, divisor: f64, rounding: f64 }
+
+const LAYERS: f64 = 5.0
+
+priv fn common(a: i64, b: i64) -> i64 {
+    let p = a
+    let q = b
+    while q != 0 {
+        let r = p % q
+        p = q
+        q = r
+    }
+    p.abs()
+}
+
+/// The mask's scale once its weights are whole numbers.
+priv fn whole_scale(m: Mask) -> f64 {
+    let real: f64 = 0.0
+    let whole: f64 = 0.0
+    for v in m.v {
+        real += v
+        whole += round_even(v)
+    }
+    let scale = round_even(m.scale)
+    if scale == 0.0 { scale = 1.0 }
+    let out = round_even(scale + ((whole / scale).trunc() - real / m.scale))
+    if out == 0.0 { 1.0 } else { out }
+}
+
+/// Slice a mask without negative weights into layers and collect the boxes.
+priv fn lines_of(m: Mask) -> Lines {
+    let top: f64 = 0.0
+    let sum: f64 = 0.0
+    for v in m.v {
+        top = std.num.max(top, round_even(v))
+        sum += round_even(v)
+    }
+    let layers = (top / (top / LAYERS)).ceil()
+    let depth = top / layers
+    let v: Vec<Line> = []
+    for z in 0..layers.to_i64() {
+        let level = top - (1 + z).to_f64() * depth + depth / 2.0
+        let from: i64 = -1
+        for x in 0..m.v.len() + 1 {
+            let inside = x < m.v.len() && round_even(m.v[x]) >= level
+            if inside && from < 0 { from = x.to_i64() }
+            if !inside && from >= 0 {
+                v.push(Line { from, to: x.to_i64(), times: 1 })
+                from = -1
+            }
+        }
+    }
+    for z in 0..v.len() {
+        for n in z + 1..v.len() {
+            if v[z].from == v[n].from && v[z].to == v[n].to {
+                v[z].times += v[n].times
+                v[n].times = 0
+            }
+        }
+    }
+    // libvips steps over the line after each one it removes. Lines left at nothing do no harm.
+    let area: i64 = 0
+    let shared: i64 = if v.len() > 0 { v[0].times } else { 1 }
+    for l in v {
+        area += l.times * (l.to - l.from)
+        shared = common(shared, l.times)
+    }
+    shared = std.num.max(shared, 1)
+    let kept: Vec<Line> = []
+    for l in v { if l.times != 0 { kept.push(Line { from: l.from, to: l.to, times: l.times / shared }) } }
+    let divisor = std.num.max(1.0, round_even(sum * (area * shared).to_f64() / whole_scale(m)))
+    Lines { v: move kept, width: m.v.len(), divisor, rounding: ((divisor.to_i64() + 1) / 2).to_f64() }
+}
+
+@inline
+priv fn box_out(sum: f64, l: Lines, whole: bool, top: f64) -> f32 {
+    if !whole { return (sum / l.divisor).to_f32() }
+    std.num.min(((sum + l.rounding) / l.divisor).floor(), top).to_f32()
+}
+
+/// One row, `pad` holding `half` extra pixels on each side.
+priv fn across(pad: [f32], l: Lines, bands: u64, whole: bool, top: f64, mut out: [f32]) {
+    for k in 0..bands {
+        let run: Vec<f64> = Vec.filled(l.v.len(), 0.0)
+        for z in 0..l.v.len() {
+            for x in l.v[z].from.to_u64()..l.v[z].to.to_u64() { run[z] += pad[x * bands + k].to_f64() }
+        }
+        for x in 0..out.len() / bands {
+            let sum: f64 = 0.0
+            for z in 0..l.v.len() {
+                if x > 0 {
+                    run[z] += pad[(x - 1 + l.v[z].to.to_u64()) * bands + k].to_f64()
+                    run[z] -= pad[(x - 1 + l.v[z].from.to_u64()) * bands + k].to_f64()
+                }
+                sum += l.v[z].times.to_f64() * run[z]
+            }
+            out[x * bands + k] = box_out(sum, l, whole, top)
+        }
+    }
+}
+
+@inline
+priv fn slide(mut run: [f64], add: [f32], w: f64) {
+    let n = std.num.min(run.len(), add.len())
+    for i in 0..n { run[i] = run[i] + add[i].to_f64() * w }
+}
+
+pub fn convolve_lines(move im: Img, m: Mask) -> Img needs { std.tasks.Tasks } {
+    let l = lines_of(m)
+    let w = im.w
+    let h = im.h
+    let bands = im.bands
+    let row = w * bands
+    let half = l.width / 2
+    let fmt = im.fmt
+    let space = im.space
+    let whole = fmt.is_int()
+    let top: f64 = match fmt { .U8 => 255.0, .U16 => 65535.0, .I16 => 32767.0, _ => 4294967295.0 }
+    let f = floats(move im)
+    let src = f.view_of()
+    let mid: Vec<f32> = Vec.filled(row * h, 0.0)
+    let step = turboimg.par.chunk_bytes(row, h, 16, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut mid[..], step) { i, mut band =>
+        let first = i * step / row
+        for y in 0..band.len() / row {
+            let line = src[(first + y) * row..(first + y + 1) * row]
+            let pad = padded_rows(line, w, 1, bands, 0, 1, half, half, 0.0f32)
+            across(pad.view_of(), l, bands, whole, top, mut band[y * row..(y + 1) * row])
+        }
+    }
+    let from = mid.view_of()
+    let out: Vec<f32> = Vec.filled(row * h, 0.0)
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        let first = (i * step / row).to_i64() - half.to_i64()
+        let last = h.to_i64() - 1
+        // One running sum for the whole stack: each line adds a row and drops one as it slides.
+        let run: Vec<f64> = Vec.filled(row, 0.0)
+        for y in 0..(band.len() / row).to_i64() {
+            for z in l.v {
+                let k = z.times.to_f64()
+                if y == 0 {
+                    for j in z.from..z.to {
+                        let at = std.num.clamp(first + j, 0, last).to_u64() * row
+                        slide(mut run[..], from[at..at + row], k)
+                    }
+                } else {
+                    let new = std.num.clamp(first + y - 1 + z.to, 0, last).to_u64() * row
+                    let old = std.num.clamp(first + y - 1 + z.from, 0, last).to_u64() * row
+                    slide(mut run[..], from[new..new + row], k)
+                    slide(mut run[..], from[old..old + row], -k)
+                }
+            }
+            let at = y.to_u64() * row
+            for x in 0..row { band[at + x] = box_out(run[x], l, whole, top) }
+        }
+    }
+    from_floats(w, h, bands, fmt, space, move out)
+}

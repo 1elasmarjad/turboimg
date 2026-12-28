@@ -125,14 +125,18 @@ priv fn sharpness(grey: Img) -> f64 {
     spread(sum.to_f64() / 9.0, squares.to_f64() / 81.0, (w * h).to_f64())
 }
 
+/// Which of 16 steps a sample falls in. libvips' steps are a hair wider than 16, so that 112 is
+/// still in the seventh.
+priv fn step_of(v: u8) -> u64 { v.to_u64() * 16 / 257 }
+
 /// The middle of the fullest cell when each channel is cut into 16 steps.
 priv fn dominant(im: Img) -> (u64, u64, u64) {
     let count: Vec<u32> = Vec.filled(4096, 0)
     let n = im.bands
     for i in 0..im.w * im.h {
-        let r = (im.b[i * n] >> 4).to_u64()
-        let g = (im.b[i * n + 1] >> 4).to_u64()
-        let b = (im.b[i * n + 2] >> 4).to_u64()
+        let r = step_of(im.b[i * n])
+        let g = step_of(im.b[i * n + 1])
+        let b = step_of(im.b[i * n + 2])
         count[(g << 8) | (r << 4) | b] += 1
     }
     let best: u64 = 0
@@ -142,10 +146,19 @@ priv fn dominant(im: Img) -> (u64, u64, u64) {
     (((best >> 4) & 15) * 16 + 8, (best >> 8) * 16 + 8, (best & 15) * 16 + 8)
 }
 
+/// What sharp compares of a picture. With an alpha channel it drops the first band rather than the
+/// last, so green, blue and alpha are read as a colour; the tests' limits rely on that.
+priv fn compared(move im: Img) -> Img needs { std.tasks.Tasks } {
+    if !im.has_alpha() { return im }
+    let n = im.bands
+    let space = im.space
+    take_bands(premultiply(move im), 1, n - 1, space)
+}
+
 /// The largest CIEDE2000 difference between two pictures of the same shape.
 pub fn furthest(move a: Img, move b: Img) -> f64 needs { std.tasks.Tasks } {
-    let la = convert(drop_alpha(move a), .Lab)
-    let lb = convert(drop_alpha(move b), .Lab)
+    let la = convert(compared(move a), .Lab)
+    let lb = convert(compared(move b), .Lab)
     let most: f64 = 0.0
     for i in 0..la.w * la.h {
         let p = i * 3

@@ -54,7 +54,7 @@ pub fn filters(move j: Job, o: Opts, soft: f64, kernel: Option<Opts>, sharp: f64
         let mw = k.int("width", 3).to_u64()
         let mh = k.int("height", 3).to_u64()
         if v.len() != mw * mh || mw == 0 { fail Fault { msg: "VipsImage: memory area too small" } }
-        j.im = convolve(move j.im, Mask { w: mw, h: mh, v: move v, scale: k.num("scale", 1.0), offset: k.num("offset", 0.0) })
+        j.im = convolve(cast(move j.im, .F32), Mask { w: mw, h: mh, v: move v, scale: k.num("scale", 1.0), offset: k.num("offset", 0.0) })
     }
     let mix = o.nums("recombMatrix")
     if mix.len() > 0 { j.im = recomb(move j.im, mix.view_of()) }
@@ -74,6 +74,12 @@ pub fn filters(move j: Job, o: Opts, soft: f64, kernel: Option<Opts>, sharp: f64
         })
     }
     j
+}
+
+/// Convert only when the space changes: fractions and values out of range must reach the blend.
+priv fn settle_in(move im: Img, space: Space) -> Img needs { std.tasks.Tasks } {
+    if im.space == space { return im }
+    convert(move im, space)
 }
 
 /// Composite the overlays on to the picture.
@@ -119,9 +125,9 @@ pub fn lay(move im: Img, layers: Vec<Opts>, o: Opts, main: [u8], aux: [u8], tabl
         } else {
             crop_corner(w, h, tw, th, gravity)
         }
-        list.push(Layer { im: convert(move top, space), x: px, y: py, mode: Blend.parse(c.text("blend", "over")) })
+        list.push(Layer { im: settle_in(move top, space), x: px, y: py, mode: Blend.parse(c.text("blend", "over")) })
     }
-    composite(convert(move im, space), move list)?
+    composite(settle_in(move im, space), move list)?
 }
 
 /// Tone and band work after compositing, and the move to the output colour space.

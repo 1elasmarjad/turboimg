@@ -56,7 +56,7 @@ pub fn head_jpeg(d: [u8]) -> Head fails { Fault } {
         }
         at = at + 2 + len
     }
-    if !seen || h.w == 0 || h.h == 0 { fail Fault { msg: "VipsJpeg: Unsupported or damaged JPEG header" } }
+    if !seen || h.w == 0 || h.h == 0 { fail Fault { msg: "VipsJpeg: premature end of JPEG image" } }
     if h.bands != 1 && h.bands != 3 && h.bands != 4 {
         fail Fault { msg: "VipsJpeg: Unsupported color conversion request" }
     }
