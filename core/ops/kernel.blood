@@ -1,0 +1,263 @@
+/// 3x3 and 5x5 convolution, `Filter.c`. That code adds `f32` products in a fixed order and truncates,
+/// so the order is part of the result: `float_run` keeps it lane by lane. Most kernels people use have
+/// weights that are multiples of a small power of two. Then no `f32` step in the C code can round, and
+/// `integer_run` gets the same bytes from 16-bit integers in any order.
+namespace turboimg.ops
+
+/// How pixels are stored. `Bytes` covers every 8-bit mode, one channel per byte.
+@derive(Copy, Eq)
+pub enum Cells { Bytes, Half, HalfBig, Word }
+
+/// `size` is 3 or 5 and `k` holds `size * size` weights, the first row for the pixels *below*.
+/// `offset` includes the rounding half. Bytes outside `mask` (one pixel, repeated) come out as zero.
+@derive(Copy)
+pub struct Kernel {
+    size: u64
+    k: [f32; 25]
+    offset: f32
+    cells: Cells
+    mask: u32
+}
+
+/// The kernel times `2^shift`, when that makes it all integers.
+@derive(Copy)
+priv struct IntegerKernel {
+    k: [i16; 25]
+    offset: i16
+    shift: u16
+}
+
+/// Finds a scale at which every weight and the offset are integers and no partial sum leaves 16 bits.
+/// Such sums need 15 bits, an `f32` holds 24, so every step of the float version is exact as well.
+priv fn as_integers(kernel: Kernel) -> Option<IntegerKernel> {
+    let scale = 1.0f32
+    for shift in 0..12 {
+        let k = [0i16; 25]
+        let o = kernel.offset * scale
+        let whole = o == std.f32.floor(o) && o > -32768.0f32 && o < 32768.0f32
+        let total = if o < 0.0f32 { 0.0f32 - o } else { o }
+        for i in 0..kernel.size * kernel.size {
+            let v = kernel.k[i] * scale
+            total = total + (if v < 0.0f32 { 0.0f32 - v } else { v }) * 255.0f32
+            if v == std.f32.floor(v) && total <= 32767.0f32 { k[i] = v.to_i16() } else { whole = false }
+        }
+        if whole { return .Some(IntegerKernel { k, offset: o.to_i16(), shift: shift.to_u16() }) }
+        scale = scale * 2.0f32
+    }
+    .None
+}
+
+/// Channel `part` of 8 cells of 4 bytes, as floats.
+@inline(always)
+priv fn channel(row: [u8], at: u64, part: u32, cells: Cells) -> simd<f32, 8> {
+    if cells == .Word { return std.simd.i32x8.to_f32(std.simd.i32x8.load(row, at)) }
+    let v = std.simd.u32x8.load(row, at)
+    let byte = std.simd.u32x8.splat(255)
+    let c = match cells {
+        .Bytes => (v >> std.simd.u32x8.splat(part * 8)) & byte
+        .Half => (v >> std.simd.u32x8.splat(part * 16)) & std.simd.u32x8.splat(0xffff)
+        _ => {
+            let w = v >> std.simd.u32x8.splat(part * 16)
+            ((w & byte) << std.simd.u32x8.splat(8)) | ((w >> std.simd.u32x8.splat(8)) & byte)
+        }
+    }
+    let b = [0u8; 32]
+    c.store(mut b, 0)
+    std.simd.i32x8.to_f32(std.simd.i32x8.load(b, 0))
+}
+
+/// One kernel row's products, added left to right.
+@inline(always)
+priv fn row_sum(row: [u8], at: u64, step: u64, part: u32, cells: Cells, size: u64, k: [f32; 25], first: u64) -> simd<f32, 8> {
+    let sum = channel(row, at, part, cells) * std.simd.f32x8.splat(k[first])
+    for i in 1..size { sum = sum + channel(row, at + i * step, part, cells) * std.simd.f32x8.splat(k[first + i]) }
+    sum
+}
+
+/// Truncates into the channel's range and moves the channel to its place in the pixel.
+@inline(always)
+priv fn settle(v: simd<f32, 8>, part: u32, cells: Cells) -> simd<u32, 8> {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let v = std.simd.f32x8.select(v < zero, zero, v)
+    if cells == .Word {
+        // The cast gives INT_MAX above the range, as the C code does, but NaN has to become INT_MIN.
+        let i = std.simd.i32x8.select(v == v, std.simd.f32x8.to_i32(v), std.simd.i32x8.splat(-2147483648))
+        let b = [0u8; 32]
+        i.store(mut b, 0)
+        return std.simd.u32x8.load(b, 0)
+    }
+    let top = std.simd.f32x8.splat(if cells == .Bytes { 255.0f32 } else { 65535.0f32 })
+    let b = [0u8; 32]
+    std.simd.f32x8.to_i32(std.simd.f32x8.select(v > top, top, v)).store(mut b, 0)
+    let c = std.simd.u32x8.load(b, 0)
+    match cells {
+        .Bytes => c << std.simd.u32x8.splat(part * 8)
+        .Half => c << std.simd.u32x8.splat(part * 16)
+        _ => (((c << std.simd.u32x8.splat(8)) & std.simd.u32x8.splat(0xff00)) | (c >> std.simd.u32x8.splat(8))) << std.simd.u32x8.splat(part * 16)
+    }
+}
+
+/// The source rows under the kernel, lowest first, each starting at the kernel's left edge.
+@derive(Copy)
+priv struct Rows {
+    r0: [u8]
+    r1: [u8]
+    r2: [u8]
+    r3: [u8]
+    r4: [u8]
+}
+
+@inline(always)
+priv fn rows_hold(r: Rows, size: u64, need: u64) -> bool {
+    r.r0.len() >= need && r.r1.len() >= need && r.r2.len() >= need && (size == 3 || (r.r3.len() >= need && r.r4.len() >= need))
+}
+
+@inline(always)
+priv fn float_cell(r: Rows, at: u64, step: u64, size: u64, cells: Cells, mask: u32, k: [f32; 25], offset: f32) -> simd<u32, 8> {
+    let parts: u32 = match cells { .Bytes => 4, .Word => 1, _ => 2 }
+    let out = std.simd.u32x8.splat(0)
+    for c in 0..parts {
+        if cells != .Bytes || (mask >> (c * 8)) & 255 != 0 {
+            let s = std.simd.f32x8.splat(offset)
+            s = s + row_sum(r.r0, at, step, c, cells, size, k, 0)
+            s = s + row_sum(r.r1, at, step, c, cells, size, k, size)
+            s = s + row_sum(r.r2, at, step, c, cells, size, k, size * 2)
+            if size == 5 {
+                s = s + row_sum(r.r3, at, step, c, cells, size, k, size * 3)
+                s = s + row_sum(r.r4, at, step, c, cells, size, k, size * 4)
+            }
+            out = out | settle(s, c, cells)
+        }
+    }
+    out
+}
+
+/// `out.len()` must be at least 32; the last vector may overlap the one before it.
+@inline(always)
+priv fn float_run(r: Rows, step: u64, size: u64, cells: Cells, mask: u32, k: [f32; 25], offset: f32, mut out: [u8]) {
+    let n = out.len()
+    if n < 32 || !rows_hold(r, size, n + (size - 1) * step) { return }
+    for g in 0..n / 32 { float_cell(r, g * 32, step, size, cells, mask, k, offset).store(mut out, g * 32) }
+    if n % 32 != 0 { float_cell(r, n - 32, step, size, cells, mask, k, offset).store(mut out, n - 32) }
+}
+
+@inline(always)
+priv fn integer_row(row: [u8], at: u64, step: u64, size: u64, k: [i16; 25], first: u64, mut even: simd<i16, 16>, mut odd: simd<i16, 16>) {
+    for i in 0..size {
+        let v = std.simd.u16x16.load(row, at + i * step)
+        let w = std.simd.i16x16.splat(k[first + i])
+        even = add16(even, mul16(even_bytes(v), w))
+        odd = add16(odd, mul16(odd_bytes(v), w))
+    }
+}
+
+@inline(always)
+priv fn clamp_bytes(v: simd<i16, 16>) -> simd<u16, 16> {
+    let zero = std.simd.i16x16.splat(0)
+    let top = std.simd.i16x16.splat(255)
+    let v = std.simd.i16x16.select(v > zero, v, zero)
+    i16_as_u16(std.simd.i16x16.select(v < top, v, top))
+}
+
+@inline(always)
+priv fn integer_cell(r: Rows, at: u64, step: u64, size: u64, mask: simd<u16, 16>, k: IntegerKernel) -> simd<u16, 16> {
+    let even = std.simd.i16x16.splat(k.offset)
+    let odd = even
+    integer_row(r.r0, at, step, size, k.k, 0, mut even, mut odd)
+    integer_row(r.r1, at, step, size, k.k, size, mut even, mut odd)
+    integer_row(r.r2, at, step, size, k.k, size * 2, mut even, mut odd)
+    if size == 5 {
+        integer_row(r.r3, at, step, size, k.k, size * 3, mut even, mut odd)
+        integer_row(r.r4, at, step, size, k.k, size * 4, mut even, mut odd)
+    }
+    let s = std.simd.i16x16.splat(k.shift.to_i16())
+    (clamp_bytes(even >> s) | (clamp_bytes(odd >> s) << std.simd.u16x16.splat(8))) & mask
+}
+
+@inline(always)
+priv fn integer_run(r: Rows, step: u64, size: u64, mask: u32, k: IntegerKernel, mut out: [u8]) {
+    let n = out.len()
+    if n < 32 || !rows_hold(r, size, n + (size - 1) * step) { return }
+    let b = [0u8; 32]
+    std.simd.u32x8.splat(mask).store(mut b, 0)
+    let m = std.simd.u16x16.load(b, 0)
+    for g in 0..n / 32 { integer_cell(r, g * 32, step, size, m, k).store(mut out, g * 32) }
+    if n % 32 != 0 { integer_cell(r, n - 32, step, size, m, k).store(mut out, n - 32) }
+}
+
+/// Picks the compiled variant. Everything the inner loops branch on is a constant from here down.
+priv fn run(r: Rows, step: u64, p: Kernel, whole: Option<IntegerKernel>, mut out: [u8]) {
+    if whole is .Some(k) {
+        match (p.size, step) {
+            (3, 1) => integer_run(r, 1, 3, p.mask, k, mut out)
+            (3, _) => integer_run(r, 4, 3, p.mask, k, mut out)
+            (_, 1) => integer_run(r, 1, 5, p.mask, k, mut out)
+            _ => integer_run(r, 4, 5, p.mask, k, mut out)
+        }
+        return
+    }
+    if p.size == 3 { run_float(r, step, 3, p, mut out) } else { run_float(r, step, 5, p, mut out) }
+}
+
+@inline(always)
+priv fn run_float(r: Rows, step: u64, size: u64, p: Kernel, mut out: [u8]) {
+    match p.cells {
+        .Half => float_run(r, 2, size, .Half, 0xffff_ffff, p.k, p.offset, mut out)
+        .HalfBig => float_run(r, 2, size, .HalfBig, 0xffff_ffff, p.k, p.offset, mut out)
+        .Word => float_run(r, 4, size, .Word, 0xffff_ffff, p.k, p.offset, mut out)
+        .Bytes => {
+            if step == 1 { float_run(r, 1, size, .Bytes, 0xffff_ffff, p.k, p.offset, mut out) }
+            else if p.mask == 0x00ff_ffff { float_run(r, 4, size, .Bytes, 0x00ff_ffff, p.k, p.offset, mut out) }
+            else if p.mask == 0xff00_00ff { float_run(r, 4, size, .Bytes, 0xff00_00ff, p.k, p.offset, mut out) }
+            else { float_run(r, 4, size, .Bytes, 0xffff_ffff, p.k, p.offset, mut out) }
+        }
+    }
+}
+
+/// Runs narrower than a vector go through padded copies.
+priv fn run_short(r: Rows, step: u64, p: Kernel, whole: Option<IntegerKernel>, mut out: [u8]) {
+    let n = out.len()
+    let need = n + (p.size - 1) * step
+    let pad = [0u8; 320]
+    let rows = [r.r0, r.r1, r.r2, r.r3, r.r4]
+    for i in 0..p.size { let _ = std.slice.copy_bytes(mut pad[i * 64..i * 64 + need], rows[i][0..need]) }
+    let wide = [0u8; 32]
+    let q = Rows { r0: pad[0..64], r1: pad[64..128], r2: pad[128..192], r3: pad[192..256], r4: pad[256..320] }
+    run(q, step, p, whole, mut wide)
+    let _ = std.slice.copy_bytes(mut out, wide[0..n])
+}
+
+priv fn convolve_row(src: [u8], y: u64, stride: u64, h: u64, px: u64, p: Kernel, whole: Option<IntegerKernel>, mut out: [u8]) {
+    let r = p.size / 2
+    let edge = r * px
+    let at = y * stride
+    if y < r || y >= h - r {
+        let _ = std.slice.copy_bytes(mut out, src[at..at + stride])
+        return
+    }
+    let _ = std.slice.copy_bytes(mut out[0..edge], src[at..at + edge])
+    let _ = std.slice.copy_bytes(mut out[stride - edge..stride], src[at + stride - edge..at + stride])
+    let low = (y + r) * stride
+    let none = src[0..0]
+    let rows = Rows {
+        r0: src[low..low + stride],
+        r1: src[low - stride..low],
+        r2: src[low - stride * 2..low - stride],
+        r3: if r == 2 { src[low - stride * 3..low - stride * 2] } else { none },
+        r4: if r == 2 { src[low - stride * 4..low - stride * 3] } else { none },
+    }
+    if stride - edge * 2 < 32 { run_short(rows, px, p, whole, mut out[edge..stride - edge]) }
+    else { run(rows, px, p, whole, mut out[edge..stride - edge]) }
+}
+
+/// Convolves `h` rows of `stride` bytes; pixels take `px` bytes. The image must be at least as large as
+/// the kernel. Pixels the kernel would reach over the edge for are copied.
+pub fn convolve(src: [u8], stride: u64, h: u64, px: u64, p: Kernel, mut dst: [u8]) needs { std.tasks.Tasks } {
+    let whole: Option<IntegerKernel> = if p.cells == .Bytes { as_integers(p) } else { .None }
+    let rows = turboimg.par.rows_per_chunk(stride, h, if whole is .Some(_) { 4 } else { 16 }, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst[0..stride * h], rows * stride) { i, mut band =>
+        for j in 0..band.len() / stride {
+            convolve_row(src, i * rows + j, stride, h, px, p, whole, mut band[j * stride..(j + 1) * stride])
+        }
+    }
+}

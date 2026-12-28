@@ -52,3 +52,33 @@ priv fn blur(
     let r = turboimg.ops.box_blur(src, stride, h, px, xa, ya, passes.to_u64(), sharpen, mut dst, mut scratch)
     if r == .InScratch { 2 } else { turboimg.OK }
 }
+
+/// Convolution with a `size * size` kernel, 3 or 5, over an image at least that large. `bands` counts the
+/// channels of an 8-bit image; for 16- and 32-bit integers pass 0 and `px`, with `big` for big-endian.
+/// Weights are divided by `divisor`, results get `offset` and round half up.
+@export("ti_convolve")
+pub fn ti_convolve(
+    src: [u8], stride: u64, h: u64, px: u64, bands: u32, big: bool, size: u64, kernel: [f32],
+    divisor: f32, offset: f32, mut dst: [u8],
+) -> i32 {
+    if (size != 3 && size != 5) || kernel.len() < size * size { return turboimg.BAD_ARG }
+    let cells: turboimg.ops.Cells = match (px, bands) {
+        (1, 1) => .Bytes
+        (4, 2) => .Bytes
+        (4, 3) => .Bytes
+        (4, 4) => .Bytes
+        (2, 0) => if big { .HalfBig } else { .Half }
+        (4, 0) => .Word
+        _ => { return turboimg.BAD_ARG }
+    }
+    if h < size || stride / px < size || stride % px != 0 { return turboimg.BAD_ARG }
+    if !fits(stride, h, src.len()) || !fits(stride, h, dst.len()) { return turboimg.BAD_ARG }
+    let k = [0.0f32; 25]
+    for i in 0..size * size { k[i] = kernel[i] / divisor }
+    let offset = (offset.to_f64() + 0.5f64).to_f32()
+    let mask: u32 = match bands { 2 => 0xff00_00ff, 3 => 0x00ff_ffff, _ => 0xffff_ffff }
+    provide { std.tasks.PoolTasks } {
+        turboimg.ops.convolve(src, stride, h, px, turboimg.ops.Kernel { size, k, offset, cells, mask }, mut dst)
+    }
+    turboimg.OK
+}

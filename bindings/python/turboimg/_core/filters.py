@@ -4,7 +4,7 @@ from __future__ import annotations
 import ctypes
 import operator
 
-from .image import I16, INT32, UINT8
+from .image import FLOAT32, UINT8
 from .native import BAD_MODE, check, lib
 
 _INT_MAX, _INT_MIN = 2**31 - 1, -(2**31)
@@ -68,7 +68,35 @@ def unsharp_mask(self, radius, percent, threshold):
     return _blur(self, lib.ti_unsharp, _float(radius), _int(percent), _int(threshold))
 
 
+# -- convolution -------------------------------------------------------------------
+def _floats(x, length: int):
+    if not (hasattr(type(x), "__getitem__") and hasattr(type(x), "__len__")) or isinstance(x, dict):
+        raise TypeError("argument must be a sequence")
+    if len(x) != length:
+        raise ValueError("bad kernel size")
+    return (ctypes.c_float * length)(*x)
+
+
+def filter(self, size, divisor, offset, kernel):
+    w, h = _pair(size, _int)
+    divisor, offset = _float(divisor), _float(offset)
+    k = _floats(kernel, w * h)
+    if self.type == FLOAT32:
+        raise ValueError("image has wrong mode")
+    if self.xsize < w or self.ysize < h:
+        return self.copy()
+    if w not in (3, 5) or w != h:
+        raise ValueError("bad kernel size")
+    out = self.like()
+    n = self.nbytes
+    check(lib.ti_convolve(
+        self.buf.ptr, n, self.linesize, self.ysize, self.pixelsize, self.bands if self.type == UINT8 else 0,
+        self.mode == "I;16B", w, k, len(k), divisor, offset, out.buf.ptr, n))
+    return out
+
+
 def install(cls, module) -> None:
     cls.gaussian_blur = gaussian_blur
     cls.box_blur = box_blur
     cls.unsharp_mask = unsharp_mask
+    cls.filter = filter
