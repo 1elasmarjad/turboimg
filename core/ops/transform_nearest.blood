@@ -177,35 +177,74 @@ pub fn nearest_fixed(src: [u8], t: Warp, mut dst: [u8]) needs { std.tasks.Tasks 
     let (lim_x, lim_y) = (std.num.min(w.to_i64(), 32768) << 16, std.num.min(h.to_i64(), 32768) << 16)
     let each = rows_each(rows, rows * n, 4, std.tasks.Tasks.width())
     std.tasks.par_for_chunks_mut(mut dst[t.y0 * pitch..t.y1 * pitch], each * pitch) { c, mut band =>
-        for i in 0..band.len() / pitch {
+        let m = band.len() / pitch
+        // For each row, the pixels that land in the source and the position of pixel 0.
+        let spans: Vec<(i64, i64, i64, i64)> = Vec.with_capacity(m)
+        for i in 0..m {
             let y = (c * each + i).to_i64()
             let (sx, sy) = (a2 + y * a1, a5 + y * a4)
             let (l0, h0) = within(sx, a0, lim_x, 0, n.to_i64())
-            let (l1, h1) = within(sy, a3, lim_y, l0, h0)
-            let (lo, hi) = (l1.to_u64(), h1.to_u64())
+            let (lo, hi) = within(sy, a3, lim_y, l0, h0)
             let from = i * pitch + x0 * px
             if fill {
-                clear(mut band[from..from + lo * px])
-                clear(mut band[from + hi * px..from + n * px])
+                clear(mut band[from..from + lo.to_u64() * px])
+                clear(mut band[from + hi.to_u64() * px..from + n * px])
             }
-            if hi <= lo { continue }
-            let (bx, by) = (sx + l1 * a0, sy + l1 * a3)
-            if px == 4 { walk_fixed(src, w, 4, bx, by, a0, a3, mut band[from + lo * 4..from + hi * 4]) }
-            else { walk_fixed(src, w, 1, bx, by, a0, a3, mut band[from + lo..from + hi]) }
+            spans.push((lo, hi, sx, sy))
+        }
+        let far = w * h > 0x7fff_ffff
+        let spots: Vec<u8> = Vec.filled(NEAR_TILE * 4, 0)
+        let left: u64 = 0
+        while left < n {
+            let right = std.num.min(left + NEAR_TILE, n)
+            for i in 0..m {
+                let (lo, hi, sx, sy) = spans[i]
+                let (p, q) = (std.num.max(lo, left.to_i64()), std.num.min(hi, right.to_i64()))
+                if p >= q { continue }
+                let from = i * pitch + x0 * px
+                let (at, end) = (from + p.to_u64() * px, from + q.to_u64() * px)
+                if far { walk_far(src, w, px, sx + p * a0, sy + p * a3, a0, a3, mut band[at..end]); continue }
+                walk_fixed(w, (sx + p * a0).to_i32(), (sy + p * a3).to_i32(), a0.to_i32(), a3.to_i32(), (q - p).to_u64(), mut spots.view_of_mut())
+                if px == 4 { pick_spots(src, spots.view_of(), 4, mut band[at..end]) } else { pick_spots(src, spots.view_of(), 1, mut band[at..end]) }
+            }
+            left = right
         }
     }
 }
 
-@inline(always)
+/// Pixels per tile, a multiple of 8. Short stretches keep the rows of a steep source in the TLB.
+priv const NEAR_TILE: u64 = 512
+
+/// Writes the index of the source pixel under each of `n` output pixels, as 32-bit numbers. Positions
+/// are inside the source, so they stay below 2^31, and those of the padding up to a whole block may wrap.
 @overflow(wrap)
-priv fn walk_fixed(src: [u8], w: u64, px: u64, x: i64, y: i64, dx: i64, dy: i64, mut dst: [u8]) {
-    let xx = x; let yy = y
-    let n = dst.len() / px
-    for i in 0..n {
-        move_pixel(src, ((yy >> 16).to_u64() * w + (xx >> 16).to_u64()) * px, px, mut dst, i * px)
-        xx += dx
-        yy += dy
+priv fn walk_fixed(w: u64, x: i32, y: i32, dx: i32, dy: i32, n: u64, mut out: [u8]) {
+    let step = std.simd.i32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+    let (xs, ys) = (std.simd.i32x8.splat(x) + step * std.simd.i32x8.splat(dx), std.simd.i32x8.splat(y) + step * std.simd.i32x8.splat(dy))
+    let (ex, ey) = (std.simd.i32x8.splat(dx * 8), std.simd.i32x8.splat(dy * 8))
+    let wide = std.simd.i32x8.splat(w.to_u32().to_i32())
+    let s = std.simd.i32x8.splat(16)
+    for k in 0..std.num.min((n + 7) / 8, out.len() / 32) {
+        ((ys >> s) * wide + (xs >> s)).store(mut out, k * 32)
+        xs = xs + ex
+        ys = ys + ey
     }
+}
+
+/// The same straight into the output, for sources with too many pixels for 32-bit indexes.
+@overflow(wrap)
+priv fn walk_far(src: [u8], w: u64, px: u64, x: i64, y: i64, dx: i64, dy: i64, mut dst: [u8]) {
+    for i in 0..dst.len() / px {
+        let (u, v) = (x + i.to_i64() * dx, y + i.to_i64() * dy)
+        move_pixel(src, ((v >> 16).to_u64() * w + (u >> 16).to_u64()) * px, px, mut dst, i * px)
+    }
+}
+
+/// Copies the pixels at the given indexes.
+@inline(always)
+priv fn pick_spots(src: [u8], spots: [u8], px: u64, mut dst: [u8]) {
+    let n = std.num.min(dst.len() / px, spots.len() / 4)
+    for i in 0..n { move_pixel(src, std.bytes.load_u32_le(spots, i * 4).to_u64() * px, px, mut dst, i * px) }
 }
 
 /// The same in doubles, stepping by repeated addition as Pillow does.
