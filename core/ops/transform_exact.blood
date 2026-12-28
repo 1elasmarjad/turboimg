@@ -1,0 +1,183 @@
+/// One output pixel of a transform in doubles, operation for operation as Pillow does it. The fast
+/// kernels in `transform_fast` hand over here whenever their answer isn't certain, and at the edges.
+namespace turboimg.geo
+
+/// The source position of output pixel `(i, j)`, counted from the corner of the output area.
+@inline(always)
+pub fn locate(method: u32, a: [f64; 8], i: f64, j: f64) -> (f64, f64) {
+    let x = i + 0.5
+    let y = j + 0.5
+    if method == 0 { (a[0] * x + a[1] * y + a[2], a[3] * x + a[4] * y + a[5]) }
+    else if method == 2 {
+        ((a[0] * x + a[1] * y + a[2]) / (a[6] * x + a[7] * y + 1.0), (a[3] * x + a[4] * y + a[5]) / (a[6] * x + a[7] * y + 1.0))
+    } else {
+        (a[0] + a[1] * x + a[2] * y + a[3] * x * y, a[4] + a[5] * x + a[6] * y + a[7] * x * y)
+    }
+}
+
+/// C's `(int)floor(v)`.
+@inline(always)
+priv fn whole(v: f64) -> i64 {
+    let f = v.floor()
+    if f >= -2147483648.0 && f < 2147483648.0 { f.to_i64() } else { -2147483648 }
+}
+
+@inline(always)
+priv fn hold(v: i64, n: u64) -> u64 { if v < 0 { 0 } else if v < n.to_i64() { v.to_u64() } else { n - 1 } }
+
+/// The source pixels one sample reads: columns, rows and the position between them. Positions past an
+/// edge repeat the edge pixel. Bilinear uses the first two of each, bicubic all four.
+@derive(Copy)
+priv struct Spot { x: [u64; 4], y: [u64; 4], dx: f64, dy: f64 }
+
+@inline(always)
+priv fn spot(w: u64, h: u64, xin: f64, yin: f64, cubic: bool) -> Spot {
+    let (u, v) = (xin - 0.5, yin - 0.5)
+    let (x, y) = (whole(u), whole(v))
+    let back: i64 = if cubic { 1 } else { 0 }
+    Spot {
+        x: [hold(x - back, w), hold(x - back + 1, w), hold(x - back + 2, w), hold(x - back + 3, w)],
+        y: [hold(y - back, h), hold(y - back + 1, h), hold(y - back + 2, h), hold(y - back + 3, h)],
+        dx: u - x.to_f64(), dy: v - y.to_f64(),
+    }
+}
+
+@inline(always)
+priv fn cubic1(v1: f64, v2: f64, v3: f64, v4: f64, d: f64) -> f64 {
+    let p2 = -v1 + v3
+    let p3 = 2.0 * (v1 - v2) + v3 - v4
+    let p4 = -v1 + v2 - v3 + v4
+    v2 + d * (p2 + d * (p3 + d * p4))
+}
+
+@inline(always)
+priv fn cubic4(v1: simd<f64, 4>, v2: simd<f64, 4>, v3: simd<f64, 4>, v4: simd<f64, 4>, d: simd<f64, 4>) -> simd<f64, 4> {
+    let p2 = v3 - v1
+    let p3 = std.simd.f64x4.splat(2.0) * (v1 - v2) + v3 - v4
+    let p4 = v2 - v1 - v3 + v4
+    v2 + d * (p2 + d * (p3 + d * p4))
+}
+
+/// One row of a one-channel sample. C subtracts neighbours in the pixel's own type before widening,
+/// which rounds floats and can wrap ints.
+@inline(always)
+@overflow(wrap)
+priv fn along(src: [u8], at: u64, step: u64, kind: u32, x: [u64; 4], d: f64, cubic: bool) -> f64 {
+    let (p, q) = (at + x[0] * step, at + x[1] * step)
+    let (r, s) = (at + x[2] * step, at + x[3] * step)
+    if kind == FLOAT {
+        let (a, b) = (float_at(src, p), float_at(src, q))
+        if !cubic { return a.to_f64() + (b - a).to_f64() * d }
+        let (c, e) = (float_at(src, r), float_at(src, s))
+        let p2 = c - a
+        let p3 = 2.0f32 * (a - b) + c - e
+        let p4 = b - a - c + e
+        return b.to_f64() + d * (p2.to_f64() + d * (p3.to_f64() + d * p4.to_f64()))
+    }
+    let (a, b) = (channel_at(src, p, kind), channel_at(src, q, kind))
+    if !cubic { return a.to_f64() + (b - a).to_f64() * d }
+    let (c, e) = (channel_at(src, r, kind), channel_at(src, s, kind))
+    let p2 = c - a
+    let p3 = 2 * (a - b) + c - e
+    let p4 = b - a - c + e
+    b.to_f64() + d * (p2.to_f64() + d * (p3.to_f64() + d * p4.to_f64()))
+}
+
+@inline(always)
+priv fn channel_at(src: [u8], at: u64, kind: u32) -> i32 { if kind == BYTES { src[at].to_i32() } else { int_at(src, at) } }
+
+/// A one-channel sample. `kind` says how channels are read, `step` how far apart they are.
+@inline(always)
+pub fn sample_one(src: [u8], stride: u64, step: u64, kind: u32, w: u64, h: u64, xin: f64, yin: f64, cubic: bool) -> f64 {
+    let s = spot(w, h, xin, yin, cubic)
+    let a = along(src, s.y[0] * stride, step, kind, s.x, s.dx, cubic)
+    let b = along(src, s.y[1] * stride, step, kind, s.x, s.dx, cubic)
+    if !cubic { return a + (b - a) * s.dy }
+    let c = along(src, s.y[2] * stride, step, kind, s.x, s.dx, cubic)
+    let d = along(src, s.y[3] * stride, step, kind, s.x, s.dx, cubic)
+    cubic1(a, b, c, d, s.dy)
+}
+
+@inline(always)
+priv fn channels(src: [u8], at: u64) -> simd<f64, 4> {
+    std.simd.f64x4.from_array([src[at].to_f64(), src[at + 1].to_f64(), src[at + 2].to_f64(), src[at + 3].to_f64()])
+}
+
+/// Pillow's cast of a finished sample to a byte. Bilinear can't leave 0..=255, bicubic is clipped.
+@inline(always)
+priv fn byte_of(v: f64) -> u32 { if v <= 0.0 { 0 } else if v >= 255.0 { 255 } else { v.to_u32() } }
+
+/// All four byte channels of a sample, packed.
+pub fn sample_bytes4(src: [u8], w: u64, h: u64, xin: f64, yin: f64, cubic: bool) -> u32 {
+    let s = spot(w, h, xin, yin, cubic)
+    let dx = std.simd.f64x4.splat(s.dx)
+    let dy = std.simd.f64x4.splat(s.dy)
+    let r = [std.simd.f64x4.splat(0.0); 4]
+    let taps: u64 = if cubic { 4 } else { 2 }
+    for j in 0..taps {
+        let at = s.y[j] * w * 4
+        let (a, b) = (channels(src, at + s.x[0] * 4), channels(src, at + s.x[1] * 4))
+        r[j] = if cubic { cubic4(a, b, channels(src, at + s.x[2] * 4), channels(src, at + s.x[3] * 4), dx) } else { a + (b - a) * dx }
+    }
+    let v = (if cubic { cubic4(r[0], r[1], r[2], r[3], dy) } else { r[0] + (r[1] - r[0]) * dy }).to_array()
+    byte_of(v[0]) | (byte_of(v[1]) << 8) | (byte_of(v[2]) << 16) | (byte_of(v[3]) << 24)
+}
+
+pub fn sample_byte1(src: [u8], stride: u64, w: u64, h: u64, xin: f64, yin: f64, cubic: bool) -> u8 {
+    byte_of(sample_one(src, stride, 1, BYTES, w, h, xin, yin, cubic)).to_u8()
+}
+
+/// A sample of an int or float image, as the bits to store. Ints are truncated.
+@inline(always)
+priv fn sample_wide(src: [u8], w: u64, h: u64, kind: u32, xin: f64, yin: f64, cubic: bool) -> u32 {
+    let v = sample_one(src, w * 4, 4, kind, w, h, xin, yin, cubic)
+    if kind == FLOAT { v.to_f32().to_bits() } else if v != v { 0x8000_0000 } else { c_int(v).to_u32() }
+}
+
+/// Pixels `lo..hi` of output row `j`, one at a time. `row` starts at pixel 0 of the output area.
+pub fn exact_span(src: [u8], t: Warp, j: u64, lo: u64, hi: u64, cubic: bool, mut row: [u8]) {
+    let y = j.to_f64()
+    let (fw, fh) = (t.w.to_f64(), t.h.to_f64())
+    for i in lo..hi {
+        let (xin, yin) = locate(t.method, t.a, i.to_f64(), y)
+        let at = i * t.px
+        if xin < 0.0 || xin >= fw || yin < 0.0 || yin >= fh {
+            if t.fill { for b in 0..t.px { row[at + b] = 0 } }
+            continue
+        }
+        if t.px == 4 {
+            if t.kind == BYTES { put4(sample_bytes4(src, t.w, t.h, xin, yin, cubic), t, mut row, at) }
+            else {
+                let bits = if t.kind == FLOAT { sample_wide(src, t.w, t.h, FLOAT, xin, yin, cubic) } else { sample_wide(src, t.w, t.h, INT, xin, yin, cubic) }
+                std.bytes.store_u32_le_slice(mut row, at, bits)
+            }
+        } else {
+            // Pillow blends 16-bit images as if they were bytes, and leaves the high byte alone.
+            row[at] = sample_byte1(src, t.w * t.px, t.w, t.h, xin, yin, cubic)
+            if t.px == 2 && t.fresh { row[at + 1] = 0 }
+        }
+    }
+}
+
+/// Stores packed channels, leaving alone the ones the mode doesn't have.
+@inline(always)
+priv fn put4(v: u32, t: Warp, mut row: [u8], at: u64) {
+    let p = if t.gray { (v & 0xff00_00ff) | ((v & 255) << 8) | ((v & 255) << 16) } else { v & t.keep }
+    if t.keep != std.u32.MAX && !t.fresh { p |= std.bytes.load_u32_le(row, at) & ~t.keep }
+    std.bytes.store_u32_le_slice(mut row, at, p)
+}
+
+/// Nearest-neighbour pixels `lo..hi` of output row `j` for the maps without a faster route.
+pub fn nearest_span(src: [u8], t: Warp, j: u64, lo: u64, hi: u64, mut row: [u8]) {
+    let y = j.to_f64()
+    for i in lo..hi {
+        let (xin, yin) = locate(t.method, t.a, i.to_f64(), y)
+        let (u, v) = (coord(xin), coord(yin))
+        let at = i * t.px
+        if u < 0 || u.to_u64() >= t.w || v < 0 || v.to_u64() >= t.h {
+            if t.fill { for b in 0..t.px { row[at + b] = 0 } }
+            continue
+        }
+        move_pixel(src, (v.to_u64() * t.w + u.to_u64()) * t.px, t.px, mut row, at)
+    }
+}

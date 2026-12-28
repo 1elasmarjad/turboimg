@@ -1,6 +1,7 @@
 """resize, reduce, transpose, transform. Argument checks follow `_imaging.c`, in its order."""
 from __future__ import annotations
 
+from array import array
 from operator import index
 from struct import Struct
 
@@ -104,7 +105,44 @@ def transpose(self, op):
     return out
 
 
+_ENTRIES = {0: 6, 2: 8, 3: 8}  # affine, perspective, quad
+
+
+def transform(self, box, im, method, data, filter=_NEAREST, fill=1):
+    """Fills `box` of this image from `im`."""
+    x0, y0, x1, y1 = map(index, box)
+    if not isinstance(im, type(self)):
+        raise TypeError(f"argument 2 must be ImagingCore, not {type(im).__name__}")
+    method, filter, fill = index(method), index(filter), index(fill)
+    try:
+        n = len(data)
+    except TypeError:
+        raise TypeError("argument must be a sequence") from None
+    if n != _ENTRIES.get(method):
+        raise ValueError("wrong number of matrix entries")
+    a = array("d", list(data)).tolist()
+    if im.mode != self.mode:
+        raise ValueError("image has wrong mode")
+    if filter not in (0, 2, 3):
+        raise ValueError("bad filter number")
+    if im.palette is not None:
+        self.palette = im.palette.copy()
+    x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, self.xsize), min(y1, self.ysize)
+    if x1 <= x0 or y1 <= y0:
+        return
+    if im is self:
+        im = im.copy()
+    out = self.wptr()
+    a += [0.0] * (8 - n)
+    # Covering the whole image with `fill` set leaves none of the old pixels.
+    fresh = bool(fill) and x0 == y0 == 0 and (x1, y1) == self.size
+    check(lib.ti_transform(
+        im.buf.ptr, im.nbytes, im.xsize, im.ysize, im.pixelsize, _kind(im), _KEEP[im.bands], method, filter, bool(fill), fresh,
+        *a, out, self.nbytes, self.xsize, self.ysize, x0, y0, x1, y1))
+
+
 def install(cls, module) -> None:
     cls.resize = resize
     cls.reduce = reduce
     cls.transpose = transpose
+    cls.transform = transform

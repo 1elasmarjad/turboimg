@@ -52,3 +52,27 @@ pub fn ti_transpose(src: [u8], w: u64, h: u64, px: u64, op: u32, mut dst: [u8]) 
     provide { std.tasks.PoolTasks } { turboimg.geo.transpose(src, w, h, px, op, mut dst) }
     turboimg.OK
 }
+
+/// Fills the area `(x0, y0, x1, y1)` of `dst` from `src`, for each pixel reading where the map in `a`
+/// points. `method` is 0 for affine, 2 for perspective, 3 for quad; `filter` 0, 2 or 3; `kind` as in
+/// [[ti_resample]]. `fill` zeroes pixels that fall outside the source. `fresh` says `dst` holds nothing
+/// yet.
+@export("ti_transform")
+pub fn ti_transform(
+    src: [u8], w: u64, h: u64, px: u64, kind: u32, keep: u32, method: u32, filter: u32, fill: u32, fresh: u32,
+    a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, a7: f64,
+    mut dst: [u8], out_w: u64, out_h: u64, x0: u64, y0: u64, x1: u64, y1: u64,
+) -> i32 {
+    let fits = if kind == turboimg.geo.BYTES { px == 1 || px == 4 }
+        else if kind == turboimg.geo.WORD || kind == turboimg.geo.WORD_BE { px == 2 }
+        else { kind <= turboimg.geo.FLOAT && px == 4 }
+    if !fits || w > MOST || h > MOST || out_w > MOST || out_h > MOST { return turboimg.BAD_ARG }
+    if (method != 0 && method != 2 && method != 3) || (filter != 0 && filter != 2 && filter != 3) { return turboimg.BAD_ARG }
+    if src.len() < w * px * h || dst.len() < out_w * px * out_h || x1 > out_w || y1 > out_h { return turboimg.BAD_ARG }
+    let t = turboimg.geo.Warp {
+        method, a: [a0, a1, a2, a3, a4, a5, a6, a7], w, h, px, kind, keep, gray: keep == 0xff00_00ff,
+        fill: fill != 0, fresh: fresh != 0, x0, y0, x1, y1, pitch: out_w * px,
+    }
+    provide { std.tasks.PoolTasks } { turboimg.geo.warp(src, t, filter, mut dst) }
+    turboimg.OK
+}
