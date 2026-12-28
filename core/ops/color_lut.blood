@@ -1,0 +1,190 @@
+/// Lookup tables over pixels: `point`, and every conversion from a palette.
+namespace turboimg.ops
+
+/// Which bytes index the table and what comes out.
+pub enum Lut {
+    /// One byte in, one out.
+    Bytes,
+    /// One byte in, a four-byte pixel out.
+    Wide,
+    /// The first byte of a four-byte pixel in, one byte out.
+    FirstToByte,
+    /// The first byte of a four-byte pixel in, a pixel out.
+    FirstToWide,
+    /// The same, keeping the alpha byte of the source.
+    FirstKeepAlpha,
+    /// Four bytes in and out, each with its own 256-entry table.
+    Bands,
+    /// `I` pixels clamped to 0..65535 in, one byte out.
+    Deep,
+}
+
+pub fn lut_kind(kind: u32) -> Option<Lut> {
+    match kind {
+        0 => .Some(.Bytes),
+        1 => .Some(.Wide),
+        2 => .Some(.FirstToByte),
+        3 => .Some(.FirstToWide),
+        4 => .Some(.FirstKeepAlpha),
+        5 => .Some(.Bands),
+        6 => .Some(.Deep),
+        _ => .None,
+    }
+}
+
+/// Bytes per source pixel, bytes per target pixel, bytes of table.
+pub fn lut_sizes(kind: Lut) -> (u64, u64, u64) {
+    match kind {
+        .Bytes => (1, 1, 256),
+        .Wide => (1, 4, 1024),
+        .FirstToByte => (4, 1, 256),
+        .FirstToWide => (4, 4, 1024),
+        .FirstKeepAlpha => (4, 4, 1024),
+        .Bands => (4, 4, 1024),
+        .Deep => (4, 1, 65536),
+    }
+}
+
+/// 256-entry byte lookup on 32 bytes at once: sixteen 16-entry shuffles, each answering for the
+/// indices in its own block of 16 and giving 0 for the rest.
+@inline(always)
+@overflow(wrap)
+priv fn lut_look(t: [simd<u8, 32>; 16], v: simd<u8, 32>) -> simd<u8, 32> {
+    let r = std.simd.u8x32.swizzle(t[0], v)
+    for i in 1..16u64 {
+        r = r | std.simd.u8x32.swizzle(t[i], v - std.simd.u8x32.splat((i * 16).to_u8()))
+    }
+    r
+}
+
+@inline(always)
+priv fn rows16(table: [u8]) -> [simd<u8, 32>; 16] {
+    let t = [std.simd.u8x32.splat(0); 16]
+    for i in 0..16u64 {
+        let row = [0u8; 16]
+        for k in 0..16u64 { row[k] = table[i * 16 + k] }
+        t[i] = cs_twice(row)
+    }
+    t
+}
+
+priv fn bytes_run(table: [u8], s: [u8], mut d: [u8]) {
+    let t = rows16(table)
+    cs_blocks(s, mut d, 1, 1, { a, mut b => lut_look(t, std.simd.u8x32.load(a, 0)).store(mut b, 0) })
+}
+
+/// One table for the colour bytes; `keep` marks bytes copied from the source and `set` bytes forced on.
+priv fn color_run(table: [u8], s: [u8], mut d: [u8], keep: u32, set: u32) {
+    let t = rows16(table)
+    let k = cs_u8_of_u32(cs_u32x8(keep))
+    let f = cs_u8_of_u32(cs_u32x8(set))
+    cs_blocks(s, mut d, 4, 4, { a, mut b =>
+        for q in 0..4u64 {
+            let v = std.simd.u8x32.load(a, q * 32)
+            let r = lut_look(t, v)
+            (((r ^ v) & k) ^ r | f).store(mut b, q * 32)
+        }
+    })
+}
+
+@inline(always)
+priv fn lut_words(table: [u8]) -> [u32; 256] {
+    let t = [0u32; 256]
+    for i in 0..256u64 { t[i] = std.bytes.load_u32_le(table, i * 4) }
+    t
+}
+
+priv fn wide_run(table: [u8], s: [u8], mut d: [u8]) {
+    let t = lut_words(table)
+    let n = std.num.min(s.len(), d.len() / 4)
+    for i in 0..n { std.bytes.store_u32_le_slice(mut d, i * 4, t[s[i].to_u64()]) }
+}
+
+@inline(always)
+priv fn first_run(table: [u8], s: [u8], mut d: [u8], keep: u32) {
+    let t = lut_words(table)
+    let n = std.num.min(s.len(), d.len()) / 4
+    for i in 0..n {
+        let p = std.bytes.load_u32_le(s, i * 4)
+        std.bytes.store_u32_le_slice(mut d, i * 4, (t[(p & 255).to_u64()] & (keep ^ 0xffff_ffff)) | (p & keep))
+    }
+}
+
+priv fn first_byte_run(table: [u8], s: [u8], mut d: [u8]) {
+    let t = [0u8; 256]
+    for i in 0..256u64 { t[i] = table[i] }
+    let n = std.num.min(s.len() / 4, d.len())
+    for i in 0..n { d[i] = t[(std.bytes.load_u32_le(s, i * 4) & 255).to_u64()] }
+}
+
+/// A table for each band. Four loads a pixel beat pulling the bands apart for shuffles.
+priv fn bands_run(table: [u8], s: [u8], mut d: [u8]) {
+    let t0 = [0u32; 256]
+    let t1 = [0u32; 256]
+    let t2 = [0u32; 256]
+    let t3 = [0u32; 256]
+    for i in 0..256u64 {
+        t0[i] = table[i].to_u32()
+        t1[i] = table[i + 256].to_u32() << 8
+        t2[i] = table[i + 512].to_u32() << 16
+        t3[i] = table[i + 768].to_u32() << 24
+    }
+    let n = std.num.min(s.len(), d.len()) / 4
+    for i in 0..n {
+        let p = std.bytes.load_u32_le(s, i * 4)
+        let v = t0[(p & 255).to_u64()] | t1[((p >> 8) & 255).to_u64()] | t2[((p >> 16) & 255).to_u64()] | t3[(p >> 24).to_u64()]
+        std.bytes.store_u32_le_slice(mut d, i * 4, v)
+    }
+}
+
+priv fn deep_run(table: [u8], s: [u8], mut d: [u8]) {
+    let n = std.num.min(s.len() / 4, d.len())
+    for i in 0..n {
+        let v = std.bytes.load_u32_le(s, i * 4)
+        let at = if v >= 0x8000_0000 { 0 } else { std.num.min(v, 65535) }
+        d[i] = table[at.to_u64()]
+    }
+}
+
+/// How the fourth table relates to the first three when those are equal.
+priv enum LutFourth { Same, Identity, Opaque, Other }
+
+priv fn lut_fourth(table: [u8]) -> LutFourth {
+    if table[0..256] != table[256..512] || table[0..256] != table[512..768] { return .Other }
+    let same = true
+    let identity = true
+    let opaque = true
+    for i in 0..256u64 {
+        let v = table[768 + i]
+        if v != table[i] { same = false }
+        if v.to_u64() != i { identity = false }
+        if v != 255 { opaque = false }
+    }
+    if same { .Same } else if identity { .Identity } else if opaque { .Opaque } else { .Other }
+}
+
+/// Looks up whole pixels. The slices must hold them, and `table` the size `lut_sizes` gives.
+pub fn lut_apply(kind: Lut, table: [u8], s: [u8], mut d: [u8]) needs { std.tasks.Tasks } {
+    let (spx, dpx, _) = lut_sizes(kind)
+    if d.len() == 0 { return }
+    let step = px_chunk(d.len() / dpx, spx, dpx, match kind { .Bands => 2, _ => 1 })
+    let rest = match kind { .Bands => lut_fourth(table), _ => LutFourth.Other }
+    std.tasks.par_for_chunks_mut(mut d, step) { i, mut band =>
+        let from = i * step / dpx * spx
+        let part = s[from..from + band.len() / dpx * spx]
+        match kind {
+            .Bytes => bytes_run(table, part, mut band),
+            .Wide => wide_run(table, part, mut band),
+            .FirstToByte => first_byte_run(table, part, mut band),
+            .FirstToWide => first_run(table, part, mut band, 0),
+            .FirstKeepAlpha => first_run(table, part, mut band, ALPHA),
+            .Deep => deep_run(table, part, mut band),
+            .Bands => match rest {
+                .Same => color_run(table, part, mut band, 0, 0),
+                .Identity => color_run(table, part, mut band, ALPHA, 0),
+                .Opaque => color_run(table, part, mut band, 0, ALPHA),
+                .Other => bands_run(table, part, mut band),
+            },
+        }
+    }
+}

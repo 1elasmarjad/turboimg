@@ -1,0 +1,136 @@
+/// Colour conversions, lookup tables and quantisation.
+namespace turboimg.exports
+
+/// Converts `n` pixels with conversion number `op` (see `turboimg.ops.convert_run`).
+@export("ti_convert")
+pub fn ti_convert(op: u32, src: [u8], n: u64, mut dst: [u8]) -> i32 {
+    let (spx, dpx) = turboimg.ops.convert_sizes(op)
+    if spx == 0 || n > src.len() / spx || n > dst.len() / dpx { return turboimg.BAD_ARG }
+    let ok = provide { std.tasks.PoolTasks } {
+        if turboimg.ops.convert_is_heavy(op) {
+            turboimg.ops.convert(op, src[0..n * spx], mut dst[0..n * dpx])
+        } else {
+            provide { turboimg.par.LightTasks } { turboimg.ops.convert(op, src[0..n * spx], mut dst[0..n * dpx]) }
+        }
+    }
+    if ok { turboimg.OK } else { turboimg.BAD_ARG }
+}
+
+/// `convert_transparent`: also turns pixels of the colour `key` transparent.
+@export("ti_convert_keyed")
+pub fn ti_convert_keyed(op: u32, src: [u8], n: u64, mut dst: [u8], key: u32, with: u32, on_source: u32) -> i32 {
+    let (spx, dpx) = turboimg.ops.convert_sizes(op)
+    if spx == 0 || dpx != 4 || n > src.len() / spx || n > dst.len() / dpx { return turboimg.BAD_ARG }
+    let ok = provide { std.tasks.PoolTasks } {
+        turboimg.ops.convert_with_key(op, src[0..n * spx], mut dst[0..n * dpx], key, with, on_source != 0)
+    }
+    if ok { turboimg.OK } else { turboimg.BAD_ARG }
+}
+
+@export("ti_convert_matrix")
+pub fn ti_convert_matrix(src: [u8], n: u64, mut dst: [u8], m: [f32], to_l: u32) -> i32 {
+    let dpx: u64 = if to_l != 0 { 1 } else { 4 }
+    if m.len() < 12 || n > src.len() / 4 || n > dst.len() / dpx { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.ops.convert_matrix(src[0..n * 4], mut dst[0..n * dpx], m, to_l != 0) }
+    turboimg.OK
+}
+
+/// Looks up `n` pixels in a table; `turboimg.ops.Lut` lists the kinds.
+@export("ti_lut")
+pub fn ti_lut(kind: u32, src: [u8], n: u64, mut dst: [u8], table: [u8]) -> i32 {
+    let k = match turboimg.ops.lut_kind(kind) { .Some(v) => v, .None => { return turboimg.BAD_ARG } }
+    let (spx, dpx, size) = turboimg.ops.lut_sizes(k)
+    if table.len() < size || n > src.len() / spx || n > dst.len() / dpx { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } {
+        provide { turboimg.par.LightTasks } { turboimg.ops.lut_apply(k, table[0..size], src[0..n * spx], mut dst[0..n * dpx]) }
+    }
+    turboimg.OK
+}
+
+/// `point_transform` on `I` (kind 0), `F` (1) or `I;16` (2) pixels.
+@export("ti_point_transform")
+pub fn ti_point_transform(kind: u32, src: [u8], n: u64, mut dst: [u8], scale: f64, offset: f64) -> i32 {
+    let px: u64 = if kind == 2 { 2 } else { 4 }
+    if kind > 2 || n > src.len() / px || n > dst.len() / px { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } {
+        provide { turboimg.par.LightTasks } { turboimg.ops.point_transform(kind, px, src[0..n * px], mut dst[0..n * px], scale, offset) }
+    }
+    turboimg.OK
+}
+
+/// Floyd-Steinberg from `L` (`spx` 1) or `RGB` (4) to mode `1`.
+@export("ti_dither_bilevel")
+pub fn ti_dither_bilevel(src: [u8], spx: u64, mut dst: [u8], w: u64, h: u64) -> i32 {
+    if spx != 1 && spx != 4 || w > 0xffff_ffff || h > 0xffff_ffff { return turboimg.BAD_ARG }
+    let n = w * h
+    if n > src.len() / spx || n > dst.len() { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.ops.dither_bilevel(src[0..n * spx], spx, mut dst[0..n], w) }
+    turboimg.OK
+}
+
+/// Fills the 262144-byte nearest-entry table of a palette with `size` RGBx entries.
+@export("ti_palette_cells")
+pub fn ti_palette_cells(pal: [u8], size: u64, mut cells: [u8]) -> i32 {
+    if size == 0 || size > 256 || pal.len() < size * 4 || cells.len() < turboimg.ops.PALETTE_CELLS { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.ops.palette_cells(pal, size, mut cells) }
+    turboimg.OK
+}
+
+/// `RGBx` pixels to palette indices, dithered or not. No `cells` means Pillow's default palette.
+@export("ti_to_palette")
+pub fn ti_to_palette(src: [u8], w: u64, h: u64, mut dst: [u8], cells: [u8], pal: [u8], dither: u32) -> i32 {
+    if w > 0xffff_ffff || h > 0xffff_ffff || pal.len() < 1024 { return turboimg.BAD_ARG }
+    if cells.len() != 0 && cells.len() != turboimg.ops.PALETTE_CELLS { return turboimg.BAD_ARG }
+    let n = w * h
+    if n > src.len() / 4 || n > dst.len() { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } {
+        if dither != 0 {
+            turboimg.ops.dither_palette(src[0..n * 4], cells, pal, mut dst[0..n], w)
+        } else {
+            turboimg.ops.palette_map(cells, src[0..n * 4], mut dst[0..n])
+        }
+    }
+    turboimg.OK
+}
+
+/// `color_lut_3d` on `n` pixels. `table` holds floats of `item` bytes, `channels` to a node.
+@export("ti_lut3d")
+pub fn ti_lut3d(src: [u8], n: u64, mut dst: [u8], table: [u8], item: u64, channels: u64, s1: u64, s2: u64, s3: u64) -> i32 {
+    if n > src.len() / 4 || n > dst.len() / 4 || channels < 3 || channels > 4 { return turboimg.BAD_ARG }
+    if item != 2 && item != 4 && item != 8 { return turboimg.BAD_ARG }
+    if s1 < 2 || s1 > 65 || s2 < 2 || s2 > 65 || s3 < 2 || s3 > 65 { return turboimg.BAD_ARG }
+    if table.len() < item * channels * s1 * s2 * s3 { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.ops.lut3d(table, item, channels, s1, s2, s3, src[0..n * 4], mut dst[0..n * 4]) }
+    turboimg.OK
+}
+
+/// Reduces `n` pixels to at most `entries` colours. `src` is `RGBx` or, for `kind` 1, `RGBA` (octree
+/// only); for `kind` 2 it is bytes that stand for the 256 entries of `colours`. `parts` and `table`
+/// are scratch, sized by `turboimg.ops.quantize_scratch`; octree and bytes need none. Writes the
+/// palette and returns how many entries it has, plus 1.
+@export("ti_quantize")
+pub fn ti_quantize(src: [u8], n: u64, kind: u32, colours: [u8], method: u32, entries: u64, rounds: u64, mut dst: [u8],
+    mut palette: [u8], mut parts: [u32], mut table: [u8]) -> i32 {
+    let spx: u64 = if kind == 2 { 1 } else { 4 }
+    if kind > 2 || method > 2 || kind == 1 && method != 2 || entries == 0 || entries > 256 { return turboimg.BAD_ARG }
+    if n == 0 || n > src.len() / spx || n > dst.len() || palette.len() < 1024 { return turboimg.BAD_ARG }
+    if kind == 2 && colours.len() < 1024 { return turboimg.BAD_ARG }
+    if kind != 2 && method != 2 {
+        let (words, bytes) = turboimg.ops.quantize_scratch(n)
+        if parts.len() < words || table.len() < bytes { return turboimg.BAD_ARG }
+    }
+    let found = provide { std.tasks.PoolTasks } {
+        if kind == 2 {
+            turboimg.ops.quantize_bytes(src[0..n], colours, method, entries, rounds, mut dst[0..n])
+        } else {
+            turboimg.ops.quantize(src[0..n * 4], method, kind == 1, entries, rounds, mut dst[0..n], mut parts, mut table)
+        }
+    }
+    for i in 0..std.num.min(found.len(), 256) {
+        palette[i * 4] = (found[i] & 255).to_u8()
+        palette[i * 4 + 1] = ((found[i] >> 8) & 255).to_u8()
+        palette[i * 4 + 2] = ((found[i] >> 16) & 255).to_u8()
+        if kind == 1 { palette[i * 4 + 3] = (found[i] >> 24).to_u8() }
+    }
+    found.len().to_i32() + 1
+}

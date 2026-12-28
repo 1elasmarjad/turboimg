@@ -193,6 +193,10 @@ def crop(self, box) -> ImagingCore:
 
 def expand(self, margin: int) -> ImagingCore:
     margin = index(margin)
+    if margin > 2**31 - 1:
+        raise OverflowError("signed integer is greater than maximum")
+    if margin < -(2**31):
+        raise OverflowError("signed integer is less than minimum")
     if margin == 0:
         return self.copy()
     if margin < 0:
