@@ -64,6 +64,7 @@ API Py_ssize_t PyTuple_Size(PyObject *);
 API PyObject *PyList_GetItem(PyObject *, Py_ssize_t);
 API Py_ssize_t PyList_Size(PyObject *);
 API PyObject *PyObject_GetAttr(PyObject *, PyObject *);
+API int PyObject_SetAttr(PyObject *, PyObject *, PyObject *);
 API PyObject *PyObject_CallFunctionObjArgs(PyObject *, ...);
 API PyObject *PyUnicode_InternFromString(const char *);
 API PyObject *PyErr_Occurred(void);
@@ -196,6 +197,33 @@ typedef struct {
     int64_t w, h, stride;
     int kind, size, readonly;
 } Access;
+static ptrdiff_t at_buf, at_mode, at_shares; /* where those __slots__ live; 0 while unknown */
+static PyObject *one; /* CPython keeps a single object for the int 1 */
+static PyObject *byte_ints[256];
+static ptrdiff_t at_items; /* where a tuple's items start (3.14 moved them), 0 while unknown */
+#define ITEM(t, i) (at_items ? ((PyObject **)((char *)(t) + at_items))[i] : PyTuple_GetItem(t, i))
+
+/* False only when memory runs out. */
+static int make_constants(void) {
+    PyObject *t = PyTuple_New(2);
+    if (!t) return 0;
+    for (int i = 0; i < 256; i++)
+        if (!(byte_ints[i] = PyLong_FromLong(i))) return 0;
+    one = byte_ints[1];
+    for (int i = 0; i < 2; i++) {
+        Py_IncRef(byte_ints[7 + i]);
+        PyTuple_SetItem(t, i, byte_ints[7 + i]);
+    }
+    /* A tuple is the object head, its length, and on some versions its hash, before the items. */
+    for (int at = 3; at <= 4; at++)
+        if (((PyObject **)t)[at] == byte_ints[7]) {
+            if (at == 4 || ((PyObject **)t)[at + 1] == byte_ints[8]) at_items = at * (ptrdiff_t)sizeof(void *);
+            break;
+        }
+    Py_DecRef(t);
+    return 1;
+}
+#define SLOT(o, at) (*(PyObject **)((char *)(o) + (at)))
 static PyObject *s_buf, *s_ptr, *s_shares, *s_xsize, *s_ysize, *s_bands, *s_type, *s_pixelsize, *s_mode_swapped, *s_mode;
 
 static void drop(PyObject **o) {
@@ -212,8 +240,41 @@ static int number(PyObject *o, PyObject *name, int64_t *out) {
     return !over && !(*out == -1 && PyErr_Occurred());
 }
 
+/* The stable ABI has no call for a slot's place, so look: put `probe` in it and search the object. */
+static ptrdiff_t place_of(PyObject *o, PyObject *name, Py_ssize_t size) {
+    PyObject *probe = PyBytes_FromStringAndSize("probe", 5), *old = PyObject_GetAttr(o, name);
+    ptrdiff_t found = 0;
+    if (probe && old && PyObject_SetAttr(o, name, probe) == 0) {
+        for (Py_ssize_t at = sizeof(PyObject); at + (Py_ssize_t)sizeof(void *) <= size; at += sizeof(void *))
+            if (SLOT(o, at) == probe) found = at;
+        PyObject_SetAttr(o, name, old);
+    }
+    PyErr_Clear();
+    drop(&probe);
+    drop(&old);
+    return found;
+}
+
+/* learn(image, its size, its buffer, its size): both must be of the exact class every image uses. */
+static PyObject *image_type, *buffer_type;
+static PyObject *learn(PyObject *self, PyObject *args) {
+    PyObject *im, *buf;
+    Py_ssize_t im_size, buf_size;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "OnOn", &im, &im_size, &buf, &buf_size)) return NULL;
+    at_mode = place_of(im, s_mode, im_size);
+    at_shares = place_of(buf, s_shares, buf_size);
+    at_buf = at_mode && at_shares ? place_of(im, s_buf, im_size) : 0;
+    Py_IncRef(image_type = im->type);
+    Py_IncRef(buffer_type = buf->type);
+    return PyLong_FromLong(at_buf != 0);
+}
+
 /* Points `a` at the image's current memory. `im.buf` changes when a shared image splits. */
 static int attach(Access *a, int writing) {
+    if (at_buf && a->buf && a->im->type == image_type && SLOT(a->im, at_buf) == a->buf && SLOT(a->im, at_mode) == a->mode &&
+        a->buf->type == buffer_type && (!writing || SLOT(a->buf, at_shares) == one))
+        return a->kind;
     PyObject *buf = PyObject_GetAttr(a->im, s_buf), *mode = PyObject_GetAttr(a->im, s_mode);
     int64_t v, bands, type;
     int ok = 1;
@@ -253,7 +314,7 @@ fail:
 static uint8_t *locate(Access *a, PyObject *xy) {
     int64_t x, y;
     if (!IS(xy, PyTuple_Type) || PyTuple_Size(xy) != 2) return NULL;
-    if (!small_int(PyTuple_GetItem(xy, 0), &x) || !small_int(PyTuple_GetItem(xy, 1), &y)) return NULL;
+    if (!small_int(ITEM(xy, 0), &x) || !small_int(ITEM(xy, 1), &y)) return NULL;
     if (x < 0) x += a->w;
     if (y < 0) y += a->h;
     if (x < 0 || y < 0 || x >= a->w || y >= a->h) return NULL;
@@ -262,7 +323,12 @@ static uint8_t *locate(Access *a, PyObject *xy) {
 
 static PyObject *bytes_tuple(const uint8_t *p, const uint8_t *at, int n) {
     PyObject *t = PyTuple_New(n);
-    for (int i = 0; t && i < n; i++) PyTuple_SetItem(t, i, PyLong_FromLong(p[at[i]]));
+    for (int i = 0; t && i < n; i++) {
+        PyObject *v = byte_ints[p[at[i]]];
+        Py_IncRef(v);
+        if (at_items) ((PyObject **)((char *)t + at_items))[i] = v; /* a new tuple's items are empty */
+        else PyTuple_SetItem(t, i, v);
+    }
     return t;
 }
 
@@ -271,7 +337,7 @@ static PyObject *access_get(PyObject *self, PyObject *xy) {
     Access *a = (Access *)self;
     uint8_t *p = attach(a, 0) ? locate(a, xy) : NULL;
     if (p) switch (a->kind) {
-        case ONE: return PyLong_FromLong(*p);
+        case ONE: Py_IncRef(byte_ints[*p]); return byte_ints[*p];
         case TWO: return bytes_tuple(p, two, 2);
         case THREE: return bytes_tuple(p, in_order, 3);
         case FOUR: return bytes_tuple(p, in_order, 4);
@@ -303,7 +369,7 @@ static int put(uint8_t *p, int kind, PyObject *color) {
     Py_ssize_t n = PyTuple_Size(color);
     if (kind == TWO ? n != 2 : n != 3 && n != 4) return 0;
     for (Py_ssize_t i = 0; i < n; i++)
-        if (!small_int(PyTuple_GetItem(color, i), v + i)) return 0;
+        if (!small_int(ITEM(color, i), v + i)) return 0;
     if (kind == TWO) p[0] = p[1] = p[2] = clip(v[0]), p[3] = clip(v[1]);
     else p[0] = clip(v[0]), p[1] = clip(v[1]), p[2] = clip(v[2]), p[3] = n == 4 ? clip(v[3]) : 255;
     return 1;
@@ -387,6 +453,7 @@ static PyObject *store(PyObject *self, PyObject *args) {
 static PyMethodDef methods[] = {
     {"setup", setup, METH_VARARGS, "Hands over what only ctypes knows."},
     {"capsule", capsule, METH_VARARGS, "Wraps an image's C struct for Pillow's own C extensions."},
+    {"learn", learn, METH_VARARGS, "Finds where images keep the attributes a pixel access needs."},
     {"bind", bind, METH_VARARGS, "Makes an engine export callable."},
     {"store", store, METH_VARARGS, "Writes leading plain pixels from a list or tuple; returns how many."},
     {0}};
@@ -408,6 +475,7 @@ EXPORT PyObject *PyInit__connector(void) {
     s_pixelsize = PyUnicode_InternFromString("pixelsize");
     s_mode_swapped = PyUnicode_InternFromString("swapped");
     s_mode = PyUnicode_InternFromString("mode");
+    if (!make_constants()) return NULL;
     if (!m || !t || PyModule_AddObjectRef(m, "PixelAccess", t) < 0) return NULL;
     Py_DecRef(t);
     return m;
