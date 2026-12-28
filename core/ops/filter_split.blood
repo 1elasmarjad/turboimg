@@ -1,0 +1,19 @@
+/// How filters share out their rows. They cost anything from a tenth of a nanosecond to ten a byte, so
+/// they estimate time rather than bytes: waking the pool takes tens of microseconds, and on small images
+/// that is more than the whole filter.
+namespace turboimg.ops
+
+/// Jobs shorter than this stay on the calling thread.
+priv const ALONE_NS: u64 = 150_000
+/// The least work worth handing over.
+priv const CHUNK_NS: u64 = 15_000
+
+/// Rows per task for `h` rows of `stride` bytes that take `picos` picoseconds a byte on one thread. `h` when
+/// the job isn't worth sharing.
+pub fn filter_rows(stride: u64, h: u64, picos: u64, width: u64) -> u64 {
+    if h == 0 || stride == 0 { return 1 }
+    let row = stride.saturating_mul(picos)
+    if width <= 1 || row.saturating_mul(h) / 1000 <= ALONE_NS { return h }
+    let by_threads = (h + width * 3 - 1) / (width * 3)
+    std.num.min(h, std.num.max(by_threads, CHUNK_NS * 1000 / row + 1))
+}

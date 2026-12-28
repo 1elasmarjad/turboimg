@@ -1,0 +1,275 @@
+/// One pass of Pillow's extended box blur along a line of 32-byte vectors: 32 independent running
+/// sums side by side. Rows become such lines after a transpose, columns by copying, so both
+/// directions share this code. See `BoxBlur.c`, whose 24-bit fixed point these kernels reproduce.
+namespace turboimg.ops
+
+/// The weights of one box: `ww` for each of the `2 * radius + 1` full pixels, `fw` for the two
+/// partly covered ones outside them.
+@derive(Copy)
+pub struct BoxWeights {
+    radius: u64
+    ww: u32
+    fw: u32
+}
+
+/// Wraps exactly where the C code's 32-bit arithmetic does. `radius` must lie in `0..2^31`.
+@overflow(wrap)
+pub fn box_weights(radius: f32) -> BoxWeights {
+    let r = radius.to_u32()
+    let ww = (16777216.0f32 / (radius * 2.0f32 + 1.0f32)).to_u32()
+    BoxWeights { radius: r.to_u64(), ww, fw: (16777216 - (r * 2 + 1) * ww) / 2 }
+}
+
+/// The box radius whose `passes` repetitions approximate a Gaussian of standard deviation `radius`.
+/// Each step rounds to `f32` or `f64` where the C code does.
+pub fn gaussian_box_radius(radius: f32, passes: i32) -> f32 {
+    let sigma2 = radius * radius / passes.to_f32()
+    let len = std.f64.sqrt(12.0f64 * sigma2.to_f64() + 1.0f64).to_f32()
+    let l = std.f64.floor((len.to_f64() - 1.0f64) / 2.0f64).to_f32()
+    let a = (2.0f32 * l + 1.0f32) * (l * (l + 1.0f32) - 3.0f32 * sigma2)
+    l + a / (6.0f32 * (sigma2 - (l + 1.0f32) * (l + 1.0f32)))
+}
+
+@inline(always) @overflow(wrap) priv fn add8(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> { a + b }
+@inline(always) @overflow(wrap) priv fn sub8(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> { a - b }
+@inline(always) @overflow(wrap) priv fn mul8(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> { a * b }
+
+@inline(always) @overflow(wrap) priv fn add16(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { a + b }
+@inline(always) @overflow(wrap) priv fn sub16(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { a - b }
+@inline(always) @overflow(wrap) priv fn mul16(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { a * b }
+
+// Bit casts. The stack slots disappear in the optimizer.
+@inline(always)
+priv fn i32_as_i16(v: simd<i32, 8>) -> simd<i16, 16> {
+    let b = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.i16x16.load(b, 0)
+}
+
+@inline(always)
+priv fn u16_as_i16(v: simd<u16, 16>) -> simd<i16, 16> {
+    let b = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.i16x16.load(b, 0)
+}
+
+@inline(always)
+priv fn i16_as_u16(v: simd<i16, 16>) -> simd<u16, 16> {
+    let b = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.u16x16.load(b, 0)
+}
+
+@inline(always)
+priv fn even_bytes(v: simd<u16, 16>) -> simd<i16, 16> { u16_as_i16(v & std.simd.u16x16.splat(255)) }
+
+@inline(always)
+priv fn odd_bytes(v: simd<u16, 16>) -> simd<i16, 16> { u16_as_i16(v >> std.simd.u16x16.splat(8)) }
+
+@inline(always)
+priv fn zip16_lo(x: simd<i16, 16>, y: simd<i16, 16>) -> simd<i16, 16> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.i16x16.from_array([
+        a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3], a[8], b[8], a[9], b[9], a[10], b[10], a[11], b[11],
+    ])
+}
+
+@inline(always)
+priv fn zip16_hi(x: simd<i16, 16>, y: simd<i16, 16>) -> simd<i16, 16> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.i16x16.from_array([
+        a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7], a[12], b[12], a[13], b[13], a[14], b[14], a[15], b[15],
+    ])
+}
+
+/// The upper half of every 32-bit lane, in the order `zip16_lo` and `zip16_hi` split them.
+@inline(always)
+priv fn upper_halves(lo: simd<i32, 8>, hi: simd<i32, 8>) -> simd<i16, 16> {
+    let a = i32_as_i16(lo).to_array()
+    let b = i32_as_i16(hi).to_array()
+    std.simd.i16x16.from_array([
+        a[1], a[3], a[5], a[7], b[1], b[3], b[5], b[7], a[9], a[11], a[13], a[15], b[9], b[11], b[13], b[15],
+    ])
+}
+
+/// `ww = ww_hi * 2^16 + ww_lo` with a signed low half, and the same for `fw`.
+@derive(Copy)
+priv struct SplitWeights {
+    ww_hi: simd<i16, 16>
+    fw_hi: simd<i16, 16>
+    low: simd<i16, 16>
+    unbias: simd<i32, 8>
+}
+
+@overflow(wrap)
+priv fn low_half(w: u32) -> i32 {
+    let l = (w & 0xffff).to_i32()
+    if l >= 32768 { l - 65536 } else { l }
+}
+
+@overflow(wrap)
+priv fn split_weights(w: BoxWeights) -> SplitWeights {
+    let wl = low_half(w.ww)
+    let fl = low_half(w.fw)
+    let x = wl.to_i16()
+    let y = fl.to_i16()
+    SplitWeights {
+        ww_hi: std.simd.i16x16.splat(((w.ww.to_i32() - wl) >> 16).to_i16()),
+        fw_hi: std.simd.i16x16.splat(((w.fw.to_i32() - fl) >> 16).to_i16()),
+        low: std.simd.i16x16.from_array([x, y, x, y, x, y, x, y, x, y, x, y, x, y, x, y]),
+        unbias: std.simd.i32x8.splat(wl * 32768),
+    }
+}
+
+/// `(sum * ww + far * fw + 2^23) >> 16` for 16 lanes, modulo `2^16`; the result byte is on top.
+///
+/// The products with the high halves land on bit 16 and up, so 16-bit lanes hold all of them that
+/// matters. `madd` adds both low products in 32 bits before anything is dropped, so no carry is lost.
+/// It reads its inputs as signed: `biased` moves sums past 32767 into range and adds the shift back.
+@inline(always)
+priv fn weigh(sum: simd<i16, 16>, far: simd<i16, 16>, w: SplitWeights, biased: bool) -> simd<u16, 16> {
+    let s = if biased { sum ^ std.simd.i16x16.splat(-32768) } else { sum }
+    let lo = zip16_lo(s, far).madd(w.low)
+    let hi = zip16_hi(s, far).madd(w.low)
+    let low = if biased { upper_halves(lo.wrapping_add(w.unbias), hi.wrapping_add(w.unbias)) } else { upper_halves(lo, hi) }
+    let high = add16(mul16(sum, w.ww_hi), mul16(far, w.fw_hi))
+    i16_as_u16(add16(add16(high, low), std.simd.i16x16.splat(128)))
+}
+
+/// Box sums up to `255 * 257` fit 16 bits.
+priv const BOX_NARROW_RADIUS: u64 = 128
+
+/// Runs one pass over `n` vectors, `src` to `dst`. Positions past either end repeat the end pixel.
+pub fn box_line(src: [u8], n: u64, w: BoxWeights, mut dst: [u8]) {
+    if n == 0 || src.len() < n * 32 || dst.len() < n * 32 { return }
+    if w.fw > 1 << 24 || w.radius > BOX_NARROW_RADIUS { box_line_wide(src, n, w, mut dst) }
+    else if w.radius <= 63 { box_line_narrow(src, n, w, mut dst, false) }
+    else { box_line_narrow(src, n, w, mut dst, true) }
+}
+
+/// Per byte, the sum over `x - radius ..= x + radius + 1`: one subtraction gives the box sum at `x`,
+/// one addition moves on.
+@derive(Copy)
+priv struct Running {
+    even: simd<i16, 16>
+    odd: simd<i16, 16>
+}
+
+@inline(always)
+priv fn box_line_narrow(src: [u8], n: u64, w: BoxWeights, mut dst: [u8], biased: bool) {
+    let r = w.radius
+    let sw = split_weights(w)
+    let first = std.simd.u16x16.load(src, 0)
+    let head = std.simd.i16x16.splat(r.to_i16() + 1)
+    let sum = Running { even: mul16(even_bytes(first), head), odd: mul16(odd_bytes(first), head) }
+    for i in 0..r + 1 {
+        let v = std.simd.u16x16.load(src, std.num.min(i, n - 1) * 32)
+        sum = Running { even: add16(sum.even, even_bytes(v)), odd: add16(sum.odd, odd_bytes(v)) }
+    }
+    // The window touches the left edge up to `a` and the right edge from `b` on.
+    let a = std.num.min(r + 1, n)
+    let b = n.saturating_sub(r + 1)
+    let p = std.num.min(a, b)
+    let q = std.num.max(a, b)
+    let one = src[0..32]
+    let end = src[(n - 1) * 32..n * 32]
+    if p > 0 { box_span(mut sum, src[(r + 1) * 32..(r + 1 + p) * 32], true, one, false, sw, biased, mut dst[0..p * 32]) }
+    if a < b {
+        box_span(mut sum, src[(p + r + 1) * 32..(q + r + 1) * 32], true, src[(p - r - 1) * 32..(q - r - 1) * 32], true, sw, biased, mut dst[p * 32..q * 32])
+    } else if a > b {
+        box_span(mut sum, end, false, one, false, sw, biased, mut dst[p * 32..q * 32])
+    }
+    if q < n { box_span(mut sum, end, false, src[(q - r - 1) * 32..(n - r - 1) * 32], true, sw, biased, mut dst[q * 32..n * 32]) }
+}
+
+/// The inner loop: `lead` enters the window and `tail` leaves it; either may stand still at an edge.
+@inline(always)
+priv fn box_span(mut sum: Running, lead: [u8], lead_moves: bool, tail: [u8], tail_moves: bool, w: SplitWeights, biased: bool, mut out: [u8]) {
+    let n = out.len() / 32
+    if n == 0 || lead.len() < (if lead_moves { n * 32 } else { 32 }) || tail.len() < (if tail_moves { n * 32 } else { 32 }) { return }
+    let l0 = std.simd.u16x16.load(lead, 0)
+    let t0 = std.simd.u16x16.load(tail, 0)
+    let be = sum.even
+    let bo = sum.odd
+    for i in 0..n {
+        let l = if lead_moves { std.simd.u16x16.load(lead, i * 32) } else { l0 }
+        let t = if tail_moves { std.simd.u16x16.load(tail, i * 32) } else { t0 }
+        let le = even_bytes(l)
+        let lo = odd_bytes(l)
+        let te = even_bytes(t)
+        let to = odd_bytes(t)
+        let se = sub16(be, te)
+        let so = sub16(bo, to)
+        be = add16(se, le)
+        bo = add16(so, lo)
+        let e = weigh(se, add16(le, te), w, biased)
+        let o = weigh(so, add16(lo, to), w, biased)
+        ((e >> std.simd.u16x16.splat(8)) | (o & std.simd.u16x16.splat(0xff00))).store(mut out, i * 32)
+    }
+    sum = Running { even: be, odd: bo }
+}
+
+/// Any radius below `2^31`, with 32-bit sums that wrap as Pillow's do.
+@overflow(wrap)
+priv fn box_line_wide(src: [u8], n: u64, w: BoxWeights, mut dst: [u8]) {
+    let r = w.radius
+    let byte = std.simd.u32x8.splat(255)
+    let s8 = std.simd.u32x8.splat(8)
+    let s16 = std.simd.u32x8.splat(16)
+    let s24 = std.simd.u32x8.splat(24)
+    let ww = std.simd.u32x8.splat(w.ww)
+    let fw = std.simd.u32x8.splat(w.fw)
+    let round = std.simd.u32x8.splat(1 << 23)
+    let last = (n - 1) * 32
+    let first = std.simd.u32x8.load(src, 0)
+    let head = std.simd.u32x8.splat(r.to_u32() + 1)
+    let b0 = mul8(first & byte, head)
+    let b1 = mul8((first >> s8) & byte, head)
+    let b2 = mul8((first >> s16) & byte, head)
+    let b3 = mul8(first >> s24, head)
+    // Terms past the end repeat the last pixel, so they are one multiplication.
+    let real = std.num.min(r + 1, n)
+    for i in 0..real {
+        let v = std.simd.u32x8.load(src, i * 32)
+        b0 = add8(b0, v & byte)
+        b1 = add8(b1, (v >> s8) & byte)
+        b2 = add8(b2, (v >> s16) & byte)
+        b3 = add8(b3, v >> s24)
+    }
+    let end = std.simd.u32x8.load(src, last)
+    let rest = std.simd.u32x8.splat((r + 1 - real).to_u32())
+    b0 = add8(b0, mul8(end & byte, rest))
+    b1 = add8(b1, mul8((end >> s8) & byte, rest))
+    b2 = add8(b2, mul8((end >> s16) & byte, rest))
+    b3 = add8(b3, mul8(end >> s24, rest))
+    let lead_at = (r + 1) * 32
+    for x in 0..n {
+        let at = x * 32
+        let l = std.simd.u32x8.load(src, std.num.min(at + lead_at, last))
+        let t = std.simd.u32x8.load(src, if x > r { at - lead_at } else { 0 })
+        let l0 = l & byte
+        let l1 = (l >> s8) & byte
+        let l2 = (l >> s16) & byte
+        let l3 = l >> s24
+        let t0 = t & byte
+        let t1 = (t >> s8) & byte
+        let t2 = (t >> s16) & byte
+        let t3 = t >> s24
+        let a0 = sub8(b0, t0)
+        let a1 = sub8(b1, t1)
+        let a2 = sub8(b2, t2)
+        let a3 = sub8(b3, t3)
+        b0 = add8(a0, l0)
+        b1 = add8(a1, l1)
+        b2 = add8(a2, l2)
+        b3 = add8(a3, l3)
+        let r0 = add8(add8(mul8(a0, ww), mul8(add8(l0, t0), fw)), round)
+        let r1 = add8(add8(mul8(a1, ww), mul8(add8(l1, t1), fw)), round)
+        let r2 = add8(add8(mul8(a2, ww), mul8(add8(l2, t2), fw)), round)
+        let r3 = add8(add8(mul8(a3, ww), mul8(add8(l3, t3), fw)), round)
+        ((r0 >> s24) | ((r1 >> s16) & std.simd.u32x8.splat(0xff00))
+            | ((r2 >> s8) & std.simd.u32x8.splat(0xff_0000)) | (r3 & std.simd.u32x8.splat(0xff00_0000))).store(mut dst, at)
+    }
+}

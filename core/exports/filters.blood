@@ -1,0 +1,124 @@
+/// Blur, convolution, rank and mode filters.
+namespace turboimg.exports
+
+/// The status `ImagingBoxBlur` would raise: bad pass count, negative or NaN radius, radius too large.
+priv fn blur_status(xr: f32, yr: f32, passes: i32) -> i32 {
+    if passes < 1 { return -10 }
+    if !(xr >= 0.0f32) || !(yr >= 0.0f32) { return -11 }
+    if xr >= 2147483648.0f32 || yr >= 2147483648.0f32 { return -12 }
+    turboimg.OK
+}
+
+/// Whether `h` rows of `stride` bytes fit in `len`.
+priv fn filter_fits(stride: u64, h: u64, len: u64) -> bool { h == 0 || stride <= len / h }
+
+/// `gaussian`: the radii are standard deviations. `scratch` may be empty; see `turboimg.ops.box_blur`.
+/// Returns 2 when the result is in `scratch` instead of `dst`.
+@export("ti_blur")
+pub fn ti_blur(
+    src: [u8], stride: u64, h: u64, px: u64, xr: f32, yr: f32, passes: i32, gaussian: bool, mut dst: [u8], mut scratch: [u8],
+) -> i32 {
+    let x = if gaussian { turboimg.ops.gaussian_box_radius(xr, passes) } else { xr }
+    let y = if gaussian { turboimg.ops.gaussian_box_radius(yr, passes) } else { yr }
+    let plain = turboimg.ops.Sharpen { on: false, percent: 0, threshold: 0 }
+    provide { std.tasks.PoolTasks } { blur(src, stride, h, px, x, y, passes, plain, mut dst, mut scratch) }
+}
+
+/// An unsharp mask over a three-pass Gaussian. Results as for `ti_blur`.
+@export("ti_unsharp")
+pub fn ti_unsharp(
+    src: [u8], stride: u64, h: u64, px: u64, radius: f32, percent: i32, threshold: i32, mut dst: [u8], mut scratch: [u8],
+) -> i32 {
+    let r = turboimg.ops.gaussian_box_radius(radius, 3)
+    let sharpen = turboimg.ops.Sharpen { on: true, percent, threshold }
+    provide { std.tasks.PoolTasks } { blur(src, stride, h, px, r, r, 3, sharpen, mut dst, mut scratch) }
+}
+
+priv fn blur(
+    src: [u8], stride: u64, h: u64, px: u64, x: f32, y: f32, passes: i32, sharpen: turboimg.ops.Sharpen,
+    mut dst: [u8], mut scratch: [u8],
+) -> i32 needs { std.tasks.Tasks } {
+    if (px != 1 && px != 4) || stride % px != 0 { return turboimg.BAD_ARG }
+    if !filter_fits(stride, h, src.len()) || !filter_fits(stride, h, dst.len()) { return turboimg.BAD_ARG }
+    let status = blur_status(x, y, passes)
+    if status != turboimg.OK { return status }
+    let xa = turboimg.ops.box_axis(x)
+    let ya = turboimg.ops.box_axis(y)
+    if stride * h == 0 { return turboimg.OK }
+    if !xa.on && !ya.on {
+        let _ = std.slice.copy_bytes(mut dst[0..stride * h], src[0..stride * h])
+        return turboimg.OK
+    }
+    let r = turboimg.ops.box_blur(src, stride, h, px, xa, ya, passes.to_u64(), sharpen, mut dst, mut scratch)
+    if r == .InScratch { 2 } else { turboimg.OK }
+}
+
+/// Convolution with a `size * size` kernel, 3 or 5, over an image at least that large. `bands` counts the
+/// channels of an 8-bit image; for 16- and 32-bit integers pass 0 and `px`, with `big` for big-endian.
+/// Weights are divided by `divisor`, results get `offset` and round half up.
+@export("ti_convolve")
+pub fn ti_convolve(
+    src: [u8], stride: u64, h: u64, px: u64, bands: u32, big: bool, size: u64, kernel: [f32],
+    divisor: f32, offset: f32, mut dst: [u8],
+) -> i32 {
+    if (size != 3 && size != 5) || kernel.len() < size * size { return turboimg.BAD_ARG }
+    let cells: turboimg.ops.Cells = match (px, bands) {
+        (1, 1) => .Bytes
+        (4, 2) => .Bytes
+        (4, 3) => .Bytes
+        (4, 4) => .Bytes
+        (2, 0) => if big { .HalfBig } else { .Half }
+        (4, 0) => .Word
+        _ => { return turboimg.BAD_ARG }
+    }
+    if h < size || stride / px < size || stride % px != 0 { return turboimg.BAD_ARG }
+    if !filter_fits(stride, h, src.len()) || !filter_fits(stride, h, dst.len()) { return turboimg.BAD_ARG }
+    let k = [0.0f32; 25]
+    for i in 0..size * size { k[i] = kernel[i] / divisor }
+    let offset = (offset.to_f64() + 0.5f64).to_f32()
+    let mask: u32 = match bands { 2 => 0xff00_00ff, 3 => 0x00ff_ffff, _ => 0xffff_ffff }
+    provide { std.tasks.PoolTasks } {
+        turboimg.ops.convolve(src, stride, h, px, turboimg.ops.Kernel { size, k, offset, cells, mask }, mut dst)
+    }
+    turboimg.OK
+}
+
+/// The `rank`-th smallest pixel of every `size * size` window. `kind`: 0 for 8-bit channels, `channels` of
+/// them in each pixel, 1 for int32, 2 for float32. With `edges` there is a window around every pixel and
+/// the border repeats; otherwise `dst` is `size - 1` pixels smaller each way.
+@export("ti_rank")
+pub fn ti_rank(
+    src: [u8], w: u64, h: u64, px: u64, kind: u32, channels: u64, size: u64, rank: u64, edges: bool, mut dst: [u8],
+) -> i32 {
+    let of: turboimg.ops.RankOf = match (kind, px, channels) {
+        (0, 1, 1) => .Bytes
+        (0, 4, 2) => .Bytes
+        (0, 4, 3) => .Bytes
+        (0, 4, 4) => .Bytes
+        (1, 4, 1) => .Ints
+        (2, 4, 1) => .Floats
+        _ => { return turboimg.BAD_ARG }
+    }
+    if size % 2 == 0 || size > 46340 || rank >= size * size || w > 0xffff_ffff || h > 0xffff_ffff { return turboimg.BAD_ARG }
+    if !filter_fits(w * px, h, src.len()) { return turboimg.BAD_ARG }
+    if w == 0 || h == 0 || (!edges && (w < size || h < size)) { return turboimg.OK }
+    let v = turboimg.ops.Windows { stride: w * px, w, h, px, size, edges }
+    if !filter_fits(v.out_width() * px, v.out_height(), dst.len()) { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.ops.rank_filter(src, v, of, channels, rank, mut dst) }
+    turboimg.OK
+}
+
+/// The most frequent value within `radius` of every pixel, for 8-bit channels, `channels` in each pixel.
+@export("ti_mode")
+pub fn ti_mode(src: [u8], w: u64, h: u64, px: u64, channels: u64, radius: u64, mut dst: [u8]) -> i32 {
+    if !(px == 1 && channels == 1) && !(px == 4 && channels >= 2 && channels <= 4) { return turboimg.BAD_ARG }
+    if w > 0xffff_ffff || h > 0xffff_ffff || !filter_fits(w * px, h, src.len()) || !filter_fits(w * px, h, dst.len()) { return turboimg.BAD_ARG }
+    if w == 0 || h == 0 { return turboimg.OK }
+    // A window that reaches past every edge need not be larger.
+    let size = std.num.min(radius, std.num.max(w, h)) * 2 + 1
+    let v = turboimg.ops.Windows { stride: w * px, w, h, px, size, edges: true }
+    provide { std.tasks.PoolTasks } {
+        if size == 1 { turboimg.ops.rank_filter(src, v, .Bytes, channels, 0, mut dst) } else { turboimg.ops.mode_filter(src, v, channels, mut dst) }
+    }
+    turboimg.OK
+}
