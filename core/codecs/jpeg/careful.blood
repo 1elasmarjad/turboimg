@@ -1,0 +1,351 @@
+/// The careful decoder: one thread, every scan type, and libjpeg's exact answers for damaged files.
+///
+/// The parallel decoders only handle streams with nothing wrong in them. When they notice anything odd
+/// they give up and this one starts again, so what a broken file looks like is decided here alone.
+namespace turboimg.jpeg
+
+/// libjpeg's bit reader. A marker stops it for good; after that a request it can't meet is answered
+/// with zero bits, and `dry` makes every later MCU of the segment read as zero.
+struct Bits {
+    buf: u64,
+    left: u32,
+    dry: bool,
+    /// The input ended in the middle of a segment: more bytes are needed, not a guess.
+    starved: bool,
+    /// Take padding (0xff 0xff) for a marker, as libjpeg-turbo's quick reader does.
+    hasty: bool,
+}
+
+@overflow(wrap)
+fn fill(src: [u8], mut h: Header, mut b: Bits, need: u32) {
+    if h.marker == 0 {
+        while b.left < 57 {
+            if h.pos >= src.len() { b.starved = true; return }
+            let c = src[h.pos].to_u32()
+            let p = h.pos + 1
+            if c == 0xff {
+                if b.hasty && p < src.len() && src[p] != 0 { h.marker = src[p].to_u32(); break }
+                while p < src.len() && src[p] == 0xff { p += 1 }
+                if p >= src.len() { b.starved = true; return }
+                let m = src[p].to_u32()
+                p += 1
+                if m != 0 { h.marker = m; h.pos = p; break }
+            }
+            h.pos = p
+            b.buf = (b.buf << 8) | c.to_u64()
+            b.left += 8
+        }
+    }
+    if b.left < need {
+        b.dry = true
+        b.buf <<= 57 - b.left
+        b.left = 57
+    }
+}
+
+@inline
+@overflow(wrap)
+fn take(src: [u8], mut h: Header, mut b: Bits, n: u32) -> u32 {
+    if b.left < n { fill(src, mut h, mut b, n); if b.starved { return 0 } }
+    b.left -= n
+    ((b.buf >> b.left) & ((1u64 << n) - 1)).to_u32()
+}
+
+@inline
+@overflow(wrap)
+fn symbol(src: [u8], mut h: Header, mut b: Bits, t: Canonical) -> u32 {
+    if b.left < 8 { fill(src, mut h, mut b, 0) }
+    let l: u32 = 1
+    if b.left >= 8 {
+        let e = t.look[((b.buf >> (b.left - 8)) & 255).to_u32()].to_u32()
+        l = e >> 8
+        if l <= 8 { b.left -= l; return e & 255 }
+    }
+    let code = take(src, mut h, mut b, l).to_i32()
+    while l < 18 && code > t.maxcode[l] {
+        if b.starved { return 0 }
+        code = (code << 1) | take(src, mut h, mut b, 1).to_i32()
+        l += 1
+    }
+    if l > 16 { return 0 }
+    t.vals[((code + t.valoff[l]) & 255).to_u32()].to_u32()
+}
+
+@inline
+@overflow(wrap)
+fn extend(v: u32, n: u32) -> i32 {
+    if n == 0 { return 0 }
+    if v < (1u32 << (n - 1)) { v.to_i32() - (1i32 << n.to_i32()) + 1 } else { v.to_i32() }
+}
+
+/// What a scan carries from one MCU to the next.
+struct Carry { pred: [i32; 4], eobrun: u32, togo: u32 }
+
+/// libjpeg's answer to a restart marker that isn't the expected one.
+fn resync(src: [u8], mut h: Header) -> i32 {
+    let want = h.next_restart
+    loop {
+        let m = h.marker
+        if m < 0xc0 {
+            // Not a marker anyone defines: look further on.
+        } else if m < 0xd0 || m > 0xd7 {
+            return turboimg.OK
+        } else {
+            let d = (m - 0xd0 + 8 - want) & 7
+            if d == 1 || d == 2 { return turboimg.OK }
+            if d != 7 && d != 6 { h.marker = 0; return turboimg.OK }
+        }
+        let st = next_marker(src, mut h)
+        if st != turboimg.OK { return st }
+    }
+    turboimg.OK
+}
+
+fn restart(src: [u8], mut h: Header, mut b: Bits, mut c: Carry) -> i32 {
+    b.left = 0
+    if h.marker == 0 {
+        let st = next_marker(src, mut h)
+        if st != turboimg.OK { return st }
+    }
+    if h.marker == 0xd0 + h.next_restart { h.marker = 0 } else {
+        let st = resync(src, mut h)
+        if st != turboimg.OK { return st }
+    }
+    h.next_restart = (h.next_restart + 1) & 7
+    c.pred = [0; 4]
+    c.eobrun = 0
+    c.togo = h.restart
+    if h.marker == 0 { b.dry = false }
+    turboimg.OK
+}
+
+@overflow(wrap)
+fn block_baseline(src: [u8], mut h: Header, mut b: Bits, dc: Canonical, ac: Canonical, mut pred: i32, mut blk: [i16], keep_ac: bool) {
+    let s = symbol(src, mut h, mut b, dc)
+    if s != 0 { pred += extend(take(src, mut h, mut b, s), s) }
+    blk[0] = pred.to_i16()
+    let k: u32 = 1
+    while k < 64 {
+        let sym = symbol(src, mut h, mut b, ac)
+        if b.starved { return }
+        let r = sym >> 4
+        let n = sym & 15
+        if n != 0 {
+            k += r
+            let v = extend(take(src, mut h, mut b, n), n)
+            if keep_ac { blk[NATURAL[k & 127].to_u64()] = v.to_i16() }
+        } else {
+            if r != 15 { return }
+            k += 15
+        }
+        k += 1
+    }
+}
+
+/// Whether a padded stuffed byte (0xff 0xff 0x00) follows `from`. Not valid, but libjpeg takes it.
+fn has_padding(src: [u8], from: u64) -> bool {
+    let at = from
+    loop {
+        let p = find_pair(src, at, 0xff, 0xff)
+        if p == 0 || p >= src.len() { return false }
+        if src[p] == 0 { return true }
+        at = p - 1
+    }
+    false
+}
+
+/// Bytes libjpeg would still have at hand: Pillow feeds it 64 KB at a time.
+fn in_buffer(src: [u8], at: u64) -> u64 { std.num.min(src.len(), (at | 65_535) + 1).saturating_sub(at) }
+
+/// libjpeg-turbo tries each MCU with a quick reader first, given 512 bytes a block. That one takes padding for the end of the data and
+/// reads zeros from there on; when it notices, the MCU is read again, but over what the first try left behind.
+/// This leaves the same.
+@overflow(wrap)
+fn ghost_mcu(src: [u8], mut h: Header, b: Bits, dc: [Canonical; 4], ac: [Canonical; 4], c: Carry, mx: u64, my: u64, mut coefs: [i16]) {
+    let pos = h.pos
+    let quick = Bits { buf: b.buf, left: b.left, dry: b.dry, starved: false, hasty: true }
+    let pred = c.pred
+    let single = h.scan_n == 1
+    for i in 0..h.scan_n {
+        let cp = h.comps[h.scan[i]]
+        let bw = if single { 1u64 } else { cp.h.to_u64() }
+        let bh = if single { 1u64 } else { cp.v.to_u64() }
+        for j in 0..bw * bh {
+            let at = (cp.off + (my * bh + j / bw) * cp.aw + mx * bw + j % bw) * 64
+            let p = pred[i]
+            block_baseline(src, mut h, mut quick, dc[i], ac[i], mut p, mut coefs[at..at + 64], true)
+            pred[i] = p
+        }
+    }
+    h.pos = pos
+    h.marker = 0
+}
+
+@overflow(wrap)
+fn block_ac_first(src: [u8], mut h: Header, mut b: Bits, ac: Canonical, mut eobrun: u32, mut blk: [i16]) {
+    if eobrun > 0 { eobrun -= 1; return }
+    let k = h.ss
+    while k <= h.se {
+        let sym = symbol(src, mut h, mut b, ac)
+        if b.starved { return }
+        let r = sym >> 4
+        let n = sym & 15
+        if n != 0 {
+            k += r
+            let v = extend(take(src, mut h, mut b, n), n)
+            blk[NATURAL[k & 127].to_u64()] = (v << h.al.to_i32()).to_i16()
+        } else if r == 15 {
+            k += 15
+        } else {
+            eobrun = (1u32 << r) - 1
+            if r != 0 { eobrun += take(src, mut h, mut b, r) }
+            return
+        }
+        k += 1
+    }
+}
+
+/// Reads the correction bit of a coefficient that is already nonzero.
+@inline
+@overflow(wrap)
+fn correct(src: [u8], mut h: Header, mut b: Bits, mut blk: [i16], at: u64) {
+    if take(src, mut h, mut b, 1) == 0 { return }
+    let v = blk[at]
+    let bit = (1i32 << h.al.to_i32()).to_i16()
+    if (v & bit) == 0 { blk[at] = if v >= 0 { v + bit } else { v - bit } }
+}
+
+@overflow(wrap)
+fn block_ac_refine(src: [u8], mut h: Header, mut b: Bits, ac: Canonical, mut eobrun: u32, mut blk: [i16]) {
+    let k = h.ss
+    if eobrun == 0 {
+        while k <= h.se {
+            let sym = symbol(src, mut h, mut b, ac)
+            if b.starved { return }
+            let r = (sym >> 4).to_i32()
+            let v: i32 = 0
+            if (sym & 15) != 0 {
+                v = if take(src, mut h, mut b, 1) != 0 { 1i32 << h.al.to_i32() } else { -(1i32 << h.al.to_i32()) }
+            } else if r != 15 {
+                eobrun = 1u32 << r.to_u32()
+                if r != 0 { eobrun += take(src, mut h, mut b, r.to_u32()) }
+                break
+            }
+            while k <= h.se {
+                let at = NATURAL[k & 127].to_u64()
+                if blk[at] != 0 { correct(src, mut h, mut b, mut blk, at) } else {
+                    r -= 1
+                    if r < 0 { break }
+                }
+                k += 1
+            }
+            if v != 0 { blk[NATURAL[k & 127].to_u64()] = v.to_i16() }
+            if b.starved { return }
+            k += 1
+        }
+    }
+    if eobrun > 0 {
+        while k <= h.se {
+            let at = NATURAL[k & 127].to_u64()
+            if blk[at] != 0 { correct(src, mut h, mut b, mut blk, at) }
+            k += 1
+        }
+        eobrun -= 1
+    }
+}
+
+/// Decodes the scan whose header was just read into `coefs`, a dense array of 64 values per block.
+@overflow(wrap)
+pub fn careful_scan(src: [u8], mut h: Header, mut coefs: [i16]) -> i32 {
+    let dc = [Canonical { maxcode: [-1; 18], valoff: [0; 18], look: [0; 256], vals: [0; 256] }; 4]
+    let ac = dc
+    let first_dc = !h.progressive || (h.ss == 0 && h.ah == 0)
+    let has_ac = !h.progressive || h.ss != 0
+    for i in 0..h.scan_n {
+        let c = h.comps[h.scan[i]]
+        if first_dc {
+            if c.dc > 3 { return turboimg.MALFORMED }
+            let (ok, t) = canonical(h.dc[c.dc], true)
+            if !ok { return turboimg.MALFORMED }
+            dc[i] = t
+        }
+        if has_ac {
+            if c.ac > 3 { return turboimg.MALFORMED }
+            let (ok, t) = canonical(h.ac[c.ac], false)
+            if !ok { return turboimg.MALFORMED }
+            ac[i] = t
+        }
+    }
+    let single = h.scan_n == 1
+    let c0 = h.comps[h.scan[0]]
+    let across = if single { c0.wb } else { h.mcu_w }
+    let down = if single { c0.hb } else { h.mcu_h }
+    let b = Bits { buf: 0, left: 0, dry: false, starved: false, hasty: false }
+    let c = Carry { pred: [0; 4], eobrun: 0, togo: h.restart }
+    let tall = if single { c0.v.to_u64() } else { 1u64 }
+    let units: u64 = 0
+    for i in 0..h.scan_n { let cp = h.comps[h.scan[i]]; units += if single { 1u64 } else { (cp.h * cp.v).to_u64() } }
+    let ghosts = !h.progressive && h.restart == 0 && has_padding(src, h.pos)
+    for my in 0..down { h.full = my; for mx in 0..across {
+        if !b.dry { h.good = my / tall }
+        if h.restart != 0 && c.togo == 0 {
+            let st = restart(src, mut h, mut b, mut c)
+            if st != turboimg.OK { return st }
+        }
+        c.togo -= 1
+        if b.dry && !(h.progressive && h.ss == 0 && h.ah != 0) { continue }
+        for i in 0..h.scan_n {
+            let cp = h.comps[h.scan[i]]
+            let bw = if single { 1u64 } else { cp.h.to_u64() }
+            let bh = if single { 1u64 } else { cp.v.to_u64() }
+            for j in 0..bw * bh {
+                let at = (cp.off + (my * bh + j / bw) * cp.aw + mx * bw + j % bw) * 64
+                if !h.progressive {
+                    if ghosts && i == 0 && j == 0 && h.marker == 0 && in_buffer(src, h.pos) >= units * 512 {
+                        ghost_mcu(src, mut h, b, dc, ac, c, mx, my, mut coefs)
+                    }
+                    let p = c.pred[i]
+                    block_baseline(src, mut h, mut b, dc[i], ac[i], mut p, mut coefs[at..at + 64], true)
+                    c.pred[i] = p
+                } else if h.ss == 0 {
+                    if h.ah == 0 {
+                        let s = symbol(src, mut h, mut b, dc[i])
+                        let d = if s != 0 { extend(take(src, mut h, mut b, s), s).to_i64() } else { 0i64 }
+                        let sum = d + c.pred[i].to_i64()
+                        if sum > 2147483647 || sum < -2147483648 { return turboimg.MALFORMED }
+                        c.pred[i] = sum.to_i32()
+                        if !b.starved { coefs[at] = (c.pred[i] << h.al.to_i32()).to_i16() }
+                    } else if take(src, mut h, mut b, 1) != 0 {
+                        coefs[at] |= (1i32 << h.al.to_i32()).to_i16()
+                    }
+                } else if h.ah == 0 {
+                    block_ac_first(src, mut h, mut b, ac[i], mut c.eobrun, mut coefs[at..at + 64])
+                } else {
+                    block_ac_refine(src, mut h, mut b, ac[i], mut c.eobrun, mut coefs[at..at + 64])
+                }
+                if b.starved { return turboimg.TRUNCATED }
+            }
+        }
+    } }
+    turboimg.OK
+}
+
+/// Decodes every scan of the file. `h` has read as far as the first scan header; `coefs` is zeroed.
+pub fn careful_image(src: [u8], mut h: Header, mut coefs: [i16]) -> i32 {
+    if !h.progressive { fill_std_tables(mut h) }
+    loop {
+        let st = start_scan(mut h)
+        if st != turboimg.OK { return st }
+        st = careful_scan(src, mut h, mut coefs)
+        if st != turboimg.OK { return st }
+        if !h.many { h.full = h.mcu_h }
+        st = read_markers(src, mut h)
+        if !h.many {
+            // The picture is complete, so a missing end marker is fine, but a second scan is not.
+            return if st == AT_END || st == turboimg.TRUNCATED { turboimg.OK } else { turboimg.MALFORMED }
+        }
+        if st == AT_END { return turboimg.OK }
+        if st != AT_SCAN { return st }
+    }
+    turboimg.OK
+}

@@ -1,0 +1,166 @@
+/// Putting separately written bits together: shift each piece to where the one before it ended, add the
+/// zero byte JPEG wants after every 0xff, and pad with ones before a marker.
+namespace turboimg.jpeg_encode
+
+/// How a piece joins on: bits left over from before it (value and count), ones to add at its end, and the
+/// restart marker in front of it, if any. Packed as `value | count << 8 | ones << 16 | marker << 24`.
+fn joint(value: u64, count: u64, marker: u64) -> u64 { value | (count << 8) | (marker << 24) }
+
+/// The last `n` bits (at most 7) of a piece.
+@inline(always)
+@overflow(wrap)
+fn last_bits(bits: [u64], start: u64, len: u64, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    let end = start * 64 + len
+    let a = end - n
+    let w = bits[a / 64] << (a % 64)
+    if a % 64 + n > 64 { w |= bits[a / 64 + 1] >> (64 - a % 64) }
+    w >> (64 - n)
+}
+
+pub struct Joints {
+    /// One entry per piece, in file order, and the first one of each part: scan by scan, strip by strip.
+    all: Vec<u64>,
+    first: Vec<u64>,
+    /// Bytes the fullest strip can come to.
+    most: u64,
+}
+
+/// Walks the pieces in file order. `len` is the size of a strip's region.
+@overflow(wrap)
+pub fn plan_joints(bits: [u64], len: u64, strips: u64, scans: u64) -> Joints {
+    let j = Joints { all: Vec.with_capacity<u64>(scans * strips + 16), first: Vec.with_capacity<u64>(scans * strips + 1), most: 0 }
+    let sizes = Vec.filled<u64>(strips, 0u64)
+    let value: u64 = 0
+    let count: u64 = 0
+    for s in 0..scans {
+        let marker: u64 = 0
+        for u in 0..strips {
+            let at = u * len + bits[u * len + s]
+            j.first.push(j.all.len())
+            let total: u64 = 8
+            for i in 0..bits[at] {
+                let start = bits[at + 2 + i * 2]
+                let size = bits[at + 3 + i * 2]
+                let restart = start >= AFTER_RESTART
+                if restart || (u == 0 && i == 0) {
+                    pad(mut j, count)
+                    value = 0
+                    count = 0
+                }
+                j.all.push(joint(value, count, if restart { 0xd0 + marker } else { 0 }))
+                if restart { marker = (marker + 1) & 7 }
+                total += size / 4 + 6
+                let n = (count + size) & 7
+                let from = at + (start & ~AFTER_RESTART)
+                value = if size >= n { last_bits(bits, from, size, n) } else { ((value << size) | last_bits(bits, from, size, size)) & ((1u64 << n) - 1) }
+                count = n
+            }
+            sizes[u] += total
+        }
+    }
+    pad(mut j, count)
+    j.first.push(j.all.len())
+    for u in 0..strips { j.most = std.num.max(j.most, sizes[u]) }
+    j
+}
+
+fn pad(mut j: Joints, count: u64) {
+    let n = j.all.len()
+    if n > 0 && count > 0 { j.all[n - 1] |= (8 - count) << 16 }
+}
+
+/// Writes the finished bytes of one part from `at` on, after an 8-byte count of them. `out` has room for the
+/// worst case. Returns their end.
+@overflow(wrap)
+pub fn finish_part(bits: [u64], joints: [u64], mut out: [u8], at: u64) -> u64 {
+    let o = at + 8
+    for i in 0..bits[0] {
+        let how = if i < joints.len() { joints[i] } else { 0 }
+        let start = bits[2 + i * 2] & ~AFTER_RESTART
+        let marker = how >> 24
+        if marker != 0 && o + 2 <= out.len() { out[o] = 0xff; out[o + 1] = marker.to_u8(); o += 2 }
+        let n = (how >> 8) & 255
+        let ones = (how >> 16) & 255
+        // `before` holds what the next output word starts with, at its top.
+        let before = if n == 0 { 0 } else { (how & 255) << (64 - n) }
+        let len = bits[3 + i * 2]
+        let total = n + len
+        let words = total / 64
+        let end = start + div_up(len, 64)
+        if end > bits.len() { return o }
+        let data = bits[start..end]
+        for k in 0..words {
+            let w = if k < data.len() { data[k] } else { 0u64 }
+            let v = before | (w >> n)
+            before = (w << ((63 - n) & 63)) << 1
+            o = stuff(mut out, o, v, 8)
+        }
+        let v = before
+        if words < data.len() { v |= data[words] >> n }
+        let left = total & 63
+        if ones > 0 { v = (v & ~((1u64 << (64 - left)) - 1)) | (((1u64 << ones) - 1) << (64 - left - ones)) }
+        o = stuff(mut out, o, v, (left + ones) / 8)
+    }
+    std.bytes.store_u64_le_slice(mut out, at, o - at - 8)
+    o
+}
+
+@inline(always)
+@overflow(wrap)
+fn div_up(a: u64, b: u64) -> u64 { (a + b - 1) / b }
+
+/// Writes the top `n` bytes of `v`, with a zero after each 0xff.
+@inline(always)
+@overflow(wrap)
+fn stuff(mut out: [u8], o: u64, v: u64, n: u64) -> u64 {
+    if o + 16 > out.len() { return o }
+    let flipped = ~v
+    if ((flipped - 0x0101_0101_0101_0101) & v & 0x8080_8080_8080_8080) == 0 {
+        std.bytes.store_u64_le_slice(mut out, o, v.swap_bytes())
+        return o + n
+    }
+    let at = o
+    for i in 0..n {
+        let b = (v >> (56 - i * 8)).to_u8()
+        out[at] = b
+        at += 1
+        if b == 0xff { out[at] = 0; at += 1 }
+    }
+    at
+}
+
+/// Bytes of file each task of the last step copies.
+const COPY: u64 = 131_072
+
+/// Copies the parts of the file into place. `parts` holds their number, then where each starts in `bytes`
+/// and its length.
+@overflow(wrap)
+pub fn gather(parts: [u64], bytes: [u8], mut dst: [u8]) -> bool needs { std.tasks.Tasks } {
+    if parts.len() == 0 || parts[0] > (parts.len() - 1) / 2 { return false }
+    let n = parts[0]
+    let total: u64 = 0
+    for i in 0..n {
+        let from = parts[1 + i * 2]
+        let len = parts[2 + i * 2]
+        if from > bytes.len() || len > bytes.len() - from { return false }
+        total += len
+    }
+    if total != dst.len() { return false }
+    if total == 0 { return true }
+    std.tasks.par_for_chunks_mut(mut dst, COPY) { c, mut out =>
+        let skip = c * COPY
+        let i: u64 = 0
+        while i < n && skip >= parts[2 + i * 2] { skip -= parts[2 + i * 2]; i += 1 }
+        let o: u64 = 0
+        while i < n && o < out.len() {
+            let from = parts[1 + i * 2] + skip
+            let len = std.num.min(parts[2 + i * 2] - skip, out.len() - o)
+            std.slice.copy_bytes(mut out[o..o + len], bytes[from..from + len])
+            o += len
+            i += 1
+            skip = 0
+        }
+    }
+    true
+}

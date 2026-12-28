@@ -16,6 +16,7 @@ _new_block.restype, _new_block.argtypes = ctypes.py_object, (ctypes.c_void_p, ct
 _free: dict[int, list[tuple[bytearray, int]]] = {}
 _held = 0
 _lock = threading.Lock()
+_clearing = threading.Lock()
 
 # glibc hands freed memory back to the kernel until it has seen one big block freed. Without this, the
 # engine's work buffers cost page faults on every call: 60 us for a blur that takes 10.
@@ -44,9 +45,13 @@ class Lease:
 
 
 class Buffer:
-    """A 64-byte aligned block. `ptr` is stable for its lifetime."""
+    """A 64-byte aligned block. `ptr` is stable for its lifetime.
 
-    __slots__ = ("ptr", "nbytes", "shares", "stable", "_raw", "_cls", "owner")
+    A block that should start as zeros is only cleared when somebody asks for `ptr`. A decoder about to
+    fill all of it takes `unread()` instead and saves the pass.
+    """
+
+    __slots__ = ("_ptr", "_blank", "nbytes", "shares", "stable", "_raw", "_cls", "owner")
 
     def __init__(self, nbytes: int, zero: bool = False):
         global _held
@@ -54,31 +59,46 @@ class Buffer:
         self.shares = 1  # images that point here; see ImagingCore.wptr
         self.owner = None
         self.stable = True  # False when someone else can write this memory
+        self._blank = False
         cls = self._cls = _size_class(nbytes)
         if cls > _MIN_POOLED:
             with _lock:
                 bucket = _free.get(cls)
                 if bucket:
-                    self._raw, self.ptr = bucket.pop()
+                    self._raw, self._ptr = bucket.pop()
                     _held -= cls
                 else:
                     bucket = None
             if bucket is None:
                 # `bytearray(n)` would clear the block on this thread, touching every new page.
                 raw = _new_block(None, cls + 64)
-                self._raw, self.ptr = raw, (ctypes.addressof(ctypes.c_char.from_buffer(raw)) + 63) & -64
-            if zero:
-                _clear(self.ptr, nbytes)
+                self._raw, self._ptr = raw, (ctypes.addressof(ctypes.c_char.from_buffer(raw)) + 63) & -64
+            self._blank = zero
             return
         raw = bytearray(cls + 64)
         base = ctypes.addressof(ctypes.c_char.from_buffer(raw))
-        self._raw, self.ptr = raw, (base + 63) & -64
+        self._raw, self._ptr = raw, (base + 63) & -64
+
+    @property
+    def ptr(self) -> int:
+        if self._blank:
+            with _clearing:
+                if self._blank:
+                    _clear(self._ptr, self.nbytes)
+                    self._blank = False
+        return self._ptr
+
+    def unread(self) -> int:
+        """`ptr` for a caller that writes every byte before anyone reads."""
+        self._blank = False
+        return self._ptr
 
     @classmethod
     def borrowed(cls, ptr: int, nbytes: int, owner: object) -> Buffer:
         """Wraps memory someone else owns (an mmap, an arrow array); `owner` keeps it alive."""
         self = object.__new__(cls)
-        self.ptr, self.nbytes, self.shares, self._raw, self._cls, self.owner = ptr, nbytes, 2, None, 0, owner
+        self._blank = False
+        self._ptr, self.nbytes, self.shares, self._raw, self._cls, self.owner = ptr, nbytes, 2, None, 0, owner
         self.stable = False
         return self
 
@@ -106,7 +126,7 @@ class Buffer:
                         if not _free[old]:
                             del _free[old]
                     bucket = _free.pop(cls, [])
-                    bucket.append((self._raw, self.ptr))
+                    bucket.append((self._raw, self._ptr))
                     _free[cls] = bucket  # last again
                     _held += cls
                 finally:

@@ -1,0 +1,45 @@
+/// A whole decode, from file bytes to pixels.
+namespace turboimg.jpeg
+
+/// Returns a status and how many rows of `dst` were written. See `ti_jpeg_decode` for the arguments.
+pub fn decode_image(src: [u8], space: u32, out: u32, scale: u32, fancy: bool, w: u64, rows: u64, stride: u64,
+    mut words: [u32], mut layers: [u64], mut coefs: [i16], mut dst: [u8]) -> (i32, u64) needs { std.tasks.Tasks, turboimg.asm.Kernels } {
+    let h = new_header()
+    let st = open_image(src, mut h)
+    if st != turboimg.OK { return (st, 0) }
+    if h.lossless { return decode_lossless(src, mut h, space, out, w, rows, stride, mut coefs, mut dst) }
+    if words.len() > 0 {
+        let s = new_sparse()
+        let l = no_layers()
+        if h.many {
+            // The shape of the plan decides what gets read; the quantisers are known after that.
+            let (st1, shape) = make_plan(h, space, out, scale, fancy)
+            if st1 != turboimg.OK { return (st1, 0) }
+            if !read_layers(src, mut h, shape, mut words, mut layers, mut l) { return (turboimg.TOO_SMALL, 0) }
+        } else {
+            st = start_scan(mut h)
+            if st != turboimg.OK { return (st, 0) }
+        }
+        let (st2, p) = make_plan(h, space, out, scale, fancy)
+        if st2 != turboimg.OK { return (st2, 0) }
+        if p.w > w || p.w * p.px > stride || p.h > rows { return (turboimg.MALFORMED, 0) }
+        if !h.many && !fast_image(src, mut h, mut words, mut s) { return (turboimg.TOO_SMALL, 0) }
+        render_sparse(words, s, layers, l, h, p, p.h, stride, mut dst)
+        return (if p.h < rows { turboimg.TRUNCATED } else { turboimg.OK }, p.h)
+    }
+    let all = h.blocks * 64
+    if coefs.len() < all { return (turboimg.TOO_SMALL, 0) }
+    std.slice.fill(mut coefs[0..all], 0i16)
+    st = careful_image(src, mut h, mut coefs[0..all])
+    // A damaged single-scan file still shows the rows that came through, as it does in Pillow.
+    let partial = st != turboimg.OK && h.full > 0 && !h.many
+    if st != turboimg.OK && !partial { return (st, 0) }
+    let (st2, p) = make_plan(h, space, out, scale, fancy)
+    if st2 != turboimg.OK { return (st2, 0) }
+    if p.w > w || p.w * p.px > stride || p.h > rows { return (turboimg.MALFORMED, 0) }
+    let ready = if partial && h.full < h.mcu_h { (h.full * p.rows).saturating_sub(if p.context { h.max_v.to_u64() } else { 0u64 }) } else { p.h }
+    if ready == 0 { return (st, 0) }
+    let painted = std.num.min(ready, p.h)
+    render_dense(coefs[0..all], h, p, painted, stride, mut dst)
+    (if p.h < rows { turboimg.TRUNCATED } else { st }, painted)
+}

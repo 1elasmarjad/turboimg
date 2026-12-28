@@ -1,0 +1,145 @@
+/// What a JPEG header says, plus the constants every stage shares.
+namespace turboimg.jpeg
+
+/// Zigzag position to natural (row by row) position. The 64 extra entries all name position 63, where
+/// libjpeg puts coefficients that a corrupt run length pushes past the end of a block.
+pub const NATURAL: [u8; 128] = {
+    let z = [
+        0u8, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+        12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+        35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    ]
+    let out = [63u8; 128]
+    for i in 0..64 { out[i] = z[i] }
+    out
+}
+
+/// A Huffman table as the file states it: how many codes of each length, then the symbols in code order.
+@derive(Copy)
+pub struct HuffSpec {
+    set: bool,
+    bits: [u8; 17],
+    vals: [u8; 256],
+}
+
+@derive(Copy)
+pub struct Component {
+    id: u32,
+    h: u32,
+    v: u32,
+    tq: u32,
+    dc: u32,
+    ac: u32,
+    /// Blocks that hold image data, and the same rounded up to whole MCUs.
+    wb: u64,
+    hb: u64,
+    aw: u64,
+    ah: u64,
+    /// First block of this component in a dense coefficient buffer.
+    off: u64,
+    /// The quantiser that was current at the component's first scan; libjpeg keeps that one.
+    latched: bool,
+    q: [u16; 64],
+    /// Point transform of the newest scan per coefficient (-1: none yet), and the state one scan earlier.
+    bits: [i32; 64],
+    prev_bits: [i32; 64],
+}
+
+/// Where the colours in the file stand. Zero means "work it out from the markers".
+pub const CS_AUTO: u32 = 0
+pub const CS_GREY: u32 = 1
+pub const CS_RGB: u32 = 2
+pub const CS_YCC: u32 = 3
+pub const CS_CMYK: u32 = 4
+pub const CS_YCCK: u32 = 5
+pub const CS_RAW: u32 = 6
+
+/// What the caller wants written: one byte per pixel, or four laid out like Pillow's images.
+pub const OUT_L: u32 = 1
+pub const OUT_RGBX: u32 = 2
+pub const OUT_YCC: u32 = 3
+pub const OUT_CMYK: u32 = 4
+pub const OUT_CMYK_INV: u32 = 5
+pub const OUT_YCCK: u32 = 6
+/// The components as stored, packed with no padding.
+pub const OUT_RAW: u32 = 7
+
+/// Everything read from markers so far, and where the reader stands.
+pub struct Header {
+    pos: u64,
+    /// A marker code already read but not acted on; libjpeg's `unread_marker`.
+    marker: u32,
+    soi: bool,
+    sof: bool,
+    progressive: bool,
+    /// Samples stored one by one instead of as blocks; a "block" is then one sample.
+    lossless: bool,
+    unsupported: bool,
+    /// The image arrives in more than one scan, so all of them must be read before any output.
+    many: bool,
+    precision: u32,
+    w: u64,
+    h: u64,
+    n: u32,
+    max_h: u32,
+    max_v: u32,
+    /// MCUs across and down when all components share one scan.
+    mcu_w: u64,
+    mcu_h: u64,
+    blocks: u64,
+    jfif: bool,
+    adobe: bool,
+    transform: u32,
+    restart: u32,
+    next_restart: u32,
+    scans: u32,
+    /// The last MCU row that read real data in the newest scan; below it that scan told us nothing.
+    good: u64,
+    /// MCU rows finished before the input ran out.
+    full: u64,
+    scan_n: u32,
+    scan: [u32; 4],
+    ss: u32,
+    se: u32,
+    ah: u32,
+    al: u32,
+    comps: [Component; 4],
+    q: [[u16; 64]; 4],
+    q_set: [bool; 4],
+    dc: [HuffSpec; 4],
+    ac: [HuffSpec; 4],
+}
+
+pub fn new_header() -> Header {
+    let none = HuffSpec { set: false, bits: [0; 17], vals: [0; 256] }
+    let c = Component {
+        id: 0, h: 1, v: 1, tq: 0, dc: 0, ac: 0, wb: 0, hb: 0, aw: 0, ah: 0, off: 0,
+        latched: false, q: [0; 64], bits: [-1; 64], prev_bits: [-1; 64],
+    }
+    Header {
+        pos: 0, marker: 0, soi: false, sof: false, progressive: false, lossless: false, unsupported: false, many: false,
+        precision: 0, w: 0, h: 0, n: 0, max_h: 1, max_v: 1, mcu_w: 0, mcu_h: 0, blocks: 0,
+        jfif: false, adobe: false, transform: 0, restart: 0, next_restart: 0,
+        scans: 0, good: 0, full: 0, scan_n: 0, scan: [0; 4], ss: 0, se: 0, ah: 0, al: 0,
+        comps: [c; 4], q: [[0; 64]; 4], q_set: [false; 4], dc: [none; 4], ac: [none; 4],
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn div_up(a: u64, b: u64) -> u64 { if b == 0 { 0 } else { (a + b - 1) / b } }
+
+/// The colour space of the file, guessed from its markers the way libjpeg does.
+pub fn guess_space(h: Header) -> u32 {
+    match h.n {
+        1 => CS_GREY,
+        3 => {
+            if h.jfif { return CS_YCC }
+            if h.adobe { return if h.transform == 0 { CS_RGB } else { CS_YCC } }
+            if h.lossless || (h.comps[0].id == 82 && h.comps[1].id == 71 && h.comps[2].id == 66) { CS_RGB } else { CS_YCC }
+        },
+        4 => if h.adobe && h.transform != 0 { CS_YCCK } else { CS_CMYK },
+        _ => CS_RAW,
+    }
+}

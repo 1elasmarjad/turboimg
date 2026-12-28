@@ -1,0 +1,181 @@
+/// The fast entropy decoder: clean baseline data in, a compact list of coefficients out.
+///
+/// Output is a stream of 32-bit words. Each block is one head word, `average << 16 | n`, followed by `n`
+/// coefficients, `value << 16 | position`, positions in zigzag order in the low 7 bits. That is a fifth of
+/// the memory of full 64-value blocks, and nothing needs clearing first.
+namespace turboimg.jpeg
+
+/// Which component and tables each block of an MCU uses.
+@derive(Copy)
+pub struct Layout {
+    n: u32,
+    comp: [u32; 10],
+    dc: [u32; 10],
+    ac: [u32; 10],
+}
+
+/// Where a run of MCUs stands. `buf` holds the next `cnt` bits at its top; `p` is the next byte to load.
+@derive(Copy)
+pub struct Cursor {
+    p: u64,
+    buf: u64,
+    cnt: u64,
+    pred: [i32; 4],
+    /// Words and MCUs written so far.
+    n: u64,
+    m: u64,
+}
+
+/// How a run ended: at its limit, on data only the careful decoder should judge, or out of room.
+pub const RUN_DONE: u32 = 0
+pub const RUN_BAD: u32 = 1
+pub const RUN_FULL: u32 = 2
+
+/// Words per MCU record: where its words start, its first bit, and the four predictors, 16 bits each.
+pub const RECORD: u64 = 4
+
+/// Starts reading at `bit`. `bytes` must have 8 spare bytes after that.
+@overflow(wrap)
+pub fn start_at(bytes: [u8], bit: u64, pred: [i32; 4], n: u64, m: u64) -> Cursor {
+    let p = bit >> 3
+    let w = if p + 8 <= bytes.len() { std.bytes.load_u64_le(bytes, p).swap_bytes() } else { 0u64 }
+    Cursor { p: p + 7, buf: w << (bit & 7), cnt: 56 - (bit & 7), pred, n, m }
+}
+
+/// The signed value whose `size` bits are at the top of `buf`. A leading 0 means negative.
+@inline(always)
+@overflow(wrap)
+fn extend_top(buf: u64, size: u64) -> i32 {
+    let raw = ((buf >> 1) >> (63 - size)).to_i32()
+    let neg = 1 - (buf >> 63).to_i32()
+    raw - ((1i32 << size.to_i32()) - 1) * neg
+}
+
+/// Tops `buf` up to at least 56 bits. Past the end of `bytes` it reads zeros.
+@inline(always)
+@overflow(wrap)
+fn refill(bytes: [u8], mut p: u64, mut buf: u64, mut cnt: u64) {
+    if bytes.len() >= 8 && p <= bytes.len() - 8 { buf |= std.bytes.load_u64_le(bytes, p).swap_bytes() >> (cnt & 63) }
+    p += (63 - cnt) >> 3
+    cnt |= 56
+}
+
+/// The next symbol and its length, 0 if the bits are no code.
+@inline(always)
+@overflow(wrap)
+fn ac_symbol(t: AcTable, buf: u64) -> (u32, u32) {
+    let c = t.code[(buf >> 54) & 1023].to_u32()
+    if c != 0 { (c >> 8, c & 255) } else { slow_symbol(t.slow, (buf >> 48).to_u32()) }
+}
+
+/// Decodes MCUs until `end_bit` or `max_m`, whichever comes first. `bytes` has the stuffing removed.
+/// Writes one record per MCU to `out[recs_at..words_at]`, plus one for the place it stopped, and
+/// coefficient words from `words_at` on; record offsets count from there.
+@overflow(wrap)
+pub fn decode_run(bytes: [u8], end_bit: u64, t: FastTables, lay: Layout, max_m: u64, mut c: Cursor,
+    mut out: [u32], recs_at: u64, words_at: u64) -> u32 {
+    let p = c.p
+    let buf = c.buf
+    let cnt = c.cnt
+    let pred = c.pred
+    let n = c.n
+    let m = c.m
+    let status = RUN_DONE
+    let blocks = std.num.min(lay.n, 10)
+    let room = blocks.to_u64() * 68 + 8
+    if out.len() < room || words_at > out.len() - room || recs_at > words_at { return RUN_FULL }
+    let most = (words_at - recs_at) / RECORD
+    let top = out.len() - room
+    n += words_at
+    loop {
+        let bit = p * 8 - cnt
+        if m >= most || n > top { status = RUN_FULL; break }
+        let rec = recs_at + RECORD * m
+        out[rec] = (n - words_at).to_u32()
+        out[rec + 1] = bit.to_u32()
+        out[rec + 2] = (pred[0].to_u32() & 0xffff) | (pred[1].to_u32() << 16)
+        out[rec + 3] = (pred[2].to_u32() & 0xffff) | (pred[3].to_u32() << 16)
+        if m >= max_m || bit >= end_bit { break }
+        for j in 0..blocks {
+            let ci = lay.comp[j] & 3
+            refill(bytes, mut p, mut buf, mut cnt)
+            // Average: difference from the component's previous block.
+            let e = t.dc[lay.dc[j] & 3].look[(buf >> 54) & 1023]
+            if e != 0 {
+                pred[ci] += e.to_i32() >> 16
+                let used = (e & 63).to_u64()
+                buf <<= used
+                cnt -= used
+            } else {
+                let (sym, l) = slow_symbol(t.dc[lay.dc[j] & 3].slow, (buf >> 48).to_u32())
+                if l == 0 || sym > 15 { status = RUN_BAD; break }
+                buf <<= l.to_u64()
+                pred[ci] += extend_top(buf, sym.to_u64())
+                buf <<= sym.to_u64()
+                cnt -= (l + sym).to_u64()
+            }
+            let head = n
+            n += 1
+            let k: u64 = 1
+            let ai = lay.ac[j] & 3
+            let second = false
+            while k < 48 {
+                // Two lookups take at most 20 bits, which leaves enough for one long code.
+                if !second { refill(bytes, mut p, mut buf, mut cnt) }
+                let a = t.ac[ai].pair[(buf >> 54) & 1023]
+                let used = (a >> 8) & 31
+                if used != 0 {
+                    let w = a + k * 0x1_0000_0001
+                    out[n] = w.to_u32()
+                    out[n + 1] = (w >> 32).to_u32()
+                    n += (a >> 13) & 3
+                    k += (a >> 40) & 255
+                    buf <<= used
+                    cnt -= used
+                    second = !second
+                    continue
+                }
+                second = false
+                let (sym, l) = ac_symbol(t.ac[ai], buf)
+                if l == 0 { status = RUN_BAD; break }
+                buf <<= l.to_u64()
+                let size = (sym & 15).to_u64()
+                let run = (sym >> 4).to_u64()
+                cnt -= l.to_u64() + size
+                if size != 0 {
+                    out[n] = (extend_top(buf, size).to_u32() << 16) | (k + run).to_u32()
+                    n += 1
+                    buf <<= size
+                    k += run + 1
+                } else if run == 15 { k += 16 } else { k = 128 }
+            }
+            // Near the end of a block a second coefficient could belong to the next one, so take them singly.
+            while k < 64 && status == RUN_DONE {
+                refill(bytes, mut p, mut buf, mut cnt)
+                let (sym, l) = ac_symbol(t.ac[ai], buf)
+                buf <<= l.to_u64()
+                let size = (sym & 15).to_u64()
+                let run = (sym >> 4).to_u64()
+                cnt -= l.to_u64() + size
+                if l == 0 || (size != 0 && k + run > 63) { status = RUN_BAD; break }
+                if size != 0 {
+                    out[n] = (extend_top(buf, size).to_u32() << 16) | (k + run).to_u32()
+                    n += 1
+                    buf <<= size
+                    k += run + 1
+                } else if run == 15 { k += 16 } else { k = 128 }
+            }
+            if status != RUN_DONE || (k > 64 && k < 128) { status = RUN_BAD; break }
+            out[head] = (pred[ci].to_u32() << 16) | (n - head - 1).to_u32()
+        }
+        if status != RUN_DONE { break }
+        m += 1
+    }
+    c.p = p
+    c.buf = buf
+    c.cnt = cnt
+    c.pred = pred
+    c.n = n - words_at
+    c.m = m
+    status
+}

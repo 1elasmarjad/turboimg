@@ -1,0 +1,119 @@
+/// Stretches chroma rows to full size: libjpeg's triangle filter, or plain repetition for odd ratios.
+///
+/// Row buffers carry at least 64 spare bytes, so loops work in whole vectors and may write past the end.
+namespace turboimg.jpeg
+
+/// `vpmaddubsw`: products of unsigned and signed bytes, summed in pairs.
+@inline(always)
+@overflow(wrap)
+pub fn maddubs(a: simd<u8, 32>, b: simd<i8, 32>) -> simd<i16, 16> {
+    let x = a.to_array(); let y = b.to_array()
+    let o = [0i16; 16]
+    for i in 0..16u32 {
+        let s = x[2 * i].to_i32() * y[2 * i].to_i32() + x[2 * i + 1].to_i32() * y[2 * i + 1].to_i32()
+        o[i] = std.num.max(-32768, std.num.min(32767, s)).to_i16()
+    }
+    std.simd.i16x16.from_array(o)
+}
+
+const THREE_ONE: [i8; 32] = [3, 1, 3, 1, 3, 1, 3, 1, 3, 1, 3, 1, 3, 1, 3, 1, 3, 1, 3, 1, 3, 1, 3, 1, 3, 1, 3, 1, 3, 1, 3, 1]
+
+/// Stores the bytes of `even` and `odd` alternately. Both are in the order `pack_u8` leaves them.
+@inline(always)
+@overflow(wrap)
+fn store_zip(even: simd<u8, 32>, odd: simd<u8, 32>, mut dst: [u8], at: u64) {
+    let a = words_of(lo8(even, odd))
+    let b = words_of(hi8(even, odd))
+    bytes_of(low_lanes(a, b)).store_slice(mut dst, at)
+    bytes_of(high_lanes(a, b)).store_slice(mut dst, at + 32)
+}
+
+/// Doubles a row sideways. `src[at - 1]` and `src[at + n]` must repeat the row's first and last sample;
+/// that makes the edges come out as libjpeg's special cases do.
+@overflow(wrap)
+pub fn up_h2(src: [u8], at: u64, n: u64, mut dst: [u8]) {
+    if at < 1 || n > 65536 || src.len() < at + n + 33 || dst.len() < 2 * n + 64 { return }
+    let k = std.simd.i8x32.from_array(THREE_ONE)
+    let one = std.simd.i16x16.splat(1)
+    let two = std.simd.i16x16.splat(2)
+    let i: u64 = 0
+    while i < n {
+        let cur = std.simd.u8x32.load_slice(src, at + i)
+        let prev = std.simd.u8x32.load_slice(src, at + i - 1)
+        let next = std.simd.u8x32.load_slice(src, at + i + 1)
+        let even = pack_u8((maddubs(lo8(cur, prev), k) + one) >> two, (maddubs(hi8(cur, prev), k) + one) >> two)
+        let odd = pack_u8((maddubs(lo8(cur, next), k) + two) >> two, (maddubs(hi8(cur, next), k) + two) >> two)
+        store_zip(even, odd, mut dst, 2 * i)
+        i += 32
+    }
+}
+
+/// Blends two rows 3:1 into 16-bit sums starting at `sums[1]`, and repeats both ends beside them.
+@overflow(wrap)
+fn blend_rows(near: [u8], far: [u8], n: u64, mut sums: [i16]) {
+    if n == 0 || n > 65536 || near.len() < n + 16 || far.len() < n + 16 || sums.len() < n + 34 { return }
+    let three = std.simd.i16x16.splat(3)
+    let i: u64 = 0
+    while i < n {
+        let a = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(near, i))
+        let b = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(far, i))
+        (a * three + b).store_slice(mut sums, i + 1)
+        i += 16
+    }
+    sums[0] = sums[1]
+    sums[n + 1] = sums[n]
+}
+
+/// Doubles a row both ways: `near` is the row this output line lies in, `far` the neighbour it leans to.
+@overflow(wrap)
+pub fn up_h2v2(near: [u8], far: [u8], n: u64, mut sums: [i16], mut dst: [u8]) {
+    if n > 65536 || sums.len() < n + 34 || dst.len() < 2 * n + 64 { return }
+    blend_rows(near, far, n, mut sums)
+    let three = std.simd.i16x16.splat(3)
+    let four = std.simd.i16x16.splat(4)
+    let seven = std.simd.i16x16.splat(7)
+    let i: u64 = 0
+    while i < n {
+        let cur = std.simd.i16x16.load_slice(sums, i + 1) * three + seven
+        let even = (cur + std.simd.i16x16.splat(1) + std.simd.i16x16.load_slice(sums, i)) >> four
+        let odd = (cur + std.simd.i16x16.load_slice(sums, i + 2)) >> four
+        // Both fit a byte, so shifting the odd ones up and joining interleaves them.
+        bytes_of(even | (odd << std.simd.i16x16.splat(8))).store_slice(mut dst, 2 * i)
+        i += 16
+    }
+}
+
+/// Doubles a column of rows: `bias` is 1 when `far` is the row above, 2 when it is the row below.
+@overflow(wrap)
+pub fn up_v2(near: [u8], far: [u8], n: u64, bias: i16, mut dst: [u8]) {
+    if n > 65536 || near.len() < n + 32 || far.len() < n + 32 || dst.len() < n + 32 { return }
+    let k = std.simd.i8x32.from_array(THREE_ONE)
+    let b = std.simd.i16x16.splat(bias)
+    let two = std.simd.i16x16.splat(2)
+    let i: u64 = 0
+    while i < n {
+        let x = std.simd.u8x32.load_slice(near, i)
+        let y = std.simd.u8x32.load_slice(far, i)
+        pack_u8((maddubs(lo8(x, y), k) + b) >> two, (maddubs(hi8(x, y), k) + b) >> two).store_slice(mut dst, i)
+        i += 32
+    }
+}
+
+/// Repeats every sample `times` times.
+@overflow(wrap)
+pub fn up_box(src: [u8], n: u64, times: u64, mut dst: [u8]) {
+    if n > 65536 || times > 4 || src.len() < n + 32 || dst.len() < n * times + 64 { return }
+    if times == 2 {
+        let i: u64 = 0
+        while i < n {
+            let v = words_of(std.simd.u8x32.load_slice(src, i))
+            let o = bytes_of(order_0213(v))
+            lo8(o, o).store_slice(mut dst, 2 * i)
+            hi8(o, o).store_slice(mut dst, 2 * i + 32)
+            // `order_0213` moved the middle quarters, so each half holds 16 samples in order.
+            i += 32
+        }
+        return
+    }
+    for i in 0..n { for j in 0..times { dst[i * times + j] = src[i] } }
+}

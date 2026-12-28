@@ -1,0 +1,175 @@
+/// Lossless JPEG (SOF3): every sample is stored as its difference from a guess made of its neighbours.
+/// Rare, so this is one plain thread with libjpeg-turbo's rules, damaged files included.
+namespace turboimg.jpeg
+
+/// The scan header fields mean other things here: `ss` is the guess to use, `al` the bits dropped.
+fn lossless_header_ok(h: Header, across: u64) -> bool {
+    h.ss >= 1 && h.ss <= 7 && h.se == 0 && h.ah == 0 && h.al < 8 && (across == 0 || h.restart.to_u64() % across == 0)
+}
+
+/// Turns one row of differences into samples. `at` is the row's place in `out`, and `above` the one before;
+/// `fresh` rows start over from the middle value.
+@overflow(wrap)
+fn undo_row(diff: [i32], n: u64, kind: u32, mid: i32, fresh: bool, above: u64, at: u64, mut out: [i16]) {
+    if n == 0 { return }
+    let b = if fresh { mid } else { out[above].to_i32() & 0xffff }
+    let a = (diff[0] + b) & 0xffff
+    out[at] = a.to_i16()
+    let k = if fresh { 1u32 } else { kind }
+    for x in 1..n {
+        let c = b
+        if !fresh { b = out[above + x].to_i32() & 0xffff }
+        let guess = match k {
+            1 => a,
+            2 => b,
+            3 => c,
+            4 => a + b - c,
+            5 => a + ((b - c) >> 1),
+            6 => b + ((a - c) >> 1),
+            _ => (a + b) >> 1,
+        }
+        a = (diff[x] + guess) & 0xffff
+        out[at + x] = a.to_i16()
+    }
+}
+
+@overflow(wrap)
+fn lossless_scan(src: [u8], mut h: Header, mut out: [i16]) -> i32 {
+    let single = h.scan_n == 1
+    let across = if single { h.comps[h.scan[0]].wb } else { h.mcu_w }
+    if !lossless_header_ok(h, across) { return turboimg.MALFORMED }
+    let t0 = Canonical { maxcode: [-1; 18], valoff: [0; 18], look: [0; 256], vals: [0; 256] }
+    let tables = [t0; 4]
+    let units: u32 = 0
+    let diffs = Vec.with_capacity<Vec<i32>>(4)
+    for i in 0..h.scan_n {
+        let c = h.comps[h.scan[i]]
+        units += c.h * c.v
+        if c.dc > 3 { return turboimg.MALFORMED }
+        let (ok, t) = canonical(h.dc[c.dc], false)
+        if !ok { return turboimg.MALFORMED }
+        let total: u32 = 0
+        for l in 1..17u32 { total += h.dc[c.dc].bits[l].to_u32() }
+        for k in 0..total { if h.dc[c.dc].vals[k & 255] > 16 { return turboimg.MALFORMED } }
+        tables[i] = t
+        diffs.push(Vec.filled<i32>(c.aw * c.v.to_u64(), 0i32))
+    }
+    if !single && units > 10 { return turboimg.MALFORMED }
+    let rows_apart = if h.restart == 0 { 0u64 } else { h.restart.to_u64() / across }
+    let togo = rows_apart
+    let b = Bits { buf: 0, left: 0, dry: false, starved: false, hasty: false }
+    let fresh = [true; 4]
+    let carry = Carry { pred: [0; 4], eobrun: 0, togo: 0 }
+    for my in 0..h.mcu_h {
+        h.full = my
+        let c0 = h.comps[h.scan[0]]
+        // A component alone in its scan stores no filler rows at the bottom.
+        let lines = if single { std.num.min(c0.v.to_u64(), c0.hb - my * c0.v.to_u64()) } else { 1u64 }
+        for line in 0..lines {
+            if rows_apart != 0 {
+                if togo == 0 {
+                    let st = restart(src, mut h, mut b, mut carry)
+                    if st != turboimg.OK { return st }
+                    fresh = [true; 4]
+                    togo = rows_apart
+                }
+                togo -= 1
+            }
+            if b.dry {
+                for i in 0..h.scan_n {
+                    let c = h.comps[h.scan[i]]
+                    let v = if single { 1u64 } else { c.v.to_u64() }
+                    std.slice.fill(mut diffs[i.to_u64()].slice_mut(line * c.aw, (line + v) * c.aw), 0i32)
+                }
+                fresh = [true; 4]
+                continue
+            }
+            for mx in 0..across {
+                for i in 0..h.scan_n {
+                    let c = h.comps[h.scan[i]]
+                    let bw = if single { 1u64 } else { c.h.to_u64() }
+                    let bh = if single { 1u64 } else { c.v.to_u64() }
+                    for j in 0..bw * bh {
+                        let s = symbol(src, mut h, mut b, tables[i])
+                        let d = if s == 16 { 32768i32 } else if s > 16 { 0i32 } else { extend(take(src, mut h, mut b, s), s) }
+                        if b.starved { return turboimg.TRUNCATED }
+                        diffs[i.to_u64()][(line + j / bw) * c.aw + mx * bw + j % bw] = d
+                    }
+                }
+            }
+        }
+        for i in 0..h.scan_n {
+            let ci = h.scan[i]
+            let c = h.comps[ci]
+            for r in 0..c.v.to_u64() {
+                let y = my * c.v.to_u64() + r
+                if y >= c.hb { break }
+                let at = c.off + y * c.aw
+                let d = diffs[i.to_u64()].view_of()
+                undo_row(d[r * c.aw..(r + 1) * c.aw], c.wb, h.ss, 1i32 << (7 - h.al).to_i32(), fresh[ci], at.saturating_sub(c.aw), at, mut out)
+                fresh[ci] = false
+            }
+        }
+    }
+    // The samples stay as stored, because the next row is guessed from them; the dropped bits come back now.
+    for i in 0..h.scan_n {
+        let c = h.comps[h.scan[i]]
+        for k in c.off..c.off + c.aw * c.ah { out[k] = out[k] << h.al.to_i16() }
+    }
+    turboimg.OK
+}
+
+/// Reads the whole file into `out`, a plane per component. On an error, `h.full` rows of MCUs are good if the
+/// file has one scan.
+fn lossless_image(src: [u8], mut h: Header, mut out: [i16]) -> i32 {
+    loop {
+        let st = lossless_scan(src, mut h, mut out)
+        if st != turboimg.OK {
+            // Rows that did come through still lack their dropped bits.
+            if !h.many { for k in 0..out.len() { out[k] = out[k] << h.al.to_i16() } }
+            return st
+        }
+        if !h.many { h.full = h.mcu_h }
+        st = read_markers(src, mut h)
+        if !h.many { return if st == AT_END || st == turboimg.TRUNCATED { turboimg.OK } else { turboimg.MALFORMED } }
+        if st == AT_END { h.full = h.mcu_h; return turboimg.OK }
+        if st != AT_SCAN { return st }
+    }
+    turboimg.OK
+}
+
+/// Decodes a lossless file whose first scan header was just read. Arguments as in `decode_image`.
+pub fn decode_lossless(src: [u8], mut h: Header, space: u32, out: u32, w: u64, rows: u64, stride: u64, mut store: [i16], mut dst: [u8]) -> (i32, u64) needs { turboimg.asm.Kernels } {
+    let (st, p) = make_plan(h, space, out, 1, false)
+    if st != turboimg.OK { return (st, 0) }
+    // libjpeg never converts colours of these.
+    let from = if out == OUT_RAW { CS_RAW } else if space == CS_AUTO { guess_space(h) } else { space }
+    let into = match out { OUT_L => CS_GREY, OUT_RGBX => CS_RGB, OUT_YCC => CS_YCC, OUT_YCCK => CS_YCCK, OUT_RAW => CS_RAW, _ => CS_CMYK }
+    if from != into { return (turboimg.MALFORMED, 0) }
+    if h.w > w || h.w * p.px > stride || h.h > rows { return (turboimg.MALFORMED, 0) }
+    if store.len() < h.blocks { return (turboimg.TOO_SMALL, 0) }
+    std.slice.fill(mut store[0..h.blocks], 0i16)
+    st = lossless_image(src, mut h, mut store[0..h.blocks])
+    if st != turboimg.OK && (h.many || h.full == 0) { return (st, 0) }
+    let ready = std.num.min(h.h, h.full * h.max_v.to_u64())
+    let row = h.w + 64
+    let lines = Vec.filled<u8>(row * 4, 255u8)
+    for y in 0..ready {
+        for i in 0..h.n {
+            let c = h.comps[i]
+            let wide = (h.max_h / c.h).to_u64()
+            let at = c.off + y / (h.max_v / c.v).to_u64() * c.aw
+            for x in 0..h.w { lines[i.to_u64() * row + x] = store[at + x / wide].to_u8() }
+        }
+        let to = y * stride
+        if to + h.w * p.px > dst.len() { return (turboimg.BAD_ARG, 0) }
+        let all = lines.view_of()
+        if p.px == 4 && out != OUT_RAW {
+            let a = all[0..row]; let b = all[row..2 * row]; let c = all[2 * row..3 * row]; let d = all[3 * row..4 * row]
+            write_px(if h.n == 4 { MAKE_COPY4 } else { MAKE_COPY3 }, p.flip, a, b, c, d, h.w, mut dst[to..to + h.w * 4])
+        } else {
+            for x in 0..h.w { for i in 0..p.px { dst[to + x * p.px + i] = all[i * row + x] } }
+        }
+    }
+    (if st == turboimg.OK && h.h < rows { turboimg.TRUNCATED } else { st }, ready)
+}

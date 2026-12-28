@@ -1,0 +1,201 @@
+/// From component planes to pixels, one band of MCU rows at a time.
+///
+/// A band keeps only two MCU rows of planes, so everything it touches stays in the core's own cache.
+/// Where upsampling looks at chroma from the MCU row above or below, the band decodes that chroma again
+/// rather than wait for its neighbour.
+namespace turboimg.jpeg
+
+pub struct Work {
+    planes: Vec<u8>,
+    /// Up to four stretched rows, `row` bytes apart.
+    rows: Vec<u8>,
+    row: u64,
+    sums: Vec<i16>,
+    /// 255s, for pixels whose fourth byte is unused.
+    solid: Vec<u8>,
+}
+
+pub fn new_work(p: Plan) -> Work {
+    let widest: u64 = p.w
+    for i in 0..p.n { widest = std.num.max(widest, p.comps[i].stride * p.comps[i].wide) }
+    let row = (widest + 256) & ~63u64
+    Work {
+        planes: Vec.filled<u8>(p.planes + 64, 0u8),
+        rows: Vec.filled<u8>(row * 4, 0u8),
+        row,
+        sums: Vec.filled<i16>(row, 0i16),
+        solid: Vec.filled<u8>(row, 255u8),
+    }
+}
+
+/// Where sample row `r` of a component sits in the ring.
+@inline(always)
+@overflow(wrap)
+fn ring(c: PlanComp, r: u64) -> u64 { c.base + (r % (c.rows * 2)) * c.stride + ROW_LEFT }
+
+/// Makes one full-width row of component `i` for output row `y`. Returns true if it is in `rows`,
+/// false if the plane row can be used as it is.
+@overflow(wrap)
+fn stretch(p: Plan, i: u32, y: u64, mut w: Work) -> bool {
+    let c = p.comps[i]
+    if c.up == UP_NONE { return false }
+    let r = y / c.tall
+    let at = ring(c, r)
+    let span = c.stride - ROW_LEFT
+    let slot = i.to_u64() * w.row
+    if c.up == UP_H2 {
+        w.planes[at - 1] = w.planes[at]
+        w.planes[at + c.dw] = w.planes[at + c.dw - 1]
+        up_h2(w.planes[at - ROW_LEFT..at + span], ROW_LEFT, c.dw, mut w.rows.slice_mut(slot, slot + w.row))
+    } else if c.up == UP_BOX {
+        up_box(w.planes[at..at + span], c.dw, c.wide, mut w.rows.slice_mut(slot, slot + w.row))
+    } else {
+        let above = (y & 1) == 0
+        let other = if above { if r > 0 { r - 1 } else { 0u64 } } else { std.num.min(r + 1, c.dh - 1) }
+        let o = ring(c, other)
+        if c.up == UP_H2V2 {
+            up_h2v2(w.planes[at..at + span], w.planes[o..o + span], c.dw, mut w.sums, mut w.rows.slice_mut(slot, slot + w.row))
+        } else {
+            up_v2(w.planes[at..at + span], w.planes[o..o + span], c.dw, if above { 1i16 } else { 2i16 }, mut w.rows.slice_mut(slot, slot + w.row))
+        }
+    }
+    true
+}
+
+/// The row `stretch` prepared.
+@inline(always)
+fn row_of(p: Plan, w: Work, i: u32, y: u64, made: bool) -> [u8] {
+    let slot = i.to_u64() * w.row
+    if made { return w.rows[slot..slot + w.row] }
+    let at = ring(p.comps[i], y)
+    w.planes[at..at + p.comps[i].stride - ROW_LEFT]
+}
+
+/// Stretches chroma and colours a whole row in one go. False if this kind of file or processor can't.
+@overflow(wrap)
+fn row_at_once(p: Plan, mut w: Work, y: u64, mut dst: [u8]) -> bool needs { turboimg.asm.Kernels } {
+    let up = p.comps[1].up
+    if p.make != MAKE_RGBX || p.px != 4 || p.comps[2].up != up || (up != UP_H2 && up != UP_H2V2) { return false }
+    let row = [ring(p.comps[0], y), 0u64, 0, 0, 0, p.w]
+    for i in 1..3u32 {
+        let c = p.comps[i]
+        let r = y / c.tall
+        // The row above for even lines, below for odd ones; the image's edge stands in for a missing one.
+        let other = if up == UP_H2 { r } else if (y & 1) == 0 { r.saturating_sub(1) } else { std.num.min(r + 1, c.dh - 1) }
+        let near = ring(c, r)
+        let far = ring(c, other)
+        for at in [near, far] {
+            w.planes[at - 1] = w.planes[at]
+            w.planes[at + c.dw] = w.planes[at + c.dw - 1]
+        }
+        row[2 * i - 1] = near
+        row[2 * i] = far
+        if near + c.dw + 80 > w.planes.len() || far + c.dw + 80 > w.planes.len() { return false }
+    }
+    if row[0] + p.w + 64 > w.planes.len() || dst.len() < p.w * 4 { return false }
+    let done = if up == UP_H2 { turboimg.asm.Kernels.ycc_h2v1(w.planes.view_of(), row, mut dst) } else { turboimg.asm.Kernels.ycc_h2v2(w.planes.view_of(), row, mut dst) }
+    done == 1
+}
+
+/// Writes output rows `from..to`. `dst` starts at row `first` of the image and rows are `stride` apart.
+@overflow(wrap)
+pub fn emit_rows(p: Plan, mut w: Work, from: u64, to: u64, first: u64, stride: u64, mut dst: [u8]) needs { turboimg.asm.Kernels } {
+    let bytes = p.w * p.px
+    for y in from..to {
+        let at = (y - first) * stride
+        if at + bytes > dst.len() { return }
+        if p.n == 3 && row_at_once(p, mut w, y, mut dst[at..at + bytes]) { continue }
+        let made = [false; 4]
+        for i in 0..p.n { if p.comps[i].needed { made[i] = stretch(p, i, y, mut w) } }
+        let a = row_of(p, w, 0, y, made[0])
+        if p.out == OUT_RAW {
+            for i in 0..p.n {
+                let r = row_of(p, w, i, y, made[i])
+                for x in 0..p.w { dst[at + x * p.px + i.to_u64()] = r[x] }
+            }
+        } else if p.px == 1 {
+            if p.n > 1 && p.comps[1].needed {
+                write_luma(a, row_of(p, w, 1, y, made[1]), row_of(p, w, 2, y, made[2]), p.w, mut dst[at..at + bytes])
+            } else {
+                std.slice.copy_bytes(mut dst[at..at + bytes], a[0..bytes])
+            }
+        } else {
+            let b = if p.n > 1 { row_of(p, w, 1, y, made[1]) } else { a }
+            let c = if p.n > 2 { row_of(p, w, 2, y, made[2]) } else { a }
+            let d = if p.n > 3 { row_of(p, w, 3, y, made[3]) } else { w.solid.view_of() }
+            write_px(p.make, p.flip, a, b, c, d, p.w, mut dst[at..at + bytes])
+        }
+    }
+}
+
+/// Puts one block's samples in the ring.
+@inline(always)
+@overflow(wrap)
+pub fn place_block(c: PlanComp, blk: [i16], last: u32, by: u64, bx: u64, mut planes: [u8]) {
+    let at = ring(c, by * c.size) + bx * c.size
+    if c.size == 8 { idct8(blk, c.q, last, mut planes, at, c.stride) }
+    else if c.size == 4 { idct4(blk, c.q, mut planes, at, c.stride) }
+    else if c.size == 2 { idct2(blk, c.q, mut planes, at, c.stride) }
+    else { planes[at] = idct1(blk[0], c.q[0]) }
+}
+
+/// Fills the ring with MCU row `k` from dense coefficients; only the components that need context if `edge`.
+@overflow(wrap)
+fn dense_row(coefs: [i16], h: Header, p: Plan, k: u64, edge: bool, smooth: bool, mut planes: [u8]) {
+    for i in 0..p.n {
+        let c = p.comps[i]
+        let f = h.comps[i]
+        if !c.needed || (edge && c.tall != 2) { continue }
+        for v in 0..f.v.to_u64() {
+            let by = k * f.v.to_u64() + v
+            if by >= f.hb { break }
+            for bx in 0..f.wb {
+                let at = (f.off + by * f.aw + bx) * 64
+                if smooth {
+                    let blk = [0i16; 64]
+                    smooth_block(coefs, h, i, by, bx, mut blk)
+                    place_block(c, blk, 63, by, bx, mut planes)
+                    continue
+                }
+                let blk = coefs[at..at + 64]
+                let any = std.simd.i16x16.load_slice(blk, 0) & std.simd.i16x16.from_array([0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1])
+                    | std.simd.i16x16.load_slice(blk, 16) | std.simd.i16x16.load_slice(blk, 32) | std.simd.i16x16.load_slice(blk, 48)
+                let last = if std.simd.boolx16.any(any != std.simd.i16x16.splat(0)) { 63u32 } else { 0u32 }
+                place_block(c, blk, last, by, bx, mut planes)
+            }
+        }
+    }
+}
+
+/// MCU rows per band: enough bands to share out evenly, few enough that repeated chroma stays cheap.
+pub fn band_rows(mcu_h: u64, px: u64, width: u64) -> u64 {
+    if width <= 1 || px < 100_000 { return std.num.max(1, mcu_h) }
+    let bands = std.num.min(width * 2, px / 32_768 + 1)
+    std.num.max(1, div_up(mcu_h, bands))
+}
+
+/// Renders the first `rows` rows from dense coefficients. `dst` holds rows `stride` bytes apart.
+pub fn render_dense(coefs: [i16], h: Header, p: Plan, rows: u64, stride: u64, mut dst: [u8]) needs { std.tasks.Tasks, turboimg.asm.Kernels } {
+    let smooth = smoothing_wanted(h)
+    let step = band_rows(h.mcu_h, p.w * p.h, std.tasks.Tasks.width())
+    let end = std.num.min(dst.len(), rows * stride)
+    std.tasks.par_for_chunks_mut(mut dst[0..end], step * p.rows * stride) { b, mut band =>
+        let w = new_work(p)
+        let k0 = b * step
+        let k1 = std.num.min(k0 + step, h.mcu_h)
+        let done = k0 * p.rows
+        let first = done
+        if p.context && k0 > 0 { dense_row(coefs, h, p, k0 - 1, true, smooth, mut w.planes) }
+        for k in k0..k1 {
+            dense_row(coefs, h, p, k, false, smooth, mut w.planes)
+            let to = std.num.min(rows, if k + 1 == h.mcu_h { p.h } else { (k + 1) * p.rows - (if p.context { 1u64 } else { 0u64 }) })
+            if to <= done { break }
+            emit_rows(p, mut w, done, to, first, stride, mut band)
+            done = to
+        }
+        if p.context && k1 < h.mcu_h && done < rows {
+            dense_row(coefs, h, p, k1, true, smooth, mut w.planes)
+            emit_rows(p, mut w, done, done + 1, first, stride, mut band)
+        }
+    }
+}

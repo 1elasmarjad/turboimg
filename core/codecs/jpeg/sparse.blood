@@ -1,0 +1,133 @@
+/// Rendering straight from the compact coefficient lists of the parallel decoder.
+namespace turboimg.jpeg
+
+/// Walks MCUs of the image in order, from one piece to the next.
+@derive(Copy)
+struct Walk {
+    piece: u64,
+    /// MCUs of the piece already passed.
+    used: u64,
+}
+
+fn walk_to(pieces: [Piece], mcu: u64) -> Walk {
+    let i: u64 = 0
+    while i + 1 < pieces.len() && pieces[i + 1].first <= mcu { i += 1 }
+    Walk { piece: i, used: mcu.saturating_sub(pieces[i].first) }
+}
+
+/// One block of an MCU, for the MCU row being filled.
+@derive(Copy)
+struct Slot {
+    comp: u32,
+    active: bool,
+    /// Where its samples go in the first MCU, how far on in each next one, and how many MCUs have it.
+    to: u64,
+    step: u64,
+    count: u64,
+}
+
+/// Fills the ring with MCU row `k`; only the components that need context if `edge`.
+@overflow(wrap)
+fn sparse_row(words: [u32], s: Sparse, h: Header, p: Plan, qs: [[i32; 128]; 4], k: u64, edge: bool, mut b: Batch, mut planes: [u8]) needs { turboimg.asm.Kernels } {
+    let single = h.scan_n == 1
+    let one = h.scan[0] & 3
+    let across = if single { h.comps[one].wb } else { h.mcu_w }
+    let down = if single { h.comps[one].v.to_u64() } else { 1u64 }
+    for row in 0..down {
+        if single && k * down + row >= h.comps[one].hb { break }
+        let slots = [Slot { comp: 0, active: false, to: 0, step: 0, count: 0 }; 10]
+        let n: u32 = 0
+        for i in 0..h.scan_n {
+            let ci = h.scan[i] & 3
+            let c = p.comps[ci]
+            let fh = if single { 1u64 } else { h.comps[ci].h.to_u64() }
+            let fv = if single { 1u64 } else { h.comps[ci].v.to_u64() }
+            for v in 0..fv {
+                let line = if single { row } else { v }
+                let by = (if single { k * down } else { k * fv }) + line
+                for x in 0..fh {
+                    if n >= 10 { return }
+                    slots[n] = Slot {
+                        comp: ci,
+                        active: c.needed && !(edge && c.tall != 2) && by < h.comps[ci].hb,
+                        to: c.base + ((k & 1) * c.rows + line * c.size) * c.stride + ROW_LEFT + x * c.size,
+                        step: fh * c.size,
+                        count: div_up(h.comps[ci].wb.saturating_sub(x), fh),
+                    }
+                    n += 1
+                }
+            }
+        }
+        let at = walk_to(s.pieces.view_of(), (if single { k * down + row } else { k }) * across)
+        for x in 0..across {
+            while at.used >= s.pieces[at.piece].count {
+                if at.piece + 1 >= s.pieces.len() { return }
+                at.piece += 1
+                at.used = 0
+            }
+            let pc = s.pieces[at.piece]
+            let pos = pc.start + words_at(s.r) + words[pc.start + REGION_HEAD + (pc.rec + at.used) * RECORD].to_u64()
+            at.used += 1
+            for j in 0..n {
+                let t = slots[j]
+                let head = words[pos]
+                let len = (head & 0xffff).to_u64()
+                if t.active && x < t.count {
+                    let c = t.comp & 3
+                    let dc = ((head.to_i32() >> 16) + pc.base[c]).to_i16()
+                    let to = t.to + x * t.step
+                    if p.comps[c].size == 8 {
+                        add_block(words, pos, len, dc * p.comps[c].q[0], qs[c], to, p.comps[c].stride, mut b, mut planes)
+                    } else if p.comps[c].size == 1 {
+                        planes[to] = idct1(dc, p.comps[c].q[0])
+                    } else {
+                        let blk = [0i16; 64]
+                        spread(words, pos, len, dc * p.comps[c].q[0], qs[c], mut blk)
+                        if p.comps[c].size == 4 { idct4(blk, ONES, mut planes, to, p.comps[c].stride) } else { idct2(blk, ONES, mut planes, to, p.comps[c].stride) }
+                    }
+                }
+                pos += len + 1
+            }
+        }
+    }
+    flush(mut b, mut planes)
+}
+
+/// The quantisers in zigzag order, which is how the words name positions.
+fn zigzag_tables(p: Plan) -> [[i32; 128]; 4] {
+    let out = [[0i32; 128]; 4]
+    for c in 0..p.n { for i in 0..64u32 { out[c][i] = p.comps[c].q[NATURAL[i]].to_i32() } }
+    out
+}
+
+fn next_row(words: [u32], s: Sparse, second: [u64], l: Layers, h: Header, p: Plan, qs: [[i32; 128]; 4], k: u64, edge: bool, mut b: Batch, mut planes: [u8]) needs { turboimg.asm.Kernels } {
+    if l.on { layered_row(words, second, l, h, p, qs, k, edge, mut b, mut planes) } else { sparse_row(words, s, h, p, qs, k, edge, mut b, mut planes) }
+}
+
+/// Renders the first `rows` rows, from `l` if it is on and otherwise from `s`. `dst` holds rows `stride` bytes
+/// apart.
+pub fn render_sparse(words: [u32], s: Sparse, second: [u64], l: Layers, h: Header, p: Plan, rows: u64, stride: u64, mut dst: [u8]) needs { std.tasks.Tasks, turboimg.asm.Kernels } {
+    let qs = zigzag_tables(p)
+    let step = band_rows(h.mcu_h, p.w * p.h, std.tasks.Tasks.width())
+    let end = std.num.min(dst.len(), rows * stride)
+    std.tasks.par_for_chunks_mut(mut dst[0..end], step * p.rows * stride) { b, mut band =>
+        let w = new_work(p)
+        let bat = new_batch()
+        let k0 = b * step
+        let k1 = std.num.min(k0 + step, h.mcu_h)
+        let done = k0 * p.rows
+        let first = done
+        if p.context && k0 > 0 { next_row(words, s, second, l, h, p, qs, k0 - 1, true, mut bat, mut w.planes) }
+        for k in k0..k1 {
+            next_row(words, s, second, l, h, p, qs, k, false, mut bat, mut w.planes)
+            let to = std.num.min(rows, if k + 1 == h.mcu_h { p.h } else { (k + 1) * p.rows - (if p.context { 1u64 } else { 0u64 }) })
+            if to <= done { break }
+            emit_rows(p, mut w, done, to, first, stride, mut band)
+            done = to
+        }
+        if p.context && k1 < h.mcu_h && done < rows {
+            next_row(words, s, second, l, h, p, qs, k1, true, mut bat, mut w.planes)
+            emit_rows(p, mut w, done, done + 1, first, stride, mut band)
+        }
+    }
+}

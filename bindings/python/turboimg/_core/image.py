@@ -129,7 +129,7 @@ class ImagingCore:
         if buf.shares > 1:
             buf.shares -= 1
             self._switch(Buffer(self.nbytes))
-        return self.buf.ptr
+        return self.buf.unread()
 
     def adopt(self, buf: Buffer) -> None:
         """Takes on another image's pixels, shared until either side writes."""

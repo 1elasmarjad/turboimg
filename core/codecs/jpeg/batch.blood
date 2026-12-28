@@ -1,0 +1,124 @@
+/// Inverse DCTs in batches. Blocks wait here until there are enough to do two at a time in the
+/// hand-written kernels, and by then the writes that filled them have settled, so nothing stalls.
+namespace turboimg.jpeg
+
+const BATCH: u64 = 32
+
+/// Which waiting blocks go to a kernel together, and where their samples belong.
+@derive(Copy)
+struct Queue {
+    n: u64,
+    from: [u64; 34],
+    at: [u64; 34],
+    stride: [u64; 34],
+}
+
+pub struct Batch {
+    /// Dequantised blocks.
+    blks: [i16; 2048],
+    n: u64,
+    /// Blocks with values anywhere, and those with values only in the first four rows and columns.
+    full: Queue,
+    corner: Queue,
+}
+
+pub fn new_batch() -> Batch {
+    let q = Queue { n: 0, from: [0; 34], at: [0; 34], stride: [0; 34] }
+    Batch { blks: [0; 2048], n: 0, full: q, corner: q }
+}
+
+const ONES: [i16; 64] = [1; 64]
+
+fn run_queue(quarter: bool, blks: [i16], mut q: Queue, mut dst: [u8]) needs { turboimg.asm.Kernels } {
+    let n = q.n
+    q.n = 0
+    if n == 0 || n > BATCH { return }
+    for i in 0..n {
+        let s = q.stride[i]
+        if q.from[i] + 64 > blks.len() || s > 0xffff_ffff || dst.len() < s * 7 + 8 || q.at[i] > dst.len() - (s * 7 + 8) { return }
+    }
+    // An odd block out is done twice.
+    q.from[n] = q.from[n - 1]
+    q.at[n] = q.at[n - 1]
+    q.stride[n] = q.stride[n - 1]
+    let pairs = (n + 1) / 2
+    let done = if quarter { turboimg.asm.Kernels.idct_corner(blks, q.from, q.at, q.stride, pairs, mut dst) }
+        else { turboimg.asm.Kernels.idct_full(blks, q.from, q.at, q.stride, pairs, mut dst) }
+    if done == 0 { for i in 0..n { idct8(blks[q.from[i]..q.from[i] + 64], ONES, 64, mut dst, q.at[i], q.stride[i]) } }
+}
+
+/// Transforms everything that is waiting.
+pub fn flush(mut b: Batch, mut planes: [u8]) needs { turboimg.asm.Kernels } {
+    run_queue(false, b.blks, mut b.full, mut planes)
+    run_queue(true, b.blks, mut b.corner, mut planes)
+    b.n = 0
+}
+
+/// Spreads one block's words over 64 zeroed values in natural order, dequantised. `q` is in zigzag order.
+/// Returns the positions used, or-ed together.
+@inline(always)
+@overflow(wrap)
+fn spread(words: [u32], at: u64, n: u64, dc: i16, q: [i32; 128], mut blk: [i16]) -> u32 {
+    if blk.len() < 64 || at + n >= words.len() { return 0 }
+    let zero = std.simd.i16x16.splat(0)
+    zero.store_slice(mut blk, 0)
+    zero.store_slice(mut blk, 16)
+    zero.store_slice(mut blk, 32)
+    zero.store_slice(mut blk, 48)
+    blk[0] = dc
+    let seen: u32 = 0
+    for i in 0..n {
+        let w = words[at + 1 + i]
+        let k = w & 127
+        let to = NATURAL[k].to_u32() & 63
+        seen |= to
+        blk[to] = ((w.to_i32() >> 16) * q[k]).to_i16()
+    }
+    seen
+}
+
+/// A block that is all one value.
+@inline(always)
+@overflow(wrap)
+fn add_flat(dc: i16, to: u64, stride: u64, mut planes: [u8]) {
+    if stride <= 0xffff_ffff && planes.len() >= stride * 7 + 8 && to <= planes.len() - (stride * 7 + 8) {
+        same_rows(clamp_sample(((dc << 2i16).to_i32() + 16) >> 5).to_u64() * 0x0101_0101_0101_0101, mut planes, to, stride)
+    }
+}
+
+/// Queues the block whose words start at `at`, or paints it now if it is flat.
+@inline(always)
+@overflow(wrap)
+fn add_block(words: [u32], at: u64, n: u64, dc: i16, q: [i32; 128], to: u64, stride: u64, mut b: Batch, mut planes: [u8]) needs { turboimg.asm.Kernels } {
+    if n == 0 { add_flat(dc, to, stride, mut planes); return }
+    if b.n >= BATCH { flush(mut b, mut planes) }
+    let from = b.n * 64
+    b.n += 1
+    let seen = spread(words, at, n, dc, q, mut b.blks[from..from + 64])
+    queue_block(seen, from, to, stride, mut b, mut planes)
+}
+
+/// Picks a kernel for the block at `from`, whose values sit at positions that or to `seen`.
+@inline(always)
+@overflow(wrap)
+fn queue_block(seen: u32, from: u64, to: u64, stride: u64, mut b: Batch, mut planes: [u8]) {
+    if (seen & 0x38) == 0 {
+        // libjpeg shifts a lone first row in 16 bits. Damaged files have values so large that this wraps,
+        // and the kernels don't.
+        let far: i16 = 0
+        for i in 0..8u64 { let v = b.blks[(from + i) & 2047]; far |= v ^ (v << 2i16 >> 2i16) }
+        if far != 0 { idct8(b.blks[from..from + 64], ONES, 63, mut planes, to, stride); return }
+    }
+    // Positions are row * 8 + column, so bits 2 and 5 are clear when both stay below four.
+    if (seen & 0x24) != 0 { enqueue(mut b.full, from, to, stride) } else { enqueue(mut b.corner, from, to, stride) }
+}
+
+@inline(always)
+fn enqueue(mut q: Queue, from: u64, to: u64, stride: u64) {
+    let i = q.n
+    if i >= BATCH { return }
+    q.from[i] = from
+    q.at[i] = to
+    q.stride[i] = stride
+    q.n = i + 1
+}

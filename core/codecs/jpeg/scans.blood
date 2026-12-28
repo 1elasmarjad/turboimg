@@ -1,0 +1,115 @@
+/// The scans of a progressive file, found before any of them is decoded so that they can be read side by side.
+namespace turboimg.jpeg
+
+/// One scan: where its data is and everything its header said.
+@derive(Copy)
+pub struct ScanJob {
+    from: u64,
+    end: u64,
+    every: u32,
+    restarts: u64,
+    n: u32,
+    comp: [u32; 4],
+    ss: u32,
+    se: u32,
+    ah: u32,
+    al: u32,
+    /// Averages by place in the scan, details for its one component.
+    dc: [HuffSpec; 4],
+    ac: HuffSpec,
+}
+
+/// Bits a value may gain after its first scan. libjpeg's own files use two.
+pub const LEVELS: u32 = 4
+
+/// The next marker at or after `from` that ends scan data, or 0. `restarts` counts restart markers on the way.
+@overflow(wrap)
+fn data_end(src: [u8], from: u64, mut restarts: u64) -> u64 {
+    let ff = std.simd.u8x32.splat(0xff)
+    let p = from
+    while p + 1 < src.len() {
+        if p + 33 <= src.len() {
+            // 0xff, unless a stuffed zero follows it.
+            let mask = ((std.simd.u8x32.load_slice(src, p) == ff) & (std.simd.u8x32.load_slice(src, p + 1) != std.simd.u8x32.splat(0))).bitmask()
+            if mask == 0 { p += 32; continue }
+            p += mask.trailing_zeros().to_u64()
+        }
+        if src[p] == 0xff && src[p + 1] != 0 {
+            if src[p + 1] < 0xd0 || src[p + 1] > 0xd7 { return p }
+            restarts += 1
+            p += 1
+        }
+        p += 1
+    }
+    0
+}
+
+/// Lists all scans of a progressive file whose first scan header was just read. False if the file isn't
+/// finished to the last bit, or strays from the order of scans that every encoder uses: the careful decoder
+/// knows what libjpeg makes of those.
+pub fn list_scans(src: [u8], mut h: Header, mut jobs: Vec<ScanJob>) -> bool {
+    if !h.progressive || h.n > 4 { return false }
+    loop {
+        let known = [[0i32; 64]; 4]
+        for i in 0..h.n { known[i] = h.comps[i].bits }
+        if start_scan(mut h) != turboimg.OK { return false }
+        let j = ScanJob {
+            from: h.pos, end: 0, every: h.restart, restarts: 0, n: h.scan_n, comp: h.scan, ss: h.ss, se: h.se, ah: h.ah, al: h.al,
+            dc: [h.dc[0]; 4], ac: h.ac[0],
+        }
+        if j.al > LEVELS { return false }
+        for i in 0..h.scan_n {
+            let c = h.scan[i] & 3
+            for k in h.ss..h.se + 1 { if known[c][k & 63] != (if h.ah == 0 { -1 } else { h.ah.to_i32() }) { return false } }
+            if h.ss == 0 && h.ah == 0 { if h.comps[c].dc > 3 { return false }; j.dc[i] = h.dc[h.comps[c].dc] }
+            if h.ss != 0 { if h.comps[c].ac > 3 { return false }; j.ac = h.ac[h.comps[c].ac] }
+        }
+        let restarts: u64 = 0
+        j.end = data_end(src, h.pos, mut restarts)
+        j.restarts = restarts
+        if j.end == 0 || jobs.len() > 200 { return false }
+        jobs.push(j)
+        h.pos = j.end
+        let st = read_markers(src, mut h)
+        if st == AT_SCAN { continue }
+        if st != AT_END { return false }
+        break
+    }
+    for i in 0..h.n { for k in 0..64u32 { if h.comps[i].bits[k] != 0 { return false } } }
+    true
+}
+
+/// Scan data without its stuffing. Each segment between restart markers is followed by zeros to read into.
+pub struct Segments {
+    bytes: Vec<u8>,
+    /// Where each segment starts, and the bits it has.
+    start: Vec<u64>,
+    bits: Vec<u64>,
+}
+
+/// Takes the data of a scan of `mcus` units apart. False if its restart markers aren't where they belong.
+@overflow(wrap)
+pub fn segments(src: [u8], j: ScanJob, mcus: u64, mut s: Segments) -> bool {
+    let n = if j.every == 0 { 1 } else { div_up(mcus, j.every.to_u64()) }
+    if j.restarts + 1 != n { return false }
+    s.bytes = Vec.filled<u8>(j.end - j.from + n * 40 + 320, 0u8)
+    let at: u64 = 0
+    let p = j.from
+    for i in 0..n {
+        let end = if n == 1 { j.end } else { p }
+        if n > 1 {
+            while end < j.end && !(src[end] == 0xff && src[end + 1] != 0) { end += 1 }
+            if i + 1 < n && (end >= j.end || src[end + 1].to_u64() != 0xd0 + (i & 7)) { return false }
+            if i + 1 == n && end != j.end { return false }
+        }
+        let last = unstuff(src, p, end, mut s.bytes.slice_mut(0, s.bytes.len()), at)
+        for k in 0..32u64 { s.bytes[last + k] = 0 }
+        s.start.push(at)
+        s.bits.push((last - at) * 8)
+        at = last + 32
+        p = end + 2
+    }
+    true
+}
+
+pub fn no_segments() -> Segments { Segments { bytes: Vec.with_capacity<u8>(0), start: Vec.with_capacity<u64>(4), bits: Vec.with_capacity<u64>(4) } }
