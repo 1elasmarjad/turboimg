@@ -1,0 +1,176 @@
+/// Four output pixels of a transform at a time, in doubles. Each lane does the same operations in the
+/// same order as `transform_exact`, so the results are the same bits. This serves what single
+/// precision can't: int and float images, and nearest-neighbour through a perspective or quad.
+namespace turboimg.geo
+
+/// 1.5 * 2^52. Adding it rounds a small double to an integer, which then sits in the low bits.
+priv const SHIFTER: f64 = 6755399441055744.0
+
+/// [[locate]] for four pixels of the row at `y`, given their centres `x`.
+@inline(always)
+priv fn locate4(method: u32, a: [f64; 8], x: simd<f64, 4>, y: f64) -> (simd<f64, 4>, simd<f64, 4>) {
+    if method == 3 {
+        let ys = std.simd.f64x4.splat(y)
+        return (
+            std.simd.f64x4.splat(a[0]) + std.simd.f64x4.splat(a[1]) * x + std.simd.f64x4.splat(a[2] * y) + std.simd.f64x4.splat(a[3]) * x * ys,
+            std.simd.f64x4.splat(a[4]) + std.simd.f64x4.splat(a[5]) * x + std.simd.f64x4.splat(a[6] * y) + std.simd.f64x4.splat(a[7]) * x * ys,
+        )
+    }
+    let u = std.simd.f64x4.splat(a[0]) * x + std.simd.f64x4.splat(a[1] * y) + std.simd.f64x4.splat(a[2])
+    let v = std.simd.f64x4.splat(a[3]) * x + std.simd.f64x4.splat(a[4] * y) + std.simd.f64x4.splat(a[5])
+    if method == 0 { return (u, v) }
+    let under = std.simd.f64x4.splat(a[6]) * x + std.simd.f64x4.splat(a[7] * y) + std.simd.f64x4.splat(1.0)
+    (u / under, v / under)
+}
+
+/// Rounds down. Only for values from 0 to 2^31.
+@inline(always)
+priv fn floor4(v: simd<f64, 4>) -> simd<f64, 4> {
+    let s = std.simd.f64x4.splat(SHIFTER)
+    let r = (v + s) - s
+    std.simd.f64x4.select(r > v, r - std.simd.f64x4.splat(1.0), r)
+}
+
+/// Byte offsets of the pixels at whole positions `x`, `y`.
+@inline(always)
+priv fn offsets4(x: simd<f64, 4>, y: simd<f64, 4>, stride: f64, step: f64) -> [u64; 4] {
+    let b = (y * std.simd.f64x4.splat(stride) + x * std.simd.f64x4.splat(step) + std.simd.f64x4.splat(SHIFTER)).to_array()
+    let low: u64 = 0x0007_ffff_ffff_ffff
+    [b[0].to_bits() & low, b[1].to_bits() & low, b[2].to_bits() & low, b[3].to_bits() & low]
+}
+
+@inline(always)
+priv fn centres(i: u64) -> simd<f64, 4> { std.simd.f64x4.splat(i.to_f64()) + std.simd.f64x4.from_array([0.5, 1.5, 2.5, 3.5]) }
+
+@inline(always)
+priv fn floats_to_f64(v: simd<f32, 4>) -> simd<f64, 4> {
+    let a = v.to_array()
+    std.simd.f64x4.from_array([a[0].to_f64(), a[1].to_f64(), a[2].to_f64(), a[3].to_f64()])
+}
+
+@inline(always)
+priv fn ints_to_f64(v: simd<i32, 4>) -> simd<f64, 4> {
+    let a = v.to_array()
+    std.simd.f64x4.from_array([a[0].to_f64(), a[1].to_f64(), a[2].to_f64(), a[3].to_f64()])
+}
+
+@inline(always)
+priv fn horner(p1: simd<f64, 4>, p2: simd<f64, 4>, p3: simd<f64, 4>, p4: simd<f64, 4>, d: simd<f64, 4>) -> simd<f64, 4> {
+    p1 + d * (p2 + d * (p3 + d * p4))
+}
+
+/// [[along]] for four float samples: one row of each window, blended across.
+@inline(always)
+priv fn across_floats(w: [[u8]; 4], at: u64, d: simd<f64, 4>, cubic: bool) -> simd<f64, 4> {
+    if !cubic {
+        let a = std.simd.f32x4.from_array([float_at(w[0], at), float_at(w[1], at), float_at(w[2], at), float_at(w[3], at)])
+        let b = std.simd.f32x4.from_array([float_at(w[0], at + 4), float_at(w[1], at + 4), float_at(w[2], at + 4), float_at(w[3], at + 4)])
+        return floats_to_f64(a) + floats_to_f64(b - a) * d
+    }
+    let p = std.simd.f32x4.load(w[0], at).to_array(); let q = std.simd.f32x4.load(w[1], at).to_array()
+    let r = std.simd.f32x4.load(w[2], at).to_array(); let s = std.simd.f32x4.load(w[3], at).to_array()
+    let a = std.simd.f32x4.from_array([p[0], q[0], r[0], s[0]]); let b = std.simd.f32x4.from_array([p[1], q[1], r[1], s[1]])
+    let c = std.simd.f32x4.from_array([p[2], q[2], r[2], s[2]]); let e = std.simd.f32x4.from_array([p[3], q[3], r[3], s[3]])
+    horner(floats_to_f64(b), floats_to_f64(c - a), floats_to_f64(std.simd.f32x4.splat(2.0) * (a - b) + c - e), floats_to_f64(b - a - c + e), d)
+}
+
+/// The same for ints, whose differences wrap.
+@inline(always)
+@overflow(wrap)
+priv fn across_ints(w: [[u8]; 4], at: u64, d: simd<f64, 4>, cubic: bool) -> simd<f64, 4> {
+    if !cubic {
+        let a = std.simd.i32x4.from_array([int_at(w[0], at), int_at(w[1], at), int_at(w[2], at), int_at(w[3], at)])
+        let b = std.simd.i32x4.from_array([int_at(w[0], at + 4), int_at(w[1], at + 4), int_at(w[2], at + 4), int_at(w[3], at + 4)])
+        return ints_to_f64(a) + ints_to_f64(b - a) * d
+    }
+    let p = std.simd.i32x4.load(w[0], at).to_array(); let q = std.simd.i32x4.load(w[1], at).to_array()
+    let r = std.simd.i32x4.load(w[2], at).to_array(); let s = std.simd.i32x4.load(w[3], at).to_array()
+    let a = std.simd.i32x4.from_array([p[0], q[0], r[0], s[0]]); let b = std.simd.i32x4.from_array([p[1], q[1], r[1], s[1]])
+    let c = std.simd.i32x4.from_array([p[2], q[2], r[2], s[2]]); let e = std.simd.i32x4.from_array([p[3], q[3], r[3], s[3]])
+    let half = a - b
+    horner(ints_to_f64(b), ints_to_f64(c - a), ints_to_f64(half + half + c - e), ints_to_f64(b - a - c + e), d)
+}
+
+@inline(always)
+priv fn across(w: [[u8]; 4], at: u64, d: simd<f64, 4>, float: bool, cubic: bool) -> simd<f64, 4> {
+    if float { across_floats(w, at, d, cubic) } else { across_ints(w, at, d, cubic) }
+}
+
+/// Pixels `lo..hi` of row `j` of an int or float image. Windows that cross an edge go one at a time.
+@inline(always)
+priv fn wide_run(src: [u8], t: Warp, method: u32, j: u64, lo: u64, hi: u64, float: bool, cubic: bool, mut row: [u8]) {
+    let y = j.to_f64() + 0.5
+    let stride = t.w * 4
+    let half = std.simd.f64x4.splat(0.5)
+    let from = std.simd.f64x4.splat(if cubic { 1.0 } else { 0.0 })
+    let past: f64 = if cubic { 2.0 } else { 1.0 }
+    let (end_x, end_y) = (std.simd.f64x4.splat(t.w.to_f64() - past), std.simd.f64x4.splat(t.h.to_f64() - past))
+    let span = if cubic { stride * 3 + 16 } else { stride + 8 }
+    let i = lo
+    while i + 4 <= hi {
+        let (xin, yin) = locate4(method, t.a, centres(i), y)
+        let (u, v) = (xin - half, yin - half)
+        if !((u >= from) & (u < end_x) & (v >= from) & (v < end_y)).all() {
+            exact_span(src, t, j, i, i + 4, cubic, mut row)
+            i += 4
+            continue
+        }
+        let (fx, fy) = (floor4(u), floor4(v))
+        let (dx, dy) = (u - fx, v - fy)
+        let at = offsets4(fx - from, fy - from, stride.to_f64(), 4.0)
+        let w = [src[at[0]..at[0] + span], src[at[1]..at[1] + span], src[at[2]..at[2] + span], src[at[3]..at[3] + span]]
+        let a = across(w, 0, dx, float, cubic)
+        let b = across(w, stride, dx, float, cubic)
+        let r = if cubic {
+            let c = across(w, stride * 2, dx, float, cubic)
+            let e = across(w, stride * 3, dx, float, cubic)
+            horner(b, c - a, std.simd.f64x4.splat(2.0) * (a - b) + c - e, b - a - c + e, dy)
+        } else { a + (b - a) * dy }
+        let o = r.to_array()
+        if float { std.simd.f32x4.from_array([o[0].to_f32(), o[1].to_f32(), o[2].to_f32(), o[3].to_f32()]).store(mut row, i * 4) }
+        else { std.simd.i32x4.from_array([c_int(o[0]), c_int(o[1]), c_int(o[2]), c_int(o[3])]).store(mut row, i * 4) }
+        i += 4
+    }
+    if i < hi { exact_span(src, t, j, i, hi, cubic, mut row) }
+}
+
+/// A blended stretch of an int or float image. The method is a constant in each branch, which keeps
+/// the choice out of the loops.
+pub fn blend_wides(src: [u8], t: Warp, j: u64, lo: u64, hi: u64, cubic: bool, mut row: [u8]) {
+    let float = t.kind == FLOAT
+    if t.method != 0 { wide_run(src, t, t.method, j, lo, hi, float, cubic, mut row) }
+    else if float {
+        if cubic { wide_run(src, t, 0, j, lo, hi, true, true, mut row) } else { wide_run(src, t, 0, j, lo, hi, true, false, mut row) }
+    } else if cubic { wide_run(src, t, 0, j, lo, hi, false, true, mut row) }
+    else { wide_run(src, t, 0, j, lo, hi, false, false, mut row) }
+}
+
+@inline(always)
+priv fn nearest_run(src: [u8], t: Warp, method: u32, px: u64, j: u64, lo: u64, hi: u64, mut row: [u8]) {
+    let y = j.to_f64() + 0.5
+    let zero = std.simd.f64x4.splat(0.0)
+    let (end_x, end_y) = (std.simd.f64x4.splat(t.w.to_f64()), std.simd.f64x4.splat(t.h.to_f64()))
+    let (stride, step) = ((t.w * px).to_f64(), px.to_f64())
+    let i = lo
+    while i + 4 <= hi {
+        let (x, v) = locate4(method, t.a, centres(i), y)
+        let inside = (x >= zero) & (x < end_x) & (v >= zero) & (v < end_y)
+        if inside.all() {
+            let at = offsets4(floor4(x), floor4(v), stride, step)
+
+            for k in 0..4 { move_pixel(src, at[k], px, mut row, (i + k) * px) }
+        } else if inside.any() { nearest_span(src, t, j, i, i + 4, mut row) }
+        else if t.fill { clear(mut row[i * px..(i + 4) * px]) }
+        i += 4
+    }
+    if i < hi { nearest_span(src, t, j, i, hi, mut row) }
+}
+
+/// [[nearest_span]], four pixels at a time.
+pub fn nearest_four(src: [u8], t: Warp, j: u64, lo: u64, hi: u64, mut row: [u8]) {
+    if t.px == 4 {
+        if t.method == 2 { nearest_run(src, t, 2, 4, j, lo, hi, mut row) } else { nearest_run(src, t, 3, 4, j, lo, hi, mut row) }
+    } else if t.px == 1 {
+        if t.method == 2 { nearest_run(src, t, 2, 1, j, lo, hi, mut row) } else { nearest_run(src, t, 3, 1, j, lo, hi, mut row) }
+    } else { nearest_run(src, t, t.method, 2, j, lo, hi, mut row) }
+}

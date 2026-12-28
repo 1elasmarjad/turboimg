@@ -66,8 +66,9 @@ pub fn warp(src: [u8], t: Warp, filter: u32, mut dst: [u8]) needs { std.tasks.Ta
                 let (a, b) = (std.num.max(lo, left), std.num.min(hi, right))
                 if a >= b { continue }
                 let (from, to) = (i * pitch + inset, i * pitch + end)
-                if filter == NEAREST { nearest_span(src, t, c * each + i, a, b, mut band[from..to]) }
+                if filter == NEAREST { nearest_four(src, t, c * each + i, a, b, mut band[from..to]) }
                 else if t.kind == BYTES && quick.fits { blend_bytes(src, t, quick, c * each + i, a, b, filter == BICUBIC, mut band[from..to]) }
+                else if t.kind == INT || t.kind == FLOAT { blend_wides(src, t, c * each + i, a, b, filter == BICUBIC, mut band[from..to]) }
                 else { exact_span(src, t, c * each + i, a, b, filter == BICUBIC, mut band[from..to]) }
             }
             left = right
