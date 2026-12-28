@@ -5,7 +5,7 @@ import numpy as np
 import PIL.Image
 import pytest
 import turboimg.Image
-from parity import MODES, SIZES, both
+from parity import both, MODES, SIZES, words
 from test_chops import outcome
 
 SEEDS = (0, 1, 2)
@@ -17,7 +17,7 @@ def ask(fn):
     try:
         return repr(fn())
     except Exception as e:  # noqa: BLE001
-        return type(e), str(e)
+        return type(e), words(e)
 
 
 def make(mode, a):

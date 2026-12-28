@@ -3,7 +3,7 @@ import numpy as np
 import PIL.Image as Real
 import pytest
 import turboimg.Image as Ours
-from parity import both, same
+from parity import both, same, words
 
 MODES = ("1", "L", "P", "PA", "I", "F", "I;16", "I;16L", "I;16B", "I;16N", "LA", "La", "RGB", "RGBA", "RGBX", "RGBa",
          "CMYK", "YCbCr", "LAB", "HSV")
@@ -14,7 +14,7 @@ def attempt(f):
     try:
         return f(), None
     except Exception as e:  # noqa: BLE001
-        return None, (type(e), str(e))
+        return None, (type(e), words(e))
 
 
 def compare(a, b, f, what=""):

@@ -5,7 +5,7 @@ import numpy as np
 import PIL.Image as RealImage
 import pytest
 import turboimg.Image as OurImage
-from parity import MODES, both, same
+from parity import both, MODES, same, words
 
 real, ours = RealImage.core, OurImage.core
 MASKS = ("1", "L", "LA", "RGBA", "RGBa", "RGB", "P")
@@ -34,7 +34,7 @@ def attempt(*calls):
         try:
             r = call()
         except Exception as e:  # noqa: BLE001
-            out.append((type(e), str(e)))
+            out.append((type(e), words(e)))
         else:
             out.append(r)
     a, b = out

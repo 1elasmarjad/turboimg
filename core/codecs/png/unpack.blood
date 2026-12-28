@@ -30,8 +30,8 @@ pub struct Format {
     pub px: u64
 }
 
-/// Whether unfiltering can write the pixels itself.
-pub fn Format.direct(f: Format) -> bool { f.kind == TO_SAME || f.kind == TO_RGBX }
+/// Whether unfiltering can write the pixels itself. The loop for 2-byte pixels needs room between rows.
+pub fn Format.direct(f: Format) -> bool { (f.kind == TO_SAME && f.px != 2) || f.kind == TO_RGBX }
 
 pub fn Format.valid(f: Format) -> bool {
     match f.kind {
@@ -43,7 +43,8 @@ pub fn Format.valid(f: Format) -> bool {
         TO_RGB_HIGH => f.bits == 48 && f.px == 4,
         TO_RGBA_HIGH => f.bits == 64 && f.px == 4,
         TO_LA_HIGH => f.bits == 32 && f.px == 4,
-        TO_FLAT => f.bits == f.px * 8 && f.px <= 8,
+        // 12 bits come out as they went in, at the start of a row that is wide enough for 16.
+        TO_FLAT => (f.bits == f.px * 8 && f.px <= 8) || (f.bits == 12 && f.px == 2),
         _ => false,
     }
 }
@@ -120,6 +121,9 @@ pub fn unpack(f: Format, src: [u8], mut dst: [u8], n: u64) {
                 dst[4 * i + 3] = src[8 * i + 6]
             }
         },
-        _ => { let _ = std.slice.copy_bytes(mut dst[0..n * f.px], src[0..n * f.px]) },
+        _ => {
+            let bytes = (n * f.bits + 7) / 8
+            let _ = std.slice.copy_bytes(mut dst[0..bytes], src[0..bytes])
+        },
     }
 }

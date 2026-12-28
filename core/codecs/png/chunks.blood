@@ -56,15 +56,32 @@ pub fn walk(file: [u8], first: u64, sequence: i64, whole: bool) -> Walk {
     }
 }
 
+/// Joins the data of `chunks` chunks, which must fill `out`. Threads each fill a part of `out`, and
+/// hop along the chunks to find where theirs begins.
+pub fn join(file: [u8], first: u64, chunks: u64, mut out: [u8]) -> bool needs { std.tasks.Tasks } {
+    let bad = std.sync.Atomic.new(0u32)
+    let whole = out.len()
+    let step = if whole < 1 << 19 { std.num.max(1, whole) } else { 1 << 18 }
+    std.tasks.par_for_chunks_mut(mut out, step) { i, mut part =>
+        if !join_part(file, first, chunks, i * step, whole, mut part) { bad.store(1, .Relaxed) }
+    }
+    bad.load(.Relaxed) == 0
+}
+
+/// Fills `out`, which starts `from` bytes into the joined data and is part of `whole` bytes.
 @overflow(wrap)
-pub fn join(file: [u8], first: u64, chunks: u64, mut out: [u8]) -> bool {
+priv fn join_part(file: [u8], first: u64, chunks: u64, from: u64, whole: u64, mut out: [u8]) -> bool {
     let at: u64 = 0
     let len = first
     let to: u64 = 0
+    let end = from + out.len()
     for k in 0..chunks {
-        if at + len > file.len() || to + len > out.len() { return false }
-        let _ = std.slice.copy_bytes(mut out[to..to + len], file[at..at + len])
+        if len > file.len() || at > file.len() - len || len > whole - to { return false }
+        let a = std.num.max(to, from)
+        let b = std.num.min(to + len, end)
+        if a < b { let _ = std.slice.copy_bytes(mut out[a - from..b - from], file[at + (a - to)..at + (b - to)]) }
         to += len
+        if to >= end && to < whole { return true }
         if k + 1 == chunks { break }
         let next = at + len
         if next + 16 > file.len() { return false }
@@ -72,5 +89,5 @@ pub fn join(file: [u8], first: u64, chunks: u64, mut out: [u8]) -> bool {
         at = next + 12 + skip
         len = big_u32(file, next + 4).to_u64() - skip
     }
-    to == out.len()
+    to == whole
 }

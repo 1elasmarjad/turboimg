@@ -66,7 +66,8 @@ fn same_rows(word: u64, mut dst: [u8], at: u64, stride: u64) {
 }
 
 /// Dequantises one block (natural order) and writes its 8x8 samples at `dst[at]`. `last` is the zigzag
-/// position of the last nonzero coefficient, or anything larger.
+/// position of the last nonzero coefficient, or anything larger; 64 rules out the shortcut for blocks with
+/// values in the first row alone, whose 16-bit shift can wrap.
 @inline(always)
 @overflow(wrap)
 pub fn idct8(blk: [i16], q: [i16], last: u32, mut dst: [u8], at: u64, stride: u64) {
@@ -86,7 +87,7 @@ pub fn idct8(blk: [i16], q: [i16], last: u32, mut dst: [u8], at: u64, stride: u6
     let raw = std.simd.i16x16.load_slice(blk, 16) | std.simd.i16x16.load_slice(blk, 32)
         | std.simd.i16x16.load_slice(blk, 48) | high_lanes(std.simd.i16x16.load_slice(blk, 0), zero)
     let c0 = zero; let c1 = zero; let c2 = zero; let c3 = zero
-    if std.simd.boolx16.any(raw != zero) {
+    if last > 63 || std.simd.boolx16.any(raw != zero) {
         let (a, b, c, d) = pass8(low_lanes(r01, r45), high_lanes(r23, r01), low_lanes(r23, r67), high_lanes(r67, r45), 1024, 11)
         let (t0, t1, t2, t3) = turn8(a, b, c, d)
         c0 = t0; c1 = t1; c2 = t2; c3 = t3

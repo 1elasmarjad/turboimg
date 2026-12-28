@@ -19,50 +19,49 @@ fn last_bits(bits: [u64], start: u64, len: u64, n: u64) -> u64 {
 }
 
 pub struct Joints {
-    /// One entry per piece, in file order, and the first one of each region.
+    /// One entry per piece, in file order, and the first one of each part: scan by scan, strip by strip.
     all: Vec<u64>,
     first: Vec<u64>,
-    /// Bytes the fullest region can come to.
+    /// Bytes the fullest strip can come to.
     most: u64,
 }
 
-/// Walks the pieces in order. `scans` holds the first region of every scan and, last, their total.
+/// Walks the pieces in file order. `len` is the size of a strip's region.
 @overflow(wrap)
-pub fn plan_joints(bits: [u64], room: BitRoom, scans: [u64]) -> Joints {
-    let units = scans[scans.len() - 1]
-    let j = Joints { all: Vec.with_capacity<u64>(units + 16), first: Vec.with_capacity<u64>(units + 1), most: 0 }
+pub fn plan_joints(bits: [u64], len: u64, strips: u64, scans: u64) -> Joints {
+    let j = Joints { all: Vec.with_capacity<u64>(scans * strips + 16), first: Vec.with_capacity<u64>(scans * strips + 1), most: 0 }
+    let sizes = Vec.filled<u64>(strips, 0u64)
     let value: u64 = 0
     let count: u64 = 0
-    let marker: u64 = 0
-    let s: u64 = 0
-    for u in 0..units {
-        let at = u * room.len
-        let fresh = scans[s] == u
-        // A scan can be empty of regions only if the image is, so one step is enough.
-        if fresh { s += 1; marker = 0 }
-        j.first.push(j.all.len())
-        let total: u64 = 0
-        for i in 0..bits[at] {
-            let start = bits[at + 2 + i * 2]
-            let len = bits[at + 3 + i * 2]
-            let restart = start >= AFTER_RESTART
-            if restart || (fresh && i == 0) {
-                pad(mut j, count)
-                value = 0
-                count = 0
+    for s in 0..scans {
+        let marker: u64 = 0
+        for u in 0..strips {
+            let at = u * len + bits[u * len + s]
+            j.first.push(j.all.len())
+            let total: u64 = 8
+            for i in 0..bits[at] {
+                let start = bits[at + 2 + i * 2]
+                let size = bits[at + 3 + i * 2]
+                let restart = start >= AFTER_RESTART
+                if restart || (u == 0 && i == 0) {
+                    pad(mut j, count)
+                    value = 0
+                    count = 0
+                }
+                j.all.push(joint(value, count, if restart { 0xd0 + marker } else { 0 }))
+                if restart { marker = (marker + 1) & 7 }
+                total += size / 4 + 6
+                let n = (count + size) & 7
+                let from = at + (start & ~AFTER_RESTART)
+                value = if size >= n { last_bits(bits, from, size, n) } else { ((value << size) | last_bits(bits, from, size, size)) & ((1u64 << n) - 1) }
+                count = n
             }
-            j.all.push(joint(value, count, if restart { 0xd0 + marker } else { 0 }))
-            if restart { marker = (marker + 1) & 7 }
-            total += len / 4 + 6
-            let n = (count + len) & 7
-            let from = at + (start & ~AFTER_RESTART)
-            value = if len >= n { last_bits(bits, from, len, n) } else { ((value << len) | last_bits(bits, from, len, len)) & ((1u64 << n) - 1) }
-            count = n
+            sizes[u] += total
         }
-        j.most = std.num.max(j.most, total)
     }
     pad(mut j, count)
     j.first.push(j.all.len())
+    for u in 0..strips { j.most = std.num.max(j.most, sizes[u]) }
     j
 }
 
@@ -71,10 +70,11 @@ fn pad(mut j: Joints, count: u64) {
     if n > 0 && count > 0 { j.all[n - 1] |= (8 - count) << 16 }
 }
 
-/// Writes the finished bytes of one region after an 8-byte count of them. `out` has room for the worst case.
+/// Writes the finished bytes of one part from `at` on, after an 8-byte count of them. `out` has room for the
+/// worst case. Returns their end.
 @overflow(wrap)
-pub fn finish_region(bits: [u64], joints: [u64], mut out: [u8]) {
-    let o: u64 = 8
+pub fn finish_part(bits: [u64], joints: [u64], mut out: [u8], at: u64) -> u64 {
+    let o = at + 8
     for i in 0..bits[0] {
         let how = if i < joints.len() { joints[i] } else { 0 }
         let start = bits[2 + i * 2] & ~AFTER_RESTART
@@ -88,7 +88,7 @@ pub fn finish_region(bits: [u64], joints: [u64], mut out: [u8]) {
         let total = n + len
         let words = total / 64
         let end = start + div_up(len, 64)
-        if end > bits.len() { return }
+        if end > bits.len() { return o }
         let data = bits[start..end]
         for k in 0..words {
             let w = if k < data.len() { data[k] } else { 0u64 }
@@ -102,7 +102,8 @@ pub fn finish_region(bits: [u64], joints: [u64], mut out: [u8]) {
         if ones > 0 { v = (v & ~((1u64 << (64 - left)) - 1)) | (((1u64 << ones) - 1) << (64 - left - ones)) }
         o = stuff(mut out, o, v, (left + ones) / 8)
     }
-    std.bytes.store_u64_le_slice(mut out, 0, o - 8)
+    std.bytes.store_u64_le_slice(mut out, at, o - at - 8)
+    o
 }
 
 @inline(always)

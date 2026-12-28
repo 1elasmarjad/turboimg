@@ -129,7 +129,7 @@ priv fn pack_block(move b: Vec<u8>, how: TiffHow, im: Img, bw: u64, bh: u64, siz
     if how.predictor > 1 { predict(mut b[..], row, im.bands, size, how.predictor == 3) }
     match how.coding {
         5 => lzw_pack(b.view_of()),
-        8 => zipped(b.view_of(), 6, []),
+        8 => zipped(b.view_of(), 6, 0, []),
         4 => fax_pack(b.view_of(), bw, bh),
         32773 => {
             let out: Vec<u8> = []

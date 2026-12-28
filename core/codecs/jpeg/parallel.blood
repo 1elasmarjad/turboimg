@@ -34,10 +34,10 @@ const OVERLAP: u64 = 1536
 @inline(always)
 pub fn words_at(r: Regions) -> u64 { REGION_HEAD + r.recs * RECORD }
 
-/// Room for `bytes` of scan data. A block takes at least two bits and a coefficient realistically 11.
+/// Room for `bytes` of scan data. Each block and each coefficient takes at least two bits.
 fn region_for(bytes: u64, blocks: u64, mcus: u64) -> Regions {
     let recs = std.num.min(mcus + 2, bytes * 4 / std.num.max(1, blocks) + 2)
-    Regions { recs, len: (REGION_HEAD + recs * RECORD + bytes * 3 + 1024 + 15) & ~15u64 }
+    Regions { recs, len: (REGION_HEAD + recs * RECORD + bytes * 4 + 1024 + 15) & ~15u64 }
 }
 
 fn part_size(n: u64, width: u64) -> u64 { std.num.max(8192, std.num.min(65_536, div_up(n, width * 3))) }
@@ -67,8 +67,10 @@ pub fn scratch_words(h: Header, n: u64, width: u64) -> u64 {
     let parts = div_up(n, part) + 1
     let r = region_for(part + OVERLAP, lay.n.to_u64(), mcus)
     if h.restart == 0 { return parts * r.len }
-    // Parts are cut at restart markers, so they vary in size by up to double.
-    n * 12 + std.num.min(parts * (mcus + 2), n * 16 / std.num.max(1, lay.n.to_u64()) + 2 * parts) * RECORD + parts * 1100
+    // Parts are cut at restart markers, so they vary in size by up to double. One interval may be longer than
+    // a part should be, or the whole file shorter.
+    let both = n + std.num.max(n, part)
+    both * 8 + std.num.min(parts * (mcus + 2), both * 8 / std.num.max(1, lay.n.to_u64()) + 2 * parts) * RECORD + parts * 1100
 }
 
 /// Decodes one part from `bit` of its own data. Unless `known`, the start is a guess, and a bad code
@@ -137,7 +139,8 @@ fn meet(words: [u32], r: Regions, i: u64) -> (bool, u64, u64) {
 /// Decodes the scan without restart markers in `src[from..end]`.
 fn decode_guessing(src: [u8], from: u64, end: u64, n: u64, t: FastTables, lay: Layout, mcus: u64, mut words: [u32], mut pieces: Vec<Piece>) -> bool needs { std.tasks.Tasks } {
     let part = part_size(n, std.tasks.Tasks.width())
-    let parts = div_up(end - from, part)
+    // A last part within its neighbour's overlap would be read twice for nothing.
+    let parts = std.num.max(1, div_up((end - from).saturating_sub(OVERLAP), part))
     let r = region_for(part + OVERLAP, lay.n.to_u64(), mcus)
     if parts == 0 || parts * r.len > words.len() { return false }
     let cuts = Vec.with_capacity<u64>(parts + 1)
@@ -160,11 +163,14 @@ fn decode_guessing(src: [u8], from: u64, end: u64, n: u64, t: FastTables, lay: L
         let m = words[x + 1].to_u64()
         if words[x] == RUN_FULL { return false }
         if piece.first + (m - piece.rec) >= mcus {
-            // The last MCU must have ended inside the data.
-            piece.count = mcus - piece.first
-            let last = words[x + REGION_HEAD + (piece.rec + piece.count) * RECORD + 1]
-            pieces.push(piece)
-            return i + 1 == parts && last <= words[x + 3]
+            // The last MCU must have ended inside the data; otherwise its end belongs to the next part.
+            // Whatever follows it is ignored, as libjpeg does.
+            let count = mcus - piece.first
+            if words[x + REGION_HEAD + (piece.rec + count) * RECORD + 1] <= words[x + 3] {
+                piece.count = count
+                pieces.push(piece)
+                return true
+            }
         }
         if i + 1 == parts { return false }
         let (found, a, b) = meet(words, r, i)
@@ -174,7 +180,8 @@ fn decode_guessing(src: [u8], from: u64, end: u64, n: u64, t: FastTables, lay: L
         pieces.push(piece)
         piece.first += piece.count
         piece.start = x + r.len
-        if found {
+        // A guess can fill its region with nonsense before it comes good.
+        if found && words[piece.start] != RUN_FULL {
             let theirs = preds_of(words, piece.start + REGION_HEAD + b * RECORD)
             for c in 0..4u32 { piece.base[c] += mine[c] - theirs[c] }
             piece.rec = b

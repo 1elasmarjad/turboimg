@@ -47,17 +47,17 @@ pub fn restart_every(o: Options, across: u64) -> u64 {
     if o.restart_rows > 0 { std.num.min(o.restart_rows * across, 65_535) } else { o.restart_blocks }
 }
 
-/// The tokens of one scan for MCU rows `r0..r1`.
-pub fn scan_strip(store: [u32], f: Frame, s: Store, o: Options, scan: Scan, r0: u64, r1: u64, room: TokenRoom, mut out: [u32]) {
+/// The tokens of one scan for MCU rows `r0..r1`. Returns where they end, which is past the end of `out` if
+/// they didn't fit.
+pub fn scan_strip(store: [u32], f: Frame, s: Store, o: Options, scan: Scan, r0: u64, r1: u64, pieces: u64, mut out: [u32]) -> u64 {
     if scan.comp == ALL {
         let every = restart_every(o, f.mcu_w)
-        if scan.high == 0 { first_averages(store, f, s, scan.low, every, r0, r1, room, mut out) }
-        else { more_averages(store, f, s, scan.low, every, r0, r1, room, mut out) }
-        return
+        return if scan.high == 0 { first_averages(store, f, s, scan.low, every, r0, r1, pieces, mut out) }
+            else { more_averages(store, f, s, scan.low, every, r0, r1, pieces, mut out) }
     }
     let p = f.planes[scan.comp & 3]
     let v = p.v.to_u64()
-    detail(store, finder(f, s, scan.comp & 3), scan, p.wb, (2 + (p.th & 1)) << 8, restart_every(o, p.wb), r0 * v, std.num.min(r1 * v, p.hb), p.hb, room, mut out)
+    detail(store, finder(f, s, scan.comp & 3), scan, p.wb, (2 + (p.th & 1)) << 8, restart_every(o, p.wb), r0 * v, std.num.min(r1 * v, p.hb), p.hb, pieces, mut out)
 }
 
 /// Where the averages of an MCU's blocks are: the region, then per component and row the first offset.
@@ -82,13 +82,13 @@ fn rows_of(f: Frame, g: [Finder; 4], r: u64) -> Rows {
 fn average(part: [u32], offset: u64) -> i32 { part[part[offset].to_u64()].to_i32() }
 
 @overflow(wrap)
-fn first_averages(store: [u32], f: Frame, s: Store, low: u32, every: u64, r0: u64, r1: u64, room: TokenRoom, mut out: [u32]) {
+fn first_averages(store: [u32], f: Frame, s: Store, low: u32, every: u64, r0: u64, r1: u64, pieces: u64, mut out: [u32]) -> u64 {
     let g = [finder(f, s, 0); 4]
     for c in 0..f.n { g[c] = finder(f, s, c) }
     let m = r0 * f.mcu_w
     let fresh = every > 0 && m % every == 0
-    open_tokens(room, mut out, fresh && m > 0)
-    let p = token_pen(room)
+    open_tokens(pieces, mut out, fresh && m > 0)
+    let p = token_pen(pieces)
     let pred = [0i32; 4]
     if r0 > 0 && !fresh {
         for c in 0..f.n {
@@ -117,13 +117,14 @@ fn first_averages(store: [u32], f: Frame, s: Store, low: u32, every: u64, r0: u6
     }
     end_tokens(mut p, mut out, false)
     close_tokens(p, mut out)
+    p.o
 }
 
 @overflow(wrap)
-fn more_averages(store: [u32], f: Frame, s: Store, low: u32, every: u64, r0: u64, r1: u64, room: TokenRoom, mut out: [u32]) {
+fn more_averages(store: [u32], f: Frame, s: Store, low: u32, every: u64, r0: u64, r1: u64, pieces: u64, mut out: [u32]) -> u64 {
     let m = r0 * f.mcu_w
-    open_tokens(room, mut out, every > 0 && m % every == 0 && m > 0)
-    let p = token_pen(room)
+    open_tokens(pieces, mut out, every > 0 && m % every == 0 && m > 0)
+    let p = token_pen(pieces)
     let to_go = if every > 0 { every - m % every } else { 0xffff_ffff_ffff }
     let bits: u32 = 0
     let n: u32 = 0
@@ -154,6 +155,7 @@ fn more_averages(store: [u32], f: Frame, s: Store, low: u32, every: u64, r0: u64
     if n > 0 { raw(mut p, mut out, n, bits) }
     end_tokens(mut p, mut out, false)
     close_tokens(p, mut out)
+    p.o
 }
 
 /// A run of finished blocks not yet written: how many, and the correction bits that go after its symbol.
@@ -293,12 +295,12 @@ fn refine_block(part: [u32], at: u64, scan: Scan, inside: u64, mut e: Run, mut p
 
 /// Block rows `y0..y1` of one component, of `rows` in all.
 @overflow(wrap)
-fn detail(store: [u32], g: Finder, scan: Scan, across: u64, table: u32, every: u64, y0: u64, y1: u64, rows: u64, room: TokenRoom, mut out: [u32]) {
+fn detail(store: [u32], g: Finder, scan: Scan, across: u64, table: u32, every: u64, y0: u64, y1: u64, rows: u64, pieces: u64, mut out: [u32]) -> u64 {
     let a = y0 * across
     let b = y1 * across
     let fresh = every > 0 && a % every == 0
-    open_tokens(room, mut out, fresh && a > 0)
-    let p = token_pen(room)
+    open_tokens(pieces, mut out, fresh && a > 0)
+    let p = token_pen(pieces)
     let inside = band(scan)
     let e = Run { table, blocks: 0, bits: [0; 1100], n: 0 }
     let at = a
@@ -323,7 +325,7 @@ fn detail(store: [u32], g: Finder, scan: Scan, across: u64, table: u32, every: u
         while x < across && at < b {
             if quiet && at == a {
                 // Whatever that wrote belongs to the strip before; the run it left open is ours.
-                p = token_pen(room)
+                p = token_pen(pieces)
                 quiet = false
             }
             if to_go == 0 {
@@ -341,7 +343,7 @@ fn detail(store: [u32], g: Finder, scan: Scan, across: u64, table: u32, every: u
         y += 1
     }
     if y1 >= rows || (every > 0 && b % every == 0) { end_run(mut e, mut p, mut out) }
-    if p.o > out.len() { out[1] = 1; return }
     end_tokens(mut p, mut out, false)
     close_tokens(p, mut out)
+    p.o
 }

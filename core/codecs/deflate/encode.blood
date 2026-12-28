@@ -9,17 +9,17 @@ pub const STRATEGY_HUFFMAN: i32 = 2
 pub const STRATEGY_RLE: i32 = 3
 pub const STRATEGY_FIXED: i32 = 4
 
-pub fn effort_of(level: i32) -> Effort {
+pub fn effort_of(level: i32, stride: u64) -> Effort {
     match level {
-        1 => Effort { depth: 1, nice: 32, lazy: 0, optimal: false },
-        2 => Effort { depth: 4, nice: 32, lazy: 0, optimal: false },
-        3 => Effort { depth: 6, nice: 32, lazy: 1, optimal: false },
-        4 => Effort { depth: 8, nice: 32, lazy: 1, optimal: false },
-        5 => Effort { depth: 12, nice: 64, lazy: 1, optimal: false },
-        6 => Effort { depth: 16, nice: 128, lazy: 1, optimal: false },
-        7 => Effort { depth: 32, nice: 128, lazy: 2, optimal: false },
-        8 => Effort { depth: 32, nice: 128, lazy: 2, optimal: true },
-        _ => Effort { depth: 64, nice: 258, lazy: 2, optimal: true },
+        1 => Effort { depth: 1, nice: 32, lazy: 0, optimal: false, stride },
+        2 => Effort { depth: 1, nice: 32, lazy: 0, optimal: false, stride },
+        3 => Effort { depth: 2, nice: 32, lazy: 0, optimal: false, stride },
+        4 => Effort { depth: 2, nice: 32, lazy: 1, optimal: false, stride },
+        5 => Effort { depth: 4, nice: 64, lazy: 1, optimal: false, stride },
+        6 => Effort { depth: 8, nice: 128, lazy: 1, optimal: false, stride },
+        7 => Effort { depth: 8, nice: 128, lazy: 2, optimal: false, stride },
+        8 => Effort { depth: 8, nice: 258, lazy: 2, optimal: false, stride },
+        _ => Effort { depth: 64, nice: 64, lazy: 2, optimal: true, stride },
     }
 }
 
@@ -45,47 +45,46 @@ pub fn few_lengths(freq: [u32], mut lens: [u8]) -> bool requires freq.len() <= 2
     true
 }
 
+priv fn few_bytes(freq: [u32; 288]) -> bool {
+    let lens = [0u8; 288]
+    few_lengths(freq, mut lens)
+}
+
 /// The bits a block with these counts would take, to about 1%, without extra bits.
+priv fn estimate(c: Counts) -> u64 { table_bits(c) + symbol_bits(c) }
+
+/// Roughly what sending the code lengths takes.
 @overflow(wrap)
-priv fn estimate(c: Counts) -> u64 {
+priv fn table_bits(c: Counts) -> u64 {
+    let used: u64 = 0
+    for i in 0..286u64 { if c.lit[i] != 0 { used += 1 } }
+    for i in 0..30u64 { if c.dist[i] != 0 { used += 1 } }
+    used * 6 + 80
+}
+
+@overflow(wrap)
+priv fn symbol_bits(c: Counts) -> u64 {
     let lens = [0u8; 288]
     let freq = c.lit
     freq[256] = 1
     if few_lengths(freq, mut lens) {
         let bits: u64 = 0
-        for i in 0..286u64 { bits += freq[i].to_u64() * lens[i].to_u64() + (if freq[i] != 0 { 6u64 } else { 0 }) }
-        return bits + 80 + estimate_dist(c.dist)
+        for i in 0..286u64 { bits += freq[i].to_u64() * lens[i].to_u64() }
+        return bits + entropy(c.dist)
     }
-    let sum: u64 = 0
-    for i in 0..286u64 { sum += c.lit[i].to_u64() }
-    let whole = log2_256(sum + 1)
-    let bits: u64 = 0
-    let head: u64 = 80
-    for i in 0..286u64 {
-        let f = c.lit[i].to_u64()
-        if f != 0 {
-            bits += f * std.num.max(256, whole.saturating_sub(log2_256(f)))
-            head += 6
-        }
-    }
-    bits / 256 + head + estimate_dist(c.dist)
+    entropy(c.lit) + entropy(c.dist)
 }
 
 @overflow(wrap)
-priv fn estimate_dist(dist: [u32; 32]) -> u64 {
+priv fn entropy(freq: [u32]) -> u64 {
     let sum: u64 = 0
-    for i in 0..30u64 { sum += dist[i].to_u64() }
+    for f in freq { sum += f.to_u64() }
     let whole = log2_256(sum + 1)
     let bits: u64 = 0
-    let head: u64 = 0
-    for i in 0..30u64 {
-        let f = dist[i].to_u64()
-        if f != 0 {
-            bits += f * std.num.max(256, whole.saturating_sub(log2_256(f)))
-            head += 6
-        }
+    for f in freq {
+        if f != 0 { bits += f.to_u64() * std.num.max(256, whole.saturating_sub(log2_256(f.to_u64()))) }
     }
-    bits / 256 + head
+    bits / 256
 }
 
 /// The bits that follow the length and distance codes.
@@ -152,34 +151,72 @@ priv fn put_parse(src: [u8], from: u64, steps: [u64], last: bool, fixed_only: bo
 /// Finds repeats as hard as `level` asks. Noise has none worth having: a quick look decides that, and
 /// then the bytes go out as literals alone.
 @overflow(wrap)
-priv fn parse(src: [u8], from: u64, to: u64, level: i32, mut steps: Vec<u64>) {
-    let plain = Counts.new()
-    count_bytes(src[from..to], mut plain.lit)
-    let alone = estimate(plain)
+priv fn parse(src: [u8], from: u64, to: u64, level: i32, stride: u64, mut steps: Vec<u64>) {
     let fresh = Counts.new()
-    count_fresh(src[from..to], mut fresh.lit)
-    parse_fast(src, from, to, Prices.from_bytes(fresh), mut steps)
+    let plain = Counts.new()
+    count_fresh(src[from..to], mut fresh.lit, mut plain.lit)
+    let guess = Prices.from_bytes(fresh)
+    for k in 0..256u64 { plain.lit[k] += fresh.lit[k] }
+    let alone = estimate(plain)
     let counts = Counts.new()
-    let _ = count_steps(src, from, steps, mut counts)
-    let size = estimate(counts) + extra_bits(counts)
-    if level > 1 && size + size / 512 < alone {
-        for _ in 0..(if level == 9 { 2u64 } else { 1 }) {
-            let p = Prices.from_counts(counts)
+    // The search proper needs only a fair idea of the prices, so a quarter of a big part will do.
+    let n = to - from
+    let small = src.len() <= 100_000
+    let looks: u64 = if n > (if small && level > 1 { 8_000u64 } else { 40_000 }) { 2 } else { 1 }
+    let look = if looks == 1 { n } else if level == 1 { n / 16 } else { n / 8 }
+    let seen = Counts.new()
+    for k in 0..looks {
+        let a = from + k * (n / looks)
+        steps.clear()
+        parse_fast(src, a, a + look, guess, stride, mut steps)
+        let _ = count_steps(src, a, steps, mut counts)
+        if looks > 1 { count_bytes(src[a..a + look], mut seen.lit) }
+    }
+    let before = symbol_bits(if looks > 1 { seen } else { plain })
+    let size = symbol_bits(counts) + extra_bits(counts)
+    // Chance repeats alone save a little on paper.
+    let useless = size + before / 256 >= before && (!small || looks == 1)
+    if level == 1 && looks > 1 {
+        if useless {
+            size = std.u64.MAX
+        } else {
             steps.clear()
-            if effort_of(level).optimal { parse_optimal(src, from, to, p, effort_of(level), mut steps) } else { parse_lazy(src, from, to, p, effort_of(level), mut steps) }
+            parse_fast(src, from, to, Prices.from_counts(counts, true), stride, mut steps)
+            size = 0
+        }
+    } else if level > 1 {
+        // With few different bytes, matches and literals cost nearly the same and guesses go wrong.
+        let hard = level >= 8 && few_bytes(plain.lit)
+        let rounds: u64 = if useless { 0 } else if hard { 2 } else { 1 }
+        let e = effort_of(level, stride)
+        let bytes = look * looks
+        if rounds == 0 { size = std.u64.MAX }
+        for _ in 0..rounds {
+            let p = Prices.from_counts(counts, bytes < n)
+            p.usual = ((before - std.num.min(before, size)) * 16 / bytes).to_i32() * 3 / 4
+            steps.clear()
+            if e.optimal || hard { parse_optimal(src, from, to, p, e, mut steps) } else { parse_lazy(src, from, to, p, e, mut steps) }
             counts = Counts.new()
             let _ = count_steps(src, from, steps, mut counts)
+            size = estimate(counts) + extra_bits(counts)
+            before = alone
+            bytes = n
         }
-        size = estimate(counts) + extra_bits(counts)
     }
-    if alone <= size {
+    if alone + alone / 128 <= size {
         steps.clear()
-        steps.push(step_of(to - from, 0, 1))
+        // In pieces, so that `put_parse` can still give each stretch codes of its own.
+        let k: u64 = 0
+        while k < n {
+            let run = std.num.min(ATOM - 1, n - k)
+            steps.push(step_of(run, 0, 1))
+            k += run
+        }
     }
 }
 
 /// Compresses `src[from..to]`, which may refer back into `src[..from]`. Returns the bytes written.
-pub fn deflate_part(src: [u8], from: u64, to: u64, level: i32, strategy: i32, last: bool, mut out: [u8]) -> u64 {
+pub fn deflate_part(src: [u8], from: u64, to: u64, level: i32, strategy: i32, stride: u64, last: bool, mut out: [u8]) -> u64 {
     let w = BitWriter { pos: 0, acc: 0, used: 0 }
     if level == 0 || from == to {
         put_stored(src[from..to], last, mut out, mut w)
@@ -191,7 +228,7 @@ pub fn deflate_part(src: [u8], from: u64, to: u64, level: i32, strategy: i32, la
     } else if strategy == STRATEGY_RLE {
         parse_runs(src, from, to, mut steps)
     } else {
-        parse(src, from, to, level, mut steps)
+        parse(src, from, to, level, stride, mut steps)
     }
     put_parse(src, from, steps, last, strategy == STRATEGY_FIXED, mut out, mut w)
     if last { w.align(mut out) } else { w.sync(mut out) }
@@ -206,17 +243,17 @@ pub struct Part {
 }
 
 /// How many bytes to give each part.
-priv fn part_size(n: u64, width: u64) -> u64 {
-    std.num.clamp(n / (width * 2) + 1, 131_072, 524_288)
+priv fn part_size(n: u64, level: i32, width: u64) -> u64 {
+    std.num.clamp(n / (width * 2) + 1, if level < 8 { 49_152 } else { 98_304 }, 524_288)
 }
 
 /// The bytes a whole stream of `n` input bytes can never outgrow, frame included.
-pub fn whole_bound(n: u64) -> u64 { bound(n) + (n / 131_072 + 1) * 700 + 128 }
+pub fn whole_bound(n: u64) -> u64 { bound(n) + (n / 49_152 + 1) * 700 + 128 }
 
 /// Compresses `src[dict..]` with `src[..dict]` as the preset dictionary.
-pub fn deflate_parts(src: [u8], dict: u64, level: i32, strategy: i32) -> Vec<Part> needs { std.tasks.Tasks } {
+pub fn deflate_parts(src: [u8], dict: u64, level: i32, strategy: i32, stride: u64) -> Vec<Part> needs { std.tasks.Tasks } {
     let n = src.len() - dict
-    let size = part_size(n, std.tasks.Tasks.width())
+    let size = part_size(n, level, std.tasks.Tasks.width())
     let count = std.num.max(1, (n + size / 2) / size)
     let parts: Vec<Part> = Vec.with_capacity(count)
     for _ in 0..count { parts.push(Part { bytes: [], adler: 1, crc: 0 }) }
@@ -226,7 +263,7 @@ pub fn deflate_parts(src: [u8], dict: u64, level: i32, strategy: i32) -> Vec<Par
         let to = if i + 1 == count { src.len() } else { from + size }
         let bytes: Vec<u8> = Vec.with_capacity_u8(bound(to - from))
         let _ = bytes.write_zeroed_u8(bound(to - from)) { mut out =>
-            deflate_part(src, from, to, level, strategy, i + 1 == count, mut out)
+            deflate_part(src, from, to, level, strategy, stride, i + 1 == count, mut out)
         }
         slot[0].adler = std.compress.deflate.adler32(src[from..to])
         slot[0].crc = std.hash.crc32(bytes)
@@ -237,8 +274,8 @@ pub fn deflate_parts(src: [u8], dict: u64, level: i32, strategy: i32) -> Vec<Par
 
 /// Writes a zlib stream (RFC 1950). With `prefix`, it becomes a PNG chunk: length, prefix, the
 /// stream, CRC-32 of prefix and stream. Returns the bytes written, or 0 when `out` is too small.
-pub fn write_zlib(src: [u8], dict: u64, level: i32, strategy: i32, prefix: [u8], mut out: [u8]) -> u64 needs { std.tasks.Tasks } {
-    let parts = deflate_parts(src, dict, level, strategy)
+pub fn write_zlib(src: [u8], dict: u64, level: i32, strategy: i32, stride: u64, prefix: [u8], mut out: [u8]) -> u64 needs { std.tasks.Tasks } {
+    let parts = deflate_parts(src, dict, level, strategy, stride)
     let total: u64 = 0
     for p in parts { total += p.bytes.len() }
     let head = [0u8; 6]
@@ -265,7 +302,7 @@ pub fn write_zlib(src: [u8], dict: u64, level: i32, strategy: i32, prefix: [u8],
     let crc = if framed { std.hash.crc32(out[4..at]) } else { 0 }
     let adler: u32 = 1
     let left = src.len() - dict
-    let part = part_size(left, std.tasks.Tasks.width())
+    let part = part_size(left, level, std.tasks.Tasks.width())
     for i in 0..parts.len() {
         let len = parts[i].bytes.len()
         let raw = if i + 1 == parts.len() { left - i * part } else { part }

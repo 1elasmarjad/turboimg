@@ -5,7 +5,7 @@ import PIL.ImageChops
 import pytest
 import turboimg.Image
 import turboimg.ImageChops
-from parity import SIZES, both, same
+from parity import both, same, SIZES, words
 
 PLAIN = ("lighter", "darker", "difference", "multiply", "screen", "add_modulo", "subtract_modulo",
          "soft_light", "hard_light", "overlay")
@@ -72,7 +72,7 @@ def outcome(fn):
     try:
         return fn().tobytes()
     except Exception as e:  # noqa: BLE001
-        return type(e), str(e)
+        return type(e), words(e)
 
 
 @pytest.mark.parametrize("pair", [("I", "I"), ("L", "RGB"), ("L", "F"), ("RGB", "RGBA"), ("L", "1"), ("I;16", "L")])

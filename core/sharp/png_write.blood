@@ -24,11 +24,12 @@ pub fn png_chunk(mut out: Vec<u8>, kind: [u8], body: [u8]) {
     put_be32(mut out, crc.to_u64())
 }
 
-/// Compress `src` as a zlib stream, inside a chunk named by `prefix` if there is one.
-pub fn zipped(src: [u8], level: i32, prefix: [u8]) -> Vec<u8> needs { std.tasks.Tasks } {
-    let room = src.len() + src.len() / 512 + 4096 + (src.len() / 100000 + 1) * 1024
+/// Compress `src` as a zlib stream, inside a chunk named by `prefix` if there is one. `stride` is the
+/// length of a row when rows are likely to repeat, or 0.
+pub fn zipped(src: [u8], level: i32, stride: u64, prefix: [u8]) -> Vec<u8> needs { std.tasks.Tasks } {
+    let room = turboimg.deflate.whole_bound(src.len()) + prefix.len() + 64
     let out: Vec<u8> = Vec.with_capacity_u8(room)
-    let _ = out.write_zeroed_u8(room) { mut o => turboimg.deflate.write_zlib(src, 0, level, 0, prefix, mut o) }
+    let _ = out.write_zeroed_u8(room) { mut o => turboimg.deflate.write_zlib(src, 0, level, 0, stride, prefix, mut o) }
     out
 }
 
@@ -132,7 +133,7 @@ pub fn write_png(move im: Img, how: PngHow, keep: Keep) -> Vec<u8> needs { std.t
     png_chunk(mut out, b"IHDR", ihdr.view_of())
     if keep.icc.len() > 0 {
         let body: Vec<u8> = copy_bytes(b"icc\0\0")
-        body.push_bytes(zipped(keep.icc.view_of(), 6, []).view_of())
+        body.push_bytes(zipped(keep.icc.view_of(), 6, 0, []).view_of())
         png_chunk(mut out, b"iCCP", body.view_of())
     }
     if table.len() > 0 {
@@ -184,7 +185,8 @@ pub fn write_png(move im: Img, how: PngHow, keep: Keep) -> Vec<u8> needs { std.t
         if bits < 8 { data = pack_low(data.view_of(), w, h, bits) }
         lines = scanlines(data.view_of(), data.len() / h, h, bpp, filtered)
     }
-    out.push_bytes(zipped(lines.view_of(), how.level, b"IDAT").view_of())
+    let stride = if filtered || how.interlace { 0 } else { lines.len() / h }
+    out.push_bytes(zipped(lines.view_of(), how.level, stride, b"IDAT").view_of())
     png_chunk(mut out, b"IEND", [])
     out
 }

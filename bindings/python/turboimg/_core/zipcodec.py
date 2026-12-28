@@ -13,12 +13,15 @@ from ctypes import byref
 
 from .buffers import Buffer
 from .native import MALFORMED, OK, check, lib
+from .raw import find_packer, find_unpacker, row_bytes, tile_box
 
+_SMALL = 1 << 17  # pixels in bytes below which one engine call does everything
 END, BROKEN, UNKNOWN = 1, -2, -3  # ImagingCodec error codes
+WANT_INPUT, TOO_FAR = 0, 5  # see `inflate.blood`
 
 # (mode, rawmode) -> kind, scale, bits a pixel, bytes a pixel; see `unpack.blood`
 _FROM_FILE = {
-    ("1", "1"): (3, 255, 1, 1), ("1", "L"): (0, 1, 8, 1), ("1", "1;8"): (0, 1, 8, 1),
+    ("1", "1"): (3, 255, 1, 1),
     ("L", "L"): (0, 1, 8, 1), ("L", "L;2"): (3, 0x55, 2, 1), ("L", "L;4"): (3, 0x11, 4, 1),
     ("P", "P"): (0, 1, 8, 1), ("P", "L"): (0, 1, 8, 1),
     ("P", "P;1"): (3, 1, 1, 1), ("P", "P;2"): (3, 1, 2, 1), ("P", "P;4"): (3, 1, 4, 1),
@@ -54,37 +57,42 @@ def _address(data) -> tuple[int, int]:
     return (ctypes.addressof(ctypes.c_char.from_buffer(data)) if n else 0), n
 
 
-def _region(im, extents, error=ValueError) -> tuple[int, int, int, int]:
-    if extents is None:
-        return 0, 0, im.xsize, im.ysize
-    if not isinstance(extents, tuple) or len(extents) != 4 or not all(isinstance(e, int) for e in extents):
-        raise ValueError("invalid extents")
-    return extents
-
-
 class ZipDecoder:
+    _raw = None
     pulls_fd = False
 
     def __init__(self, mode: str, rawmode: str, interlaced: int = 0):
-        try:
-            self._format = _FROM_FILE[mode, rawmode]
-        except KeyError:
-            raise ValueError("unknown raw mode for given image mode") from None
+        self._op = None
+        self._format = _FROM_FILE.get((mode, rawmode))
+        if self._format is None:
+            # No PNG holds this, but `frombytes` may ask for it: undo the filters here, unpack in `raw`.
+            found = find_unpacker(mode, rawmode)
+            if found is None:
+                raise ValueError("unknown raw mode for given image mode")
+            self._op, self._bits = found
+            self._rawmode = rawmode
         self._interlaced = 1 if interlaced else 0
         self._im = None
         self._raw = None  # filtered scanlines so far
         self._over = False
 
     def setimage(self, im, extents=None) -> None:
-        x0, y0, x1, y1 = _region(im, extents)
-        if x0 < 0 or y0 < 0 or x1 <= x0 or y1 <= y0 or x1 > im.xsize or y1 > im.ysize:
-            raise ValueError("tile cannot extend outside image")
+        x0, y0, x1, y1 = tile_box(im, extents)
         if self._im is not None:
             raise ValueError("decoder already has an image")
         self._im = im
         # Pillow forgets the offset of interlaced data.
         self._at = (0, 0) if self._interlaced else (x0, y0)
-        self._shape = (*self._format, x1 - x0, y1 - y0, self._interlaced)
+        w, h = x1 - x0, y1 - y0
+        if self._op is None:
+            self._shape = (*self._format, w, h, self._interlaced)
+        elif self._bits >= 8:
+            self._shape = (8, 1, self._bits, (self._bits + 7) // 8, w, h, self._interlaced)
+        elif self._interlaced:
+            self._shape = (3, 1, self._bits, 1, w, h, 1)
+        else:  # rows of bytes are filtered the same way
+            self._shape = (0, 1, 8, 1, row_bytes(self._rawmode, self._bits, w), h, 0)
+        self._size_out = w, h
 
     def setfd(self, fd) -> None:
         self._fd = fd
@@ -102,15 +110,22 @@ class ZipDecoder:
         # Pillow says it used up everything, and so do we; what the next call needs again is ours to keep.
         given = self._tail + bytes(data)
         ptr, size = _address(given)
-        used, pos = ctypes.c_uint64(), ctypes.c_uint64()
-        raw = self._raw
-        code = lib.ti_zlib_resume(ptr, size, self._state.ptr, self._size, raw.ptr, self._size, byref(used), byref(pos))
-        if code == 0:
-            check(0)
-        code -= 2
-        before, now = self._pos, pos.value
+        raw, state, before = self._raw, self._state, self._pos
+        code, used, now = self._inflate(ptr, size - 1)
+        if code == WANT_INPUT:
+            # At the end of a row zlib has already read what the next one starts with. If that took the last
+            # byte, Pillow leaves the loop, and rows that need no more input wait for the next call. So see
+            # which row that is (every call may finish one), and take the last byte again then.
+            waits = lib.ti_png_row_end(max(now, before + 1), *self._shape)
+            keep = ctypes.string_at(state.ptr, state.nbytes)
+            code, more, now = self._inflate(ptr + used, size - used)
+            if waits < now or (code == TOO_FAR and waits == now != self._size):
+                ctypes.memmove(state.ptr, keep, len(keep))
+                code, now = WANT_INPUT, waits
+            else:
+                used += more
         self._pos = now
-        # An error in the data loses the row that was just completed.
+        # Most errors in the data lose the row that was just completed.
         to = max(before, now - 1) if code == -1 else now
         bad = lib.ti_png_unknown_filter(raw.ptr, raw.nbytes, before, to, *self._shape)
         self._rows_to = bad
@@ -120,15 +135,25 @@ class ZipDecoder:
             return self._finish(BROKEN)
         if now == self._size:
             return self._finish(0)
+        if code == TOO_FAR:
+            return self._finish(BROKEN)
         if code == 1:
             # The stream is too short. Pillow stops without an error if it ends right after a row.
-            if now > before and lib.ti_png_is_row_end(now, *self._shape) == 1:
+            if now > before and lib.ti_png_row_end(now, *self._shape) == now:
                 return self._finish(0)
             self._over = True
         elif code == 3:
             self._over = True
-        self._tail = given[used.value:]
+        self._tail = given[used:]
         return n, 0
+
+    def _inflate(self, ptr: int, size: int) -> tuple[int, int, int]:
+        """(code, bytes used, scanline bytes so far)"""
+        used, pos = ctypes.c_uint64(), ctypes.c_uint64()
+        code = lib.ti_zlib_resume(ptr, size, self._state.ptr, self._size, self._raw.ptr, self._size, byref(used), byref(pos))
+        if code == 0:
+            check(0)
+        return code - 2, used.value, pos.value
 
     def _finish(self, errcode: int) -> tuple[int, int]:
         self._over = True
@@ -141,8 +166,31 @@ class ZipDecoder:
         if raw is None or not self._rows_to:
             return
         ctypes.memset(raw.ptr + self._rows_to, 0, 16)
+        if self._op is not None:
+            return self._unpack(raw)
         _write(self._im, self._at, self._shape, lambda out, n: check(
             lib.ti_png_unfilter(raw.ptr, raw.nbytes, self._rows_to, *self._shape, out, n)), whole=False)
+
+    def _unpack(self, raw: Buffer) -> None:
+        im, (w, h), (x, y), px, across = self._im, self._size_out, self._at, *self._shape[3:5]
+        row = across * px
+        flat = Buffer(row * h, zero=True)
+        check(lib.ti_png_unfilter(raw.ptr, raw.nbytes, self._rows_to, *self._shape, flat.ptr, flat.nbytes))
+        if self._interlaced and self._bits < 8:  # a byte each: back to bits
+            op, bits = find_packer("P", f"P;{self._bits}")
+            row = (w * bits + 7) // 8
+            bits_of = Buffer(row * h)
+            check(lib.ti_pack(op, flat.ptr, flat.nbytes, w, bits_of.ptr, bits_of.nbytes, row, w, h, 0))
+            flat = bits_of
+        rows = h if self._interlaced else self._rows_to // (row_bytes(self._rawmode, self._bits, w) + 1)
+        line, to = im.linesize, im.pixelsize
+        out = im.wptr() + y * line + x * to
+        if self._interlaced and self._rawmode.endswith(";L"):
+            # Pillow unpacks these a pixel at a time, so there are no separate bands in a row.
+            for i in range(h):
+                check(lib.ti_unpack(self._op, flat.ptr + i * row, row, px, out + i * line, w * to, to, 1, w, 0))
+        elif rows:
+            check(lib.ti_unpack(self._op, flat.ptr, row * rows, row, out, (rows - 1) * line + w * to, line, w, rows, 0))
 
     __del__ = cleanup
 
@@ -152,7 +200,7 @@ def _write(im, at, shape, run, whole=True) -> int:
     px, w, h = shape[3:6]
     row = w * px
     if im.xsize == w and im.ysize == h:
-        return run(im.wptr(), im.nbytes)
+        return run(im.overwrite() if whole else im.wptr(), im.nbytes)
     # Not all of the image: decode beside it.
     buf = Buffer(row * h)
     if not whole:
@@ -173,25 +221,34 @@ def load(im, fp, tile, first: int, sequence: int | None, interlaced: bool):
     shape = _FROM_FILE.get((im.mode, rawmode))
     if codec != "zip" or shape is None or offset < 0:
         return None
-    x0, y0, x1, y1 = _region(im, extents)
-    if x0 < 0 or y0 < 0 or x1 <= x0 or y1 <= y0 or x1 > im.xsize or y1 > im.ysize:
+    try:
+        x0, y0, x1, y1 = tile_box(im, extents)
+    except ValueError:
         return None
     shape = (*shape, x1 - x0, y1 - y0, 1 if interlaced else 0)
     at = (0, 0) if interlaced else (x0, y0)
+    if im.nbytes <= _SMALL and at == (0, 0) and im.xsize == x1 and im.ysize == y1 and type(fp) is io.BytesIO:
+        whole = fp.getvalue()
+        if first < 1 << 32 and offset < len(whole) < 1 << 40:
+            got = lib.ti_png_load(whole, len(whole), offset, first, -1 if sequence is None else sequence, *shape,
+                                  im.overwrite(), im.nbytes)
+            if got > 0:
+                frames = got >> 40
+                return offset + (got & (1 << 40) - 1) - 1, sequence if not frames else frames + (
+                    -1 if sequence is None else sequence)
+            check(got if got == 0 else OK)
     walk = _Walk()
     seq = -1 if sequence is None else sequence
     if type(fp) is io.BytesIO:
-        keep = fp.getbuffer()
-        try:
-            ptr, size = _address(keep)
-            if offset >= size:
-                return None
-            ptr, size = ptr + offset, size - offset
-            lib.ti_png_walk(ptr, size, first, seq, 1, byref(walk))
-            if walk.status != 1 or not _decode(im, at, shape, ptr, size, first, walk):
-                return None
-        finally:
-            keep = None
+        # `getbuffer` would copy it all when someone else has the same bytes.
+        whole = fp.getvalue()
+        ptr, size = _address(whole)
+        if offset >= size:
+            return None
+        ptr, size = ptr + offset, size - offset
+        lib.ti_png_walk(ptr, size, first, seq, 1, byref(walk))
+        if walk.status != 1 or not _decode(im, at, shape, ptr, size, first, walk):
+            return None
     else:
         fp.seek(offset)
         got = _read(fp, first, seq, walk)
@@ -253,8 +310,8 @@ def _decode(im, at, shape, ptr: int, size: int, first: int, walk: _Walk) -> bool
             return False
         ptr, size = whole.ptr, n + 32
     size_out = lib.ti_png_stream_size(*shape)
-    raw = Buffer(size_out + 16)
     more = lib.ti_zlib_scratch(n, size_out) if size >= n + 32 else 0
+    raw = Buffer(size_out + 16 if more else lib.ti_png_raw_size(*shape))
     scratch = Buffer(more)
     status = _write(im, at, shape, lambda out, m: lib.ti_png_decode(
         ptr, size, n, *shape, scratch.ptr, more, raw.ptr, raw.nbytes, out, m))
@@ -268,10 +325,15 @@ class ZipEncoder:
 
     def __init__(self, mode: str, rawmode: str, optimize: int = 0, compress_level: int = -1,
                  compress_type: int = -1, dictionary: bytes = b""):
-        try:
+        self._op = None
+        if (mode, rawmode) in _TO_FILE:
             self._kind, self._bits = _TO_FILE[mode, rawmode]
-        except KeyError:
-            raise ValueError(f"No packer found from {mode} to {rawmode}") from None
+        else:
+            found = find_packer(mode, rawmode)
+            if found is None:
+                raise ValueError(f"No packer found from {mode} to {rawmode}")
+            self._kind = 0
+            self._op, self._bits = found
         self._plain = rawmode in ("P", "PA")
         self._level = 9 if optimize else 6 if compress_level == -1 else compress_level
         # Z_FILTERED for filtered rows, as in Pillow
@@ -280,12 +342,7 @@ class ZipEncoder:
         self._im = self._out = None
 
     def setimage(self, im, extents=None) -> None:
-        x0, y0, x1, y1 = _region(im, extents)
-        if im.xsize == 0 or im.ysize == 0:
-            raise ValueError("cannot write empty image")
-        if x0 < 0 or y0 < 0 or x1 <= x0 or y1 <= y0 or x1 > im.xsize or y1 > im.ysize:
-            raise SystemError("tile cannot extend outside image")
-        self._im, self._box = im, (x0, y0, x1, y1)
+        self._im, self._box = im, tile_box(im, extents, SystemError)
         self._out = None
 
     def setfd(self, fd) -> None:
@@ -298,15 +355,22 @@ class ZipEncoder:
         """The whole stream; with `prefix`, wrapped as one PNG chunk whose name (and first data) it is."""
         im, (x0, y0, x1, y1) = self._im, self._box
         w, h = x1 - x0, y1 - y0
-        size = ((w * self._bits + 7) // 8 + 1) * h
+        row = (w * self._bits + 7) // 8
+        size = (row + 1) * h
+        ptr, nbytes, px, line = im.rptr, im.nbytes, im.pixelsize, im.linesize
+        kind, first = self._kind, y0 * line + x0 * px
+        if self._op is not None:  # pack all of it, then it needs no more than filters
+            flat = Buffer(row * h)
+            check(lib.ti_pack(self._op, ptr + first, (h - 1) * line + w * px, line, flat.ptr, flat.nbytes, row, w, h, 0))
+            px, kind, first = max(1, self._bits // 8), 0, 0
+            ptr, nbytes, line, w = flat.ptr, flat.nbytes, row, row // px
         # zlib never looks further back than its window.
         words = self._dictionary[-32768:]
         scratch = Buffer(size + len(words))
         if words:
             ctypes.memmove(scratch.ptr, words, len(words))
         out = Buffer(lib.ti_zlib_bound(size))
-        n = lib.ti_png_encode(im.rptr, im.nbytes, self._kind, im.pixelsize, im.linesize,
-                              y0 * im.linesize + x0 * im.pixelsize, w, h, self._plain, len(words), self._level,
+        n = lib.ti_png_encode(ptr, nbytes, kind, px, line, first, w, h, self._plain, len(words), self._level,
                               self._strategy, prefix, len(prefix), scratch.ptr, scratch.nbytes, out.ptr, out.nbytes)
         check(min(n, 1))
         self._out, self._pos = out, 0
@@ -349,6 +413,15 @@ def save(im, mode: str, rawmode: str, config: tuple, prefix: bytes) -> memoryvie
     return encoder.compress(prefix)
 
 
+def differing(a, b) -> tuple[int, int, int, int] | None:
+    """The box around the pixels that differ between two images of the same mode and size."""
+    if a.buf is b.buf or not a.nbytes:
+        return None
+    box = [ctypes.c_uint64() for _ in range(4)]
+    status = check(lib.ti_png_differing(a.rptr, a.nbytes, b.rptr, b.nbytes, a.linesize, a.pixelsize, *map(byref, box)))
+    return None if status == 2 else tuple(v.value for v in box)
+
+
 def _blank(mode: str, size: tuple[int, int]):
     """An image with undefined pixels, for `load` to fill or its caller to `clear`."""
     from .image import ImagingCore
@@ -372,3 +445,4 @@ def install(cls, module) -> None:
     module.zip_encoder = ZipEncoder
     module.zip_load = load
     module.zip_save = save
+    module.zip_differing = differing

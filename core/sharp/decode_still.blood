@@ -49,15 +49,17 @@ pub fn jpeg_pixels(d: [u8], shrink: u64, bands: u64, care: Care) -> Img needs { 
     let out: u32 = if bands == 1 { turboimg.jpeg.OUT_L } else if bands == 4 { turboimg.jpeg.OUT_CMYK_INV } else { turboimg.jpeg.OUT_RGBX }
     let px: u64 = if bands == 1 { 1 } else { 4 }
     let dst: Vec<u8> = Vec.filled(pw * px * ph, 0)
-    let n = if h.many { 0u64 } else { turboimg.jpeg.scratch_words(h, d.len() - h.pos, std.tasks.Tasks.width()) }
+    // Files in several scans need scratch of a second kind; lossless ones go straight to the careful reader.
+    let (n, deep): (u64, u64) = if h.lossless { (0, 0) } else if h.many { turboimg.jpeg.layers_need(d, mut h) } else { (turboimg.jpeg.scratch_words(h, d.len() - h.pos, std.tasks.Tasks.width()), 0) }
     let words: Vec<u32> = Vec.filled(n, 0)
+    let layers: Vec<u64> = Vec.filled(deep, 0)
     let coefs: Vec<i16> = []
-    let (st, done) = turboimg.jpeg.decode_image(d, 0, out, shrink.to_u32(), true, pw, ph, pw * px, mut words[..], mut coefs[..], mut dst[..])
-    if st == turboimg.TOO_SMALL || h.many {
+    let (st, done) = turboimg.jpeg.decode_image(d, 0, out, shrink.to_u32(), true, pw, ph, pw * px, mut words[..], mut layers[..], mut coefs[..], mut dst[..])
+    if st == turboimg.TOO_SMALL {
         words = []
-        coefs = Vec.filled(h.blocks * 64, 0)
-        let none: Vec<u32> = []
-        let again = turboimg.jpeg.decode_image(d, 0, out, shrink.to_u32(), true, pw, ph, pw * px, mut none[..], mut coefs[..], mut dst[..])
+        layers = []
+        coefs = Vec.filled(if h.lossless { h.blocks } else { h.blocks * 64 }, 0)
+        let again = turboimg.jpeg.decode_image(d, 0, out, shrink.to_u32(), true, pw, ph, pw * px, mut words[..], mut layers[..], mut coefs[..], mut dst[..])
         st = again.0
         done = again.1
     }
