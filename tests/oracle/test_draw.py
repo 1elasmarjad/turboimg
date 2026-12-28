@@ -221,8 +221,10 @@ def test_ints_past_float_precision():
     for method, args in (
         ("draw_lines", ([(2**24 + 1, 3), (5, 2**24 + 3)], 9, 0)),
         ("draw_lines", ([(2**24 + 1, 3), (5, 2**24 + 3)], 9, 4)),
+        ("draw_lines", ([(2**29, 3), (5, 2**28)], 9, 40)),
         ("draw_rectangle", ((-(2**24) - 1, 3, 2**24 + 1, 9), 9, 1)),
         ("draw_polygon", ((-(2**24) - 1, 3, 2**24 + 1, 9, 17, 30), 9, 1)),
+        ("draw_polygon", ((-(2**29), -(2**29), 2**29, -(2**29), 2**29, 2**29, -(2**28), 2**29), 9, 1)),
     ):
         a, b = pair("RGB", (40, 33))
         assert run(RealImage, a, 0, method, args) == run(OurImage, b, 0, method, args), args

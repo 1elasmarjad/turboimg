@@ -46,8 +46,11 @@ const X_ORDER: i32 = -20
 const Y_ORDER: i32 = -21
 const EXACT_LIMIT: f64 = 16777216.0
 
-/// Bytes of painting that are worth waking other threads for.
-const SHARE: u64 = 262_144
+/// Bytes of painting that are worth waking other threads for, which takes 60 to 100 microseconds.
+priv fn share(c: turboimg.ops.draw.Canvas) -> u64 { if c.kind == turboimg.ops.draw.BLEND { 1_572_864 } else { 3_145_728 } }
+
+/// The same for lines, by the guess in `line_bytes`.
+const SHARE_LINES: u64 = 1_048_576
 
 const PX_BYTE: u32 = 0
 const PX_WORD: u32 = 1
@@ -93,7 +96,7 @@ priv fn corners_status(s: DrawShape) -> i32 {
 
 /// One export body for each kind of job: small ones stay on this thread, big ones get the pool. Only
 /// an export may open the pool, so the shapes below are first turned into jobs.
-priv fn edges_small(x: turboimg.ops.draw.Extent, n: u64) -> bool { n <= turboimg.ops.draw.FEW && x.bytes < SHARE }
+priv fn edges_small(c: turboimg.ops.draw.Canvas, x: turboimg.ops.draw.Extent, n: u64) -> bool { n <= turboimg.ops.draw.FEW && x.bytes < share(c) }
 
 /// A line, rectangle or ellipse between two points, or a single point.
 @export("ti_draw_shape")
@@ -118,7 +121,10 @@ pub fn ti_draw_shape(mut px: [u8], on: DrawTarget, s: DrawShape) -> i32 {
             return turboimg.OK
         }
         let x = turboimg.ops.draw.extent(e, c)
-        if edges_small(x, 4) {
+        // Its box says little about how much a slanted line paints.
+        let far = (x1.to_i64() - x0.to_i64()).abs() + (y1.to_i64() - y0.to_i64()).abs()
+        x.bytes = std.num.min(x.bytes, (far.to_u64() + 1).saturating_mul(s.width.to_i64().abs().to_u64() * c.px))
+        if edges_small(c, x, 4) {
             turboimg.ops.draw.small_polygon(mut px, c, e, x, b"")
         } else {
             provide { std.tasks.PoolTasks } { turboimg.ops.draw.polygon(mut px, c, e, x, b"") }
@@ -137,7 +143,7 @@ pub fn ti_draw_shape(mut px: [u8], on: DrawTarget, s: DrawShape) -> i32 {
         let b = turboimg.ops.draw.block_of(x0, y0, x1, y1)
         if fill {
             let bytes = turboimg.ops.draw.block_bytes(c, b)
-            if bytes < SHARE {
+            if bytes < share(c) {
                 turboimg.ops.draw.block(mut px, c, b)
             } else {
                 let one: [turboimg.ops.draw.Block; 1] = [b]
@@ -149,7 +155,7 @@ pub fn ti_draw_shape(mut px: [u8], on: DrawTarget, s: DrawShape) -> i32 {
         let four = turboimg.ops.draw.outline_blocks(b, if s.width == 0 { 1 } else { s.width.to_i64() })
         let bytes: u64 = 0
         for k in four { bytes += turboimg.ops.draw.block_bytes(c, k) }
-        if bytes < SHARE {
+        if bytes < share(c) {
             for k in four { turboimg.ops.draw.block(mut px, c, k) }
         } else {
             provide { std.tasks.PoolTasks } { turboimg.ops.draw.blocks_shared(mut px, c, four, bytes) }
@@ -157,7 +163,7 @@ pub fn ti_draw_shape(mut px: [u8], on: DrawTarget, s: DrawShape) -> i32 {
         return turboimg.OK
     }
     let j = turboimg.ops.draw.ellipse_job(x0, y0, x1, y1, fill, s.width)
-    if turboimg.ops.draw.job_bytes(c, j) < SHARE {
+    if turboimg.ops.draw.job_bytes(c, j) < share(c) {
         turboimg.ops.draw.ring_serial(mut px, c, j)
     } else {
         provide { std.tasks.PoolTasks } { turboimg.ops.draw.ring_shared(mut px, c, j) }
@@ -189,7 +195,7 @@ pub fn ti_draw_arc(mut px: [u8], on: DrawTarget, s: DrawShape, t: [f64]) -> i32 
     }
     for i in 0..n {
         let j = jobs[i]
-        if turboimg.ops.draw.job_bytes(c, j) < SHARE {
+        if turboimg.ops.draw.job_bytes(c, j) < share(c) {
             turboimg.ops.draw.ring_serial(mut px, c, j)
         } else {
             provide { std.tasks.PoolTasks } { turboimg.ops.draw.ring_shared(mut px, c, j) }
@@ -244,7 +250,8 @@ pub fn ti_draw_ints(mut px: [u8], on: DrawTarget, s: DrawShape, ints: [i32], mas
             let k = turboimg.ops.draw.polygon_edges(ints, mut e)
             let x = turboimg.ops.draw.extent(e[0..k], c)
             if k == 0 { return turboimg.OK }
-            if edges_small(x, k) {
+            if n <= 8 { x.bytes = std.num.min(x.bytes, turboimg.ops.draw.area(ints) * c.px) }
+            if edges_small(c, x, k) {
                 turboimg.ops.draw.small_polygon(mut px, c, e[0..k], x, mask)
             } else {
                 provide { std.tasks.PoolTasks } { turboimg.ops.draw.polygon(mut px, c, e[0..k], x, mask) }
@@ -258,7 +265,7 @@ pub fn ti_draw_ints(mut px: [u8], on: DrawTarget, s: DrawShape, ints: [i32], mas
         return turboimg.OK
     }
     let closed = op == OP_POLYGON
-    if c.h == 0 || turboimg.ops.draw.line_bytes(ints, c, s.width) < SHARE {
+    if c.h == 0 || turboimg.ops.draw.line_bytes(ints, c, s.width) < SHARE_LINES {
         turboimg.ops.draw.polyline(mut px, c, ints, s.width, closed, mask)
     } else {
         provide { std.tasks.PoolTasks } { turboimg.ops.draw.polyline_shared(mut px, c, ints, s.width, closed, mask) }
