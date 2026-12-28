@@ -160,10 +160,10 @@ pub fn read_markers(src: [u8], mut h: Header) -> i32 {
     loop {
         if h.marker == 0 {
             if !h.soi {
-                if src.len() < 2 { return turboimg.TRUNCATED }
-                if src[0] != 0xff || src[1] != 0xd8 { return turboimg.MALFORMED }
+                if src.len() - h.pos < 2 { return turboimg.TRUNCATED }
+                if src[h.pos] != 0xff || src[h.pos + 1] != 0xd8 { return turboimg.MALFORMED }
                 h.marker = 0xd8
-                h.pos = 2
+                h.pos += 2
             } else {
                 let st = next_marker(src, mut h)
                 if st != turboimg.OK { return st }
@@ -208,6 +208,22 @@ pub fn read_markers(src: [u8], mut h: Header) -> i32 {
         }
         if st != turboimg.OK { return st }
         h.marker = 0
+    }
+    turboimg.MALFORMED
+}
+
+/// Reads up to the first scan. A stream of tables alone may come before the image, which then uses them.
+/// Returns OK, or why there is nothing to decode.
+pub fn open_image(src: [u8], mut h: Header) -> i32 {
+    loop {
+        let st = read_markers(src, mut h)
+        if st == AT_SCAN { return setup(mut h) }
+        if st != AT_END { return st }
+        if h.sof { return turboimg.MALFORMED }
+        h.soi = false
+        h.jfif = false
+        h.adobe = false
+        h.restart = 0
     }
     turboimg.MALFORMED
 }

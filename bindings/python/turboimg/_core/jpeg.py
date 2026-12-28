@@ -77,8 +77,7 @@ class ImagingDecoder:
             self.raw = _imaging.raw_decoder(mode, "RGBX" if rawmode == "RGB" else rawmode)
         self.im = None
         self.parts = []
-        self.tail = b""
-        self.done = False
+        self.scan = self.looked = 0  # where scan data starts, and how far it was searched for an end
 
     def setimage(self, im, box=None):
         extents = _extents(im, box, ValueError)
@@ -95,14 +94,10 @@ class ImagingDecoder:
     def decode(self, data):
         """Returns (bytes used, error code); -1 used means finished."""
         data = bytes(data)
-        self.parts.append(data)
-        seen = self.tail + data[:1]
-        self.tail = data[-1:] or self.tail
-        # Nothing can be finished before an end marker shows up or the caller runs out of bytes.
-        if data and b"\xff\xd9" not in data and seen != b"\xff\xd9" and len(data) >= 65536:
-            return len(data), 0
-        src = b"".join(self.parts)
+        src = data if not self.parts else b"".join((*self.parts, data))
         self.parts = [src]
+        if data and not self._worth_trying(src, len(data)):
+            return len(data), 0
         status = self._run(src)
         if status == TRUNCATED:
             return len(data), 0
@@ -112,6 +107,19 @@ class ImagingDecoder:
         check(status)
         return -1, 0
 
+    def _worth_trying(self, src, new):
+        """Whether the picture can be complete. That takes an end marker after the first scan header (a
+        thumbnail in the metadata has one too), or a read that came up short: the file has no more."""
+        if new % 65536:
+            return True
+        if not self.scan:
+            info = (ctypes.c_uint64 * 8)()
+            if lib.ti_jpeg_header(src, len(src), info, 8) == 1:
+                self.scan = self.looked = info[6]
+        at = self.looked
+        self.looked = max(at, len(src) - 1)
+        return self.scan == 0 or lib.ti_jpeg_end(src, len(src), at) != 0
+
     def _run(self, src):
         x0, y0, x1, y1 = self.box
         w, h, im = x1 - x0, y1 - y0, self.im
@@ -119,7 +127,10 @@ class ImagingDecoder:
         status = lib.ti_jpeg_header(src, len(src), info, 8)
         if status != 1:
             return status
-        if self.direct:
+        whole = self.direct and (w, h) == im.size
+        if whole:
+            ptr, stride, target = im.overwrite(), im.linesize, None
+        elif self.direct:
             ptr, stride, target = im.wptr() + y0 * im.linesize + x0 * im.pixelsize, im.linesize, None
         else:
             stride = w * (4 if self.out < 7 else info[2])
@@ -133,7 +144,7 @@ class ImagingDecoder:
             try:
                 at = _address(m)
                 status = lib.ti_jpeg_decode(
-                    src, len(src), self.space, self.out, max(1, self.scale), 0 if self.draft else 1, w, h, stride,
+                    src, len(src), self.space, self.out, max(1, self.scale), 0 if self.draft else 1, whole, w, h, stride,
                     at, words, at, coefs, ptr, room)
             finally:
                 _scratch.give(m)
