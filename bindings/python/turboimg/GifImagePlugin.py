@@ -433,7 +433,15 @@ class GifImageFile(ImageFile.ImageFile):
             elif k in self.info:
                 del self.info[k]
 
+    def load_read(self, read_bytes: int) -> bytes:
+        # The decoder splits large frames over threads, so hand it more each time it asks.
+        assert self.fp is not None
+        size = max(read_bytes, self._read_size)
+        self._read_size = size * 4
+        return self.fp.read(size)
+
     def load_prepare(self) -> None:
+        self._read_size = 0
         temp_mode = "P" if self._frame_palette else "L"
         self._prev_im = None
         if self.__frame == 0:

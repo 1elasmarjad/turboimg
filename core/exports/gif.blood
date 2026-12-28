@@ -1,0 +1,20 @@
+/// GIF entry points.
+namespace turboimg.exports
+
+@export("ti_gif_state_words")
+pub fn ti_gif_state_words() -> u64 { turboimg.gif.STATE_WORDS }
+
+/// One `decode()` call of `core.gif_decoder`; see `turboimg.gif.decode` for `st`, `work` and `lin`.
+@export("ti_gif_decode")
+pub fn ti_gif_decode(
+    src: [u8], mut st: [u64], mut work: [u8], mut lin: [u8], mut im: [u8],
+    stride: u64, xoff: u64, yoff: u64, w: u64, h: u64, bits: i32, interlace: i32, transparency: i32,
+) -> i32 {
+    let limit: u64 = 1 << 31
+    if stride == 0 || stride > limit || w > limit || h > limit || xoff > limit || yoff > limit { return turboimg.BAD_ARG }
+    if xoff + w > stride || im.len() < stride * (yoff + h) || lin.len() < w * h + turboimg.gif.PAD { return turboimg.BAD_ARG }
+    if st.len() < turboimg.gif.STATE_WORDS || work.len() < src.len() + 24 { return turboimg.BAD_ARG }
+    let place = turboimg.gif.Place { stride, xoff, yoff, w, h, interlace: interlace != 0, transparency }
+    provide { std.tasks.PoolTasks } { turboimg.gif.decode(src, mut st, mut work, mut lin, mut im, place, bits) }
+    turboimg.OK
+}
