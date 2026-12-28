@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import ctypes
 import functools
+import gc
 import itertools
 import math
-import mmap
 import operator
-from ctypes import c_float, c_int32, c_uint8, c_uint32, c_uint64
+from array import array
+from ctypes import byref, c_double, c_float, c_int32, c_uint8, c_uint32, c_uint64
 
 from .buffers import Buffer
 from .image import FLOAT32, I16, INT32, UINT8, ImagingCore
@@ -114,7 +115,7 @@ def alpha_composite(im1, im2):
 
 
 # -- histogram ---------------------------------------------------------------------------------
-_Counts = c_uint32 * 1024
+_NO_COUNTS = array("I", bytes(4096))
 
 
 def _range(im, extrema):
@@ -138,7 +139,7 @@ def _range(im, extrema):
 
 
 def _histogram(im, extrema, mask):
-    """The counts as a ctypes array; the first `bands * 256` matter."""
+    """1024 counts; the first `bands * 256` matter."""
     if mask is not None:
         _image(mask, 2)
         if mask.size != im.size:
@@ -147,7 +148,7 @@ def _histogram(im, extrema, mask):
             raise ValueError("bad transparency mask")
         if im.pixelsize == 4 and im.type != UINT8:
             raise _wrong_mode()
-    counts, kind, bins = _Counts(), 0, (0, 0.0, 0.0)
+    counts, kind, bins = _NO_COUNTS[:], 0, (0, 0.0, 0.0)
     if im.pixelsize == 4 and im.type != UINT8:
         kind = 1 if im.type == INT32 else 2
         bins = _range(im, extrema)
@@ -156,44 +157,45 @@ def _histogram(im, extrema, mask):
     # Pillow reads I;16 images as bytes here, so it counts the first half of each row.
     bands = 1 if im.pixelsize < 4 else im.bands
     ptr, n = (mask.buf.ptr, mask.nbytes) if mask is not None else (None, 0)
-    if im.nbytes:
-        check(lib.ti_histogram(kind, bands, im.xsize, im.ysize, im.buf.ptr, im.nbytes, im.linesize, ptr, n, im.xsize,
-                               *bins, counts, 1024))
+    size = im.nbytes
+    if size:
+        check(lib.ti_histogram(kind, bands, im.xsize, im.ysize, im.buf.ptr, size, im.linesize, ptr, n, im.xsize,
+                               *bins, counts.buffer_info()[0], 1024))
     return counts
 
 
 def histogram(self, extrema=None, mask=None):
-    return _histogram(self, extrema, mask)[: self.bands * 256]
+    return _histogram(self, extrema, mask)[: self.bands * 256].tolist()
 
 
 def entropy(self, extrema=None, mask=None):
-    counts = [c for c in _histogram(self, extrema, mask)[: self.bands * 256] if c]
-    total = float(sum(counts))
-    if not total:
-        return math.nan
-    log, scale, out = math.log, 1.4426950408889634, 0.0
-    for c in counts:
-        p = c / total
-        out += p * log(p) * scale
-    return -out
+    counts, out = _histogram(self, extrema, mask), c_double()
+    check(lib.ti_entropy(counts.buffer_info()[0], self.bands * 256, byref(out), 1))
+    return out.value
 
 
 # -- bounding box, projection, extrema -----------------------------------------------------------
 _BYTES3 = 0x00FFFFFF
 
 
+_U32x2, _U32x4, _Bytes8 = c_uint32 * 2, c_uint32 * 4, c_uint8 * 8
+
+
 def getbbox(self, alpha_only=1):
-    alpha_only = _int(alpha_only)
-    if not self.nbytes:
+    if alpha_only is not True and alpha_only is not False:
+        alpha_only = _int(alpha_only)
+    size = self.linesize * self.ysize
+    if not size:
         return None
     mask = 0xFFFFFFFF
     if self.bands == 3:
         mask = _BYTES3
     elif alpha_only and self.mode in ("RGBa", "RGBA", "La", "LA", "PA"):
         mask = 0xFF000000
-    out = (c_uint32 * 4)()
-    check(lib.ti_bbox(self.buf.ptr, self.nbytes, self.linesize, self.ysize, self.pixelsize, mask, out, 4))
-    return tuple(out) if out[3] else None
+    out = _U32x4()
+    check(lib.ti_bbox(self.buf.ptr, size, self.linesize, self.ysize, self.pixelsize, mask, out, 4))
+    left, top, right, bottom = out
+    return (left, top, right, bottom) if bottom else None
 
 
 def getprojection(self):
@@ -217,13 +219,13 @@ def getextrema(self):
     if not self.nbytes:
         return None
     if self.type == UINT8:
-        out = (c_uint8 * 8)()
+        out = _Bytes8()
         check(lib.ti_extrema_bytes(self.buf.ptr, self.nbytes, 0xFFFFFFFF, out, 8))
         return min(out[:4]), max(out[4:])
     if self.type == I16 and self.mode != "I;16":
         raise _wrong_mode()
     kind = {I16: 0, INT32: 1, FLOAT32: 2}[self.type]
-    out = (c_uint32 * 2)()
+    out = _U32x2()
     check(lib.ti_extrema_wide(kind, self.buf.ptr, self.nbytes, out, 2))
     return tuple(((c_float if kind == 2 else c_int32) * 2).from_buffer(out))
 
@@ -232,7 +234,7 @@ def band_extrema(self):
     """`getextrema` of every band, without splitting them out first."""
     if not self.nbytes:
         return (None,) * self.bands
-    out = (c_uint8 * 8)()
+    out = _Bytes8()
     care = {2: 0xFF0000FF, 3: _BYTES3, 4: 0xFFFFFFFF}[self.bands]
     check(lib.ti_extrema_bytes(self.buf.ptr, self.nbytes, care, out, 8))
     return tuple((out[i], out[i + 4]) for i in ((0, 3) if self.bands == 2 else range(self.bands)))
@@ -252,24 +254,32 @@ def getcolors(self, maxcolors):
         return None
     if not self.nbytes:
         return []
-    if size <= 1 << 17:
-        block = Buffer(size * 8, zero=True)
-        ptr = block.ptr
-    else:  # pages nobody touches cost nothing
-        block = mmap.mmap(-1, size * 8)
-        ptr = ctypes.addressof(ctypes.c_char.from_buffer(block))
-    found = c_uint64()
+    room = min(maxcolors, self.xsize * self.ysize)
+    out, found = Buffer(room * 8), c_uint64()
     mask = _BYTES3 if self.bands == 3 else 0xFFFFFFFF
-    check(lib.ti_getcolors(self.buf.ptr, self.nbytes, mask, maxcolors, ptr, size, ctypes.byref(found), 1))
+    check(lib.ti_getcolors(self.buf.ptr, self.nbytes, mask, maxcolors, size, out.ptr, room, byref(found), 1))
     n = found.value
     if n > maxcolors:
         return None
-    raw = ctypes.string_at(ptr, n * 8)
+    raw = ctypes.string_at(out.ptr, n * 8)
     counts = memoryview(raw).cast("I")[1::2].tolist()
     if self.type != UINT8:
-        return list(zip(counts, memoryview(raw).cast("i" if self.type == INT32 else "f")[::2].tolist()))
-    bands = (0, 3) if self.bands == 2 else range(self.bands)
-    return list(zip(counts, zip(*(raw[b::8] for b in bands))))
+        colors = memoryview(raw).cast("i" if self.type == INT32 else "f")[::2].tolist()
+    else:
+        colors = zip(*(raw[b::8] for b in ((0, 3) if self.bands == 2 else range(self.bands))))
+    return long_list(zip(counts, colors), n)
+
+
+def long_list(items, n: int) -> list:
+    """`list(items)`. The collector would scan a long list of new tuples again and again as it grows
+    and find nothing, which takes a third of the time, so it waits until the list is done."""
+    if n < 50_000 or not gc.isenabled():
+        return list(items)
+    gc.disable()
+    try:
+        return list(items)
+    finally:
+        gc.enable()
 
 
 # -- effects and gradients -----------------------------------------------------------------------

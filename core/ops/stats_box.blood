@@ -110,6 +110,9 @@ priv fn join_boxes(a: Box, b: Box) -> Box {
     Box { x0: std.num.min(a.x0, b.x0), y0: std.num.min(a.y0, b.y0), x1: std.num.max(a.x1, b.x1), y1: std.num.max(a.y1, b.y1) }
 }
 
+/// Rows per chunk for a loop that only reads: one thread gets through about three times what it can copy.
+pub fn rows_per_scan(row: u64, h: u64, width: u64) -> u64 { turboimg.par.rows_per_chunk(row / 3 + 1, h, 1, width) }
+
 /// Looks at the first and last rows alone before sharing out the rest: for most pictures they already
 /// touch every edge.
 pub fn bbox(g: Grid, src: [u8]) -> Box needs { std.tasks.Tasks } {
@@ -120,7 +123,7 @@ pub fn bbox(g: Grid, src: [u8]) -> Box needs { std.tasks.Tasks } {
     let tail = std.num.max(edge, g.h - edge)
     known = join_boxes(known, box_rows(g, src, tail, g.h, known))
     if known.y0 < edge && known.y1 > tail && known.x0 == 0 && known.x1 == g.row { return known }
-    let rows = turboimg.par.rows_per_chunk(g.row, tail - edge, 1, std.tasks.Tasks.width())
+    let rows = rows_per_scan(g.row, tail - edge, std.tasks.Tasks.width())
     if tail == edge { return known }
     let seed = if known.y1 == 0 { empty } else { known }
     let found = Vec.filled<Box>((tail - edge + rows - 1) / rows, empty)
@@ -185,7 +188,7 @@ priv fn project_rows(g: Grid, src: [u8], y0: u64, y1: u64, mut out: [u8]) {
 
 pub fn projection(g: Grid, src: [u8], mut xs: [u8], mut ys: [u8]) needs { std.tasks.Tasks } {
     let w = g.row / g.px
-    let rows = turboimg.par.rows_per_chunk(g.row, g.h, 1, std.tasks.Tasks.width())
+    let rows = rows_per_scan(g.row, g.h, std.tasks.Tasks.width())
     let chunks = (g.h - 1) / rows + 1
     let part = w + rows
     let parts = Vec.filled<u8>(chunks * part, 0)

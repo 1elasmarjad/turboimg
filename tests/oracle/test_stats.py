@@ -1,4 +1,6 @@
 """Histograms, entropy, boxes, projections, extrema and colour counts against Pillow."""
+import math
+
 import numpy as np
 import PIL.Image
 import pytest
@@ -151,3 +153,29 @@ def test_getcolors_errors():
         assert ask(lambda: a.getcolors(bad)) == ask(lambda: b.getcolors(bad)), bad
     a, b = both("L", (4, 3))
     assert ask(lambda: a.im.getcolors(5)) == ask(lambda: b.im.getcolors(5))
+
+
+def test_entropy_to_the_last_bit():
+    """Many histograms, against the same sum over the C library's own `log`."""
+    import ctypes
+
+    from turboimg._core.native import lib
+
+    rng = np.random.default_rng(8)
+    out = ctypes.c_double()
+    for i in range(6000):
+        n = int(rng.integers(1, 1025))
+        counts = (rng.integers(0, 2**32, n, "u8") >> rng.integers(0, 33, n if i % 2 else 1).astype("u8")).astype("u4")
+        if i % 3 == 0:  # one value holds nearly everything
+            counts[:] = counts % 50
+            counts[rng.integers(n)] = 10 ** int(rng.integers(1, 9))
+        total = float(int(counts.sum(dtype="u8")))
+        if not total:
+            continue
+        want = 0.0
+        for c in counts.tolist():
+            if c:
+                p = c / total
+                want += p * math.log(p) * 1.4426950408889634
+        assert lib.ti_entropy(counts.ctypes.data, n, ctypes.byref(out), 1) == 1
+        assert out.value == -want, i

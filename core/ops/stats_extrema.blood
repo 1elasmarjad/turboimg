@@ -71,7 +71,7 @@ pub fn extrema_bytes(src: [u8], care: u32) -> ByteExtrema needs { std.tasks.Task
     let r = extrema_bytes_run(src[0..head], care)
     if head == src.len() || ((r.lo & care) == 0 && (r.hi & care) == care) { return r }
     let rest = src[head..]
-    let step = turboimg.par.chunk_bytes(4096, (rest.len() + 4095) / 4096, 1, std.tasks.Tasks.width())
+    let step = 4096 * rows_per_scan(4096, (rest.len() + 4095) / 4096, std.tasks.Tasks.width())
     let found = Vec.filled<ByteExtrema>((rest.len() + step - 1) / step, r)
     std.tasks.par_for_chunks_mut(mut found, 1) { i, mut out =>
         out[0] = extrema_bytes_run(rest[i * step..std.num.min(rest.len(), (i + 1) * step)], care)

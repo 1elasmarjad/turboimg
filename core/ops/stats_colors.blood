@@ -73,10 +73,43 @@ const TABLE_SIZES: [(u64, u64); 29] = [
     (8388608, 33), (16777216, 27), (33554432, 9), (67108864, 71), (134217728, 39), (268435456, 9), (536870912, 5), (1073741824, 83)
 ]
 
-/// Puts a set into Pillow's table, an entry being `count << 32 | colour`. False past the limit.
+/// Pillow's table of `mask + 1` entries, an entry being `count << 32 | colour`.
+///
+/// `getcolors(1 << 24)` asks for 32 million entries, and only visiting them would take longer than
+/// everything else. When few would be used, `slots` is not empty and says which of Pillow's slots each
+/// entry stands for, found through a hash of its own.
+priv struct ColorTable {
+    mask: u64
+    poly: u64
+    entries: Vec<u64>
+    slots: Vec<u32>
+}
+
+priv fn color_table(size: u64, colors: u64) -> ColorTable {
+    let poly: u64 = 0
+    for (n, p) in TABLE_SIZES { if n == size { poly = p } }
+    if size <= 1024 || size / 4 <= colors {
+        return ColorTable { mask: size - 1, poly, entries: Vec.filled<u64>(size, 0), slots: [] }
+    }
+    let n: u64 = 16
+    while n < colors * 2 { n *= 2 }
+    ColorTable { mask: size - 1, poly, entries: Vec.filled<u64>(n, 0), slots: Vec.filled<u32>(n, 0) }
+}
+
+/// Where the entry for Pillow's slot `i` is, or belongs.
+@inline(always) @overflow(wrap)
+priv fn place(t: ColorTable, i: u64) -> u64 {
+    if t.slots.is_empty() { return i }
+    let mask = t.slots.len() - 1
+    let at = color_hash(i.to_u32()) & mask
+    while t.entries[at] != 0 && t.slots[at].to_u64() != i { at = (at + 1) & mask }
+    at
+}
+
+/// Puts a set into the table the way Pillow would. False past the limit.
 @overflow(wrap)
-priv fn into_table(set: ColorSet, mut table: [u64], poly: u64, limit: u64, mut used: u64) -> bool {
-    let mask = table.len() - 1
+priv fn into_table(set: ColorSet, mut t: ColorTable, limit: u64, mut used: u64) -> bool {
+    let mask = t.mask
     for k in 0..set.colors.len() {
         let c = set.colors[k].to_u64()
         let count = set.counts[k].to_u64() << 32
@@ -84,59 +117,76 @@ priv fn into_table(set: ColorSet, mut table: [u64], poly: u64, limit: u64, mut u
         let step = (c ^ (c >> 3)) & mask
         if step == 0 { step = mask }
         loop {
-            let v = table[i]
+            let at = place(t, i)
+            let v = t.entries[at]
             if v == 0 {
                 if used == limit { return false }
                 used += 1
-                table[i] = count | c
+                t.entries[at] = count | c
+                if !t.slots.is_empty() { t.slots[at] = i.to_u32() }
                 break
             }
             if (v & 0xffff_ffff) == c {
-                table[i] = v + count
+                t.entries[at] = v + count
                 break
             }
             i = (i + step) & mask
             // The polynomials lack the top bit, so this keeps growing until a C `unsigned int` drops it.
             step = (step << 1) & 0xffff_ffff
-            if step > mask { step = step ^ poly }
+            if step > mask { step = step ^ t.poly }
         }
     }
     true
 }
 
-/// Fills `table`, which comes in zeroed, and packs its entries to the front in table order. The
-/// answer is how many there are, or `limit + 1` when there are more than `limit`.
-pub fn get_colors(src: [u8], mask: u32, limit: u64, mut table: [u64]) -> u64 needs { std.tasks.Tasks } {
-    let poly: u64 = 0
-    for (size, p) in TABLE_SIZES { if size == table.len() { poly = p } }
+/// Writes the colours to `out` as `count << 32 | colour`, in the order of a Pillow table with `size`
+/// entries. The answer is how many there are, or `limit + 1` when there are more than `limit`. `out`
+/// has room for `limit` or for every pixel.
+pub fn get_colors(src: [u8], mask: u32, limit: u64, size: u64, mut out: [u64]) -> u64 needs { std.tasks.Tasks } {
     // Most calls with a small limit run past it in the first few rows.
     let head = std.num.min(src.len(), 32768)
     let first = count_colors(src[0..head], mask, limit)
+    if first.over { return limit + 1 }
+    let rest = src[head..]
+    let step = turboimg.par.chunk_bytes(4096, (rest.len() + 4095) / 4096, 16, std.tasks.Tasks.width())
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at < rest.len() {
+        starts.push(at)
+        at += step
+    }
+    let sets = std.tasks.par_map_dynamic(starts.view_of(), 1) { from =>
+        count_colors(rest[from..std.num.min(rest.len(), from + step)], mask, limit)
+    }
+    let colors = first.colors.len()
+    for set in sets {
+        if set.over { return limit + 1 }
+        colors += set.colors.len()
+    }
+    let t = color_table(size, colors)
     let used: u64 = 0
-    if first.over || !into_table(first, mut table, poly, limit, mut used) { return limit + 1 }
-    if head < src.len() {
-        let rest = src[head..]
-        let step = turboimg.par.chunk_bytes(4096, (rest.len() + 4095) / 4096, 16, std.tasks.Tasks.width())
-        let starts: Vec<u64> = []
-        let at: u64 = 0
-        while at < rest.len() {
-            starts.push(at)
-            at += step
-        }
-        let sets = std.tasks.par_map_dynamic(starts.view_of(), 1) { from =>
-            count_colors(rest[from..std.num.min(rest.len(), from + step)], mask, limit)
-        }
-        for set in sets {
-            if set.over || !into_table(set, mut table, poly, limit, mut used) { return limit + 1 }
-        }
+    if !into_table(first, mut t, limit, mut used) { return limit + 1 }
+    for set in sets {
+        if !into_table(set, mut t, limit, mut used) { return limit + 1 }
     }
     let n: u64 = 0
-    for i in 0..table.len() {
-        let v = table[i]
-        if v != 0 {
-            table[n] = v
-            n += 1
+    if t.slots.is_empty() {
+        for v in t.entries {
+            if v != 0 {
+                out[n] = v
+                n += 1
+            }
         }
+        return n
+    }
+    let order: Vec<u64> = Vec.with_capacity(used)
+    for i in 0..t.entries.len() {
+        if t.entries[i] != 0 { order.push((t.slots[i].to_u64() << 32) | i) }
+    }
+    std.slice.sort_u64(mut order)
+    for o in order {
+        out[n] = t.entries[o & 0xffff_ffff]
+        n += 1
     }
     n
 }

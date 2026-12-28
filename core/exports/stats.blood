@@ -59,6 +59,14 @@ pub fn ti_histogram(
     turboimg.OK
 }
 
+/// Entropy in bits of a histogram, NaN when it is empty.
+@export("ti_entropy")
+pub fn ti_entropy(counts: [u32], mut out: [f64]) -> i32 {
+    if out.is_empty() { return turboimg.BAD_ARG }
+    out[0] = turboimg.ops.entropy(counts)
+    turboimg.OK
+}
+
 /// Smallest value of each byte position in `out[0..4]`, largest in `out[4..8]`.
 @export("ti_extrema_bytes")
 pub fn ti_extrema_bytes(src: [u8], care: u32, mut out: [u8]) -> i32 {
@@ -109,13 +117,13 @@ pub fn ti_projection(src: [u8], row: u64, h: u64, px: u64, mask: u32, mut xs: [u
     turboimg.OK
 }
 
-/// `table` is zeroed and as long as Pillow's would be. `out[0]` is the number of entries packed at its
-/// front, or `limit + 1`.
+/// `size` is the length Pillow's hash table would have, which decides the order. `out` needs room for
+/// `limit` colours or for every pixel, whichever is less; `found[0]` is how many there are, or `limit + 1`.
 @export("ti_getcolors")
-pub fn ti_getcolors(src: [u8], mask: u32, limit: u64, mut table: [u64], mut out: [u64]) -> i32 {
-    let n = table.len()
-    if n < 4 || n > 1073741824 || n & (n - 1) != 0 || limit >= n || src.len() % 4 != 0 || out.is_empty() { return turboimg.BAD_ARG }
-    out[0] = provide { std.tasks.PoolTasks } { turboimg.ops.get_colors(src, mask, limit, mut table) }
+pub fn ti_getcolors(src: [u8], mask: u32, limit: u64, size: u64, mut out: [u64], mut found: [u64]) -> i32 {
+    if size < 4 || size > 1073741824 || size & (size - 1) != 0 || limit >= size || src.len() % 4 != 0 || found.is_empty() { return turboimg.BAD_ARG }
+    if out.len() < std.num.min(limit, src.len() / 4) { return turboimg.BAD_ARG }
+    found[0] = provide { std.tasks.PoolTasks } { turboimg.ops.get_colors(src, mask, limit, size, mut out) }
     turboimg.OK
 }
 
