@@ -30,7 +30,7 @@ pub fn first_need(f: Frame, o: Options, extra: u64, width: u64, level: u32) -> N
     let pieces = pieces_in(rows * f.mcu_w, restart_every(o, f.mcu_w))
     let words = strips * (blocks * (if level == 0 { 12 } else { 27 }) + pieces * 3 + 6000)
     let n = Need { n: [0, 0, words, words * 12 + extra + HEADS] }
-    let tokens = strips * (blocks * (if level == 0 { 20 } else { 66 }) + pieces * 2 + 22_000)
+    let tokens = strips * (blocks * (if level == 0 { 22 } else { 74 }) + pieces * 2 + 22_000)
     if o.progressive { n.n[0] = tokens; n.n[1] = tokens * 6 } else if o.optimize { n.n[1] = tokens }
     n
 }
@@ -168,13 +168,36 @@ fn add_part(mut bits: [u64], mut n: u64, from: u64, len: u64) -> u64 {
     len
 }
 
+/// The tables made for one scan, and the most bits any strip of it takes.
+@derive(Copy)
+struct Book {
+    ok: bool,
+    codes: Codes,
+    specs: [turboimg.jpeg.HuffSpec; 4],
+    used: [bool; 4],
+    bits: u64,
+}
+
+fn bind(tokens: [u32], f: Frame, scan: Scan, r: TokenRoom, a: u64, strips: u64, mut b: Book) {
+    let two = f.n == 3 && f.planes[1].th == 1
+    for t in 0..4u32 {
+        b.used[t] = if scan.comp == ALL { scan.high == 0 && (t == 0 || (t == 1 && two)) } else { t == 2 + f.planes[scan.comp & 3].th }
+        if !b.used[t] { continue }
+        let (ok, spec) = best_table(add_counts(tokens, r, a, a + strips, t))
+        if !ok { b.ok = false; return }
+        b.specs[t] = spec
+        add_codes(mut b.codes, t, spec)
+    }
+    for u in a..a + strips { b.bits = std.num.max(b.bits, coded_bits(tokens[u * r.len..(u + 1) * r.len], b.codes)) }
+}
+
 fn progressive(src: [u8], f: Frame, o: Options, mut head: Vec<u8>, mut store: [u32], mut tokens: [u32], mut bits: [u64], mut bytes: [u8], mut need: Need)
     -> (i32, u64) needs { std.tasks.Tasks, turboimg.asm.Kernels } {
     let rows = strip_rows(f, std.tasks.Tasks.width(), 2)
     let strips = (f.mcu_h + rows - 1) / rows
     let s = Store { len: store.len() / strips, rows }
     // Every strip's index is as long as a full one's, so that blocks are found by arithmetic alone.
-    if s.len < store_head(f, rows) + 64 * f.per { return (turboimg.TOO_SMALL, 0) }
+    if s.len < store_head(f, rows) + 71 * f.per { return (turboimg.TOO_SMALL, 0) }
     std.tasks.par_for_chunks_mut(mut store[0..strips * s.len], s.len) { i, mut out =>
         store_strip(src, f, i * rows, std.num.min((i + 1) * rows, f.mcu_h), mut out)
     }
@@ -183,7 +206,7 @@ fn progressive(src: [u8], f: Frame, o: Options, mut head: Vec<u8>, mut store: [u
         if store[i * s.len] != 0 { return (turboimg.TOO_SMALL, 0) }
         for c in 0..f.n.to_u64() {
             let blocks = rows * f.mcu_w * (f.planes[c.to_u32()].h * f.planes[c.to_u32()].v).to_u64()
-            most = std.num.max(most, store[i * s.len + 1 + c].to_u64() * 3 + blocks * 5)
+            most = std.num.max(most, store[i * s.len + 1 + c].to_u64() * 2 + blocks * 5)
         }
     }
     most = std.num.max(most, rows * f.mcu_w * f.per)
@@ -207,37 +230,30 @@ fn progressive(src: [u8], f: Frame, o: Options, mut head: Vec<u8>, mut store: [u
         scan_strip(coefs, f, s, o, scans[i / strips], r, std.num.min(r + rows, f.mcu_h), tr, mut out)
     }
     for i in 0..units { if tokens[i * tr.len + 1] != 0 { return (turboimg.MALFORMED, 0) } }
-    let books = Vec.with_capacity<Codes>(scans.len())
+    let books = Vec.filled<Book>(scans.len(), Book { ok: true, codes: new_codes(), specs: [standard(0); 4], used: [false; 4], bits: 0 })
+    let done: [u32] = tokens
+    std.tasks.par_for_chunks_mut(mut books.slice_mut(0, scans.len()), 1) { i, mut out => bind(done, f, scans[i], tr, i * strips, strips, mut out[0]) }
     let ends = Vec.with_capacity<u64>(scans.len())
     let firsts = Vec.with_capacity<u64>(scans.len() + 1)
     let last_every: u64 = 0
     let longest: u64 = 0
+    let book = books.view_of()
     for i in 0..scans.len() {
-        let codes = new_codes()
         let scan = scans[i]
-        let a = i * strips
-        firsts.push(a)
-        for t in 0..4u32 {
-            let wanted = if scan.comp == ALL { scan.high == 0 && (t == 0 || (t == 1 && f.n == 3 && f.planes[1].th == 1)) } else { t == 2 + f.planes[scan.comp & 3].th }
-            if !wanted { continue }
-            let (ok, spec) = best_table(add_counts(tokens, tr, a, a + strips, t))
-            if !ok { return (turboimg.MALFORMED, 0) }
-            huffman(mut head, t, spec)
-            add_codes(mut codes, t, spec)
-        }
+        if !book[i].ok { return (turboimg.MALFORMED, 0) }
+        firsts.push(i * strips)
+        for t in 0..4u32 { if book[i].used[t] { huffman(mut head, t, book[i].specs[t]) } }
         let across = if scan.comp == ALL { f.mcu_w } else { f.planes[scan.comp & 3].wb }
         scan_head(mut head, f, .Some(scan), restart_every(o, across), mut last_every)
         ends.push(head.len())
-        for u in a..a + strips { longest = std.num.max(longest, coded_bits(tokens[u * tr.len..(u + 1) * tr.len], codes)) }
-        books.push(codes)
+        longest = std.num.max(longest, book[i].bits)
     }
     firsts.push(units)
     let room = BitRoom { len: room_for(longest, tr), pieces }
     need.n[2] = room.len * units
     if need.n[2] > bits.len() { return (turboimg.TOO_SMALL, 0) }
-    let book = books.view_of()
     std.tasks.par_for_chunks_mut(mut bits[0..units * room.len], room.len) { i, mut out =>
-        code_tokens(tokens[i * tr.len..(i + 1) * tr.len], book[i / strips], room, mut out)
+        code_tokens(done[i * tr.len..(i + 1) * tr.len], book[i / strips].codes, room, mut out)
     }
     assemble(head.view_of(), ends.view_of(), firsts.view_of(), room, mut bits, mut bytes, mut need)
 }

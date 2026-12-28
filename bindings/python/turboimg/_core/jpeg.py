@@ -28,7 +28,7 @@ class _Scratch:
     """Working memory, kept between calls. It comes from mmap because a decode reserves for the worst
     case and touches a fraction: pages nobody writes are never made."""
 
-    KEEP = 96 << 20
+    KEEP = 1 << 30
 
     def __init__(self):
         self._free = []

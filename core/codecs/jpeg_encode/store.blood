@@ -1,7 +1,9 @@
 /// All coefficients of an image, kept because a progressive file goes over them several times.
 ///
-/// Most are zero, so a block is a head, `average << 16 | n`, and n words `value << 16 | zigzag position`.
-/// Each task fills one region: a small header, the offset of every block, then the blocks.
+/// Most are zero, so a block is its average, three sets of zigzag positions, and the values that aren't zero,
+/// in order. The sets say which magnitudes are at least 1, 2 and 4. Those answer what a scan asks most (is
+/// there anything here for me?) without a look at the values. Each task fills one region: a small header, the
+/// offset of every block, then the blocks.
 namespace turboimg.jpeg_encode
 
 @derive(Copy)
@@ -37,7 +39,7 @@ pub fn store_strip(src: [u8], f: Frame, r0: u64, r1: u64, mut out: [u32]) needs 
         while m0 < f.mcu_w {
             let count = std.num.min(RUN, f.mcu_w - m0)
             blocks_run(src, f, r, m0, count, mut b)
-            if o + 64 * f.per * count > out.len() { out[0] = 1; return }
+            if o + 71 * f.per * count > out.len() { out[0] = 1; return }
             for c in 0..f.n {
                 let h = f.planes[c].h.to_u64()
                 let before = index + blocks_before(f, c)
@@ -57,20 +59,45 @@ pub fn store_strip(src: [u8], f: Frame, r0: u64, r1: u64, mut out: [u32]) needs 
     }
 }
 
+/// Words in front of a block's values: the average, then the three sets.
+const SETS_AT: u64 = 1
+pub const VALUES_AT: u64 = 7
+
 @inline(always)
 @overflow(wrap)
 fn store_block(blk: [i16], mask: u64, mut out: [u32], at: u64) -> u64 {
-    if blk.len() < 64 || at + 64 > out.len() { return at }
-    let left = mask & ~1u64
-    let o = at + 1
+    if blk.len() < 64 || at + 71 > out.len() { return at }
+    let some = mask & ~1u64
+    let left = some
+    let two: u64 = 0
+    let four: u64 = 0
+    let o = at + VALUES_AT
     while left != 0 {
-        let k = left.trailing_zeros().to_u32()
+        let k = left.trailing_zeros()
         left &= left - 1
-        if o < out.len() { out[o] = (blk[turboimg.jpeg.NATURAL[k & 127].to_u64() & 63].to_i32().to_u32() << 16) | k }
+        let v = blk[turboimg.jpeg.NATURAL[k & 127].to_u64() & 63].to_i32()
+        if o < out.len() { out[o] = v.to_u32() }
         o += 1
+        let a = (if v < 0 { -v } else { v }).to_u32()
+        two |= (if a >= 2 { 1u64 } else { 0u64 }) << k
+        four |= (if a >= 4 { 1u64 } else { 0u64 }) << k
     }
-    out[at] = (blk[0].to_i32().to_u32() << 16) | (o - at - 1).to_u32()
+    out[at] = blk[0].to_i32().to_u32()
+    out[at + SETS_AT] = some.to_u32()
+    out[at + SETS_AT + 1] = (some >> 32).to_u32()
+    out[at + SETS_AT + 2] = two.to_u32()
+    out[at + SETS_AT + 3] = (two >> 32).to_u32()
+    out[at + SETS_AT + 4] = four.to_u32()
+    out[at + SETS_AT + 5] = (four >> 32).to_u32()
     o
+}
+
+/// The positions in block `at` with magnitudes of at least `1 << level`; none for levels over 2.
+@inline(always)
+@overflow(wrap)
+pub fn set_of(part: [u32], at: u64, level: u64) -> u64 {
+    let i = at + SETS_AT + level * 2
+    part[i].to_u64() | (part[i + 1].to_u64() << 32)
 }
 
 /// Finds blocks of one component.
@@ -87,17 +114,9 @@ pub fn finder(f: Frame, s: Store, c: u32) -> Finder {
     Finder { s, before: BLOCKS_AT + blocks_before(f, c), row_step: f.mcu_w * f.per, across: f.mcu_w * f.planes[c].h.to_u64(), v: f.planes[c].v.to_u64() }
 }
 
-/// Where the offset of the first block in block row `row` is; the rest of the row follows.
+/// The region that holds block row `row`, and where in it the offsets of the row's blocks start.
 @inline(always)
-pub fn row_offsets(g: Finder, row: u64) -> u64 {
+pub fn find_row(g: Finder, row: u64) -> (u64, u64) {
     let r = row / g.v
-    r / g.s.rows * g.s.len + g.before + r % g.s.rows * g.row_step + row % g.v * g.across
-}
-
-/// The words of block `x` in a row whose offsets start at `offsets`: first word, and how many follow it.
-@inline(always)
-@overflow(wrap)
-pub fn block_words(store: [u32], g: Finder, offsets: u64, x: u64) -> [u32] {
-    let at = offsets / g.s.len * g.s.len + store[offsets + x].to_u64()
-    store[at..at + 1 + (store[at] & 0xffff).to_u64()]
+    (r / g.s.rows * g.s.len, g.before + r % g.s.rows * g.row_step + row % g.v * g.across)
 }
