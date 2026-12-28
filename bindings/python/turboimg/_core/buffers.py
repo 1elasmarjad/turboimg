@@ -10,6 +10,7 @@ from .native import lib
 
 _LIMIT = int(os.environ.get("TURBOIMG_POOL_MB", "256")) << 20
 _MIN_POOLED = 1 << 14
+_THREADS_PAY = 3 << 20  # below this, one core copies faster than others wake up
 _free: dict[int, list[tuple[bytearray, int]]] = {}
 _held = 0
 _lock = threading.Lock()
@@ -92,8 +93,18 @@ class Buffer:
                     _lock.release()
 
 
+def copy(to: int, ptr: int, n: int) -> None:
+    """memcpy, over several threads when that pays."""
+    if n < _THREADS_PAY:
+        ctypes.memmove(to, ptr, n)
+    else:
+        lib.ti_paste(0, 1, ptr, n, 4096, None, 0, 0, to, n, 4096, 4096, n // 4096)
+        done = n // 4096 * 4096
+        ctypes.memmove(to + done, ptr + done, n - done)
+
+
 def _clear(ptr: int, n: int) -> None:
-    if n < 1 << 18:
+    if n < _THREADS_PAY:
         ctypes.memset(ptr, 0, n)
     else:
         lib.ti_fill(0, 1, 0, None, 0, 0, ptr, n, 4096, 4096, n // 4096)

@@ -227,7 +227,7 @@ def new_arrow(mode: str, size, schema_capsule, array_capsule) -> ImagingCore:
     if not data:
         raise ValueError("Arrow Array, exactly 2 buffers required")
     im.buf.shares -= 1
-    im.buf = Buffer.borrowed(data + width * a.offset, im.nbytes, array_capsule)
+    im._switch(Buffer.borrowed(data + width * a.offset, im.nbytes, array_capsule))
     im.readonly = 1
     im.layout = storage.Layout(False, True)
     return im

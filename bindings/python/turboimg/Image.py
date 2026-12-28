@@ -810,12 +810,11 @@ class Image:
     def __array_interface__(self) -> dict[str, str | bytes | int | tuple[int, ...]]:
         # numpy array interface support
         new: dict[str, str | bytes | int | tuple[int, ...]] = {"version": 3}
-        if self.mode == "1":
-            # Binary images need to be extended from bits to bytes
-            # See: https://github.com/python-pillow/Pillow/issues/350
-            new["data"] = self.tobytes("raw", "L")
-        else:
-            new["data"] = self.tobytes()
+        self.load()
+        # The pixels themselves where numpy can read them as they are. A later write to the image
+        # leaves the array alone.
+        data = core.shared_bytes(self.im)
+        new["data"] = self.tobytes() if data is None else data
         new["shape"], new["typestr"] = _conv_type_shape(self)
         return new
 
@@ -1774,8 +1773,9 @@ class Image:
            this method returns a tuple.
         """
 
-        self.load()
-        return self.im.getpixel(tuple(xy))
+        if self.__class__ is not Image or self._im is None or self.palette:
+            self.load()
+        return self._im.getpixel(xy if xy.__class__ is tuple else tuple(xy))
 
     def getprojection(self) -> tuple[list[int], list[int]]:
         """
@@ -2210,7 +2210,13 @@ class Image:
         :param value: The pixel value.
         """
 
-        self._ensure_mutable()
+        if (
+            self.__class__ is not Image
+            or self.readonly
+            or self._im is None
+            or self.palette
+        ):
+            self._ensure_mutable()
 
         if (
             self.mode in ("P", "PA")

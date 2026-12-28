@@ -31,7 +31,8 @@ _word = struct.Struct("<I").unpack
 
 
 class Cells:
-    """A view of one image's pixels, `grid[x, y]`."""
+    """A view of one image's pixels, `grid[x, y]`. The image sets `grid` to None when it moves to
+    another buffer, so a held Cells never reads old memory."""
 
     __slots__ = ("buf", "grid")
 
@@ -47,7 +48,7 @@ class Cells:
 
 def cells(im) -> Cells:
     c = im.cells
-    if c is None or c.buf is not im.buf:
+    if c is None:
         c = im.cells = Cells(im)
     return c
 
@@ -183,19 +184,18 @@ def getink(im, color) -> int:
 class PixelAccess:
     """`im.load()[x, y]`. Every operation makes one, so building it must cost nothing."""
 
-    __slots__ = ("im", "readonly", "_buf", "_grid")
+    __slots__ = ("im", "readonly", "_cells")
+    _bands = 0
 
     def __init__(self, im, readonly=0):
-        self.im, self.readonly, self._buf = im, readonly, None
+        self.im, self.readonly, self._cells = im, readonly, None
 
     def __getitem__(self, xy):
         im = self.im
         value = _read(im, *_xy(im, xy))
-        self._bind(cells(im))
+        if im.bands == self._bands:
+            self._cells = cells(im)
         return value
-
-    def _bind(self, c) -> None:
-        pass
 
     def __setitem__(self, xy, color):
         if self.readonly:
@@ -203,109 +203,113 @@ class PixelAccess:
         im = self.im
         x, y = _position(im, *_xy(im, xy))
         _write(im, x, y, getink(im, color))
-        self._bind(cells(im))
+        if im.bands == self._bands:
+            self._cells = cells(im)
 
 
 _slow_get, _slow_set = PixelAccess.__getitem__, PixelAccess.__setitem__
+# In the classes below, whatever goes wrong on the quick path (no view yet, a position or a colour
+# that isn't plain integers in range) is left for the slow one to do or to report.
 
 
 class _OneBand(PixelAccess):
     __slots__ = ()
-
-    def _bind(self, c) -> None:
-        self._buf, self._grid = c.buf, c.grid
+    _bands = 1
 
     def __getitem__(self, xy):
-        if self._buf is self.im.buf:
-            try:
-                return self._grid[xy]
-            except Exception:  # noqa: BLE001, S110 - the slow path says what's wrong
-                pass
-        return _slow_get(self, xy)
+        try:
+            return self._cells.grid[xy]
+        except Exception:  # noqa: BLE001
+            return _slow_get(self, xy)
 
     def __setitem__(self, xy, color):
-        buf = self._buf
-        if buf is self.im.buf and buf.shares == 1 and not self.readonly:
-            try:
-                self._grid[xy] = color
+        try:
+            c = self._cells
+            if c.buf.shares == 1 and not self.readonly:
+                c.grid[xy] = color
                 return
-            except Exception:  # noqa: BLE001, S110
-                pass
+        except Exception:  # noqa: BLE001, S110
+            pass
         _slow_set(self, xy, color)
 
 
-def _setter(word):
+class _TwoBands(PixelAccess):
+    __slots__ = ()
+    _bands = 2
+
+    def __getitem__(self, xy):
+        try:
+            v = self._cells.grid[xy]
+        except Exception:  # noqa: BLE001
+            return _slow_get(self, xy)
+        return v & 255, v >> 24
+
     def __setitem__(self, xy, color):
-        buf = self._buf
-        if buf is self.im.buf and buf.shares == 1 and not self.readonly and color.__class__ is tuple:
-            try:
-                self._grid[xy] = word(*color)
+        try:
+            c = self._cells
+            if c.buf.shares == 1 and not self.readonly and color.__class__ is tuple:
+                v, a = color
+                (c.grid[xy],) = _word(_pack(v, v, v, a))
                 return
-            except Exception:  # noqa: BLE001, S110
-                pass
+        except Exception:  # noqa: BLE001, S110
+            pass
         _slow_set(self, xy, color)
 
-    return __setitem__
 
-
-class _Bands(PixelAccess):
-    """Several bands: the grid holds whole words."""
-
+class _ThreeBands(PixelAccess):
     __slots__ = ()
-
-    def _bind(self, c) -> None:
-        self._buf, self._grid = c.buf, c.grid
-
-
-class _TwoBands(_Bands):
-    __slots__ = ()
+    _bands = 3
 
     def __getitem__(self, xy):
-        if self._buf is self.im.buf:
-            try:
-                v = self._grid[xy]
-                return v & 255, v >> 24
-            except Exception:  # noqa: BLE001, S110
-                pass
-        return _slow_get(self, xy)
+        try:
+            v = self._cells.grid[xy]
+        except Exception:  # noqa: BLE001
+            return _slow_get(self, xy)
+        return v & 255, v >> 8 & 255, v >> 16 & 255
 
-    __setitem__ = _setter(lambda v, a: _word(_pack(v, v, v, a))[0])
+    def __setitem__(self, xy, color):
+        try:
+            c = self._cells
+            if c.buf.shares == 1 and not self.readonly and color.__class__ is tuple:
+                r, g, b = color
+                (c.grid[xy],) = _word(_pack(r, g, b, 255))
+                return
+        except Exception:  # noqa: BLE001, S110
+            pass
+        _slow_set(self, xy, color)
 
 
-class _ThreeBands(_Bands):
+class _FourBands(PixelAccess):
     __slots__ = ()
+    _bands = 4
 
     def __getitem__(self, xy):
-        if self._buf is self.im.buf:
-            try:
-                v = self._grid[xy]
-                return v & 255, v >> 8 & 255, v >> 16 & 255
-            except Exception:  # noqa: BLE001, S110
-                pass
-        return _slow_get(self, xy)
+        try:
+            v = self._cells.grid[xy]
+        except Exception:  # noqa: BLE001
+            return _slow_get(self, xy)
+        return v & 255, v >> 8 & 255, v >> 16 & 255, v >> 24
 
-    __setitem__ = _setter(lambda r, g, b, a=255: _word(_pack(r, g, b, a))[0])
-
-
-class _FourBands(_Bands):
-    __slots__ = ()
-
-    def __getitem__(self, xy):
-        if self._buf is self.im.buf:
-            try:
-                v = self._grid[xy]
-                return v & 255, v >> 8 & 255, v >> 16 & 255, v >> 24
-            except Exception:  # noqa: BLE001, S110
-                pass
-        return _slow_get(self, xy)
-
-    __setitem__ = _ThreeBands.__setitem__
+    def __setitem__(self, xy, color):
+        try:
+            c = self._cells
+            if c.buf.shares == 1 and not self.readonly and color.__class__ is tuple:
+                (c.grid[xy],) = _word(_pack(*color))
+                return
+        except Exception:  # noqa: BLE001, S110
+            pass
+        _slow_set(self, xy, color)
 
 
 _SPLIT = {
     2: lambda v: (v & 255, v >> 24),
     3: lambda v: (v & 255, v >> 8 & 255, v >> 16 & 255),
     4: lambda v: (v & 255, v >> 8 & 255, v >> 16 & 255, v >> 24),
+}
+_WORD = {
+    2: lambda v, a: _word(_pack(v, v, v, a))[0],
+    3: lambda r, g, b, a=255: _word(_pack(r, g, b, a))[0],
+    4: lambda r, g, b, a=255: _word(_pack(r, g, b, a))[0],
 }
 _KINDS = {2: _TwoBands, 3: _ThreeBands, 4: _FourBands}
 
@@ -317,23 +321,40 @@ def pixel_access(self, readonly=0) -> PixelAccess:
 
 
 def getpixel(self, *args):
+    try:
+        (xy,) = args
+        v = self.cells.grid[xy]
+        bands = self.bands
+        if bands == 3:
+            return v & 255, v >> 8 & 255, v >> 16 & 255
+        if bands == 1:
+            if self.mode != "I;16B":
+                return v
+        else:
+            return _SPLIT[bands](v)
+    except Exception:  # noqa: BLE001, S110
+        pass
     if len(args) != 1:
         raise TypeError("argument 1 must be sequence of length 2")
-    xy = args[0]
-    c = self.cells
-    if c is not None and c.buf is self.buf and self.mode != "I;16B":
-        try:
-            v = c.grid[xy]
-            return v if self.bands == 1 else _SPLIT[self.bands](v)
-        except Exception:  # noqa: BLE001, S110
-            pass
-    return _read(self, *_xy(self, xy))
+    return _read(self, *_xy(self, args[0]))
 
 
 def putpixel(self, xy, color) -> None:
-    if not isinstance(xy, tuple) or len(xy) != 2:
-        got = f"{len(xy)}" if isinstance(xy, tuple) else type(xy).__name__
-        raise TypeError(f"argument 1 must be {'sequence of length 2' if isinstance(xy, tuple) else '2-item tuple'}, not {got}")
+    try:
+        c = self.cells
+        if c.buf.shares == 1:
+            if self.bands > 1 and color.__class__ is tuple:
+                c.grid[xy] = _WORD[self.bands](*color)
+                return
+            if color.__class__ is int and self.mode != "I;16B":
+                c.grid[xy] = color
+                return
+    except Exception:  # noqa: BLE001, S110
+        pass
+    if not _is_sequence(xy) or isinstance(xy, (str, bytes, bytearray)):
+        raise TypeError(f"argument 1 must be 2-item tuple, not {type(xy).__name__}")
+    if len(xy) != 2:
+        raise TypeError(f"argument 1 must be {'tuple' if isinstance(xy, tuple) else 'sequence'} of length 2, not {len(xy)}")
     x, y = _position(self, _c_int(xy[0]), _c_int(xy[1]))
     _write(self, x, y, getink(self, color))
 
@@ -350,6 +371,12 @@ def shared_view(im) -> memoryview:
     holder = (ctypes.c_ubyte * n).from_address(im.buf.ptr)
     holder.lease = Lease(im.buf)
     return memoryview(holder).cast("B").toreadonly()
+
+
+def shared_bytes(im) -> memoryview | None:
+    """`shared_view`, if the image's memory is laid out just as `tobytes()` would write it (or, for
+    `1`, a byte a pixel)."""
+    return None if im.bands in (2, 3) else shared_view(im)
 
 
 def length(self) -> int:
@@ -370,8 +397,11 @@ def item(self, i: int):
 
 def iterate(self):
     view = shared_view(self)
+    if self.bands > 1:
+        # `zip` builds the tuples about 1.5 times as fast as `struct.iter_unpack`.
+        return zip(*(bytes(view[i::4]) for i in ((0, 3) if self.bands == 2 else range(self.bands))))
     if self.type == UINT8:
-        return iter(view) if self.pixelsize == 1 else struct.iter_unpack(_CODES[self.bands], view)
+        return iter(view)
     if self.mode == "I;16B":
         values = array("H", bytes(view))
         values.byteswap()
@@ -401,7 +431,8 @@ def _native_values(im, seq):
             if im.mode == "I;16B":
                 values.byteswap()
             return values
-        return array("i" if im.type == INT32 else "f", seq)
+        # Not floats: Pillow adds an offset of 0.0, which makes a plain zero of -0.0.
+        return array("i", seq) if im.type == INT32 else None
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -409,10 +440,10 @@ def _native_values(im, seq):
 def _tuples(im, seq):
     """The same for a list of colour tuples that all have the same length."""
     bands = im.bands
-    kinds = set(map(type, seq))
-    if kinds != {tuple}:
+    try:
+        sizes = set(map(tuple.__len__, seq))
+    except TypeError:  # not all tuples
         return None
-    sizes = set(map(len, seq))
     if sizes != {bands} and not (sizes == {4} and bands == 3):
         return None
     try:
@@ -454,22 +485,29 @@ def putdata(self, data, scale: float = 1.0, offset: float = 0.0) -> None:
             return
         _put_inks(self, seq)
         return
-    ready = _native_values(self, seq) if plain else None
-    if ready is not None:
-        _store(self, ready, len(seq))
-        return
+    if plain or self.pixelsize == 1:
+        ready = _native_values(self, seq)
+        if ready is not None:
+            if not plain:
+                table = bytearray(256)
+                _put_doubles(0, scale, offset, array("d", range(256)), Pinned(table).ptr, 256)
+                ready = ready.translate(table)
+            _store(self, ready, len(seq))
+            return
     failed = None
     try:
         values = array("d", seq)
     except Exception:  # noqa: BLE001
         values, failed = _numbers_until_error(seq)
-    if self.type != UINT8 and self.type != I16 and not plain or self.pixelsize < 4 and not plain:
-        values = array("d", [v * scale + offset for v in values])
     if values:
-        address, n = values.buffer_info()
-        check(lib.ti_put_numbers(self.type | (self.mode == "I;16B") << 4, address, n * 8, self.wptr(), self.nbytes))
+        _put_doubles(self.type | (self.mode == "I;16B") << 4, scale, offset, values, self.wptr(), self.nbytes)
     if failed is not None:
         raise failed
+
+
+def _put_doubles(kind: int, scale: float, offset: float, values: array, to: int, room: int) -> None:
+    address, n = values.buffer_info()
+    check(lib.ti_put_numbers(kind, scale, offset, address, n * 8, to, room))
 
 
 def _numbers_until_error(seq):
@@ -516,6 +554,7 @@ def _put_string(im, data: bytes, scale: float, offset: float, room: int) -> None
 
 
 def install(cls, module) -> None:
+    module.shared_bytes = shared_bytes
     from . import foreign, palettes, paste, storage
 
     cls.pixel_access, cls.getpixel, cls.putpixel, cls.putdata = pixel_access, getpixel, putpixel, putdata

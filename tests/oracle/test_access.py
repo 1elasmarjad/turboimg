@@ -65,6 +65,8 @@ def test_write(mode):
     assert whole(kept) == before
     for xy in SPOTS:
         attempt(lambda: put(pa, xy, 1), lambda: put(pb, xy, 1))
+        attempt(lambda: a.im.putpixel(xy, 7), lambda: b.im.putpixel(xy, 7))
+        attempt(lambda: a.putpixel(xy, 9), lambda: b.putpixel(xy, 9))
     assert whole(a.im) == whole(b.im)
     ra, rb = a.im.pixel_access(1), b.im.pixel_access(1)
     attempt(lambda: put(ra, (0, 0), 1), lambda: put(rb, (0, 0), 1))
@@ -119,7 +121,7 @@ def test_putdata(mode):
     wide = [tuple(r) for r in rng.integers(-9, 300, (n, max(bands, 2))).tolist()]
     datas = [
         ints, small, small[:9], tuple(small), bytes(small), bytes(small[:11]), bytearray(small), [v + 0.7 for v in small],
-        [v * 1e9 for v in ints], [float("nan"), float("inf"), -float("inf")], small[:5] + ["x"] + small[:3], small[:5] + [(1, 2)],
+        [v * 1e9 for v in ints], [float("nan"), float("inf"), -float("inf"), -0.0], small[:5] + ["x"] + small[:3], small[:5] + [(1, 2)],
         tuples, wide, tuples[:6] + [(1,)], tuples[:3] + [5, 6], [], (), b"", 5, None, {1: 2}, small * 2, bytes(small * 2),
         np.array(small, np.uint8), np.array(ints, np.int32), np.array(small, np.float32), array.array("i", ints), range(n),
         [t + (9,) for t in tuples], [True, False], "abc", [(1, 2, 3, 4)] * 4, [(1, 2, 3)] * 4,

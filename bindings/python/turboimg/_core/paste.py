@@ -300,7 +300,8 @@ def setalpha(self) -> None:
     if self.mode not in ("RGB", "RGBX"):
         raise ValueError("image has wrong mode")
     _constant_band(self, 3, 255)
-    self.mode, self.bands, self.cells = "RGBA", 4, None
+    self.mode, self.bands = "RGBA", 4
+    self._switch(self.buf)
 
 
 def _first_bytes(band) -> Buffer:

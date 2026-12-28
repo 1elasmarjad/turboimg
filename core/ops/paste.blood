@@ -5,12 +5,21 @@ namespace turboimg.ops
 /// A rectangle of rows inside a larger raster: bytes from its first pixel to its last.
 pub fn span(stride: u64, row: u64, h: u64) -> u64 { if h == 0 { 0 } else { (h - 1) * stride + row } }
 
+/// Below this many bytes one core copies faster than others wake up.
+const COPY_ALONE: u64 = 3 << 20
+
+/// Rows per chunk for work that costs `cost` a byte, where 1 is a plain copy or fill.
+priv fn rows_to_share(row: u64, h: u64, cost: u64) -> u64 needs { std.tasks.Tasks } {
+    if cost == 1 && row * h < COPY_ALONE { return h }
+    turboimg.par.rows_per_chunk(row, h, cost, std.tasks.Tasks.width())
+}
+
 /// Combines `h` rows of `w` pixels of `px` bytes from `src` into `dst`. `kind` is a `MASK_*`.
 pub fn paste(kind: u32, px: u64, src: [u8], src_stride: u64, mask: [u8], mask_stride: u64, mut dst: [u8], dst_stride: u64, w: u64, h: u64) needs { std.tasks.Tasks } {
     let row = w * px
     let mrow = w * turboimg.ops.mask_step(kind)
     let cost: u64 = if kind == MASK_NONE { 1 } else { 3 }
-    let rows_each = turboimg.par.rows_per_chunk(row, h, cost, std.tasks.Tasks.width())
+    let rows_each = rows_to_share(row, h, cost)
     std.tasks.par_for_chunks_mut(mut dst[0..span(dst_stride, row, h)], rows_each * dst_stride) { i, mut band =>
         let y0 = i * rows_each
         let rows = (band.len() + dst_stride - row) / dst_stride
@@ -55,7 +64,7 @@ pub fn fill_run(mut d: [u8], word: u32) {
 pub fn fill(kind: u32, px: u64, word: u32, mask: [u8], mask_stride: u64, mut dst: [u8], dst_stride: u64, w: u64, h: u64) needs { std.tasks.Tasks } {
     let row = w * px
     let cost: u64 = if kind == MASK_NONE { 1 } else { 3 }
-    let rows_each = turboimg.par.rows_per_chunk(row, h, cost, std.tasks.Tasks.width())
+    let rows_each = rows_to_share(row, h, cost)
     std.tasks.par_for_chunks_mut(mut dst[0..span(dst_stride, row, h)], rows_each * dst_stride) { i, mut band =>
         let y0 = i * rows_each
         let rows = (band.len() + dst_stride - row) / dst_stride

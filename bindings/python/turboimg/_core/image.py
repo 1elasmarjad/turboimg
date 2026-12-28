@@ -13,7 +13,7 @@ import ctypes
 from operator import index
 
 from . import storage
-from .buffers import Buffer
+from .buffers import Buffer, copy
 
 UINT8, INT32, FLOAT32, I16 = 0, 1, 2, 3
 # mode -> (type, bands, bytes per pixel)
@@ -89,25 +89,31 @@ class ImagingCore:
         buf = self.buf
         if buf.shares > 1:
             new = Buffer(self.nbytes)
-            ctypes.memmove(new.ptr, buf.ptr, self.nbytes)
+            copy(new.ptr, buf.ptr, self.nbytes)
             buf.shares -= 1
-            self.buf, self.cells = new, None
+            self._switch(new)
             return new.ptr
         return buf.ptr
+
+    def _switch(self, buf: Buffer) -> None:
+        """The only way to change `buf`: whoever holds views of the old one must let go."""
+        self.buf = buf
+        if self.cells is not None:
+            self.cells.grid = self.cells = None
 
     def overwrite(self) -> int:
         """`wptr` for a caller about to write every pixel: a shared buffer is dropped, not copied."""
         buf = self.buf
         if buf.shares > 1:
             buf.shares -= 1
-            self.buf, self.cells = Buffer(self.nbytes), None
+            self._switch(Buffer(self.nbytes))
         return self.buf.ptr
 
     def adopt(self, buf: Buffer) -> None:
         """Takes on another image's pixels, shared until either side writes."""
         buf.shares += 1
         self.buf.shares -= 1
-        self.buf, self.cells = buf, None
+        self._switch(buf)
 
     def like(self, mode: str | None = None, size: tuple[int, int] | None = None) -> ImagingCore:
         """A new image to write a result into. Its pixels start undefined."""
@@ -127,7 +133,7 @@ class ImagingCore:
         buf = self.buf
         if not buf.stable:  # someone else's memory can change under us
             new = self.like()
-            ctypes.memmove(new.buf.ptr, buf.ptr, self.nbytes)
+            copy(new.buf.ptr, buf.ptr, self.nbytes)
         else:
             buf.shares += 1
             new = ImagingCore(self.mode, self.size, buf=buf)
