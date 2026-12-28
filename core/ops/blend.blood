@@ -22,7 +22,7 @@ priv fn halve_run(mut d: [u8], a: [u8], b: [u8]) {
 }
 
 pub fn blend(a: [u8], b: [u8], alpha: f32, stride: u64, h: u64, mut dst: [u8]) needs { std.tasks.Tasks } {
-    let step = turboimg.par.chunk_bytes(stride, h, 2, std.tasks.Tasks.width())
+    let step = turboimg.par.chunk_bytes(stride, h, if alpha == 0.5 { 1 } else { 6 }, std.tasks.Tasks.width())
     std.tasks.par_for_chunks_mut(mut dst[0..stride * h], step) { i, mut band =>
         let from = i * step
         let x = a[from..from + band.len()]
@@ -161,7 +161,7 @@ priv fn put32(mut b: [u8], i: u64, v: u32) {
 }
 
 pub fn alpha_composite(dst: [u8], src: [u8], stride: u64, h: u64, mut out: [u8]) needs { std.tasks.Tasks } {
-    let step = turboimg.par.chunk_bytes(stride, h, 3, std.tasks.Tasks.width())
+    let step = turboimg.par.chunk_bytes(stride, h, 6, std.tasks.Tasks.width())
     std.tasks.par_for_chunks_mut(mut out[0..stride * h], step) { i, mut band =>
         let from = i * step
         over_run(mut band, dst[from..from + band.len()], src[from..from + band.len()])

@@ -197,11 +197,20 @@ priv fn chop_run(c: ChopArgs, mut d: [u8], a: [u8], b: [u8]) {
     }
 }
 
+/// How many copies' worth of time a byte takes, for `turboimg.par`.
+priv fn chop_cost(c: ChopArgs) -> u64 {
+    match c.op {
+        CHOP_ADD | CHOP_SUBTRACT => if c.scale == 1.0 { 2 } else { 8 }
+        CHOP_MULTIPLY | CHOP_SCREEN | CHOP_SOFT_LIGHT | CHOP_HARD_LIGHT | CHOP_OVERLAY => 4
+        _ => 1
+    }
+}
+
 /// Runs one operation over two images. The caller has checked that every row is inside its slice.
 pub fn chop(c: ChopArgs, p: Pair, a: [u8], b: [u8], mut dst: [u8]) needs { std.tasks.Tasks } {
     if p.row == 0 || p.h == 0 { return }
     let packed = p.a_stride == p.row && p.b_stride == p.row
-    let step = turboimg.par.chunk_bytes(p.row, p.h, 1, std.tasks.Tasks.width())
+    let step = turboimg.par.chunk_bytes(p.row, p.h, chop_cost(c), std.tasks.Tasks.width())
     std.tasks.par_for_chunks_mut(mut dst[0..p.row * p.h], step) { i, mut band =>
         let from = i * step
         if packed {
