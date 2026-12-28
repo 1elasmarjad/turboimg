@@ -204,8 +204,7 @@ class GifImageFile(ImageFile.ImageFile):
         if self.__offset:
             # backup to last frame
             self.fp.seek(self.__offset)
-            while self.data():
-                pass
+            animation.skip_blocks(self.fp)
             self.__offset = 0
 
         s = self.fp.read(1)
@@ -494,6 +493,13 @@ class GifImageFile(ImageFile.ImageFile):
 
             self._prev_im = expanded_im
             assert self._prev_im is not None
+        assert self.dispose_extent is not None
+        if animation.draw(
+            self._prev_im, self.im, self.dispose_extent, self._frame_transparency
+        ):
+            self.im = self._prev_im
+            self._mode = self.im.mode
+            return
         if self._frame_transparency is not None:
             if self.mode == "L":
                 frame_im = self.im.convert_transparent("LA", self._frame_transparency)
@@ -503,7 +509,6 @@ class GifImageFile(ImageFile.ImageFile):
         else:
             frame_im = self.im.convert("RGB")
 
-        assert self.dispose_extent is not None
         frame_im = self._crop(frame_im, self.dispose_extent)
 
         self.im = self._prev_im

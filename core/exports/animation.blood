@@ -72,3 +72,31 @@ pub fn ti_gif_encode_batch(src: [u8], jobs: [u64], mut out: [u8], mut ends: [u64
     }
     if at <= out.len() { turboimg.OK } else { turboimg.TOO_SMALL }
 }
+
+/// Draws a box of an index image over a 4-byte-a-pixel canvas of the same size. `clear` pixels keep the
+/// canvas; 256 means there is none.
+@export("ti_frame_draw")
+pub fn ti_frame_draw(src: [u8], w: u64, h: u64, x0: u64, y0: u64, x1: u64, y1: u64, lut: [u32], clear: u32, mut canvas: [u8]) -> i32 {
+    if x0 >= x1 || y0 >= y1 || x1 > w || y1 > h || w > 1 << 29 || h > 1 << 31 || lut.len() < 256 { return turboimg.BAD_ARG }
+    if src.len() < w * h || canvas.len() < w * h * 4 { return turboimg.BAD_ARG }
+    let table = [0u32; 256]
+    for i in 0..256 { table[i] = lut[i] }
+    provide { std.tasks.PoolTasks } {
+        turboimg.animation.draw_frame(src, w, turboimg.animation.Box { x0, y0, x1, y1 }, table, clear, mut canvas)
+    }
+    turboimg.OK
+}
+
+/// Walks GIF sub-blocks from the start of `data`. Returns the offset just past the empty block that ends
+/// them, or minus one minus the offset of the first block that isn't all there.
+@export("ti_gif_skip")
+pub fn ti_gif_skip(data: [u8]) -> i64 {
+    let at: u64 = 0
+    while at < data.len() {
+        let n = data[at].to_u64()
+        if n == 0 { return (at + 1).to_i64() }
+        if at + 1 + n > data.len() { break }
+        at += n + 1
+    }
+    -1 - at.to_i64()
+}

@@ -110,3 +110,43 @@ def map_frames(fn, frames):
 
     with ThreadPoolExecutor(min(len(frames), os.cpu_count() or 1)) as pool:
         return list(pool.map(fn, frames))
+
+
+def draw(canvas, frame, box, clear):
+    """Paints the box of an `L` or `P` frame onto an RGB or RGBA canvas, in place. False when the two
+    don't fit that description."""
+    if canvas.pixelsize != 4 or canvas.mode not in ("RGB", "RGBA") or frame.mode not in ("L", "P"):
+        return False
+    if canvas.size != frame.size or (clear is not None and not 0 <= clear < 256):
+        return False
+    if frame.palette is not None:
+        lut = (ctypes.c_uint32 * 256).from_buffer_copy(frame.palette.data)
+        for i in range(256):
+            lut[i] |= 0xFF000000
+    else:
+        lut = _GREY
+    x0, y0, x1, y1 = box
+    check(lib.ti_frame_draw(
+        frame.buf.ptr, frame.nbytes, frame.xsize, frame.ysize, x0, y0, x1, y1, lut, 256,
+        256 if clear is None else clear, canvas.wptr(), canvas.nbytes))
+    return True
+
+
+_GREY = (ctypes.c_uint32 * 256)(*(i * 0x10101 | 0xFF000000 for i in range(256)))
+
+
+def skip_blocks(fp):
+    """Moves `fp` past the sub-blocks it is at, as reading them one by one would."""
+    start, size = fp.tell(), 1 << 12
+    held = b""
+    while True:
+        more = fp.read(size)
+        held += more
+        n = lib.ti_gif_skip(held, len(held))
+        if n >= 0:
+            fp.seek(start + n)
+            return
+        if len(more) < size:
+            return  # the file ends first; so does reading block by block
+        start, held = start - 1 - n, held[-1 - n:]
+        size = min(size * 4, 1 << 20)
