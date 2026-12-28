@@ -43,7 +43,7 @@ priv fn mirror_row(src: [u8], px: u64, mut dst: [u8]) {
 /// Copies rows, mirrored if `across`, bottom row first if `down`.
 priv fn flip(src: [u8], w: u64, h: u64, px: u64, across: bool, down: bool, mut dst: [u8]) needs { std.tasks.Tasks } {
     let stride = w * px
-    let step = turboimg.par.chunk_bytes(stride, h, if across { 2 } else { 1 }, std.tasks.Tasks.width())
+    let step = std.num.max(1, stride * rows_each(h, stride * h / 20, 3, std.tasks.Tasks.width()))
     std.tasks.par_for_chunks_mut(mut dst[0..stride * h], step) { c, mut band =>
         let first = c * step / stride
         for i in 0..band.len() / stride {
@@ -203,7 +203,7 @@ pub fn transpose(src: [u8], w: u64, h: u64, px: u64, op: u32, mut dst: [u8]) nee
     }
     let t = Turn { w, h, right: op == ROTATE_90 || op == TRANSVERSE, up: op == ROTATE_270 || op == TRANSVERSE }
     let pitch = h * px
-    let rows = (turboimg.par.rows_per_chunk(pitch, w, 2, std.tasks.Tasks.width()) + 15) / 16 * 16
+    let rows = (rows_each(w, pitch * w / 12, 3, std.tasks.Tasks.width()) + 15) / 16 * 16
     std.tasks.par_for_chunks_mut(mut dst[0..pitch * w], rows * pitch) { c, mut band =>
         if px == 4 { turn_band(src, t, 4, c * rows, mut band) }
         else if px == 2 { turn_band(src, t, 2, c * rows, mut band) }

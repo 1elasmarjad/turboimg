@@ -342,7 +342,7 @@ pub fn reduce_bytes(src: [u8], r: Reduction, px: u64, keep: u32, mut dst: [u8]) 
     let full = r.box_h / r.ys
     let origin = r.top * stride + r.left * px
     let (xs, ys, tall) = (r.xs, r.ys, r.box_h)
-    let cost = r.box_h * r.box_w * px / 24 + out_h * out_w / 4
+    let cost = r.box_h * r.box_w * px / 36 + out_h * out_w / 8
     let rows = rows_each(out_h, cost, 3, std.tasks.Tasks.width())
     std.tasks.par_for_chunks_mut(mut dst[0..pitch * out_h], rows * pitch) { c, mut band =>
         for i in 0..band.len() / pitch {

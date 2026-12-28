@@ -9,12 +9,13 @@
 /// - two passes over a shared scratch image, for strong downscales, where strips would repeat too much.
 namespace turboimg.geo
 
-/// Rows per parallel chunk for about `cost` nanoseconds of work on one core. A chunk below ~8 us isn't
-/// worth waking a thread for. `parts` is how many chunks each thread should get.
+/// Rows per parallel chunk for about `cost` nanoseconds of work on one core. Below ~150 us one thread
+/// finishes first: workers that have gone to sleep take that long to be up and running, which a loop
+/// over the same call doesn't show. `parts` is how many chunks each thread should get.
 pub fn rows_each(rows: u64, cost: u64, parts: u64, width: u64) -> u64 {
     if rows == 0 { return 1 }
-    if width <= 1 || cost < 24_000 { return rows }
-    let chunks = std.num.min(width * parts, cost / 8_000 + 1)
+    if width <= 1 || cost < 150_000 { return rows }
+    let chunks = std.num.min(width * parts, cost / 16_000 + 1)
     std.num.max(1, (rows + chunks - 1) / chunks)
 }
 
