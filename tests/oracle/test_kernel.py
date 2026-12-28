@@ -4,8 +4,8 @@ import random
 import PIL.ImageFilter
 import pytest
 import turboimg.ImageFilter
-from parity import SIZES, both
-from test_blur import check, core
+from parity import SIZES
+from test_blur import check
 
 MODES = ("1", "L", "I", "I;16", "I;16B", "LA", "La", "PA", "RGB", "RGBA", "RGBX", "RGBa", "CMYK", "YCbCr", "LAB", "HSV")
 BUILTIN = ("BLUR", "CONTOUR", "DETAIL", "EDGE_ENHANCE", "EDGE_ENHANCE_MORE", "EMBOSS", "FIND_EDGES", "SHARPEN", "SMOOTH",

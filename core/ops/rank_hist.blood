@@ -98,7 +98,7 @@ priv struct Columns {
 }
 
 @inline(always) @overflow(wrap)
-priv fn bump(mut counts: [u8], at: u64, by: u16) {
+priv fn count_bin(mut counts: [u8], at: u64, by: u16) {
     std.bytes.store_u16_le_slice(mut counts, at, std.bytes.load_u16_le(counts, at) + by)
 }
 
@@ -115,8 +115,8 @@ priv fn Columns.count_row(mut c: Columns, row: [u8], v: Windows, first: u64, cha
 @inline(always)
 priv fn Columns.count_pixel(mut c: Columns, x: u64, value: u8, by: u16) {
     let p = value.to_u64()
-    bump(mut c.coarse, (x * 16 + (p >> 4)) * 2, by)
-    bump(mut c.fine, (((p >> 4) * c.count + x) * 16 + (p & 15)) * 2, by)
+    count_bin(mut c.coarse, (x * 16 + (p >> 4)) * 2, by)
+    count_bin(mut c.fine, (((p >> 4) * c.count + x) * 16 + (p & 15)) * 2, by)
 }
 
 /// Rows `y0..` of any rank for 8-bit channels.

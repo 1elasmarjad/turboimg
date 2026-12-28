@@ -8,7 +8,7 @@ import pytest
 import turboimg.Image
 import turboimg.ImageFilter
 from parity import SIZES, both, same
-from test_blur import check, core
+from test_blur import check
 
 BYTE_MODES = ("1", "L", "LA", "La", "RGB", "RGBA", "RGBX", "RGBa", "CMYK", "YCbCr", "LAB", "HSV")
 SHAPES = SIZES[:-1] + ((1, 40), (40, 1), (2, 3), (8, 9), (9, 8), (31, 5), (32, 6), (33, 7), (257, 8), (300, 90))
