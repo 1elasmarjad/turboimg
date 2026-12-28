@@ -41,7 +41,7 @@ pub fn ti_jpeg_decode(src: [u8], space: u32, out: u32, scale: u32, fancy: u32, w
         let (st2, p) = turboimg.jpeg.make_plan(h, space, out, scale, fancy != 0)
         if st2 != turboimg.OK { return st2 }
         if p.w > w || p.w * p.px > stride || p.h > rows { return turboimg.MALFORMED }
-        return provide { std.tasks.PoolTasks } {
+        return provide { std.tasks.PoolTasks, turboimg.asm.Kernels } {
             let s = turboimg.jpeg.new_sparse()
             if turboimg.jpeg.fast_image(src, mut h, mut words, mut s) {
                 turboimg.jpeg.render_sparse(words, s, h, p, p.h, stride, mut dst)
@@ -62,4 +62,26 @@ pub fn ti_jpeg_decode(src: [u8], space: u32, out: u32, scale: u32, fancy: u32, w
     if ready == 0 { return st }
     provide { std.tasks.PoolTasks } { turboimg.jpeg.render_dense(coefs[0..h.blocks * 64], h, p, std.num.min(ready, p.h), stride, mut dst) }
     if p.h < rows { turboimg.TRUNCATED } else { st }
+}
+
+// TEMPORARY: entropy stage alone.
+@export("ti_jpeg_dbg")
+pub fn ti_jpeg_dbg(src: [u8], mut words: [u32], mut info: [u64]) -> i32 {
+    let h = turboimg.jpeg.new_header()
+    let st = turboimg.jpeg.read_markers(src, mut h)
+    st = turboimg.jpeg.setup(mut h)
+    st = turboimg.jpeg.start_scan(mut h)
+    provide { std.tasks.PoolTasks } {
+        let s = turboimg.jpeg.new_sparse()
+        let ok = turboimg.jpeg.fast_image(src, mut h, mut words, mut s)
+        info[0] = s.pieces.len()
+        info[1] = if ok { 1 } else { 0 }
+        let bad: u64 = 0
+        let rec: u64 = 0
+        for i in 1..s.pieces.len() { if s.pieces[i].rec == 0 { bad += 1 } else { rec += s.pieces[i].rec } }
+        info[2] = bad
+        info[3] = rec
+        info[4] = s.r.len
+    }
+    1
 }

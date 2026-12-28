@@ -1,0 +1,10 @@
+/// Hand-written kernels under this folder, for loops where LLVM's output stays clearly bad.
+///
+/// Callers check every bound first: these functions trust their arguments. Each one has a Blood twin that
+/// gives identical results; elsewhere than on x86-64 the kernel returns 0 and the caller runs the twin.
+namespace turboimg.asm
+
+pub shareable extern service Kernels {
+    fn idct_full(@ptr blks: [i16], @ptr from: [u64], @ptr at: [u64], @ptr stride: [u64], pairs: u64, @ptr mut dst: [u8]) -> u64 = "ti_x86_idct_full";
+    fn idct_corner(@ptr blks: [i16], @ptr from: [u64], @ptr at: [u64], @ptr stride: [u64], pairs: u64, @ptr mut dst: [u8]) -> u64 = "ti_x86_idct_corner";
+}
