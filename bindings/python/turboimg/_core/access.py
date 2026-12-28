@@ -18,7 +18,7 @@ from operator import index
 
 from .buffers import Buffer, Lease
 from .image import FLOAT32, I16, INT32, UINT8
-from .native import check, lib
+from .native import check, connector, lib
 from .pointers import Pinned, PyBufferStruct
 from .raw import find_packer
 
@@ -193,7 +193,7 @@ class PixelAccess:
 
     def __getitem__(self, xy):
         im = self.im
-        value = _read(im, *_xy(im, xy))
+        value = _read_at(im, xy)
         if im.bands == self._bands:
             self._cells = cells(im)
         return value
@@ -202,8 +202,7 @@ class PixelAccess:
         if self.readonly:
             raise ValueError("image is readonly")
         im = self.im
-        x, y = _position(im, *_xy(im, xy))
-        _write(im, x, y, getink(im, color))
+        _write_at(im, xy, color)
         if im.bands == self._bands:
             self._cells = cells(im)
 
@@ -310,7 +309,18 @@ _SPLIT = {
 _KINDS = {2: _TwoBands, 3: _ThreeBands, 4: _FourBands}
 
 
+def _read_at(im, xy):
+    return _read(im, *_xy(im, xy))
+
+
+def _write_at(im, xy, color) -> None:
+    x, y = _position(im, *_xy(im, xy))
+    _write(im, x, y, getink(im, color))
+
+
 def pixel_access(self, readonly=0) -> PixelAccess:
+    if connector is not None:
+        return connector.PixelAccess(self, readonly, _read_at, _write_at)
     if self.bands > 1:
         return _KINDS[self.bands](self, readonly)
     return (PixelAccess if self.mode == "I;16B" else _OneBand)(self, readonly)
@@ -493,6 +503,11 @@ def putdata(self, data, scale: float = 1.0, offset: float = 0.0) -> None:
     if not seq:
         return
     plain = scale == 1.0 and offset == 0.0
+    if connector is not None and plain and not self.swapped:
+        kind = self.bands if self.type == UINT8 else {I16: 5, INT32: 6, FLOAT32: 7}[self.type]
+        done = connector.store(seq, self.wptr(), len(seq), kind)
+        if done == len(seq):
+            return
     if self.type == UINT8 and self.bands > 1:
         ready = _tuples(self, seq)
         if ready is not None:

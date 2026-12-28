@@ -1,0 +1,169 @@
+/// `ImagingBlend` and `ImagingAlphaComposite`, bit for bit.
+namespace turboimg.ops
+
+// --- blend ---------------------------------------------------------------------------------------
+
+/// `(UINT8)(a + alpha * (b - a))`, clipped. Pillow only clips when it extrapolates, but inside
+/// [0, 1] nothing leaves the byte range, so one loop serves both. NaN comes out as 0, as it does in C.
+@inline(always)
+priv fn mix_bytes(a: u8, b: u8, alpha: f32) -> u8 {
+    trunc_byte(a.to_f32() + alpha * b.to_i32().wrapping_sub(a.to_i32()).to_f32())
+}
+
+@inline(never)
+priv fn mix_run(mut d: [u8], a: [u8], b: [u8], alpha: f32) {
+    zip_bytes(mut d, a, b, { x, y => mix_bytes(x, y, alpha) })
+}
+
+/// Half and half needs no floats: `(a + b) >> 1` is what the f32 sum truncates to.
+@inline(never)
+priv fn halve_run(mut d: [u8], a: [u8], b: [u8]) {
+    zip_bytes(mut d, a, b, { x, y => ((x.to_u16().wrapping_add(y.to_u16())) >> 1).to_u8() })
+}
+
+pub fn blend_images(a: [u8], b: [u8], alpha: f32, stride: u64, h: u64, mut dst: [u8]) needs { std.tasks.Tasks } {
+    let step = turboimg.par.chunk_bytes(stride, h, if alpha == 0.5 { 1 } else { 6 }, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst[0..stride * h], step) { i, mut band =>
+        let from = i * step
+        let x = a[from..from + band.len()]
+        let y = b[from..from + band.len()]
+        if alpha == 0.5 { halve_run(mut band, x, y) } else { mix_run(mut band, x, y, alpha) }
+    }
+}
+
+// --- alpha composite -----------------------------------------------------------------------------
+
+/// One pixel, straight from `AlphaComposite.c`. `s` and `d` hold R in the low byte and alpha in the high.
+@inline(always) @overflow(wrap)
+priv fn over_pixel(s: u32, d: u32) -> u32 {
+    let sa = s >> 24
+    if sa == 0 { return d }
+    let out = sa * 255 + (d >> 24) * (255 - sa)
+    let c1 = sa * 8323200 / out
+    let c2 = 32640 - c1
+    let r = settle1((s & 255) * c1 + (d & 255) * c2)
+    let g = settle1(((s >> 8) & 255) * c1 + ((d >> 8) & 255) * c2)
+    let b = settle1(((s >> 16) & 255) * c1 + ((d >> 16) & 255) * c2)
+    let o = out + 128
+    r | (g << 8) | (b << 16) | ((((o >> 8) + o) >> 8) << 24)
+}
+
+/// `SHIFTFORDIV255(t + (0x80 << 7)) >> 7`
+@inline(always) @overflow(wrap)
+priv fn settle1(t: u32) -> u32 {
+    let u = t + 16384
+    ((u >> 8) + u) >> 15
+}
+
+@inline(always)
+priv fn u32s(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
+
+@inline(always) @overflow(wrap)
+priv fn settle8(t: simd<u32, 8>) -> simd<u32, 8> {
+    let u = t + u32s(16384)
+    ((u >> u32s(8)) + u) >> u32s(15)
+}
+
+/// Eight pixels with any alphas. Where the source alpha is 0 the answer is meaningless; the caller
+/// picks the destination there.
+///
+/// `c1 = floor(sa * 8323200 / out)` is an f32 division. Both sides are exact in f32 (`sa * 65025`
+/// fits 24 bits), so rounding the quotient to an integer gives the floor or one more, and one
+/// multiply tells which.
+@inline(always) @overflow(wrap)
+priv fn over8(s: simd<u32, 8>, d: simd<u32, 8>, sa: simd<u32, 8>) -> simd<u32, 8> {
+    let byte = u32s(255)
+    let out = sa * byte + (d >> u32s(24)) * (byte - sa)
+    let num = sa * u32s(8323200)
+    let q = nearest_u15(to_f32_small(num).div(to_f32_small(out)))
+    let c1 = std.simd.u32x8.select(q * out > num, q - u32s(1), q) & u32s(0x7fff)
+    let c2 = (u32s(32640) - c1) & u32s(0x7fff)
+    let r = settle8((s & byte) * c1 + (d & byte) * c2)
+    let g = settle8(((s >> u32s(8)) & byte) * c1 + ((d >> u32s(8)) & byte) * c2)
+    let b = settle8(((s >> u32s(16)) & byte) * c1 + ((d >> u32s(16)) & byte) * c2)
+    let o = out + u32s(128)
+    r | (g << u32s(8)) | (b << u32s(16)) | ((((o >> u32s(8)) + o) >> u32s(8)) << u32s(24))
+}
+
+/// Values stay below 2^31, so the signed conversion is the cheap one AVX2 has.
+@inline(always)
+priv fn to_f32_small(v: simd<u32, 8>) -> simd<f32, 8> {
+    let a = v.to_array()
+    std.simd.f32x8.from_array([
+        a[0].to_i32().to_f32(), a[1].to_i32().to_f32(), a[2].to_i32().to_f32(), a[3].to_i32().to_f32(),
+        a[4].to_i32().to_f32(), a[5].to_i32().to_f32(), a[6].to_i32().to_f32(), a[7].to_i32().to_f32(),
+    ])
+}
+
+/// Rounds floats in `0..32768` to the nearest integer. Adding 2^23 leaves the integer in the low
+/// mantissa bits; a plain `to_u32` saturates, which LLVM does one lane at a time.
+@inline(always)
+priv fn nearest_u15(v: simd<f32, 8>) -> simd<u32, 8> {
+    let a = (v + std.simd.f32x8.splat(8388608.0)).to_array()
+    std.simd.u32x8.from_array([
+        a[0].to_bits(), a[1].to_bits(), a[2].to_bits(), a[3].to_bits(),
+        a[4].to_bits(), a[5].to_bits(), a[6].to_bits(), a[7].to_bits(),
+    ]) & u32s(0xffff)
+}
+
+/// Eight pixels over an opaque background. `c1` is then exactly `sa * 128`, and the rounding
+/// collapses to `(y + (y >> 8)) >> 8` with `y = s * sa + d * (255 - sa) + 128`, which fits 16 bits.
+@inline(always) @overflow(wrap)
+priv fn over8_opaque(s: simd<u32, 8>, d: simd<u32, 8>, sa: simd<u32, 8>) -> simd<u32, 8> {
+    let odd = u32s(0x00ff00ff)
+    let ia = u32s(255) - sa
+    // Two 16-bit products per 32-bit lane: neither can carry into the other.
+    let rb = (s & odd) * sa + (d & odd) * ia + u32s(0x00800080)
+    let g = ((s >> u32s(8)) & u32s(255)) * sa + ((d >> u32s(8)) & u32s(255)) * ia + u32s(128)
+    let rb2 = ((rb + ((rb >> u32s(8)) & odd)) >> u32s(8)) & odd
+    let g2 = (g + (g >> u32s(8))) & u32s(0xff00)
+    rb2 | g2 | u32s(0xff000000)
+}
+
+@inline(never)
+priv fn over_run(mut out: [u8], dst: [u8], src: [u8]) {
+    let n = std.num.min(out.len(), std.num.min(dst.len(), src.len()))
+    let opaque = u32s(0xff000000)
+    let zero = u32s(0)
+    let i: u64 = 0
+    while i + 32 <= n {
+        let s = std.simd.u32x8.load(src, i)
+        let d = std.simd.u32x8.load(dst, i)
+        let sa = s >> u32s(24)
+        let clear = sa == zero
+        let solid = (s & opaque) == opaque
+        if (clear | solid).all() {
+            std.simd.u32x8.select(clear, d, s).store(mut out, i)
+        } else if ((d & opaque) == opaque).all() {
+            over8_opaque(s, d, sa).store(mut out, i)
+        } else {
+            std.simd.u32x8.select(clear, d, over8(s, d, sa)).store(mut out, i)
+        }
+        i += 32
+    }
+    while i + 4 <= n {
+        put32(mut out, i, over_pixel(get32(src, i), get32(dst, i)))
+        i += 4
+    }
+}
+
+@inline(always)
+priv fn get32(b: [u8], i: u64) -> u32 {
+    b[i].to_u32() | (b[i + 1].to_u32() << 8) | (b[i + 2].to_u32() << 16) | (b[i + 3].to_u32() << 24)
+}
+
+@inline(always)
+priv fn put32(mut b: [u8], i: u64, v: u32) {
+    b[i] = v.to_u8()
+    b[i + 1] = (v >> 8).to_u8()
+    b[i + 2] = (v >> 16).to_u8()
+    b[i + 3] = (v >> 24).to_u8()
+}
+
+pub fn alpha_composite(dst: [u8], src: [u8], stride: u64, h: u64, mut out: [u8]) needs { std.tasks.Tasks } {
+    let step = turboimg.par.chunk_bytes(stride, h, 6, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[0..stride * h], step) { i, mut band =>
+        let from = i * step
+        over_run(mut band, dst[from..from + band.len()], src[from..from + band.len()])
+    }
+}

@@ -47,7 +47,7 @@ def install() -> None:
         out = real.new(im.mode, im.size)
         if im.xsize and im.ysize:
             _copy(im, out, to_real=True)
-        if im.mode in ("P", "PA") and im.palette.size:
+        if im.palette is not None and im.palette.size:
             pal = im.palette
             out.putpalette(pal.mode, "RGBA" if pal.mode == "RGBA" else "RGBX", bytes(pal.data[: pal.size * 4]))
         return out
@@ -72,7 +72,7 @@ def install() -> None:
         im = Core(core.mode, core.size)
         if im.xsize and im.ysize:
             _copy(im, core, to_real=False)
-        if im.mode in ("P", "PA"):
+        if im.palette is not None:
             sync_palette(im, core)
         return im
 
@@ -106,7 +106,7 @@ def install() -> None:
                     continue
                 if im.xsize and im.ysize:
                     _copy(im, r, to_real=False)
-                if im.mode in ("P", "PA"):
+                if im.palette is not None:
                     sync_palette(im, r)
 
     class Proxy:
