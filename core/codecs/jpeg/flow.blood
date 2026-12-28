@@ -1,0 +1,303 @@
+/// One crew for a whole decode: threads take stretches of the scan while there are any, and turn MCU rows
+/// into pixels as soon as everything before them is known.
+///
+/// Waking threads costs more than most of the work here, so nobody waits for a phase to end. Three kinds of
+/// step follow from each other:
+///
+/// 1. decode a part from a guessed start, and once two neighbours are done, find where they meet;
+/// 2. settle: walk the meeting places in order, which gives each part its place in the image and its averages;
+/// 3. paint a band of MCU rows whose parts are all settled.
+///
+/// Threads write to buffers others are reading elsewhere, which a Blood closure can't express. Those writes
+/// go through `Inner`: this library's own entry points, each handed only the stretch it owns.
+namespace turboimg.jpeg
+
+/// Entry points in `core/exports/jpeg_inner.blood`. Addresses come from `spot`.
+pub shareable extern service Inner {
+    fn spot(@ptr mut words: [u32]) -> u64 = "ti_jpeg_inner_spot";
+    fn spot_bytes(@ptr mut bytes: [u8]) -> u64 = "ti_jpeg_inner_spot";
+    fn part(src: [u8], a: u64, b: u64, end: u64, t: FastTables, lay: Layout, bit: u64, pred: [i32], known: u32, r: Regions, out: u64, out_len: u64) -> i32 = "ti_jpeg_inner_part";
+    fn segments(src: [u8], from: u64, end: u64, marks: [u32], s0: u64, s1: u64, t: FastTables, lay: Layout, every: u64, mcus: u64, r: Regions, out: u64, out_len: u64) -> i32 = "ti_jpeg_inner_segments";
+    fn join(src: [u8], cut: u64, end: u64, t: FastTables, lay: Layout, r: Regions, mine: u64, mine_len: u64, next: u64, next_len: u64) -> i32 = "ti_jpeg_inner_join";
+    fn emit(p: Plan, mut planes: [u8], mut rows: [u8], row: u64, mut sums: [i16], solid: [u8], from: u64, to: u64, stride: u64, dst: u64, dst_len: u64) -> i32 = "ti_jpeg_inner_emit";
+    fn put(src: [u8], dst: u64, dst_len: u64) -> i32 = "ti_jpeg_inner_copy";
+    fn get(src: u64, src_len: u64, mut dst: [u8]) -> i32 = "ti_jpeg_inner_copy";
+}
+
+/// A run of correct MCUs inside one part's output.
+@derive(Copy)
+pub struct Piece {
+    /// Word offset of the part's region, and its first correct record.
+    start: u64,
+    rec: u64,
+    /// Number in the image of the first MCU, and how many there are.
+    first: u64,
+    count: u64,
+    /// What to add to each component's averages.
+    base: [i32; 4],
+}
+
+/// The scan, cut up.
+pub struct Cuts {
+    lay: Layout,
+    r: Regions,
+    mcus: u64,
+    end: u64,
+    /// Where each part starts, and the end of the last one.
+    at: Vec<u64>,
+    /// With restart markers, where they are, how many MCUs apart, and the first segment of each part.
+    from: u64,
+    marks: Vec<u32>,
+    every: u64,
+    firsts: Vec<u64>,
+}
+
+/// What the crew shares. Counters sit a cache line apart.
+struct Board {
+    n: Vec<std.sync.Atomic<u64>>,
+    /// How many sides of each cut are decoded, then whether they have been joined.
+    sides: Vec<std.sync.Atomic<u64>>,
+    joined: Vec<std.sync.Atomic<u64>>,
+    /// Settled pieces, `PIECE` numbers each.
+    pieces: Vec<std.sync.Atomic<u64>>,
+    /// How many of the two bands at each seam have left their rows there.
+    seams: Vec<std.sync.Atomic<u64>>,
+}
+
+const NEXT_PART: u64 = 0
+const NEXT_BAND: u64 = 16
+/// MCUs settled so far, from the first.
+const READY: u64 = 32
+/// Held while settling, and the part being settled.
+const BUSY: u64 = 48
+const CURRENT: u64 = 49
+const FAILED: u64 = 64
+/// How many joins there have been.
+const JOINS: u64 = 80
+const ALL: u64 = 0xffff_ffff_ffff
+/// Rounds of waiting before a thread goes home, about 100 us. When the machine is busy, the thread being waited
+/// for may itself be waiting for a core.
+const PATIENCE: u64 = 400
+const PIECE: u64 = 5
+const SQUADS: u64 = 4
+
+/// Everything a thread needs to know. `words_at`, `seams_at` and `dst_at` are addresses.
+struct Job {
+    src: [u8],
+    words: [u32],
+    words_at: u64,
+    second: [u64],
+    stride: u64,
+    dst_at: u64,
+    dst_len: u64,
+    seams_at: u64,
+    seam: u64,
+    parts: u64,
+    bands: u64,
+    /// MCU rows per band, and MCUs a row takes.
+    step: u64,
+    across: u64,
+}
+
+@inline(always)
+fn get(xs: Vec<std.sync.Atomic<u64>>, i: u64) -> u64 { xs[i].load(.Acquire) }
+
+fn piece_at(b: Board, i: u64, r: Regions) -> Piece {
+    let at = i * PIECE
+    let p = b.pieces[at + 2].load(.Relaxed)
+    let q = b.pieces[at + 3].load(.Relaxed)
+    Piece {
+        start: i * r.len, first: b.pieces[at].load(.Relaxed), rec: b.pieces[at + 1].load(.Relaxed), count: b.pieces[at + 4].load(.Relaxed),
+        base: [(p & 0xffff_ffff).to_u32().to_i32(), (p >> 32).to_u32().to_i32(), (q & 0xffff_ffff).to_u32().to_i32(), (q >> 32).to_u32().to_i32()],
+    }
+}
+
+fn put_piece(b: Board, i: u64, p: Piece) {
+    let at = i * PIECE
+    b.pieces[at].store(p.first, .Relaxed)
+    b.pieces[at + 1].store(p.rec, .Relaxed)
+    b.pieces[at + 2].store(p.base[0].to_u32().to_u64() | (p.base[1].to_u32().to_u64() << 32), .Relaxed)
+    b.pieces[at + 3].store(p.base[2].to_u32().to_u64() | (p.base[3].to_u32().to_u64() << 32), .Relaxed)
+    b.pieces[at + 4].store(p.count, .Relaxed)
+}
+
+/// Joins part `i` to the next one.
+fn join_at(j: Job, c: Cuts, t: FastTables, i: u64) -> bool needs { Inner } {
+    let at = j.words_at + i * c.r.len * 4
+    Inner.join(j.src, c.at[i + 1], c.end, t, c.lay, c.r, at, c.r.len, at + c.r.len * 4, c.r.len) == turboimg.OK
+}
+
+/// Settles part `i`. Answers 0 if it can't be done yet, 1 if it was, 2 if the image is complete, and 3 if the
+/// careful decoder has to do this file.
+@overflow(wrap)
+fn settle_one(j: Job, c: Cuts, t: FastTables, b: Board, i: u64) -> u32 needs { Inner } {
+    let p = piece_at(b, i, c.r)
+    let x = p.start
+    if get(b.joined, i) == 0 { return 0 }
+    let status = j.words[x]
+    let m = j.words[x + 1].to_u64()
+    if status == RUN_FULL || (c.every != 0 && status != RUN_DONE) || m < p.rec { return 3 }
+    let want = c.mcus - p.first
+    if m - p.rec >= want {
+        // The last MCU must have ended inside the data. Whatever follows it is ignored, as libjpeg does.
+        if c.every == 0 && j.words[x + REGION_HEAD + (p.rec + want) * RECORD + 1] > j.words[x + 3] { return 3 }
+        p.count = want
+        put_piece(b, i, p)
+        return 2
+    }
+    if i + 1 >= j.parts || status != RUN_DONE { return 3 }
+    let next = Piece { start: x + c.r.len, rec: 0, first: 0, count: 0, base: [0; 4] }
+    if c.every != 0 {
+        p.count = m
+    } else {
+        let a = j.words[x + 5].to_u64()
+        let mine = preds_of(j.words, x + REGION_HEAD + a * RECORD)
+        p.count = a - p.rec
+        if p.count >= want {
+            if j.words[x + REGION_HEAD + (p.rec + want) * RECORD + 1] > j.words[x + 7] { return 3 }
+            p.count = want
+            put_piece(b, i, p)
+            return 2
+        }
+        // A guess can fill its region with nonsense before it comes good.
+        if j.words[x + 4] != 0 && j.words[next.start] != RUN_FULL {
+            next.rec = j.words[x + 6].to_u64()
+            let theirs = preds_of(j.words, next.start + REGION_HEAD + next.rec * RECORD)
+            for k in 0..4u32 { next.base[k] = p.base[k] + mine[k] - theirs[k] }
+        } else {
+            // The guess never came good: decode that part again, now that its start is known. Nobody may be
+            // reading it, so its own join has to be over, and has to be done again too.
+            if get(b.joined, i + 1) == 0 { return 0 }
+            next.base = p.base
+            let bit = j.words[x + REGION_HEAD + a * RECORD + 1].to_u64()
+            if Inner.part(j.src, c.at[i + 1], c.at[i + 2], c.end, t, c.lay, bit, mine, 1, c.r, j.words_at + next.start * 4, c.r.len) != turboimg.OK { return 3 }
+            if i + 2 < j.parts && !join_at(j, c, t, i + 1) { return 3 }
+        }
+    }
+    put_piece(b, i, p)
+    next.first = p.first + p.count
+    put_piece(b, i + 1, next)
+    1
+}
+
+/// Settles as many parts as can be. One thread at a time does this; one that finds it taken may leave, since
+/// the holder looks again if anything was joined meanwhile.
+fn settle(j: Job, c: Cuts, t: FastTables, b: Board) needs { Inner } {
+    loop {
+        if b.n[BUSY].swap(1, .SeqCst) != 0 { return }
+        let seen = b.n[JOINS].load(.SeqCst)
+        let i = b.n[CURRENT].load(.Relaxed)
+        while i < j.parts {
+            let did = settle_one(j, c, t, b, i)
+            if did == 0 { break }
+            if did == 3 { b.n[FAILED].store(1, .Release); break }
+            i = if did == 2 { j.parts } else { i + 1 }
+            b.n[READY].store(if did == 2 { ALL } else { b.pieces[i * PIECE].load(.Relaxed) }, .Release)
+        }
+        b.n[CURRENT].store(i, .Relaxed)
+        b.n[BUSY].store(0, .SeqCst)
+        if i >= j.parts || get(b.n, FAILED) != 0 || b.n[JOINS].load(.SeqCst) == seen { return }
+    }
+}
+
+fn joined(b: Board, k: u64) {
+    b.joined[k].store(1, .Release)
+    let _ = b.n[JOINS].fetch_add(1, .SeqCst)
+}
+
+/// Decodes part `i` and whatever that makes possible.
+fn decode_step(j: Job, c: Cuts, t: FastTables, b: Board, i: u64) needs { Inner } {
+    let out = j.words_at + i * c.r.len * 4
+    if c.every != 0 {
+        if Inner.segments(j.src, c.from, c.end, c.marks.view_of(), c.firsts[i], c.firsts[i + 1], t, c.lay, c.every, c.mcus, c.r, out, c.r.len) != turboimg.OK { b.n[FAILED].store(1, .Release); return }
+        joined(b, i)
+    } else {
+        if Inner.part(j.src, c.at[i], c.at[i + 1], c.end, t, c.lay, 0, [0i32; 4], if i == 0 { 1 } else { 0 }, c.r, out, c.r.len) != turboimg.OK { b.n[FAILED].store(1, .Release); return }
+        // Whoever finishes the second side of a cut joins it.
+        for k in i.saturating_sub(1)..i + 1 {
+            if k + 1 < j.parts {
+                if b.sides[k].fetch_add(1, .AcqRel) == 0 { continue }
+                if !join_at(j, c, t, k) { b.n[FAILED].store(1, .Release); return }
+            }
+            joined(b, k)
+        }
+    }
+    settle(j, c, t, b)
+}
+
+fn counters(n: u64) -> Vec<std.sync.Atomic<u64>> { Vec.zeroed_atomic_u64(n) }
+
+fn new_board(parts: u64, bands: u64) -> Board {
+    Board { n: counters(96), sides: counters(parts + 1), joined: counters(parts + 1), pieces: counters((parts + 1) * PIECE), seams: counters(bands + 1) }
+}
+
+/// One thread's share: paint what is ready, or else decode, or else wait a little for someone who is.
+fn work(j: Job, c: Cuts, t: FastTables, b: Board, l: Layers, h: Header, p: Plan, tabs: [i32; 544]) needs { Inner, turboimg.asm.Kernels } {
+    let w = no_work()
+    let idle: u64 = 0
+    while get(b.n, FAILED) == 0 {
+        let k = get(b.n, NEXT_BAND)
+        if k >= j.bands { return }
+        if get(b.n, READY) >= std.num.min(c.mcus, (k + 1) * j.step * j.across) {
+            let (_, mine) = b.n[NEXT_BAND].compare_exchange(k, k + 1, .AcqRel, .Relaxed)
+            if mine {
+                if w.row == 0 { w = new_work(p) }
+                if !paint(j, c, b, l, h, p, tabs, k, mut w) { b.n[FAILED].store(1, .Release); return }
+            }
+            idle = 0
+            continue
+        }
+        if get(b.n, NEXT_PART) < j.parts {
+            let i = b.n[NEXT_PART].fetch_add(1, .AcqRel)
+            if i < j.parts { decode_step(j, c, t, b, i) }
+            idle = 0
+            continue
+        }
+        // Whoever settles the last part goes on to paint, so leaving is always safe.
+        idle += 1
+        if idle > PATIENCE { return }
+        if turboimg.asm.Kernels.rest(8) == 0 { return }
+    }
+}
+
+/// Runs `work` on `n` threads. Waking one costs its waker several microseconds, so the caller wakes just one
+/// and starts; that one wakes the leaders of a few squads, and they the rest.
+fn crew(j: Job, c: Cuts, t: FastTables, b: Board, l: Layers, h: Header, p: Plan, tabs: [i32; 544], n: u64) needs { std.tasks.Tasks, Inner, turboimg.asm.Kernels } {
+    if n <= 1 { work(j, c, t, b, l, h, p, tabs); return }
+    std.tasks.parallel_for(n) { _ => work(j, c, t, b, l, h, p, tabs) }
+}
+
+/// Decodes the parts in `c`, or takes coefficients from `l` if it is on, and paints all of `p.h` rows into
+/// `dst`. False means the careful decoder has to do it; `dst` may then hold rows that came out right.
+pub fn run_flow(src: [u8], c: Cuts, t: FastTables, l: Layers, h: Header, p: Plan, mut words: [u32], second: [u64], stride: u64, mut dst: [u8]) -> bool needs { std.tasks.Tasks, Inner, turboimg.asm.Kernels } {
+    let width = std.tasks.Tasks.width()
+    let parts = if l.on { 0 } else { c.at.len() - 1 }
+    let single = h.scan_n == 1 && !l.on
+    let one = h.scan[0] & 3
+    let px = p.w * p.h
+    let step = band_rows(h.mcu_h, px, width)
+    let bands = div_up(h.mcu_h, step)
+    let seam = seam_bytes(p)
+    let need = parts * c.r.len
+    let tail = (bands * seam + 7) / 4
+    if need + tail > words.len() || dst.len() < stride * (p.h - 1) + p.w * p.px { return false }
+    let at = Inner.spot(mut words)
+    let j = Job {
+        src, words, words_at: at, second, stride, dst_at: Inner.spot_bytes(mut dst), dst_len: dst.len(), seams_at: at + (words.len() - tail) * 4, seam,
+        parts, bands, step, across: if single { h.comps[one].wb * h.comps[one].v.to_u64() } else { h.mcu_w },
+    }
+    let b = new_board(parts, bands)
+    put_piece(b, 0, Piece { start: 0, rec: 0, first: 0, count: 0, base: [0; 4] })
+    if parts == 0 { b.n[READY].store(ALL, .Release) }
+    let tabs = fill_tables(p)
+    // The last threads to wake find little left, and a few idle cores keep others from holding everyone up.
+    crew(j, c, t, b, l, h, p, tabs, if bands == 1 && parts <= 1 { 1 } else { std.num.min(width - width / 6, std.num.max(parts, bands)) })
+    get(b.n, FAILED) == 0
+}
+
+/// Words of scratch `run_flow` wants besides the parts' own.
+pub fn flow_words(h: Header) -> u64 {
+    let widest: u64 = 0
+    for i in 0..h.n { widest += h.comps[i].aw * 8 + 2 * ROW_SPARE }
+    h.mcu_h * widest / 2 + 720
+}

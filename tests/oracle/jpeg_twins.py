@@ -26,6 +26,7 @@ GROUPS = {
     "fdct": ["ti_x86_fdct_row"],
     "split": ["ti_x86_split_420", "ti_x86_split_422", "ti_x86_split_444", "ti_x86_unzip4"],
     "refine": ["ti_x86_refine"],
+    "fill": ["ti_x86_fill"],
 }
 
 

@@ -1,0 +1,104 @@
+/// Reading a baseline scan's shape and cutting it into parts for the crew in `flow.blood`.
+namespace turboimg.jpeg
+
+fn part_size(n: u64, width: u64) -> u64 { std.num.max(6144, std.num.min(65_536, div_up(n, width * 3))) }
+
+/// MCUs in the image's single scan and the blocks of each.
+pub fn scan_layout(h: Header) -> (u64, Layout) {
+    let lay = Layout { n: 0, comp: [0; 10], dc: [0; 10], ac: [0; 10] }
+    let single = h.scan_n == 1
+    for i in 0..h.scan_n {
+        let ci = h.scan[i]
+        let c = h.comps[ci]
+        for _ in 0..(if single { 1u32 } else { c.h * c.v }) {
+            if lay.n >= 10 { return (0, lay) }
+            lay.comp[lay.n] = ci
+            lay.dc[lay.n] = c.dc
+            lay.ac[lay.n] = c.ac
+            lay.n += 1
+        }
+    }
+    (if single { h.comps[h.scan[0]].wb * h.comps[h.scan[0]].hb } else { h.mcu_w * h.mcu_h }, lay)
+}
+
+/// Words of scratch the parallel decoder wants for `n` bytes of file after the scan header.
+pub fn scratch_words(h: Header, n: u64, width: u64) -> u64 {
+    let (mcus, lay) = scan_layout(h)
+    let part = part_size(n, width)
+    let parts = div_up(n, part) + 1
+    let r = region_for(part + part / 4 + EXTRA, lay.n.to_u64(), mcus)
+    if h.restart == 0 { return parts * r.len + flow_words(h) }
+    // Parts are cut at restart markers, so they vary in size by up to double. One interval may be longer than
+    // a part should be, or the whole file shorter.
+    let both = n + std.num.max(n, part)
+    both * 12 + std.num.min(parts * (mcus + 2), both * 8 / std.num.max(1, lay.n.to_u64()) + 2 * parts) * RECORD + parts * 1100 + flow_words(h)
+}
+
+/// Cuts between restart markers. False if the markers aren't where they should be.
+fn cut_at_restarts(src: [u8], from: u64, end: u64, n: u64, width: u64, mut c: Cuts) -> bool {
+    let segs = c.marks.len() + 1
+    if segs != div_up(c.mcus, c.every) { return false }
+    let longest: u64 = 0
+    for s in 0..segs {
+        let a = if s == 0 { 0u64 } else { c.marks[s - 1].to_u64() + 2 }
+        let b = if s + 1 < segs { c.marks[s].to_u64() } else { end - from }
+        if s + 1 < segs && src[from + b + 1].to_u64() != 0xd0 + (s & 7) { return false }
+        longest = std.num.max(longest, b - a)
+    }
+    let part = std.num.max(part_size(n, width), longest)
+    // Whole segments go to the part where they start.
+    c.firsts.push(0)
+    c.at.push(from)
+    let limit = part
+    for s in 1..segs {
+        let at = c.marks[s - 1].to_u64() + 2
+        if at >= limit { c.firsts.push(s); c.at.push(from + at); limit = at + part }
+    }
+    c.firsts.push(segs)
+    c.at.push(end)
+    c.r = region_for(part * 2, c.lay.n.to_u64(), c.mcus)
+    true
+}
+
+/// Reads a single-scan baseline image's tables and cuts its scan up. On success `h.pos` is at the marker after
+/// the scan. False means the careful decoder has to do it.
+pub fn cut_scan(src: [u8], mut h: Header, mut words: [u32], mut t: FastTables, mut c: Cuts) -> bool needs { std.tasks.Tasks } {
+    let (mcus, lay) = scan_layout(h)
+    if h.many || mcus == 0 || h.pos >= src.len() { return false }
+    fill_std_tables(mut h)
+    if !build_tables(h, mut t) { return false }
+    let from = h.pos
+    let n = src.len() - from
+    let (ok, end) = split_scan(src, from, mut words, mut c.marks)
+    if !ok || end <= from { return false }
+    c.lay = lay
+    c.mcus = mcus
+    c.from = from
+    c.end = end
+    c.every = h.restart.to_u64()
+    let width = std.tasks.Tasks.width()
+    if c.every != 0 {
+        if !cut_at_restarts(src, from, end, n, width, mut c) { return false }
+    } else {
+        if c.marks.len() != 0 { return false }
+        let part = part_size(n, width)
+        // A small rest goes to the part before it.
+        let parts = std.num.max(1, div_up((end - from).saturating_sub(part / 4), part))
+        // The scan's own start stays put, whatever byte its header ends with.
+        c.at.push(from)
+        for i in 1..parts { c.at.push(cut_near(src, from + i * part, end)) }
+        c.at.push(end)
+        c.r = region_for(part + part / 4 + EXTRA, lay.n.to_u64(), mcus)
+    }
+    h.pos = end
+    // A missing end marker is fine once the picture is complete; a second scan is for the careful decoder.
+    let st = read_markers(src, mut h)
+    st == AT_END || st == turboimg.TRUNCATED
+}
+
+pub fn no_cuts() -> Cuts {
+    Cuts {
+        lay: Layout { n: 0, comp: [0; 10], dc: [0; 10], ac: [0; 10] }, r: Regions { len: 0, recs: 0 }, mcus: 0, end: 0,
+        at: Vec.with_capacity<u64>(80), from: 0, marks: [], every: 0, firsts: [],
+    }
+}

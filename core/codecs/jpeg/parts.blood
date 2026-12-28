@@ -1,0 +1,157 @@
+/// Entropy decoding of one stretch of a scan, and of the gap to the next one.
+///
+/// Huffman data has no index, but it heals: start anywhere, decode garbage for a while, and sooner or
+/// later the reader falls in step with the real codes. So each part starts at its own offset. Once two
+/// neighbours are done, the first one reads on until it comes to a place where the second one also began
+/// an MCU. Everything the second one read after that is right, and only its block averages need
+/// correcting, by one constant per component. Restart markers make all that unnecessary: each is a clean start.
+namespace turboimg.jpeg
+
+/// Shape of the words each part fills: a header, then records, then coefficients.
+///
+/// | word | meaning |
+/// |---|---|
+/// | 0, 1 | how the run ended, MCUs in it |
+/// | 2, 3 | bits of the part's own data, and with what was read after it |
+/// | 4 | whether the parts met |
+/// | 5, 6 | the MCU they met at, counted in this part and in the next |
+/// | 7 | bits past the cut that the search for it could see |
+@repr(C)
+@derive(Copy)
+pub struct Regions {
+    len: u64,
+    recs: u64,
+}
+
+pub const REGION_HEAD: u64 = 16
+/// The longest MCU there can be, in bytes. A part finishes the one it is in when its own data ends.
+const LONGEST_MCU: u64 = 2304
+/// How far a part looks for a meeting place before giving up.
+const REACH: u64 = 3072
+/// Bytes read between looks.
+const STRIDE: u64 = 384
+/// Compressed bytes a region has room for besides its own.
+pub const EXTRA: u64 = LONGEST_MCU + REACH
+
+@inline(always)
+pub fn words_at(r: Regions) -> u64 { REGION_HEAD + r.recs * RECORD }
+
+/// Room for `bytes` of scan data. A block takes four bits even in the flattest files, one with a coefficient
+/// seldom less than eight, and those are five words. A part that needs more goes to the careful decoder.
+pub fn region_for(bytes: u64, blocks: u64, mcus: u64) -> Regions {
+    let recs = std.num.min(mcus + 2, bytes * 4 / std.num.max(1, blocks) + 2)
+    Regions { recs, len: (REGION_HEAD + recs * RECORD + bytes * 6 + 1024 + 15) & ~15u64 }
+}
+
+/// `at`, moved on by one if it would separate a 0xff from its stuffed zero.
+@inline(always)
+pub fn cut_near(src: [u8], at: u64, end: u64) -> u64 {
+    if at >= end { return end }
+    if at > 0 && src[at - 1] == 0xff { at + 1 } else { at }
+}
+
+/// Decodes `src[a..b]` from `bit` on. Unless `known`, the start is a guess, and a bad code means guessing
+/// again a little further on. `end` is the end of the scan.
+@overflow(wrap)
+pub fn decode_part(src: [u8], a: u64, b: u64, end: u64, t: FastTables, lay: Layout, bit: u64, pred: [i32; 4], known: bool, r: Regions, mut out: [u32]) {
+    let e = cut_near(src, b + LONGEST_MCU, end)
+    let bytes = Vec.filled<u8>(e - a + 64, 0u8)
+    let own = unstuff(src, a, b, mut bytes.slice_mut(0, bytes.len()), 0)
+    let all = unstuff(src, b, e, mut bytes.slice_mut(0, bytes.len()), own)
+    for i in 0..32u64 { bytes[all + i] = 0 }
+    let at = bit
+    let status = RUN_BAD
+    let c = start_at(bytes.view_of(), at, pred, 0, 0)
+    loop {
+        status = decode_run(bytes[0..all + 32], own * 8, t, lay, 0xffff_ffff, mut c, mut out, REGION_HEAD, words_at(r))
+        if status != RUN_BAD || known { break }
+        let fail = out[REGION_HEAD + c.m * RECORD + 1].to_u64()
+        // Garbage at the very end of the scan is what follows the last MCU.
+        if b == end && fail + 4096 > all * 8 { break }
+        at = std.num.max(at, fail) + 1
+        c = start_at(bytes.view_of(), at, [0; 4], 0, 0)
+    }
+    out[0] = status
+    out[1] = c.m.to_u32()
+    out[2] = (own * 8).to_u32()
+    out[3] = (all * 8).to_u32()
+    out[4] = 0
+}
+
+/// Predictors from a record.
+@inline(always)
+@overflow(wrap)
+pub fn preds_of(words: [u32], at: u64) -> [i32; 4] {
+    let a = words[at + 2]
+    let b = words[at + 3]
+    [(a << 16).to_i32() >> 16, a.to_i32() >> 16, (b << 16).to_i32() >> 16, b.to_i32() >> 16]
+}
+
+/// Reads on from where the part `mine` stopped, which is at or after `cut`, until it meets `next`. MCUs added
+/// this way have their bit positions counted from `cut`, as `next` counts its own.
+@overflow(wrap)
+pub fn join_parts(src: [u8], cut: u64, end: u64, t: FastTables, lay: Layout, r: Regions, mut mine: [u32], next: [u32]) {
+    let m = mine[1].to_u64()
+    mine[4] = 0
+    mine[5] = m.to_u32()
+    mine[6] = 0
+    let last = REGION_HEAD + m * RECORD
+    if mine[0] != RUN_DONE || mine[last + 1] < mine[2] { return }
+    let e = cut_near(src, cut + REACH + LONGEST_MCU, end)
+    let bytes = [0u8; 5504]
+    let all = unstuff(src, cut, e, mut bytes, 0)
+    for i in 0..32u64 { bytes[all + i] = 0 }
+    mine[7] = (all * 8).to_u32()
+    let bit = (mine[last + 1] - mine[2]).to_u64()
+    let c = start_at(bytes, bit, preds_of(mine, last), mine[last].to_u64(), m)
+    let theirs = next[1].to_u64() + 1
+    let b: u64 = 0
+    let a = m
+    // The first record of the run already counts from the cut.
+    let goal = bit
+    while goal < REACH * 8 && goal < all * 8 {
+        goal += STRIDE * 8
+        let status = decode_run(bytes[0..all + 32], std.num.min(goal, all * 8), t, lay, 0xffff_ffff, mut c, mut mine, REGION_HEAD, words_at(r))
+        while a <= c.m {
+            let here = mine[REGION_HEAD + a * RECORD + 1]
+            while b < theirs && next[REGION_HEAD + b * RECORD + 1] < here { b += 1 }
+            if b == theirs { break }
+            if next[REGION_HEAD + b * RECORD + 1] == here {
+                mine[4] = 1
+                mine[5] = a.to_u32()
+                mine[6] = b.to_u32()
+                return
+            }
+            a += 1
+        }
+        if status != RUN_DONE || b == theirs { break }
+    }
+    // Leave the last record as it was, for decoding the next part again from there.
+    mine[last + 1] = bit.to_u32()
+}
+
+/// Decodes segments `s0..s1` between restart markers. Region word 0 says whether all of it was clean.
+@overflow(wrap)
+pub fn decode_segments(src: [u8], from: u64, end: u64, marks: [u32], s0: u64, s1: u64, t: FastTables, lay: Layout, every: u64, mcus: u64, r: Regions, mut out: [u32]) {
+    let c = Cursor { p: 0, buf: 0, cnt: 0, pred: [0; 4], n: 0, m: 0 }
+    let longest: u64 = 0
+    for s in s0..s1 {
+        let a = if s == 0 { from } else { from + marks[s - 1].to_u64() + 2 }
+        let b = if s < marks.len() { from + marks[s].to_u64() } else { end }
+        longest = std.num.max(longest, b - a)
+    }
+    let bytes = Vec.filled<u8>(longest + 64, 0u8)
+    out[0] = RUN_BAD
+    for s in s0..s1 {
+        let a = if s == 0 { from } else { from + marks[s - 1].to_u64() + 2 }
+        let b = if s < marks.len() { from + marks[s].to_u64() } else { end }
+        let n = unstuff(src, a, b, mut bytes.slice_mut(0, bytes.len()), 0)
+        for i in 0..32u64 { bytes[n + i] = 0 }
+        c = start_at(bytes.view_of(), 0, [0; 4], c.n, c.m)
+        let want = std.num.min(every, mcus - s * every)
+        let status = decode_run(bytes[0..n + 32], 0xffff_ffff_ffff, t, lay, c.m + want, mut c, mut out, REGION_HEAD, words_at(r))
+        if status != RUN_DONE || c.p * 8 - c.cnt > n * 8 { return }
+    }
+    out[0] = RUN_DONE
+    out[1] = c.m.to_u32()
+}

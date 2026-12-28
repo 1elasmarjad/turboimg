@@ -1,42 +1,19 @@
 /// Rendering straight from the compact coefficient lists of the parallel decoder.
 namespace turboimg.jpeg
 
-/// Walks MCUs of the image in order, from one piece to the next.
-@derive(Copy)
-struct Walk {
-    piece: u64,
-    /// MCUs of the piece already passed.
-    used: u64,
-}
-
-fn walk_to(pieces: [Piece], mcu: u64) -> Walk {
-    let i: u64 = 0
-    while i + 1 < pieces.len() && pieces[i + 1].first <= mcu { i += 1 }
-    Walk { piece: i, used: mcu.saturating_sub(pieces[i].first) }
-}
-
-/// One block of an MCU, for the MCU row being filled.
-@derive(Copy)
-struct Slot {
-    comp: u32,
-    active: bool,
-    /// Where its samples go in the first MCU, how far on in each next one, and how many MCUs have it.
-    to: u64,
-    step: u64,
-    count: u64,
-}
-
-/// Fills the ring with MCU row `k`; only the components that need context if `edge`.
+/// Fills the ring with MCU row `k`. `pieces` are the ones that row comes from, in order.
 @overflow(wrap)
-fn sparse_row(words: [u32], s: Sparse, h: Header, p: Plan, qs: [[i32; 128]; 4], k: u64, edge: bool, mut b: Batch, mut planes: [u8]) needs { turboimg.asm.Kernels } {
+pub fn sparse_row(words: [u32], pieces: [Piece], r: Regions, h: Header, p: Plan, tabs: [i32; 544], k: u64, mut b: Batch, mut planes: [u8]) needs { turboimg.asm.Kernels } {
     let single = h.scan_n == 1
     let one = h.scan[0] & 3
     let across = if single { h.comps[one].wb } else { h.mcu_w }
     let down = if single { h.comps[one].v.to_u64() } else { 1u64 }
     for row in 0..down {
         if single && k * down + row >= h.comps[one].hb { break }
-        let slots = [Slot { comp: 0, active: false, to: 0, step: 0, count: 0 }; 10]
-        let n: u32 = 0
+        let run = [0u64; 88]
+        let comp = [0u32; 10]
+        let n: u64 = 0
+        let tiny = false
         for i in 0..h.scan_n {
             let ci = h.scan[i] & 3
             let c = p.comps[ci]
@@ -47,87 +24,65 @@ fn sparse_row(words: [u32], s: Sparse, h: Header, p: Plan, qs: [[i32; 128]; 4], 
                 let by = (if single { k * down } else { k * fv }) + line
                 for x in 0..fh {
                     if n >= 10 { return }
-                    slots[n] = Slot {
-                        comp: ci,
-                        active: c.needed && !(edge && c.tall != 2) && by < h.comps[ci].hb,
-                        to: c.base + ((k & 1) * c.rows + line * c.size) * c.stride + ROW_LEFT + x * c.size,
-                        step: fh * c.size,
-                        count: div_up(h.comps[ci].wb.saturating_sub(x), fh),
-                    }
+                    let s = RUN * (n + 1)
+                    let count = if c.needed && by < h.comps[ci].hb { div_up(h.comps[ci].wb.saturating_sub(x), fh) } else { 0u64 }
+                    run[s] = c.base + ((k & 1) * c.rows + line * c.size) * c.stride + ROW_LEFT + x * c.size
+                    run[s + 1] = fh * c.size
+                    run[s + 2] = c.stride
+                    run[s + 3] = ci.to_u64() * 128
+                    run[s + 5] = c.q[0].to_u16().to_u64() | (c.size << 32)
+                    run[s + 6] = count
+                    run[s + 7] = if c.size == 8 { FULL | (1u64 << 32) } else if c.size == 4 { HALF } else { QUARTER }
+                    if count > 0 && run[s] + run[s + 1] * (count - 1) + c.stride * (c.size - 1) + c.size > planes.len() { return }
+                    if c.size == 1 { tiny = true }
+                    comp[n] = ci
                     n += 1
                 }
             }
         }
-        let at = walk_to(s.pieces.view_of(), (if single { k * down + row } else { k }) * across)
-        for x in 0..across {
-            while at.used >= s.pieces[at.piece].count {
-                if at.piece + 1 >= s.pieces.len() { return }
-                at.piece += 1
-                at.used = 0
-            }
-            let pc = s.pieces[at.piece]
-            let pos = pc.start + words_at(s.r) + words[pc.start + REGION_HEAD + (pc.rec + at.used) * RECORD].to_u64()
-            at.used += 1
-            for j in 0..n {
-                let t = slots[j]
-                let head = words[pos]
-                let len = (head & 0xffff).to_u64()
-                if t.active && x < t.count {
-                    let c = t.comp & 3
-                    let dc = ((head.to_i32() >> 16) + pc.base[c]).to_i16()
-                    let to = t.to + x * t.step
-                    if p.comps[c].size == 8 {
-                        add_block(words, pos, len, dc * p.comps[c].q[0], qs[c], to, p.comps[c].stride, mut b, mut planes)
-                    } else if p.comps[c].size == 1 {
-                        planes[to] = idct1(dc, p.comps[c].q[0])
-                    } else {
-                        let blk = [0i16; 64]
-                        spread(words, pos, len, dc * p.comps[c].q[0], qs[c], mut blk)
-                        if p.comps[c].size == 4 { idct4(blk, ONES, mut planes, to, p.comps[c].stride) } else { idct2(blk, ONES, mut planes, to, p.comps[c].stride) }
-                    }
-                }
-                pos += len + 1
-            }
+        run[7] = n
+        let first = (if single { k * down + row } else { k }) * across
+        let last = first + across
+        for q in pieces {
+            let from = std.num.max(first, q.first)
+            let to = std.num.min(last, q.first + q.count)
+            if from >= to { continue }
+            run[0] = q.start + words_at(r) + words[q.start + REGION_HEAD + (q.rec + from - q.first) * RECORD].to_u64()
+            run[1] = to - from
+            run[2] = from - first
+            for j in 0..n { run[RUN * (j + 1) + 4] = q.base[comp[j]].to_u32().to_u64() }
+            if tiny { fill_tiny(words, mut run, tabs, mut b, mut planes) } else { fill_blocks(words, mut run, tabs, mut b, mut planes) }
         }
     }
     flush(mut b, mut planes)
 }
 
-/// The quantisers in zigzag order, which is how the words name positions.
-fn zigzag_tables(p: Plan) -> [[i32; 128]; 4] {
-    let out = [[0i32; 128]; 4]
-    for c in 0..p.n { for i in 0..64u32 { out[c][i] = p.comps[c].q[NATURAL[i]].to_i32() } }
-    out
-}
-
-fn next_row(words: [u32], s: Sparse, second: [u64], l: Layers, h: Header, p: Plan, qs: [[i32; 128]; 4], k: u64, edge: bool, mut b: Batch, mut planes: [u8]) needs { turboimg.asm.Kernels } {
-    if l.on { layered_row(words, second, l, h, p, qs, k, edge, mut b, mut planes) } else { sparse_row(words, s, h, p, qs, k, edge, mut b, mut planes) }
-}
-
-/// Renders the first `rows` rows, from `l` if it is on and otherwise from `s`. `dst` holds rows `stride` bytes
-/// apart.
-pub fn render_sparse(words: [u32], s: Sparse, second: [u64], l: Layers, h: Header, p: Plan, rows: u64, stride: u64, mut dst: [u8]) needs { std.tasks.Tasks, turboimg.asm.Kernels } {
-    let qs = zigzag_tables(p)
-    let step = band_rows(h.mcu_h, p.w * p.h, std.tasks.Tasks.width())
-    let end = std.num.min(dst.len(), rows * stride)
-    std.tasks.par_for_chunks_mut(mut dst[0..end], step * p.rows * stride) { b, mut band =>
-        let w = new_work(p)
-        let bat = new_batch()
-        let k0 = b * step
-        let k1 = std.num.min(k0 + step, h.mcu_h)
-        let done = k0 * p.rows
-        let first = done
-        if p.context && k0 > 0 { next_row(words, s, second, l, h, p, qs, k0 - 1, true, mut bat, mut w.planes) }
-        for k in k0..k1 {
-            next_row(words, s, second, l, h, p, qs, k, false, mut bat, mut w.planes)
-            let to = std.num.min(rows, if k + 1 == h.mcu_h { p.h } else { (k + 1) * p.rows - (if p.context { 1u64 } else { 0u64 }) })
-            if to <= done { break }
-            emit_rows(p, mut w, done, to, first, stride, mut band)
-            done = to
+/// `fill` for pictures at an eighth of their size, where some blocks shrink to a single sample.
+@overflow(wrap)
+fn fill_tiny(words: [u32], mut run: [u64], tabs: [i32; 544], mut b: Batch, mut planes: [u8]) needs { turboimg.asm.Kernels } {
+    let pos = run[0]
+    for _ in 0..run[1] {
+        for j in 0..run[7] {
+            let s = RUN * (j + 1)
+            let head = words[pos]
+            let n = (head & 0xffff).to_u64()
+            if run[2] < run[s + 6] {
+                let dc = ((head.to_i32() >> 16) + run[s + 4].to_i32()).to_i16()
+                let q0 = (run[s + 5] & 0xffff_ffff).to_u16().to_i16()
+                if (run[s + 5] >> 32) == 1 { planes[run[s]] = idct1(dc, q0) } else {
+                    let blk = [0i16; 65]
+                    blk[0] = dc * q0
+                    for i in 0..n { let w = words[pos + 1 + i]; blk[NATURAL[w & 127]] = ((w.to_i32() >> 16) * tabs[run[s + 3] + (w & 127).to_u64()]).to_i16() }
+                    if b.n >= BATCH { flush(mut b, mut planes) }
+                    let from = b.n * 64
+                    for i in 0..64u64 { b.blks[from + i] = blk[i] }
+                    b.n += 1
+                    enqueue(mut b.q, QUARTER, from, run[s], run[s + 2])
+                }
+            }
+            pos += 1 + ((n + 3) & ~3u64)
+            run[s] += run[s + 1]
         }
-        if p.context && k1 < h.mcu_h && done < rows {
-            next_row(words, s, second, l, h, p, qs, k1, true, mut bat, mut w.planes)
-            emit_rows(p, mut w, done, done + 1, first, stride, mut band)
-        }
+        run[2] += 1
     }
 }

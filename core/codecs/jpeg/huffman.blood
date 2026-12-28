@@ -1,6 +1,7 @@
 /// Huffman decoding tables: the plain canonical form, and the standard tables a file may leave out.
 namespace turboimg.jpeg
 
+@repr(C)
 @derive(Copy)
 pub struct Canonical {
     /// Largest code of each length (-1: none), and what to add to a code to find its symbol.
