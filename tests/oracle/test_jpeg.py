@@ -4,6 +4,7 @@ from __future__ import annotations
 import glob
 import io
 import os
+import shutil
 
 import numpy as np
 import PIL.Image as RealImage
@@ -226,3 +227,14 @@ def test_encode_to_file(tmp_path):
     im.save(tmp_path / "a.jpg", quality=90)
     OurImage.frombytes("RGB", im.size, im.tobytes()).save(tmp_path / "b.jpg", quality=90)
     assert (tmp_path / "a.jpg").read_bytes() == (tmp_path / "b.jpg").read_bytes()
+
+
+def test_kernels_match_twins():
+    """The hand-written kernels and the Blood code that replaces them elsewhere give the same results."""
+    import jpeg_twins as twins
+    if shutil.which("blood", path=os.path.expanduser("~/.blood/bin") + ":" + os.environ["PATH"]) is None:
+        pytest.skip("needs the Blood compiler")
+    assert sorted(n for g in twins.GROUPS.values() for n in g) == twins.kernels()
+    ours, theirs = twins.run("digest"), twins.run("digest", twins.library(twins.kernels(), "none"))
+    assert len(ours) > 100
+    assert [k for k in ours if ours[k] != theirs[k]] == []
