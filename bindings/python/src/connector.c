@@ -17,6 +17,7 @@
 #ifdef _WIN32
 #define API __declspec(dllimport)
 #define EXPORT __declspec(dllexport)
+int _fltused = 1; /* linked without a C runtime, which would define it */
 #else
 #define API
 #define EXPORT __attribute__((visibility("default")))

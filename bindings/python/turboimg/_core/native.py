@@ -31,7 +31,8 @@ class _Lib:
 
 
 try:
-    if os.environ.get("TURBOIMG_CONNECTOR") == "0":
+    # Free-threaded Pythons lay objects out differently, and Windows would load the file anyway.
+    if os.environ.get("TURBOIMG_CONNECTOR") == "0" or "free-threading" in sys.version:
         raise ImportError
     from .. import _connector as connector
 except ImportError:  # not built, or a Python without the stable ABI: ctypes does everything
@@ -61,7 +62,7 @@ def _bind(name: str, release: bool = True):
         address = ctypes.cast(f, ctypes.c_void_p).value
         return connector.bind(address, len(args), ret in _WIDE, release)
     if not release:
-        f = getattr(ctypes.PyDLL(None, handle=_dll._handle), name)
+        f = getattr(ctypes.PyDLL(_PATH, handle=_dll._handle), name)
     f.restype, f.argtypes = ret, args
     return f
 
@@ -77,7 +78,7 @@ def quick(name: str):
     `as_pointer` and `as_size`."""
     if connector is not None:
         return _bind(name, release=False)
-    f = getattr(ctypes.PyDLL(None, handle=_dll._handle), name)
+    f = getattr(ctypes.PyDLL(_PATH, handle=_dll._handle), name)
     f.restype = ctypes.c_int
     return f
 
