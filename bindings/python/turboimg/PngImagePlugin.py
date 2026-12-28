@@ -1246,6 +1246,27 @@ def _apply_encoderinfo(im: Image.Image, encoderinfo: dict[str, Any]) -> None:
     )
 
 
+def _differing(
+    a: Image.Image, b: Image.Image
+) -> tuple[int, int, int, int] | None:
+    """turboimg: the box of the difference, without making RGBA copies where a pixel's value
+    decides its colour"""
+    direct = {"L", "LA", "RGB", "RGBA"}
+    if (
+        a.mode == b.mode
+        and a.mode in direct
+        and a.size == b.size
+        and "transparency" not in a.info
+        and "transparency" not in b.info
+        and hasattr(Image.core, "zip_differing")
+    ):
+        a.load()
+        b.load()
+        return Image.core.zip_differing(a.im, b.im)
+    delta = ImageChops.subtract_modulo(a.convert("RGBA"), b.convert("RGBA"))
+    return delta.getbbox(alpha_only=False)
+
+
 class _Frame(NamedTuple):
     im: Image.Image
     bbox: tuple[int, int, int, int] | None
@@ -1310,10 +1331,7 @@ def _write_multiple_frames(
                     base_im = im_frames[-2].im
                 else:
                     base_im = previous.im
-                delta = ImageChops.subtract_modulo(
-                    im_frame.convert("RGBA"), base_im.convert("RGBA")
-                )
-                bbox = delta.getbbox(alpha_only=False)
+                bbox = _differing(im_frame, base_im)
                 if (
                     not bbox
                     and prev_disposal == encoderinfo.get("disposal")

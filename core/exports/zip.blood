@@ -177,3 +177,17 @@ pub fn ti_png_is_row_end(at: u64, kind: u32, scale: u32, bits: u64, px: u64, w: 
     }
     -1
 }
+
+/// The box around every pixel that differs between two pictures of the same size and layout: left, top, right,
+/// bottom. Answers 1, or 2 if none does.
+@export("ti_png_differing")
+pub fn ti_png_differing(a: [u8], b: [u8], row: u64, px: u64, mut left: u64, mut top: u64, mut right: u64, mut bottom: u64) -> i32 {
+    if px == 0 || a.len() != b.len() { return turboimg.BAD_ARG }
+    let d = provide { std.tasks.PoolTasks } { turboimg.png.differing(a, b, row) }
+    if d[2] == 0 { return 2 }
+    left = d[0] / px
+    top = d[1]
+    right = (d[2] + px - 1) / px
+    bottom = d[3]
+    turboimg.OK
+}

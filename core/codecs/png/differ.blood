@@ -1,0 +1,67 @@
+/// Where two pictures of one size differ. An animation stores only that part of each frame.
+namespace turboimg.png
+
+/// Bytes `a[at..at + n]` and `b[at..at + n]` have in common before the first difference, up to `n`.
+@inline
+@overflow(wrap)
+priv fn alike(a: [u8], b: [u8], at: u64, n: u64) -> u64 {
+    let i: u64 = 0
+    while i + 32 <= n {
+        let m = (std.simd.u8x32.load(a, at + i) == std.simd.u8x32.load(b, at + i)).bitmask()
+        if m != 0xffff_ffff { return i + (m ^ 0xffff_ffff).trailing_zeros().to_u64() }
+        i += 32
+    }
+    while i < n && a[at + i] == b[at + i] { i += 1 }
+    i
+}
+
+/// The same from the end of the range backwards.
+@inline
+@overflow(wrap)
+priv fn alike_back(a: [u8], b: [u8], at: u64, n: u64) -> u64 {
+    let i: u64 = 0
+    while i + 32 <= n {
+        let from = at + n - i - 32
+        let m = (std.simd.u8x32.load(a, from) == std.simd.u8x32.load(b, from)).bitmask()
+        if m != 0xffff_ffff { return i + (m ^ 0xffff_ffff).leading_zeros().to_u64() }
+        i += 32
+    }
+    while i < n && a[at + n - i - 1] == b[at + n - i - 1] { i += 1 }
+    i
+}
+
+/// Left, top, right and bottom of what differs, in bytes across; right and bottom are the first
+/// byte and row past it. All 0 if nothing does. Rows are `row` bytes and follow each other.
+pub fn differing(a: [u8], b: [u8], row: u64) -> [u64; 4] needs { std.tasks.Tasks } {
+    let none = [0u64; 4]
+    if row == 0 || a.len() != b.len() { return none }
+    let h = a.len() / row
+    // Comparing goes at the speed of memory, so only a big picture is worth sharing out.
+    let step = if row * h < 1 << 20 { std.num.max(h, 1) } else { std.num.max((h + 31) / 32, 1) }
+    let parts = (h + step - 1) / step
+    let found: Vec<u64> = Vec.filled(parts * 4, 0)
+    std.tasks.par_for_chunks_mut(mut found, 4) { i, mut box =>
+        let left = row
+        let right: u64 = 0
+        for y in i * step..std.num.min(h, (i + 1) * step) {
+            let at = y * row
+            let l = alike(a, b, at, row)
+            if l == row { continue }
+            if right == 0 { box[1] = y }
+            box[3] = y + 1
+            left = std.num.min(left, l)
+            right = std.num.max(right, row - alike_back(a, b, at + right, row - right))
+        }
+        box[0] = left
+        box[2] = right
+    }
+    let all = [row, h, 0, 0]
+    for i in 0..parts {
+        if found[i * 4 + 2] == 0 { continue }
+        all[0] = std.num.min(all[0], found[i * 4])
+        all[1] = std.num.min(all[1], found[i * 4 + 1])
+        all[2] = std.num.max(all[2], found[i * 4 + 2])
+        all[3] = std.num.max(all[3], found[i * 4 + 3])
+    }
+    if all[2] == 0 { none } else { all }
+}

@@ -359,6 +359,15 @@ def save(im, mode: str, rawmode: str, config: tuple, prefix: bytes) -> memoryvie
     return encoder.compress(prefix)
 
 
+def differing(a, b) -> tuple[int, int, int, int] | None:
+    """The box around the pixels that differ between two images of the same mode and size."""
+    if a.buf is b.buf or not a.nbytes:
+        return None
+    box = [ctypes.c_uint64() for _ in range(4)]
+    status = check(lib.ti_png_differing(a.rptr, a.nbytes, b.rptr, b.nbytes, a.linesize, a.pixelsize, *map(byref, box)))
+    return None if status == 2 else tuple(v.value for v in box)
+
+
 def _blank(mode: str, size: tuple[int, int]):
     """An image with undefined pixels, for `load` to fill or its caller to `clear`."""
     from .image import ImagingCore
@@ -382,3 +391,4 @@ def install(cls, module) -> None:
     module.zip_encoder = ZipEncoder
     module.zip_load = load
     module.zip_save = save
+    module.zip_differing = differing

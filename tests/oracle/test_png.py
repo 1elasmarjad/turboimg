@@ -356,6 +356,54 @@ def test_files_and_streams(tmp_path):
     assert packed(OurImage.open(Source(s.data))) == packed(real)
 
 
+@pytest.mark.parametrize("mode", ["L", "LA", "RGB", "RGBA"])
+def test_box_of_differences(mode):
+    from PIL import ImageChops
+
+    r = random.Random(mode)
+    for size in ((1, 1), (5, 3), (31, 40), (33, 2), (300, 200), (1200, 900)):
+        a = source(mode, size, 0)
+        for n in (0, 1, 1, 2, 5):
+            b = a.copy()
+            for _ in range(n):
+                x, y, k = r.randrange(size[0]), r.randrange(size[1]), r.randrange(len(a.getbands()))
+                v = a.getpixel((x, y))
+                v = list(v) if isinstance(v, tuple) else [v]
+                v[k] ^= 1 << r.randrange(8)
+                b.putpixel((x, y), tuple(v) if len(v) > 1 else v[0])
+            want = ImageChops.subtract_modulo(a.convert("RGBA"), b.convert("RGBA")).getbbox(alpha_only=False)
+            assert OurImage.core.zip_differing(ours(a).im, ours(b).im) == want, (size, n)
+
+
+@pytest.mark.parametrize("mode", ["L", "LA", "RGB", "RGBA", "P", "1", "I;16"])
+@pytest.mark.parametrize("disposal,blend", [(0, 0), (1, 0), (2, 1), ([0, 1, 2, 0, 1], [1, 0, 1, 0, 0])])
+def test_animations_are_written_alike(mode, disposal, blend):
+    rng = np.random.default_rng(4)
+    frames = [source(mode, (120, 90), 2)]
+    for k in range(4):
+        im = frames[-1].copy()
+        if k != 2:  # one frame that changes nothing
+            x, y = int(rng.integers(0, 100)), int(rng.integers(0, 70))
+            im.paste(source(mode, (20, 15), k), (x, y))
+        frames.append(im)
+    files = []
+    for change in (lambda im: im, ours):
+        out = io.BytesIO()
+        first, *rest = map(change, frames)
+        first.save(out, "PNG", save_all=True, append_images=rest, duration=[10, 20, 30, 40, 50], disposal=disposal, blend=blend)
+        files.append(out.getvalue())
+    controls = [[c for c in chunks(f) if c[0] in (b"acTL", b"IHDR", b"PLTE", b"tRNS")] for f in files]
+    assert controls[0] == controls[1]
+    # Pillow numbers each 64 KB chunk; ours are whole. Apart from that number the frame headers agree.
+    headers = [[c[1][4:] for c in chunks(f) if c[0] == b"fcTL"] for f in files]
+    assert headers[0] == headers[1]
+    a, b = (RealImage.open(io.BytesIO(f)) for f in files)
+    for i in range(getattr(a, "n_frames", 1)):
+        a.seek(i)
+        b.seek(i)
+        assert packed(a) == packed(b), i
+
+
 def test_arguments():
     im, r = OurImage.core.new("L", (4, 4)), RealImage.core.new("L", (4, 4))
     for mode, rawmode in (("L", "RGB"), ("RGB", "L"), ("nope", "L")):
