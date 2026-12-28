@@ -17,42 +17,74 @@ pub struct Vp8Bool {
 pub fn vp8_open(data: [u8], from: u64, to: u64) -> Vp8Bool {
     let end = std.num.min(to, data.len())
     let b = Vp8Bool { pos: std.num.min(from, end), end }
-    vp8_refill(data, mut b)
+    vp8_need(data, mut b)
     b
 }
 
-@inline(never)
+/// Makes sure the next bit can be decoded. It calls nothing: a state whose address is passed on would
+/// have to live in memory, and every bit waits for the one before.
+@inline(always)
 @overflow(wrap)
-pub fn vp8_refill(data: [u8], mut b: Vp8Bool) {
-    if b.pos + 8 <= b.end && b.end <= data.len() {
+pub fn vp8_need(data: [u8], mut b: Vp8Bool) {
+    if b.bits >= 0 { return }
+    if b.pos + 8 <= b.end && b.pos + 8 <= data.len() {
         b.value = (b.value << 56) | (std.bytes.load_u64_be(data, b.pos) >> 8)
         b.pos += 7
         b.bits += 56
-    } else if b.pos < b.end {
+    } else if b.pos < b.end && b.pos < data.len() {
         b.value = (b.value << 8) | data[b.pos].to_u64()
         b.pos += 1
         b.bits += 8
-    } else if !b.eof {
+    } else if b.eof { b.bits = 0 } else {
         b.value <<= 8
         b.bits += 8
         b.eof = true
-    } else { b.bits = 0 }
+    }
 }
+
+/// Where the current range splits when a 0 has probability `prob / 256`.
+@inline(always)
+@overflow(wrap)
+pub fn vp8_split(b: Vp8Bool, prob: u64) -> u64 { (b.range * prob) >> 8 }
+
+/// Whether the next bit is 1. Callers branch on it and take the bit in each branch: the processor then
+/// guesses ahead, where picking the new range with a conditional move would have it wait.
+@inline(always)
+@overflow(wrap)
+pub fn vp8_is_one(b: Vp8Bool, split: u64) -> bool { (b.value >> (b.bits.to_u64() & 63)) > split }
+
+@inline(always)
+@overflow(wrap)
+priv fn vp8_narrow(mut b: Vp8Bool, range: u64) {
+    let shift = range.leading_zeros() - 56
+    b.range = (range << (shift & 63)) - 1
+    b.bits -= shift.to_i64()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn vp8_take_one(mut b: Vp8Bool, split: u64) {
+    b.value -= (split + 1) << (b.bits.to_u64() & 63)
+    vp8_narrow(mut b, b.range - split)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn vp8_take_zero(mut b: Vp8Bool, split: u64) { vp8_narrow(mut b, split + 1) }
 
 /// The next bit, which is 0 with probability `prob / 256`.
 @inline(always)
 @overflow(wrap)
 pub fn vp8_bit(data: [u8], mut b: Vp8Bool, prob: u64) -> bool {
-    if b.bits < 0 { vp8_refill(data, mut b) }
-    let at = b.bits.to_u64()
-    let split = (b.range * prob) >> 8
-    let one = (b.value >> (at & 63)) > split
-    let range = if one { b.range - split } else { split + 1 }
-    if one { b.value -= (split + 1) << (at & 63) }
-    let shift = range.leading_zeros() - 56
-    b.range = (range << (shift & 63)) - 1
-    b.bits -= shift.to_i64()
-    one
+    vp8_need(data, mut b)
+    let split = vp8_split(b, prob)
+    if vp8_is_one(b, split) {
+        vp8_take_one(mut b, split)
+        true
+    } else {
+        vp8_take_zero(mut b, split)
+        false
+    }
 }
 
 pub fn vp8_flag(data: [u8], mut b: Vp8Bool) -> bool { vp8_bit(data, mut b, 128) }
