@@ -150,10 +150,7 @@ def undo_foreign(d, view, offsets, counts, row, planes):
         import lzma
 
         def undo(raw, want):
-            try:
-                return lzma.LZMADecompressor().decompress(raw, want)
-            except lzma.LZMAError:
-                return _until_damage(lzma.LZMADecompressor(), raw, want)
+            return lzma.LZMADecompressor().decompress(raw, want)
     elif d.compression == 50000:
         from compression import zstd
 
@@ -183,20 +180,6 @@ def undo_foreign(d, view, offsets, counts, row, planes):
         spots.append(at)
         at += rows * row
     return b"".join(parts), spots, [len(p) for p in parts]
-
-
-def _until_damage(codec, raw, want):
-    """What comes out before the damaged byte. libtiff never looks past the pixels it needs."""
-    parts, have = [], 0
-    try:
-        for i in range(len(raw)):
-            parts.append(codec.decompress(raw[i:i + 1]))
-            have += len(parts[-1])
-            if have >= want:
-                break
-    except Exception:
-        pass
-    return b"".join(parts)
 
 
 _REVERSED = bytes(int(f"{i:08b}"[::-1], 2) for i in range(256))
