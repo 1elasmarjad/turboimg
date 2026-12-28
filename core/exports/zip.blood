@@ -1,0 +1,18 @@
+/// PNG scanlines and zlib streams for `ZipDecode.c` and `ZipEncode.c`.
+namespace turboimg.exports
+
+@export("ti_png_filter")
+pub fn ti_png_filter(im: [u8], kind: u32, px: u64, linesize: u64, w: u64, h: u64, mut out: [u8]) -> i32 {
+    let row = (w * turboimg.png.pack_bits(kind, px) + 7) / 8
+    if row == 0 || linesize < w * px || im.len() < linesize * h || out.len() < (row + 1) * h { return turboimg.BAD_ARG }
+    let bpp = std.num.max(1, turboimg.png.pack_bits(kind, px) / 8)
+    let s = turboimg.png.Source { kind, px, linesize, origin: 0, w, h, row, bpp, plain: false }
+    provide { std.tasks.PoolTasks } {
+        let stride = row + 1
+        let step = turboimg.par.chunk_bytes(stride, h, 4, std.tasks.Tasks.width())
+        std.tasks.par_for_chunks_mut(mut out[0..stride * h], step) { i, mut band =>
+            turboimg.png.filter_rows(im, s, i * (step / stride), mut band)
+        }
+    }
+    turboimg.OK
+}
