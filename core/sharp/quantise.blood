@@ -219,7 +219,8 @@ priv struct Pull { sum: Vec<[f32; 5]>, error: f32 }
 priv fn improve(list: [Dot], colours: [[f32; 4]], total: f32) -> (Vec<[f32; 4]>, f32) needs { std.tasks.Tasks } {
     let lanes = lanes_of(colours)
     let n = colours.len()
-    let parts = std.num.max(1, std.num.min(std.tasks.Tasks.width(), list.len() / 1024))
+    // A fixed number, so that the sums round the same way on every machine.
+    let parts = std.num.clamp(list.len() / 1024, 1, 16)
     let tallies: Vec<Pull> = []
     for _ in 0..parts { tallies.push(Pull { sum: Vec.filled(n, [0.0f32; 5]), error: 0.0 }) }
     let ls = lanes.view_of()

@@ -20,7 +20,7 @@
 #include <unistd.h>
 #endif
 
-typedef int32_t (*run_fn)(uint32_t kind, const uint8_t *opts, size_t opts_len, const uint8_t *main, size_t main_len,
+typedef int32_t (*run_fn)(uint32_t kind, uint32_t crowd, const uint8_t *opts, size_t opts_len, const uint8_t *main, size_t main_len,
                           const uint8_t *aux, size_t aux_len, const uint64_t *table, size_t table_len, uint64_t *out, size_t out_len);
 typedef int32_t (*take_fn)(uint64_t handle, uint8_t *data, size_t data_len, uint8_t *json, size_t json_len, uint8_t *blobs, size_t blobs_len);
 
@@ -30,6 +30,14 @@ static char load_error[512];
 
 /* Jobs waiting for a worker thread, and jobs on one. */
 static atomic_int waiting, working;
+/* How many threads libuv gives us: jobs beyond that wait. */
+static int slots = 4;
+
+/* Jobs running now, counting the ones about to. */
+static uint32_t crowd(void) {
+  int n = atomic_load(&waiting) + atomic_load(&working);
+  return n < 1 ? 1 : n > slots ? (uint32_t)slots : (uint32_t)n;
+}
 
 enum { STATE_OK, STATE_MISSING, STATE_UNREADABLE };
 
@@ -197,7 +205,7 @@ static void do_job(job_t *job) {
     aux = joined;
   }
   input_t *first = job->n_inputs ? &job->inputs[0] : NULL;
-  int32_t status = engine_run(job->kind, job->opts, job->opts_len, first && first->len ? first->data : nothing, first ? first->len : 0, aux, aux_len, table,
+  int32_t status = engine_run(job->kind, crowd(), job->opts, job->opts_len, first && first->len ? first->data : nothing, first ? first->len : 0, aux, aux_len, table,
                               job->n_inputs ? job->n_inputs * 3 : 3, out, 4);
   if (status != 1) {
     snprintf(job->error, sizeof job->error, "The image could not be processed (engine status %d)", (int)status);
@@ -372,6 +380,8 @@ static napi_value counters(napi_env env, napi_callback_info info) {
 
 NAPI_MODULE_INIT() {
   napi_value f;
+  const char *threads = getenv("UV_THREADPOOL_SIZE");
+  if (threads && atoi(threads) > 0) slots = atoi(threads);
   if (!engine_run && !load_engine()) {
     napi_throw_error(env, "ERR_TURBOIMG_LOAD", load_error);
     return NULL;

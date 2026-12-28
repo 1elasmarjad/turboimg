@@ -32,11 +32,25 @@ pub fn vp8_shared(h: Vp8Head) -> Vp8Shared {
 @inline(always)
 pub fn vp8_wait(ready: std.sync.Atomic<u64>, need: u64) -> bool {
     let v = ready.load(std.sync.Ordering.Acquire)
-    while v < need {
-        for _ in 0..8u64 { let _ = std.u64.black_box(0) }
-        v = ready.load(std.sync.Ordering.Acquire)
-    }
+    if v < need { v = vp8_wait_long(ready, need) }
     v < VP8_FAILED
+}
+
+/// Spins for a few microseconds, then naps between looks: a core that spins slows the reader that
+/// everybody waits for, and takes one from the other pictures being decoded.
+priv fn vp8_wait_long(ready: std.sync.Atomic<u64>, need: u64) -> u64 {
+    let turns: u32 = 0
+    while true {
+        let v = ready.load(std.sync.Ordering.Acquire)
+        if v >= need { return v }
+        for _ in 0..8u64 { let _ = std.u64.black_box(0) }
+        turns += 1
+        if turns > 1000 {
+            let never = std.sync.WaitFlag.new()
+            let _ = never.wait_timeout(20_000)
+        }
+    }
+    0
 }
 
 /// One 4x4 mode. Modes are numbered DC, TM, VE, HE, RD, VR, LD, VL, HD, HU.
