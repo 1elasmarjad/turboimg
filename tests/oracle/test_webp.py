@@ -296,10 +296,12 @@ def test_refusals():
     both(lambda m, w: m.new("RGB", (4, 4)).save(io.BytesIO(), "WEBP", quality=101))
     both(lambda m, w: m.new("RGB", (4, 4)).save(io.BytesIO(), "WEBP", method=7))
     both(lambda m, w: m.new("RGB", (4, 4)).save(io.BytesIO(), "WEBP", quality="x"))
-    both(lambda m, w: w.WebPEncode(m.new("L", (4, 4)).getim(), 0, 80, 100, "", 4, 0, "", ""))
+    # Images whose capsules cross the call need a name: without the C connector nothing else holds them.
+    images = {m: [m.new("L", (4, 4)), m.new("RGB", (5, 4))] for m in (RI, OI)}
+    both(lambda m, w: w.WebPEncode(images[m][0].getim(), 0, 80, 100, "", 4, 0, "", ""))
     both(lambda m, w: w.WebPAnimEncoder((0, 4), 0, 0, 0, 3, 5, 0, 0))
     both(lambda m, w: w.WebPAnimEncoder((4, 4), 0, 0, 0, 3, 5, 0, 0).assemble("", "", ""))
-    both(lambda m, w: w.WebPAnimEncoder((4, 4), 0, 0, 0, 3, 5, 0, 0).add(m.new("RGB", (5, 4)).getim(), 0, 0, 80, 100, 4))
+    both(lambda m, w: w.WebPAnimEncoder((4, 4), 0, 0, 0, 3, 5, 0, 0).add(images[m][1].getim(), 0, 0, 80, 100, 4))
     both(lambda m, w: w.WebPAnimEncoder((4, 4), 0, 0, 0, 3, 5, 0, 0).add(7, 0, 0, 80, 100, 4))
     both(lambda m, w: save(m, [picture((9, 9), "RGB"), picture((9, 9), "RGB", 2)], duration=[-5, 5]))
     both(lambda m, w: save(m, [picture((9, 9), "RGB"), picture((9, 9), "RGB", 2)], loop=65536))

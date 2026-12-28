@@ -104,7 +104,9 @@ priv fn vp8_half(r: [simd<i32, 4>; 4], round: i32) -> [simd<i32, 4>; 4] {
     let b = dc - r[2]
     let c = vp8_mul(r[1], 35468) - vp8_mul(r[3], 20091) - r[3]
     let d = vp8_mul(r[1], 20091) + r[1] + vp8_mul(r[3], 35468)
-    [a + d, b + c, b - c, a - d]
+    // Sums that don't fit 16 bits wrap, as they do in libwebp's SIMD. Only damaged files have any.
+    let keep = 16i32
+    [((a + d) << keep) >> keep, ((b + c) << keep) >> keep, ((b - c) << keep) >> keep, ((a - d) << keep) >> keep]
 }
 
 /// The inverse transform of a block: 16 differences, row after row.
@@ -127,6 +129,34 @@ pub fn vp8_idct(c: [i16; 16]) -> simd<i16, 16> {
 pub fn vp8_put4(v: simd<u8, 16>, mut m: [u8; 1040], at: u64) {
     let b = v.to_array()
     for i in 0..4u64 { std.bytes.store_u32_le_slice(mut m, (at + i * VP8_BPS) & 1023, std.bytes.load_u32_le(b, i * 4)) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vp8_huge(c: [i16; 16]) -> bool {
+    let a = c[0].to_i32()
+    let b = c[1].to_i32()
+    let d = c[4].to_i32()
+    (a ^ (a >> 31)) | (b ^ (b >> 31)) | (d ^ (d >> 31)) >= 8192
+}
+
+/// `vp8_idct` for a luma block with levels in its first three places only. libwebp works these out in 32
+/// bits, which shows when a damaged file has huge ones.
+@inline(never)
+@overflow(wrap)
+priv fn vp8_idct3(c: [i16; 16]) -> simd<i16, 16> {
+    let down = c[4].to_i32()
+    let along = c[1].to_i32()
+    let d = [((down * 20091) >> 16) + down, (down * 35468) >> 16]
+    let e = [((along * 20091) >> 16) + along, (along * 35468) >> 16]
+    let rows = [d[0], d[1], -d[1], -d[0]]
+    let cols = [e[0], e[1], -e[1], -e[0]]
+    let out = [0i16; 16]
+    for i in 0..16u64 {
+        let v = (c[0].to_i32() + 4 + rows[i >> 2] + cols[i & 3]) >> 3
+        out[i] = std.num.min(std.num.max(v, -256), 256).to_i16()
+    }
+    std.simd.i16x16.from_array(out)
 }
 
 /// Adds differences to the 4x4 block already at `at`.
@@ -195,7 +225,7 @@ pub fn vp8_rebuild(s: Vp8Shared, mb: u64, left: bool, up: bool, mut y: [u8; 1040
             let k = (kinds >> (2 * i)) & 3
             if k == 0 { vp8_put4(p, mut y, to) } else {
                 let c = vp8_take(blocks, mut at)
-                let diff = if k == 1 { std.simd.i16x16.splat((c[0] + 4) >> 3i16) } else { vp8_idct(c) }
+                let diff = if k == 1 { std.simd.i16x16.splat(((c[0].to_i32() + 4) >> 3).to_i16()) } else if k == 2 && vp8_huge(c) { vp8_idct3(c) } else { vp8_idct(c) }
                 vp8_put4(wl_pack16(std.simd.i16x16.widen_u8(p) + diff), mut y, to)
             }
         }
@@ -207,7 +237,11 @@ pub fn vp8_rebuild(s: Vp8Shared, mb: u64, left: bool, up: bool, mut y: [u8; 1040
                 for i in 0..16u64 {
                     let k = (kinds >> (2 * i)) & 3
                     if k == 0 { continue }
-                    let diff = if k == 1 { std.simd.i16x16.splat((dcs[i] + 4) >> 3i16) } else { vp8_idct(vp8_take(blocks, mut at)) }
+                    let diff = std.simd.i16x16.splat(((dcs[i].to_i32() + 4) >> 3).to_i16())
+                    if k > 1 {
+                        let c = vp8_take(blocks, mut at)
+                        diff = if k == 2 && vp8_huge(c) { vp8_idct3(c) } else { vp8_idct(c) }
+                    }
                     vp8_add4(diff, mut y, VP8_AT + (i >> 2) * 4 * VP8_BPS + (i & 3) * 4)
                 }
             }
@@ -221,7 +255,7 @@ pub fn vp8_rebuild(s: Vp8Shared, mb: u64, left: bool, up: bool, mut y: [u8; 1040
             let k = (kinds >> (32 + 2 * i)) & 3
             if k == 0 { continue }
             let c = vp8_take(blocks, mut at)
-            let diff = if k == 1 { std.simd.i16x16.splat((c[0] + 4) >> 3i16) } else { vp8_idct(c) }
+            let diff = if k == 1 { std.simd.i16x16.splat(((c[0].to_i32() + 4) >> 3).to_i16()) } else { vp8_idct(c) }
             vp8_add4(diff, mut uv, VP8_AT + (i >> 2) * 16 + ((i >> 1) & 1) * 4 * VP8_BPS + (i & 1) * 4)
         }
     }
