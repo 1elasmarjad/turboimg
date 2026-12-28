@@ -7,4 +7,8 @@ namespace turboimg.asm
 pub shareable extern service Kernels {
     fn idct_full(@ptr blks: [i16], @ptr from: [u64], @ptr at: [u64], @ptr stride: [u64], pairs: u64, @ptr mut dst: [u8]) -> u64 = "ti_x86_idct_full";
     fn idct_corner(@ptr blks: [i16], @ptr from: [u64], @ptr at: [u64], @ptr stride: [u64], pairs: u64, @ptr mut dst: [u8]) -> u64 = "ti_x86_idct_corner";
+    fn ycc_h2v2(@ptr planes: [u8], @ptr row: [u64], @ptr mut dst: [u8]) -> u64 = "ti_x86_ycc_h2v2";
+    fn ycc_h2v1(@ptr planes: [u8], @ptr row: [u64], @ptr mut dst: [u8]) -> u64 = "ti_x86_ycc_h2v1";
+    fn ycc_h1v1(@ptr y: [u8], @ptr cb: [u8], @ptr cr: [u8], @ptr mut dst: [u8], pixels: u64) -> u64 = "ti_x86_ycc_h1v1";
+    fn zip4(@ptr a: [u8], @ptr b: [u8], @ptr c: [u8], @ptr d: [u8], @ptr mut dst: [u8], pixels: u64) -> u64 = "ti_x86_zip4";
 }

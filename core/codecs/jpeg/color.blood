@@ -55,7 +55,7 @@ pub const MAKE_COPY4: u32 = 2
 pub const MAKE_CMYK: u32 = 3
 pub const MAKE_GREY: u32 = 4
 
-/// Writes `w` four-byte pixels to `dst`. Rows have 32 spare bytes; `dst` has none. `flip` inverts every byte.
+/// Writes `w` four-byte pixels to `dst`. `d` is a row of 255s when the file has no fourth component. Rows have 32 spare bytes; `dst` has none. `flip` inverts every byte.
 @inline(always)
 @overflow(wrap)
 fn px_loop(make: u32, flip: bool, a: [u8], b: [u8], c: [u8], d: [u8], w: u64, mut dst: [u8]) {
@@ -85,7 +85,30 @@ fn px_loop(make: u32, flip: bool, a: [u8], b: [u8], c: [u8], d: [u8], w: u64, mu
     }
 }
 
-pub fn write_px(make: u32, flip: bool, a: [u8], b: [u8], c: [u8], d: [u8], w: u64, mut dst: [u8]) {
+/// Turns R,G,B,255 pixels into C,M,Y,K: the colours inverted and `k` in the last byte. `flip` inverts all four.
+@overflow(wrap)
+fn swap_key(k: [u8], w: u64, flip: bool, mut dst: [u8]) {
+    if k.len() < w || dst.len() < w * 4 || w > 65536 { return }
+    let mask: u32 = if flip { 0xff00_0000 } else { 0x00ff_ffff }
+    for i in 0..w {
+        let v = std.bytes.load_u32_le(dst, i * 4) & 0xff_ffff
+        std.bytes.store_u32_le_slice(mut dst, i * 4, (v | (k[i].to_u32() << 24)) ^ mask)
+    }
+}
+
+pub fn write_px(make: u32, flip: bool, a: [u8], b: [u8], c: [u8], d: [u8], w: u64, mut dst: [u8]) needs { turboimg.asm.Kernels } {
+    if w <= 65536 && a.len() >= w + 48 && b.len() >= w + 48 && c.len() >= w + 48 && d.len() >= w + 48 && dst.len() >= w * 4 {
+        if make == MAKE_RGBX || make == MAKE_CMYK {
+            if turboimg.asm.Kernels.ycc_h1v1(a, b, c, mut dst, w) == 1 {
+                if make == MAKE_CMYK { swap_key(d, w, flip, mut dst) }
+                return
+            }
+        } else {
+            let pixels = if flip && make == MAKE_COPY4 { w | (1u64 << 63) } else { w }
+            if make == MAKE_GREY { if turboimg.asm.Kernels.zip4(a, a, a, d, mut dst, pixels) == 1 { return } }
+            else if turboimg.asm.Kernels.zip4(a, b, c, d, mut dst, pixels) == 1 { return }
+        }
+    }
     if make == MAKE_RGBX { px_loop(MAKE_RGBX, false, a, b, c, d, w, mut dst) }
     else if make == MAKE_COPY3 { px_loop(MAKE_COPY3, false, a, b, c, d, w, mut dst) }
     else if make == MAKE_GREY { px_loop(MAKE_GREY, false, a, b, c, d, w, mut dst) }

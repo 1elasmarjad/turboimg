@@ -60,7 +60,7 @@ pub fn ti_jpeg_decode(src: [u8], space: u32, out: u32, scale: u32, fancy: u32, w
     if p.w > w || p.w * p.px > stride || p.h > rows { return turboimg.MALFORMED }
     let ready = if partial && h.full < h.mcu_h { (h.full * p.rows).saturating_sub(if p.context { h.max_v.to_u64() } else { 0u64 }) } else { p.h }
     if ready == 0 { return st }
-    provide { std.tasks.PoolTasks } { turboimg.jpeg.render_dense(coefs[0..h.blocks * 64], h, p, std.num.min(ready, p.h), stride, mut dst) }
+    provide { std.tasks.PoolTasks, turboimg.asm.Kernels } { turboimg.jpeg.render_dense(coefs[0..h.blocks * 64], h, p, std.num.min(ready, p.h), stride, mut dst) }
     if p.h < rows { turboimg.TRUNCATED } else { st }
 }
 
