@@ -1,0 +1,280 @@
+/// Convolution in the exact order of `Filter.c`, for kernels that need its `f32` rounding.
+///
+/// A result is `offset` plus one sum per kernel row, each added left to right. The sum of a source row
+/// under a kernel row is the same whichever output row asks for it, and kernels repeat rows, so every
+/// sum is computed once per distinct kernel row and kept for the next `size - 1` output rows. Work goes
+/// in tiles narrow enough to keep those sums in L1.
+namespace turboimg.ops
+
+/// Pixels per tile, and room for one with its margins and a vector to spare.
+priv const KERNEL_TILE: u64 = 128
+priv const KERNEL_PITCH: u64 = 152
+
+/// The distinct rows of a kernel.
+@derive(Copy)
+priv struct KernelRows {
+    /// `k[u * 5 ..]` is distinct row `u`.
+    k: [f32; 25]
+    distinct: u64
+    /// Which distinct row each kernel row is.
+    which: [u64; 5]
+}
+
+priv fn kernel_rows(p: Kernel) -> KernelRows {
+    let r = KernelRows { k: [0.0f32; 25], distinct: 0, which: [0u64; 5] }
+    for j in 0..p.size {
+        let u: u64 = 0
+        while u < r.distinct {
+            let equal = true
+            for i in 0..p.size { if r.k[u * 5 + i] != p.k[j * p.size + i] { equal = false } }
+            if equal { break }
+            u += 1
+        }
+        if u == r.distinct {
+            for i in 0..p.size { r.k[u * 5 + i] = p.k[j * p.size + i] }
+            r.distinct += 1
+        }
+        r.which[j] = u
+    }
+    r
+}
+
+@inline(always)
+priv fn u32_to_f32(v: simd<u32, 8>) -> simd<f32, 8> {
+    let b = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.i32x8.to_f32(std.simd.i32x8.load(b, 0))
+}
+
+@inline(always)
+priv fn f32_to_u32(v: simd<f32, 8>) -> simd<u32, 8> {
+    let b = [0u8; 32]
+    std.simd.f32x8.to_i32(v).store(mut b, 0)
+    std.simd.u32x8.load(b, 0)
+}
+
+/// Channel `channel` of `out.len()` pixels as floats.
+@inline(always)
+priv fn read_channel(row: [u8], px: u64, cells: Cells, channel: u64, mut out: [f32]) {
+    let n = out.len()
+    if row.len() < n * px || channel >= px { return }
+    if px == 4 {
+        for g in 0..n / 8 {
+            let v = if cells == .Word { std.simd.i32x8.to_f32(std.simd.i32x8.load(row, g * 32)) }
+                else { u32_to_f32((std.simd.u32x8.load(row, g * 32) >> std.simd.u32x8.splat(channel.to_u32() * 8)) & std.simd.u32x8.splat(255)) }
+            v.store_slice(mut out, g * 8)
+        }
+        for i in n / 8 * 8..n { out[i] = if cells == .Word { std.bytes.load_i32_le(row, i * 4).to_f32() } else { row[i * 4 + channel].to_f32() } }
+    } else if px == 2 {
+        for i in 0..n {
+            let a = row[i * 2].to_u32()
+            let b = row[i * 2 + 1].to_u32()
+            out[i] = (if cells == .HalfBig { (a << 8) | b } else { (b << 8) | a }).to_f32()
+        }
+    } else {
+        for i in 0..n { out[i] = row[i].to_f32() }
+    }
+}
+
+/// `out[x]` is the kernel row's sum over the pixels from `line[x]` on, for `n` pixels rounded up to whole
+/// vectors.
+@inline(always)
+priv fn sum_row(line: [f32], size: u64, k: [f32; 25], u: u64, n: u64, mut out: [f32]) {
+    let groups = (n + 7) / 8
+    if line.len() < groups * 8 + size - 1 || out.len() < groups * 8 || u > 4 { return }
+    for g in 0..groups {
+        let s = std.simd.f32x8.load_slice(line, g * 8) * std.simd.f32x8.splat(k[u * 5])
+        for i in 1..size { s = s + std.simd.f32x8.load_slice(line, g * 8 + i) * std.simd.f32x8.splat(k[u * 5 + i]) }
+        s.store_slice(mut out, g * 8)
+    }
+}
+
+/// Truncates into `0..=top`; NaN gives 0.
+@inline(always)
+priv fn settle(v: simd<f32, 8>, top: f32) -> simd<u32, 8> {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let v = std.simd.f32x8.select(v < zero, zero, v)
+    let limit = std.simd.f32x8.splat(top)
+    f32_to_u32(std.simd.f32x8.select(v > limit, limit, v))
+}
+
+/// The same for int32. The cast gives INT_MAX above the range, as the C code does, but NaN has to become
+/// INT_MIN.
+@inline(always)
+priv fn settle_word(v: simd<f32, 8>) -> simd<u32, 8> {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let v = std.simd.f32x8.select(v < zero, zero, v)
+    std.simd.u32x8.select(v == v, f32_to_u32(v), std.simd.u32x8.splat(0x8000_0000))
+}
+
+@inline(always)
+priv fn narrow32(x: simd<u32, 8>, y: simd<u32, 8>) -> simd<u16, 16> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.u16x16.from_array([
+        a[0].to_u16(), a[1].to_u16(), a[2].to_u16(), a[3].to_u16(), a[4].to_u16(), a[5].to_u16(), a[6].to_u16(), a[7].to_u16(),
+        b[0].to_u16(), b[1].to_u16(), b[2].to_u16(), b[3].to_u16(), b[4].to_u16(), b[5].to_u16(), b[6].to_u16(), b[7].to_u16(),
+    ])
+}
+
+@inline(always)
+priv fn narrow16(x: simd<u16, 16>, y: simd<u16, 16>) -> simd<u8, 32> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.u8x32.from_array([
+        a[0].to_u8(), a[1].to_u8(), a[2].to_u8(), a[3].to_u8(), a[4].to_u8(), a[5].to_u8(), a[6].to_u8(), a[7].to_u8(),
+        a[8].to_u8(), a[9].to_u8(), a[10].to_u8(), a[11].to_u8(), a[12].to_u8(), a[13].to_u8(), a[14].to_u8(), a[15].to_u8(),
+        b[0].to_u8(), b[1].to_u8(), b[2].to_u8(), b[3].to_u8(), b[4].to_u8(), b[5].to_u8(), b[6].to_u8(), b[7].to_u8(),
+        b[8].to_u8(), b[9].to_u8(), b[10].to_u8(), b[11].to_u8(), b[12].to_u8(), b[13].to_u8(), b[14].to_u8(), b[15].to_u8(),
+    ])
+}
+
+/// The kept sums of one tile. Source row `y` lives in slot `y % 5`.
+priv struct KernelSums {
+    line: Vec<f32>
+    sums: Vec<f32>
+}
+
+@inline(always)
+priv fn sums_at(slot: u64, channel: u64, u: u64) -> u64 { ((slot * 4 + channel) * 5 + u) * KERNEL_PITCH }
+
+/// The kept sums that make up one channel of an output row, one line per kernel row.
+@derive(Copy)
+priv struct SumRows {
+    s0: [f32]
+    s1: [f32]
+    s2: [f32]
+    s3: [f32]
+    s4: [f32]
+}
+
+priv fn sum_rows(sums: [f32], k: KernelRows, size: u64, low: u64, channel: u64) -> SumRows {
+    let at = [0u64; 5]
+    for j in 0..size { at[j] = sums_at((low - j) % 5, channel, k.which[j]) }
+    SumRows {
+        s0: sums[at[0]..at[0] + KERNEL_PITCH], s1: sums[at[1]..at[1] + KERNEL_PITCH], s2: sums[at[2]..at[2] + KERNEL_PITCH],
+        s3: sums[at[3]..at[3] + KERNEL_PITCH], s4: sums[at[4]..at[4] + KERNEL_PITCH],
+    }
+}
+
+@inline(always)
+priv fn SumRows.hold(r: SumRows, n: u64) -> bool {
+    r.s0.len() >= n && r.s1.len() >= n && r.s2.len() >= n && r.s3.len() >= n && r.s4.len() >= n
+}
+
+@inline(always)
+priv fn SumRows.total(r: SumRows, size: u64, x: u64, offset: simd<f32, 8>) -> simd<f32, 8> {
+    let s = offset + std.simd.f32x8.load_slice(r.s0, x)
+    s = s + std.simd.f32x8.load_slice(r.s1, x)
+    s = s + std.simd.f32x8.load_slice(r.s2, x)
+    if size == 5 {
+        s = s + std.simd.f32x8.load_slice(r.s3, x)
+        s = s + std.simd.f32x8.load_slice(r.s4, x)
+    }
+    s
+}
+
+/// Adds one channel to the 4-byte pixels in `out`; the first channel starts them. `out` holds whole
+/// vectors.
+@inline(always)
+priv fn write_channel(r: SumRows, size: u64, offset: f32, channel: u64, cells: Cells, mut out: [u8]) {
+    let groups = out.len() / 32
+    if !r.hold(groups * 8) { return }
+    let bias = std.simd.f32x8.splat(offset)
+    for g in 0..groups {
+        let v = r.total(size, g * 8, bias)
+        if cells == .Word { settle_word(v).store(mut out, g * 32) }
+        else if channel == 0 { settle(v, 255.0f32).store(mut out, g * 32) }
+        else { ((settle(v, 255.0f32) << std.simd.u32x8.splat(channel.to_u32() * 8)) | std.simd.u32x8.load(out, g * 32)).store(mut out, g * 32) }
+    }
+}
+
+/// Writes pixels of one or two bytes. `out` holds whole vectors.
+@inline(always)
+priv fn write_narrow(r: SumRows, size: u64, offset: f32, px: u64, cells: Cells, mut out: [u8]) {
+    let groups = out.len() / 32
+    if !r.hold(groups * (32 / px)) { return }
+    let bias = std.simd.f32x8.splat(offset)
+    let eight = std.simd.u16x16.splat(8)
+    for g in 0..groups {
+        if px == 1 {
+            let x = g * 32
+            let a = narrow32(settle(r.total(size, x, bias), 255.0f32), settle(r.total(size, x + 8, bias), 255.0f32))
+            let b = narrow32(settle(r.total(size, x + 16, bias), 255.0f32), settle(r.total(size, x + 24, bias), 255.0f32))
+            narrow16(a, b).store(mut out, g * 32)
+        } else {
+            let x = g * 16
+            let v = narrow32(settle(r.total(size, x, bias), 65535.0f32), settle(r.total(size, x + 8, bias), 65535.0f32))
+            (if cells == .HalfBig { (v << eight) | (v >> eight) } else { v }).store(mut out, g * 32)
+        }
+    }
+}
+
+/// Whether a pixel's byte `c` starts a channel to compute.
+@inline(always)
+priv fn has_channel(c: u64, px: u64, cells: Cells, mask: u32) -> bool {
+    if px != 4 || cells == .Word { c == 0 } else { (mask >> (c * 8).to_u32()) & 255 != 0 }
+}
+
+/// The kernel's inner pixels in rows `y0 + a..y0 + b` of the image, where `band` holds the rows from `y0`.
+@inline(always)
+priv fn float_tiles(src: [u8], stride: u64, y0: u64, a: u64, b: u64, px: u64, size: u64, cells: Cells, mask: u32, k: KernelRows, offset: f32, mut band: [u8]) {
+    let r = size / 2
+    let w = stride / px - r * 2
+    let t = KernelSums { line: std.Vec.filled(KERNEL_PITCH, 0.0f32), sums: std.Vec.filled(KERNEL_PITCH * 100, 0.0f32) }
+    let last = [0u8; 512]
+    let x: u64 = 0
+    while x < w {
+        let n = std.num.min(KERNEL_TILE, w - x)
+        for low in y0 + a - r..y0 + b + r {
+            let from = low * stride + x * px
+            for c in 0..px {
+                if has_channel(c, px, cells, mask) {
+                    read_channel(src[from..from + (n + r * 2) * px], px, cells, c, mut t.line[0..n + r * 2])
+                    for u in 0..k.distinct {
+                        let to = sums_at(low % 5, c, u)
+                        sum_row(t.line, size, k.k, u, n, mut t.sums[to..to + KERNEL_PITCH])
+                    }
+                }
+            }
+            if low >= y0 + a + r {
+                let to = (low - r - y0) * stride + (x + r) * px
+                let bytes = n * px
+                if bytes % 32 == 0 {
+                    write_tile(t, k, low, size, offset, px, cells, mask, mut band[to..to + bytes])
+                } else {
+                    write_tile(t, k, low, size, offset, px, cells, mask, mut last[0..(bytes + 31) / 32 * 32])
+                    let _ = std.slice.copy_bytes(mut band[to..to + bytes], last[0..bytes])
+                }
+            }
+        }
+        x += n
+    }
+}
+
+@inline(always)
+priv fn write_tile(t: KernelSums, k: KernelRows, low: u64, size: u64, offset: f32, px: u64, cells: Cells, mask: u32, mut out: [u8]) {
+    if px != 4 { return write_narrow(sum_rows(t.sums, k, size, low, 0), size, offset, px, cells, mut out) }
+    for c in 0..4 { if has_channel(c, px, cells, mask) { write_channel(sum_rows(t.sums, k, size, low, c), size, offset, c, cells, mut out) } }
+}
+
+/// Picks the compiled variant for the inner rows `y0 + a..y0 + b`.
+priv fn float_band(src: [u8], stride: u64, y0: u64, a: u64, b: u64, px: u64, p: Kernel, mut band: [u8]) {
+    let k = kernel_rows(p)
+    if p.size == 3 { float_variant(src, stride, y0, a, b, px, 3, p, k, mut band) } else { float_variant(src, stride, y0, a, b, px, 5, p, k, mut band) }
+}
+
+@inline(always)
+priv fn float_variant(src: [u8], stride: u64, y0: u64, a: u64, b: u64, px: u64, size: u64, p: Kernel, k: KernelRows, mut band: [u8]) {
+    match p.cells {
+        .Half => float_tiles(src, stride, y0, a, b, 2, size, .Half, 0, k, p.offset, mut band)
+        .HalfBig => float_tiles(src, stride, y0, a, b, 2, size, .HalfBig, 0, k, p.offset, mut band)
+        .Word => float_tiles(src, stride, y0, a, b, 4, size, .Word, 0, k, p.offset, mut band)
+        .Bytes => {
+            if px == 1 { float_tiles(src, stride, y0, a, b, 1, size, .Bytes, 0, k, p.offset, mut band) }
+            else if p.mask == 0x00ff_ffff { float_tiles(src, stride, y0, a, b, 4, size, .Bytes, 0x00ff_ffff, k, p.offset, mut band) }
+            else if p.mask == 0xff00_00ff { float_tiles(src, stride, y0, a, b, 4, size, .Bytes, 0xff00_00ff, k, p.offset, mut band) }
+            else { float_tiles(src, stride, y0, a, b, 4, size, .Bytes, 0xffff_ffff, k, p.offset, mut band) }
+        }
+    }
+}
