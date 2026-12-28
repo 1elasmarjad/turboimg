@@ -426,6 +426,8 @@ class JpegImageFile(ImageFile.ImageFile):
         so libjpeg can finish decoding
         """
         assert self.fp is not None
+        # The decoder wants the whole file at once, so each read is four times as long as the last.
+        read_bytes = self._read_ahead = max(read_bytes, getattr(self, "_read_ahead", 0) * 4)
         s = self.fp.read(read_bytes)
 
         if not s and ImageFile.LOAD_TRUNCATED_IMAGES and not hasattr(self, "_ended"):

@@ -1,0 +1,126 @@
+/// Turns full-size component rows into pixels, with the same rounding as libjpeg's tables.
+namespace turboimg.jpeg
+
+/// The three 8-bit colour planes of 32 pixels.
+@inline(always)
+@overflow(wrap)
+fn rgb32(y: simd<u8, 32>, cb: simd<u8, 32>, cr: simd<u8, 32>) -> (simd<u8, 32>, simd<u8, 32>, simd<u8, 32>) {
+    let (rl, gl, bl) = rgb16(widen_lo(y), widen_lo(cb), widen_lo(cr))
+    let (rh, gh, bh) = rgb16(widen_hi(y), widen_hi(cb), widen_hi(cr))
+    (pack_u8(rl, rh), pack_u8(gl, gh), pack_u8(bl, bh))
+}
+
+/// `value * 2 * k / 65536`, rounded to nearest: the part of a chroma factor below one.
+@inline(always)
+@overflow(wrap)
+fn scaled(v: simd<i16, 16>, k: i16) -> simd<i16, 16> {
+    let one = std.simd.i16x16.splat(1)
+    (mulhi(v + v, std.simd.i16x16.splat(k)) + one) >> one
+}
+
+@inline(always)
+@overflow(wrap)
+fn rgb16(y: simd<i16, 16>, cb8: simd<i16, 16>, cr8: simd<i16, 16>) -> (simd<i16, 16>, simd<i16, 16>, simd<i16, 16>) {
+    let mid = std.simd.i16x16.splat(128)
+    let cb = cb8 - mid
+    let cr = cr8 - mid
+    let r = y + cr + scaled(cr, 26345)
+    let b = y + cb + cb + scaled(cb, -14942)
+    // Green mixes both, so it is summed at full precision. 18734 is 65536 - 46802; the rest comes off below.
+    let k = splat_pair(-22554, 18734)
+    let half = std.simd.i32x8.splat(32768)
+    let n = std.simd.i32x8.splat(16)
+    let g = pack_i16((lo16(cb, cr).madd(k) + half) >> n, (hi16(cb, cr).madd(k) + half) >> n)
+    (r, y + g - cr, b)
+}
+
+/// Stores 32 four-byte pixels from planes in register order.
+@inline(always)
+@overflow(wrap)
+fn store_px32(a: simd<u8, 32>, b: simd<u8, 32>, c: simd<u8, 32>, d: simd<u8, 32>, mut dst: [u8], at: u64) {
+    let ab_l = words_of(lo8(a, b)); let ab_h = words_of(hi8(a, b))
+    let cd_l = words_of(lo8(c, d)); let cd_h = words_of(hi8(c, d))
+    let p = lo16(ab_l, cd_l); let q = hi16(ab_l, cd_l)
+    let r = lo16(ab_h, cd_h); let s = hi16(ab_h, cd_h)
+    bytes_of(low_lanes(p, q)).store_slice(mut dst, at)
+    bytes_of(low_lanes(r, s)).store_slice(mut dst, at + 32)
+    bytes_of(high_lanes(p, q)).store_slice(mut dst, at + 64)
+    bytes_of(high_lanes(r, s)).store_slice(mut dst, at + 96)
+}
+
+/// How four-byte pixels are made from the component rows.
+pub const MAKE_RGBX: u32 = 0
+pub const MAKE_COPY3: u32 = 1
+pub const MAKE_COPY4: u32 = 2
+pub const MAKE_CMYK: u32 = 3
+pub const MAKE_GREY: u32 = 4
+
+/// Writes `w` four-byte pixels to `dst`. `d` is a row of 255s when the file has no fourth component. Rows have 32 spare bytes; `dst` has none. `flip` inverts every byte.
+@inline(always)
+@overflow(wrap)
+fn px_loop(make: u32, flip: bool, a: [u8], b: [u8], c: [u8], d: [u8], w: u64, mut dst: [u8]) {
+    if w > 65536 || a.len() < w + 32 || b.len() < w + 32 || c.len() < w + 32 || d.len() < w + 32 || dst.len() < w * 4 { return }
+    let ones = std.simd.u8x32.splat(255)
+    let mask = if flip { ones } else { std.simd.u8x32.splat(0) }
+    let tail = [0u8; 128]
+    let i: u64 = 0
+    while i < w {
+        let x = std.simd.u8x32.load_slice(a, i)
+        let y = if make == MAKE_GREY { x } else { std.simd.u8x32.load_slice(b, i) }
+        let z = if make == MAKE_GREY { x } else { std.simd.u8x32.load_slice(c, i) }
+        let k = if make == MAKE_COPY4 || make == MAKE_CMYK { std.simd.u8x32.load_slice(d, i) } else { ones }
+        let r = x; let g = y; let v = z
+        if make == MAKE_RGBX || make == MAKE_CMYK {
+            let (r1, g1, v1) = rgb32(x, y, z)
+            r = r1; g = g1; v = v1
+            if make == MAKE_CMYK { r ^= ones; g ^= ones; v ^= ones }
+        }
+        if i + 32 <= w {
+            store_px32(r ^ mask, g ^ mask, v ^ mask, k ^ mask, mut dst, i * 4)
+        } else {
+            store_px32(r ^ mask, g ^ mask, v ^ mask, k ^ mask, mut tail, 0)
+            for j in 0..(w - i) * 4 { dst[i * 4 + j] = tail[j] }
+        }
+        i += 32
+    }
+}
+
+/// Turns R,G,B,255 pixels into C,M,Y,K: the colours inverted and `k` in the last byte. `flip` inverts all four.
+@overflow(wrap)
+fn swap_key(k: [u8], w: u64, flip: bool, mut dst: [u8]) {
+    if k.len() < w || dst.len() < w * 4 || w > 65536 { return }
+    let mask: u32 = if flip { 0xff00_0000 } else { 0x00ff_ffff }
+    for i in 0..w {
+        let v = std.bytes.load_u32_le(dst, i * 4) & 0xff_ffff
+        std.bytes.store_u32_le_slice(mut dst, i * 4, (v | (k[i].to_u32() << 24)) ^ mask)
+    }
+}
+
+pub fn write_px(make: u32, flip: bool, a: [u8], b: [u8], c: [u8], d: [u8], w: u64, mut dst: [u8]) needs { turboimg.asm.Kernels } {
+    if w <= 65536 && a.len() >= w + 48 && b.len() >= w + 48 && c.len() >= w + 48 && d.len() >= w + 48 && dst.len() >= w * 4 {
+        if make == MAKE_RGBX || make == MAKE_CMYK {
+            if turboimg.asm.Kernels.ycc_h1v1(a, b, c, mut dst, w) == 1 {
+                if make == MAKE_CMYK { swap_key(d, w, flip, mut dst) }
+                return
+            }
+        } else {
+            let pixels = if flip && make == MAKE_COPY4 { w | (1u64 << 63) } else { w }
+            if make == MAKE_GREY { if turboimg.asm.Kernels.zip4(a, a, a, d, mut dst, pixels) == 1 { return } }
+            else if turboimg.asm.Kernels.zip4(a, b, c, d, mut dst, pixels) == 1 { return }
+        }
+    }
+    if make == MAKE_RGBX { px_loop(MAKE_RGBX, false, a, b, c, d, w, mut dst) }
+    else if make == MAKE_COPY3 { px_loop(MAKE_COPY3, false, a, b, c, d, w, mut dst) }
+    else if make == MAKE_GREY { px_loop(MAKE_GREY, false, a, b, c, d, w, mut dst) }
+    else if make == MAKE_COPY4 { px_loop(MAKE_COPY4, flip, a, b, c, d, w, mut dst) }
+    else { px_loop(MAKE_CMYK, flip, a, b, c, d, w, mut dst) }
+}
+
+/// Luma of an RGB file asked for in grey.
+@overflow(wrap)
+pub fn write_luma(r: [u8], g: [u8], b: [u8], w: u64, mut dst: [u8]) {
+    if r.len() < w || g.len() < w || b.len() < w || dst.len() < w { return }
+    for i in 0..w {
+        dst[i] = ((r[i].to_u32() * 19595 + g[i].to_u32() * 38470 + b[i].to_u32() * 7471 + 32768) >> 16).to_u8()
+    }
+}

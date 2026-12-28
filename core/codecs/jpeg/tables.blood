@@ -1,0 +1,129 @@
+/// Lookup tables for the fast path: one peek at the next bits gives whole coefficients, two when both fit.
+namespace turboimg.jpeg
+
+/// Bits looked at per lookup.
+pub const PEEK: u32 = 10
+pub const PEEKS: u64 = 1024
+
+/// One AC lookup, built so that `entry + k * 0x1_0000_0001` is two finished coefficient words.
+///
+/// | bits | first coefficient | second |
+/// |---|---|---|
+/// | 0-6 | zeros before it | zeros before it, counted from the same `k` |
+/// | 8-15 | bits used (0-4), coefficients found (5-6) | how far `k` moves; 128 or more ends the block |
+/// | 16-31 | value | value |
+///
+/// Zero bits used means the coefficient didn't fit in the window and has to be read in steps.
+@derive(Copy)
+pub struct AcTable {
+    pair: [u64; 1024],
+    /// Just the code: symbol << 8 | length, or zero for codes longer than the window.
+    code: [u16; 1024],
+    slow: Canonical,
+}
+
+/// DC lookup: difference << 16 | bits used, or zero.
+@derive(Copy)
+pub struct DcTable {
+    look: [u32; 1024],
+    slow: Canonical,
+}
+
+pub struct FastTables {
+    dc: [DcTable; 4],
+    ac: [AcTable; 4],
+}
+
+/// Symbol and code length for a left-justified 16-bit window; length 0 if no code matches.
+@inline
+@overflow(wrap)
+pub fn slow_symbol(t: Canonical, window: u32) -> (u32, u32) {
+    for l in 1..17u32 {
+        let code = (window >> (16 - l)).to_i32()
+        if code <= t.maxcode[l] { return (t.vals[((code + t.valoff[l]) & 255).to_u32()].to_u32(), l) }
+    }
+    (0, 0)
+}
+
+/// Decodes one symbol and its value from the top of a `PEEK`-bit window.
+/// Returns (bits used or 0, run, size, value).
+@overflow(wrap)
+fn peek_one(t: Canonical, window: u32, avail: u32) -> (u32, u32, u32, i32) {
+    let (sym, l) = slow_symbol(t, (window << (16 - PEEK)) & 0xffff)
+    if l == 0 || l > avail { return (0, 0, 0, 0) }
+    let run = sym >> 4
+    let size = sym & 15
+    if l + size > avail { return (0, 0, 0, 0) }
+    let raw = (window >> (PEEK - l - size)) & ((1u32 << size) - 1)
+    (l + size, run, size, extend(raw, size))
+}
+
+@overflow(wrap)
+pub fn build_ac(t: Canonical) -> AcTable {
+    let out = AcTable { pair: [0; 1024], code: [0; 1024], slow: t }
+    for w in 0..1024u32 {
+        let (sym, l) = slow_symbol(t, (w << (16 - PEEK)) & 0xffff)
+        if l != 0 && l <= PEEK { out.code[w] = ((sym << 8) | l).to_u16() }
+        let (n1, r1, s1, v1) = peek_one(t, w, PEEK)
+        if n1 == 0 { continue }
+        if s1 == 0 {
+            out.pair[w] = (n1.to_u64() << 8) | ((if r1 == 15 { 16u64 } else { 128u64 }) << 40)
+            continue
+        }
+        let lo = ((v1.to_u32() & 0xffff) << 16) | r1
+        // What is left of the window may hold a second coefficient or the end of the block.
+        let (n2, r2, s2, v2) = peek_one(t, (w << n1) & 1023, PEEK - n1)
+        if n2 != 0 && s2 != 0 {
+            let hi = ((v2.to_u32() & 0xffff) << 16) | ((r1 + r2 + 2) << 8) | (r1 + 1 + r2)
+            out.pair[w] = (hi.to_u64() << 32) | (lo | ((n1 + n2) << 8) | (2 << 13)).to_u64()
+        } else if n2 != 0 && r2 != 15 {
+            out.pair[w] = ((r1 + 1 + 128).to_u64() << 40) | (lo | ((n1 + n2) << 8) | (1 << 13)).to_u64()
+        } else {
+            out.pair[w] = ((r1 + 1).to_u64() << 40) | (lo | (n1 << 8) | (1 << 13)).to_u64()
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn build_dc(t: Canonical) -> DcTable {
+    let out = DcTable { look: [0; 1024], slow: t }
+    for w in 0..1024u32 {
+        let (sym, l) = slow_symbol(t, (w << (16 - PEEK)) & 0xffff)
+        if l == 0 || l + sym > PEEK { continue }
+        let raw = (w >> (PEEK - l - sym)) & ((1u32 << sym) - 1)
+        out.look[w] = ((extend(raw, sym).to_u32() & 0xffff) << 16) | (l + sym)
+    }
+    out
+}
+
+/// Tables for every component of the current scan, or false if one is missing or malformed.
+pub fn build_tables(h: Header, mut t: FastTables) -> bool {
+    let dc_done = [false; 4]
+    let ac_done = [false; 4]
+    for i in 0..h.scan_n {
+        let c = h.comps[h.scan[i]]
+        if c.dc > 3 || c.ac > 3 { return false }
+        if !dc_done[c.dc] {
+            let (ok, k) = canonical(h.dc[c.dc], true)
+            if !ok { return false }
+            t.dc[c.dc] = build_dc(k)
+            dc_done[c.dc] = true
+        }
+        if !ac_done[c.ac] {
+            let (ok, k) = canonical(h.ac[c.ac], false)
+            if !ok { return false }
+            t.ac[c.ac] = build_ac(k)
+            ac_done[c.ac] = true
+        }
+    }
+    true
+}
+
+pub fn new_tables() -> FastTables {
+    let c = Canonical { maxcode: [-1; 18], valoff: [0; 18], look: [0; 256], vals: [0; 256] }
+    FastTables {
+        dc: [DcTable { look: [0; 1024], slow: c }; 4],
+        ac: [AcTable { pair: [0; 1024], code: [0; 1024], slow: c }; 4],
+    }
+}

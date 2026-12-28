@@ -1,0 +1,136 @@
+/// Decides, before any pixel is made, how each component is scaled, stretched and coloured.
+namespace turboimg.jpeg
+
+/// Ways to bring a component up to full size.
+pub const UP_NONE: u32 = 0
+pub const UP_H2: u32 = 1
+pub const UP_H2V2: u32 = 2
+pub const UP_V2: u32 = 3
+pub const UP_BOX: u32 = 4
+
+/// Spare bytes left of each plane row, and in total per row. Vector loops run into them freely.
+pub const ROW_LEFT: u64 = 32
+pub const ROW_SPARE: u64 = 128
+
+@derive(Copy)
+pub struct PlanComp {
+    needed: bool,
+    /// Side of the square the inverse DCT gives: 8, 4, 2 or 1.
+    size: u64,
+    /// Samples that count, across and down.
+    dw: u64,
+    dh: u64,
+    up: u32,
+    tall: u64,
+    wide: u64,
+    /// Sample rows per MCU row, bytes per row, and where the component's two-MCU-row ring starts.
+    rows: u64,
+    stride: u64,
+    base: u64,
+    q: [i16; 64],
+}
+
+@derive(Copy)
+pub struct Plan {
+    n: u32,
+    w: u64,
+    h: u64,
+    /// Output rows per MCU row.
+    rows: u64,
+    /// Whether an output row may need chroma from the MCU row above or below.
+    context: bool,
+    make: u32,
+    flip: bool,
+    out: u32,
+    /// Bytes per output pixel.
+    px: u64,
+    planes: u64,
+    comps: [PlanComp; 4],
+}
+
+fn blank_plan() -> Plan {
+    let c = PlanComp {
+        needed: true, size: 8, dw: 0, dh: 0, up: UP_NONE, tall: 1, wide: 1, rows: 0, stride: 0, base: 0, q: [0; 64],
+    }
+    Plan {
+        n: 0, w: 0, h: 0, rows: 0, context: false, make: MAKE_COPY4, flip: false,
+        out: 0, px: 4, planes: 0, comps: [c; 4],
+    }
+}
+
+/// How the output is coloured, or MALFORMED where libjpeg has no such conversion.
+fn choose_color(mut p: Plan, space: u32) -> i32 {
+    let out = p.out
+    let n = p.n
+    if (space == CS_GREY && n != 1) || ((space == CS_RGB || space == CS_YCC) && n != 3) || ((space == CS_CMYK || space == CS_YCCK) && n != 4) {
+        return turboimg.MALFORMED
+    }
+    p.px = 4
+    if out == OUT_RAW { p.px = n.to_u64(); return turboimg.OK }
+    if out == OUT_L {
+        p.px = 1
+        if space == CS_GREY || space == CS_YCC {
+            for i in 1..n { p.comps[i].needed = false }
+            return turboimg.OK
+        }
+        return if space == CS_RGB { turboimg.OK } else { turboimg.MALFORMED }
+    }
+    if out == OUT_RGBX {
+        if space == CS_YCC { p.make = MAKE_RGBX } else if space == CS_RGB { p.make = MAKE_COPY3 }
+        else if space == CS_GREY { p.make = MAKE_GREY } else { return turboimg.MALFORMED }
+        return turboimg.OK
+    }
+    if out == OUT_YCC { p.make = MAKE_COPY3; return if space == CS_YCC { turboimg.OK } else { turboimg.MALFORMED } }
+    if out == OUT_YCCK { return if space == CS_YCCK { turboimg.OK } else { turboimg.MALFORMED } }
+    p.flip = out == OUT_CMYK_INV
+    if space == CS_YCCK { p.make = MAKE_CMYK; return turboimg.OK }
+    if space == CS_CMYK { turboimg.OK } else { turboimg.MALFORMED }
+}
+
+/// Lays out a decode at 1/`scale` size. `fancy` is false only for libjpeg's quick upsampling.
+pub fn make_plan(h: Header, space: u32, out: u32, scale: u32, fancy: bool) -> (i32, Plan) {
+    let p = blank_plan()
+    p.n = h.n
+    p.out = out
+    let st = choose_color(mut p, if space == CS_AUTO { guess_space(h) } else { space })
+    if st != turboimg.OK { return (st, p) }
+    // libjpeg picks the smallest eighth that isn't below the scale asked for.
+    let m: u64 = if scale >= 8 { 1 } else if scale >= 4 { 2 } else if scale >= 2 { 4 } else { 8 }
+    let mh = h.max_h.to_u64()
+    let mv = h.max_v.to_u64()
+    p.w = div_up(h.w * m, 8)
+    p.h = div_up(h.h * m, 8)
+    p.rows = mv * m
+    let base: u64 = 0
+    for i in 0..h.n {
+        let c = h.comps[i]
+        let ch = c.h.to_u64()
+        let cv = c.v.to_u64()
+        let size = m
+        // Chroma may grow in the inverse DCT instead of the upsampler.
+        while size < 8 && (mh * m) % (ch * size * 2) == 0 && (mv * m) % (cv * size * 2) == 0 { size *= 2 }
+        let hin = ch * size / m
+        let vin = cv * size / m
+        let e = p.comps[i]
+        e.size = size
+        e.dw = div_up(h.w * ch * size, mh * 8)
+        e.dh = div_up(h.h * cv * size, mv * 8)
+        e.rows = cv * size
+        e.stride = (c.aw * size + ROW_SPARE + 63) & ~63u64
+        e.base = base
+        for k in 0..64u32 { e.q[k] = c.q[k].to_i16() }
+        if e.needed {
+            base += e.stride * e.rows * 2
+            let smooth = fancy && m > 1
+            if hin == mh && vin == mv { e.up = UP_NONE }
+            else if hin * 2 == mh && vin == mv && smooth && e.dw > 2 { e.up = UP_H2; e.wide = 2 }
+            else if hin == mh && vin * 2 == mv && smooth { e.up = UP_V2; e.tall = 2; p.context = true }
+            else if hin * 2 == mh && vin * 2 == mv && smooth && e.dw > 2 { e.up = UP_H2V2; e.wide = 2; e.tall = 2; p.context = true }
+            else if mh % hin == 0 && mv % vin == 0 { e.up = UP_BOX; e.wide = mh / hin; e.tall = mv / vin }
+            else { return (turboimg.MALFORMED, p) }
+        }
+        p.comps[i] = e
+    }
+    p.planes = base
+    (turboimg.OK, p)
+}

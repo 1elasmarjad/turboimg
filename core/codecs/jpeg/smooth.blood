@@ -1,0 +1,96 @@
+/// libjpeg's guess at detail a progressive file hasn't sent yet: missing low frequencies are estimated
+/// from the averages of the 5x5 blocks around. It only shows in files cut short.
+namespace turboimg.jpeg
+
+/// Natural positions of the nine coefficients that are estimated, in zigzag order after the average.
+const GUESSED: [u32; 10] = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24]
+
+/// Weights of the 25 surrounding averages for each estimate when no AC data came at all; [0] redoes the
+/// average itself.
+const WIDE: [[i32; 25]; 10] = [
+    [-2, -6, -8, -6, -2, -6, 6, 42, 6, -6, -8, 42, 152, 42, -8, -6, 6, 42, 6, -6, -2, -6, -8, -6, -2],
+    [-1, -1, 0, 1, 1, -3, 13, 0, -13, 3, -3, 38, 0, -38, 3, -3, 13, 0, -13, 3, -1, -1, 0, 1, 1],
+    [-1, -3, -3, -3, -1, -1, 13, 38, 13, -1, 0, 0, 0, 0, 0, 1, -13, -38, -13, 1, 1, 3, 3, 3, 1],
+    [0, 0, 1, 0, 0, 0, 2, 7, 2, 0, 0, -5, -14, -5, 0, 0, 2, 7, 2, 0, 0, 0, 1, 0, 0],
+    [-1, 0, 0, 0, 1, 0, 9, 0, -9, 0, 0, 0, 0, 0, 0, 0, -9, 0, 9, 0, 1, 0, 0, 0, -1],
+    [0, 0, 0, 0, 0, 0, 2, -5, 2, 0, 1, 7, -14, 7, 1, 0, 2, -5, 2, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 1, 0, -1, 0, 0, 2, 0, -2, 0, 0, 1, 0, -1, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 1, -3, 1, 0, 0, 0, 0, 0, 0, 0, -1, 3, -1, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 1, 0, -1, 0, 0, -3, 0, 3, 0, 0, 1, 0, -1, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0, -1, -2, -1, 0, 0, 0, 0, 0, 0],
+]
+/// The same when some AC data exists; only the first five are estimated then.
+const NARROW: [[i32; 25]; 6] = [
+    [0; 25],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -7, 50, 0, -50, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, -7, 0, 0, 0, 0, 50, 0, 0, 0, 0, 0, 0, 0, 0, 0, -50, 0, 0, 0, 0, 7, 0, 0],
+    [0, 0, -1, 0, 0, 0, 0, 13, 0, 0, 0, 0, -24, 0, 0, 0, 0, 13, 0, 0, 0, 0, -1, 0, 0],
+    [0, -1, 0, 1, 0, -1, 10, 0, -10, 1, 0, 0, 0, 0, 0, 1, -10, 0, 10, -1, 0, 1, 0, -1, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 13, -24, 13, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+]
+
+/// Whether libjpeg would smooth this image: progressive, averages known everywhere, some detail missing.
+pub fn smoothing_wanted(h: Header) -> bool {
+    if !h.progressive { return false }
+    let useful = false
+    for i in 0..h.n {
+        let c = h.comps[i]
+        if !c.latched || c.bits[0] < 0 { return false }
+        for k in 0..10u32 {
+            if c.q[GUESSED[k]] == 0 { return false }
+            if k > 0 && c.bits[k] != 0 { useful = true }
+        }
+    }
+    useful
+}
+
+@overflow(wrap)
+fn estimate(num: i64, q: i64, al: i32) -> i16 {
+    let mag = ((q << 7) + (if num >= 0 { num } else { -num })) / (q << 8)
+    let v = mag.to_i32()
+    if al > 0 && v >= (1i32 << al) { v = (1i32 << al) - 1 }
+    if num >= 0 { v.to_i16() } else { (-v).to_i16() }
+}
+
+/// Copies block (`by`, `bx`) of component `i` to `out` with the estimates filled in.
+@overflow(wrap)
+pub fn smooth_block(coefs: [i16], h: Header, i: u32, by: u64, bx: u64, mut out: [i16]) {
+    let c = h.comps[i]
+    let base = (c.off + by * c.aw + bx) * 64
+    for j in 0..64u64 { out[j] = coefs[base + j] }
+    // libjpeg counts rows as if the last MCU row were as tall as all others, so a short last row can take
+    // its edge decisions from the wrong place. The picture depends on it, so it is repeated here.
+    let v = c.v.to_u64()
+    let k = by / v
+    let tall = if k + 1 < h.mcu_h || c.hb % v == 0 { v } else { c.hb % v }
+    let row = k * tall + by % v
+    let rows = tall * h.mcu_h
+    let up1 = if row > 0 { by - 1 } else { by }
+    let up2 = if row > 1 { by - 2 } else { up1 }
+    let dn1 = if row + 1 < rows { by + 1 } else { by }
+    let dn2 = if row + 2 < rows { by + 2 } else { dn1 }
+    let ys = [up2, up1, by, dn1, dn2]
+    let d = [0i64; 25]
+    let end = c.wb - 1
+    for y in 0..5u32 { for x in 0..5u32 {
+        let col = if x < 2 { bx.saturating_sub(2 - x.to_u64()) } else { std.num.min(bx + x.to_u64() - 2, end) }
+        d[y * 5 + x] = coefs[(c.off + std.num.min(ys[y], c.ah - 1) * c.aw + col) * 64].to_i64()
+    } }
+    let bits = if k > h.good { c.prev_bits } else { c.bits }
+    if k > h.good && h.scans <= 1 { bits = [-1; 64] }
+    let bare = true
+    for j in 1..10u32 { if bits[j] != -1 { bare = false } }
+    let q0 = c.q[0].to_i64()
+    for j in 1..(if bare { 10u32 } else { 6u32 }) {
+        let at = GUESSED[j].to_u64()
+        if bits[j] == 0 || out[at] != 0 { continue }
+        let num: i64 = 0
+        for t in 0..25u32 { num += d[t] * (if bare { WIDE[j][t] } else { NARROW[j][t] }).to_i64() }
+        out[at] = estimate(num * q0, c.q[GUESSED[j]].to_i64(), bits[j])
+    }
+    if bare {
+        let num: i64 = 0
+        for t in 0..25u32 { num += d[t] * WIDE[0][t].to_i64() }
+        out[0] = estimate(num * q0, q0, 0)
+    }
+}

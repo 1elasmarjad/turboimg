@@ -1,0 +1,119 @@
+/// The accurate integer inverse DCT, value for value what libjpeg-turbo's AVX2 code gives: 16-bit
+/// dequantised inputs that wrap, 32-bit sums, and results clamped to 16 bits after each pass.
+namespace turboimg.jpeg
+
+/// One pass over eight columns. Inputs and outputs are pairs of 8-value rows sharing a register.
+@inline(always)
+@overflow(wrap)
+fn pass8(in04: simd<i16, 16>, in31: simd<i16, 16>, in26: simd<i16, 16>, in75: simd<i16, 16>, round: i32, shift: i32) -> (simd<i16, 16>, simd<i16, 16>, simd<i16, 16>, simd<i16, 16>) {
+    let in62 = flip_lanes(in26)
+    let k_even = std.simd.i16x16.from_array([10703, 4433, 10703, 4433, 10703, 4433, 10703, 4433, -10704, 4433, -10704, 4433, -10704, 4433, -10704, 4433])
+    let e3_lo = lo16(in26, in62).madd(k_even)
+    let e3_hi = hi16(in26, in62).madd(k_even)
+    let in40 = flip_lanes(in04)
+    let sums = low_lanes(in40 + in04, high_lanes(in40 - in04, in40 - in04))
+    let zero = std.simd.i16x16.splat(0)
+    let three = std.simd.i32x8.splat(3)
+    let e0_lo = (longs_of(lo16(zero, sums)) >> three) + std.simd.i32x8.splat(round)
+    let e0_hi = (longs_of(hi16(zero, sums)) >> three) + std.simd.i32x8.splat(round)
+    let t01_lo = e0_lo + e3_lo; let t01_hi = e0_hi + e3_hi
+    let t32_lo = e0_lo - e3_lo; let t32_hi = e0_hi - e3_hi
+
+    let z34 = in75 + in31
+    let z43 = flip_lanes(z34)
+    let k_z = std.simd.i16x16.from_array([-6436, 9633, -6436, 9633, -6436, 9633, -6436, 9633, 6437, 9633, 6437, 9633, 6437, 9633, 6437, 9633])
+    let z_lo = lo16(z34, z43).madd(k_z)
+    let z_hi = hi16(z34, z43).madd(k_z)
+    let in13 = flip_lanes(in31)
+    let o_lo = lo16(in75, in13)
+    let o_hi = hi16(in75, in13)
+    let k_a = std.simd.i16x16.from_array([-4927, -7373, -4927, -7373, -4927, -7373, -4927, -7373, -4176, -20995, -4176, -20995, -4176, -20995, -4176, -20995])
+    let k_b = std.simd.i16x16.from_array([-7373, 4926, -7373, 4926, -7373, 4926, -7373, 4926, -20995, 4177, -20995, 4177, -20995, 4177, -20995, 4177])
+    let o01_lo = o_lo.madd(k_a) + z_lo
+    let o01_hi = o_hi.madd(k_a) + z_hi
+    let o32_lo = o_lo.madd(k_b) + longs_of(flip_lanes(words_of_longs(z_lo)))
+    let o32_hi = o_hi.madd(k_b) + longs_of(flip_lanes(words_of_longs(z_hi)))
+
+    let n = std.simd.i32x8.splat(shift)
+    (
+        pack_i16((t01_lo + o32_lo) >> n, (t01_hi + o32_hi) >> n),
+        pack_i16((t32_lo + o01_lo) >> n, (t32_hi + o01_hi) >> n),
+        pack_i16((t32_lo - o01_lo) >> n, (t32_hi - o01_hi) >> n),
+        pack_i16((t01_lo - o32_lo) >> n, (t01_hi - o32_hi) >> n),
+    )
+}
+
+/// Transposes what `pass8` returns, (0|1, 3|2, 4|5, 7|6), into (0|4, 1|5, 2|6, 3|7).
+@inline(always)
+@overflow(wrap)
+fn turn8(a: simd<i16, 16>, b: simd<i16, 16>, c: simd<i16, 16>, d: simd<i16, 16>) -> (simd<i16, 16>, simd<i16, 16>, simd<i16, 16>, simd<i16, 16>) {
+    let p = order_0213(a); let q = order_2031(b); let r = order_0213(c); let s = order_2031(d)
+    let a1 = lo16(p, q); let b1 = hi16(p, q); let c1 = lo16(r, s); let d1 = hi16(r, s)
+    let p1 = lo16(a1, b1); let q1 = lo16(c1, d1); let r1 = hi16(a1, b1); let s1 = hi16(c1, d1)
+    (lo64(p1, q1), hi64(p1, q1), lo64(r1, s1), hi64(r1, s1))
+}
+
+@inline(always)
+@overflow(wrap)
+fn clamp_sample(v: i32) -> u8 { std.num.max(0, std.num.min(255, v + 128)).to_u8() }
+
+/// Writes the same 8 bytes to 8 rows.
+@inline(always)
+@overflow(wrap)
+fn same_rows(word: u64, mut dst: [u8], at: u64, stride: u64) {
+    let p = at
+    for _ in 0..8u32 { std.bytes.store_u64_le_slice(mut dst, p, word); p += stride }
+}
+
+/// Dequantises one block (natural order) and writes its 8x8 samples at `dst[at]`. `last` is the zigzag
+/// position of the last nonzero coefficient, or anything larger.
+@inline(always)
+@overflow(wrap)
+pub fn idct8(blk: [i16], q: [i16], last: u32, mut dst: [u8], at: u64, stride: u64) {
+    if blk.len() < 64 || q.len() < 64 || stride > 0xffff_ffff || dst.len() < stride * 7 + 8 || at > dst.len() - (stride * 7 + 8) { return }
+    if last == 0 {
+        // Only the average: the whole block is one value.
+        let dc = (blk[0] * q[0]) << 2i16
+        let v = clamp_sample((dc.to_i32() + 16) >> 5).to_u64() * 0x0101_0101_0101_0101
+        same_rows(v, mut dst, at, stride)
+        return
+    }
+    let r01 = std.simd.i16x16.load_slice(blk, 0) * std.simd.i16x16.load_slice(q, 0)
+    let r23 = std.simd.i16x16.load_slice(blk, 16) * std.simd.i16x16.load_slice(q, 16)
+    let r45 = std.simd.i16x16.load_slice(blk, 32) * std.simd.i16x16.load_slice(q, 32)
+    let r67 = std.simd.i16x16.load_slice(blk, 48) * std.simd.i16x16.load_slice(q, 48)
+    let zero = std.simd.i16x16.splat(0)
+    let raw = std.simd.i16x16.load_slice(blk, 16) | std.simd.i16x16.load_slice(blk, 32)
+        | std.simd.i16x16.load_slice(blk, 48) | high_lanes(std.simd.i16x16.load_slice(blk, 0), zero)
+    let c0 = zero; let c1 = zero; let c2 = zero; let c3 = zero
+    if std.simd.boolx16.any(raw != zero) {
+        let (a, b, c, d) = pass8(low_lanes(r01, r45), high_lanes(r23, r01), low_lanes(r23, r67), high_lanes(r67, r45), 1024, 11)
+        let (t0, t1, t2, t3) = turn8(a, b, c, d)
+        c0 = t0; c1 = t1; c2 = t2; c3 = t3
+    } else {
+        // Only the first row has values, so every column is flat. libjpeg shifts these in 16 bits.
+        let v = (r01 << std.simd.i16x16.splat(2)).to_array()
+        c0 = std.simd.i16x16.from_array([v[0], v[0], v[0], v[0], v[0], v[0], v[0], v[0], v[4], v[4], v[4], v[4], v[4], v[4], v[4], v[4]])
+        c1 = std.simd.i16x16.from_array([v[1], v[1], v[1], v[1], v[1], v[1], v[1], v[1], v[5], v[5], v[5], v[5], v[5], v[5], v[5], v[5]])
+        c2 = std.simd.i16x16.from_array([v[2], v[2], v[2], v[2], v[2], v[2], v[2], v[2], v[6], v[6], v[6], v[6], v[6], v[6], v[6], v[6]])
+        c3 = std.simd.i16x16.from_array([v[3], v[3], v[3], v[3], v[3], v[3], v[3], v[3], v[7], v[7], v[7], v[7], v[7], v[7], v[7], v[7]])
+    }
+    let (a, b, c, d) = pass8(c0, low_lanes(c3, c1), c2, high_lanes(c3, c1), 131072, 18)
+    let (t0, t1, t2, t3) = turn8(a, b, c, d)
+    let mid = std.simd.i16x16.splat(128)
+    // Clamping after adding 128 equals libjpeg's signed clamp followed by a wrapping add: the sums can't
+    // leave 16 bits, because the last shift leaves at most 14.
+    let lo = [0u8; 32]
+    let hi = [0u8; 32]
+    pack_u8(t0 + mid, t1 + mid).store(mut lo, 0)
+    pack_u8(t2 + mid, t3 + mid).store(mut hi, 0)
+    let p = at
+    std.bytes.store_u64_le_slice(mut dst, p, std.bytes.load_u64_le(lo, 0)); p += stride
+    std.bytes.store_u64_le_slice(mut dst, p, std.bytes.load_u64_le(lo, 8)); p += stride
+    std.bytes.store_u64_le_slice(mut dst, p, std.bytes.load_u64_le(hi, 0)); p += stride
+    std.bytes.store_u64_le_slice(mut dst, p, std.bytes.load_u64_le(hi, 8)); p += stride
+    std.bytes.store_u64_le_slice(mut dst, p, std.bytes.load_u64_le(lo, 16)); p += stride
+    std.bytes.store_u64_le_slice(mut dst, p, std.bytes.load_u64_le(lo, 24)); p += stride
+    std.bytes.store_u64_le_slice(mut dst, p, std.bytes.load_u64_le(hi, 16)); p += stride
+    std.bytes.store_u64_le_slice(mut dst, p, std.bytes.load_u64_le(hi, 24))
+}
