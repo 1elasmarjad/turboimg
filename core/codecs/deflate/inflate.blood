@@ -14,6 +14,9 @@ pub const FULL: i32 = 2
 /// The stream asks for a preset dictionary.
 pub const WANT_DICTIONARY: i32 = 3
 pub const BAD: i32 = -1
+/// A match reaches back past the start. zlib only looks when it needs the next byte, so whatever is
+/// out by then counts; after other errors it does not.
+pub const TOO_FAR: i32 = 5
 /// `run_fast` came too close to the end of the input or the room.
 pub const NEAR: i32 = 4
 
@@ -346,7 +349,7 @@ pub fn run_fast(input: [u8], mut bits: Bits, t: Tables, mut out: [u8], mut pos_i
             }
             let dwidth = (d & 63).to_u64()
             let back = ((d >> 8) & 0x7fff).to_u64() + (low(rest, dwidth) >> ((d >> 23) & 15).to_u64()) + 1
-            if back > pos { bits = b; pos_io = pos; return BAD }
+            if back > pos { bits = b; pos_io = pos; return TOO_FAR }
             b.acc = rest >> dwidth
             b.n -= width + dwidth
             copy_match(mut out, pos, back, len)
@@ -410,7 +413,7 @@ priv fn run_codes_carefully(input: [u8], mut b: Bits, t: Tables, mut out: [u8], 
         if b.n < width + dwidth { return WANT_INPUT }
         if d & RARE != 0 { return BAD }
         let back = ((d >> 8) & 0x7fff).to_u64() + (low(rest, dwidth) >> ((d >> 23) & 15).to_u64()) + 1
-        if back > pos { return BAD }
+        if back > pos { return TOO_FAR }
         if pos + len > limit {
             // The caller only learns that the match does not fit; what fits of it is written.
             while pos < limit {

@@ -83,7 +83,7 @@ pub fn inflate_run(input: [u8], mut r: Resume, mut t: Tables, mut out: [u8], lim
         }
     }
     r.adler = std.compress.deflate.adler32_from(r.adler, out[summed..r.pos])
-    if result == BAD { r.phase = AT_ERROR }
+    if result == BAD || result == TOO_FAR { r.phase = AT_ERROR }
     // Hand whole unused bytes back; keep the odd bits.
     b.at -= b.n >> 3
     b.n &= 7

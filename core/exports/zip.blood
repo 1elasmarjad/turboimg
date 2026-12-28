@@ -182,13 +182,16 @@ pub fn ti_png_stream_size(kind: u32, scale: u32, bits: u64, px: u64, w: u64, h: 
     turboimg.png.stream_size(turboimg.png.Format { kind, scale, bits, px }, w, h, interlaced != 0)
 }
 
-/// Whether a scanline ends exactly at `at`.
-@export("ti_png_is_row_end")
-pub fn ti_png_is_row_end(at: u64, kind: u32, scale: u32, bits: u64, px: u64, w: u64, h: u64, interlaced: u32) -> i32 {
+/// Where the first scanline ends that ends at `at` or later.
+@export("ti_png_row_end")
+pub fn ti_png_row_end(at: u64, kind: u32, scale: u32, bits: u64, px: u64, w: u64, h: u64, interlaced: u32) -> u64 {
+    let end: u64 = 0
     for p in turboimg.png.passes(turboimg.png.Format { kind, scale, bits, px }, w, h, interlaced != 0) {
-        if at > p.at && at <= p.at + p.h * (p.row + 1) { return if (at - p.at) % (p.row + 1) == 0 { 1 } else { -1 } }
+        if p.h == 0 { continue }
+        end = p.at + p.h * (p.row + 1)
+        if at <= end { return p.at + std.num.max((std.num.max(at, p.at) - p.at + p.row) / (p.row + 1), 1) * (p.row + 1) }
     }
-    -1
+    end
 }
 
 /// The box around every pixel that differs between two pictures of the same size and layout: left, top, right,

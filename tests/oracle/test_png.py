@@ -497,6 +497,38 @@ def test_reads_every_rawmode(mode, rawmode, interlaced):
         assert results[0] == results[1]
 
 
+@pytest.mark.parametrize("seed", range(40))
+def test_every_call_answers_alike(seed):
+    """Drawings, whose matches span many rows: what Pillow does then depends on when zlib reads the last byte."""
+    r = random.Random(seed)
+    for _ in range(200):
+        w, h, interlaced = r.randrange(1, 30), r.randrange(1, 30), int(r.random() < 0.3)
+        raw = bytearray(scanlines(np.random.default_rng(r.randrange(9**9)), w, h, 24, interlaced, r.choice((1, 5))))
+        n = r.choice((1, 3, 3 * w + 1, 50))
+        for i in range(n, len(raw)):
+            if r.random() < 0.995:
+                raw[i] = raw[i - n] if r.random() < 0.999 else raw[i]
+        data = bytearray(zlib.compress(raw[:r.choice((len(raw), len(raw) // 2))], r.choice((0, 1, 6, 9))))
+        if r.random() < 0.7:
+            data[r.randrange(2, len(data))] ^= 1 << r.randrange(8)
+        if r.random() < 0.5:
+            del data[r.randrange(2, len(data)):]
+        cuts = [0, *sorted(r.randrange(len(data) + 1) for _ in range(r.randrange(5))), len(data)]
+        results = []
+        for core in (RealImage.core, OurImage.core):
+            im = core.new("RGB", (w, h))
+            d = core.zip_decoder("RGB", "RGB", interlaced)
+            d.setimage(im, None)
+            calls = []
+            for a, b in zip(cuts, cuts[1:]):
+                calls.append(d.decode(bytes(data[a:b])))
+                if calls[-1][0] < 0:
+                    break
+            d.cleanup()
+            results.append((calls, raster_of(core, im)))
+        assert results[0] == results[1], (w, h, interlaced, cuts, data.hex())
+
+
 @pytest.mark.parametrize("mode,rawmode", RAW_OUT)
 def test_writes_every_rawmode(mode, rawmode):
     w, h = 40, 31

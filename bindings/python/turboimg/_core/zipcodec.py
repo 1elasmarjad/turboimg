@@ -17,6 +17,7 @@ from .raw import find_packer, find_unpacker, row_bytes, tile_box
 
 _SMALL = 1 << 17  # pixels in bytes below which one engine call does everything
 END, BROKEN, UNKNOWN = 1, -2, -3  # ImagingCodec error codes
+WANT_INPUT, TOO_FAR = 0, 5  # see `inflate.blood`
 
 # (mode, rawmode) -> kind, scale, bits a pixel, bytes a pixel; see `unpack.blood`
 _FROM_FILE = {
@@ -109,15 +110,22 @@ class ZipDecoder:
         # Pillow says it used up everything, and so do we; what the next call needs again is ours to keep.
         given = self._tail + bytes(data)
         ptr, size = _address(given)
-        used, pos = ctypes.c_uint64(), ctypes.c_uint64()
-        raw = self._raw
-        code = lib.ti_zlib_resume(ptr, size, self._state.ptr, self._size, raw.ptr, self._size, byref(used), byref(pos))
-        if code == 0:
-            check(0)
-        code -= 2
-        before, now = self._pos, pos.value
+        raw, state, before = self._raw, self._state, self._pos
+        code, used, now = self._inflate(ptr, size - 1)
+        if code == WANT_INPUT:
+            # At the end of a row zlib has already read what the next one starts with. If that took the last
+            # byte, Pillow leaves the loop, and rows that need no more input wait for the next call. So see
+            # which row that is (every call may finish one), and take the last byte again then.
+            waits = lib.ti_png_row_end(max(now, before + 1), *self._shape)
+            keep = ctypes.string_at(state.ptr, state.nbytes)
+            code, more, now = self._inflate(ptr + used, size - used)
+            if waits < now or (code == TOO_FAR and waits == now != self._size):
+                ctypes.memmove(state.ptr, keep, len(keep))
+                code, now = WANT_INPUT, waits
+            else:
+                used += more
         self._pos = now
-        # An error in the data loses the row that was just completed.
+        # Most errors in the data lose the row that was just completed.
         to = max(before, now - 1) if code == -1 else now
         bad = lib.ti_png_unknown_filter(raw.ptr, raw.nbytes, before, to, *self._shape)
         self._rows_to = bad
@@ -127,15 +135,25 @@ class ZipDecoder:
             return self._finish(BROKEN)
         if now == self._size:
             return self._finish(0)
+        if code == TOO_FAR:
+            return self._finish(BROKEN)
         if code == 1:
             # The stream is too short. Pillow stops without an error if it ends right after a row.
-            if now > before and lib.ti_png_is_row_end(now, *self._shape) == 1:
+            if now > before and lib.ti_png_row_end(now, *self._shape) == now:
                 return self._finish(0)
             self._over = True
         elif code == 3:
             self._over = True
-        self._tail = given[used.value:]
+        self._tail = given[used:]
         return n, 0
+
+    def _inflate(self, ptr: int, size: int) -> tuple[int, int, int]:
+        """(code, bytes used, scanline bytes so far)"""
+        used, pos = ctypes.c_uint64(), ctypes.c_uint64()
+        code = lib.ti_zlib_resume(ptr, size, self._state.ptr, self._size, self._raw.ptr, self._size, byref(used), byref(pos))
+        if code == 0:
+            check(0)
+        return code - 2, used.value, pos.value
 
     def _finish(self, errcode: int) -> tuple[int, int]:
         self._over = True
