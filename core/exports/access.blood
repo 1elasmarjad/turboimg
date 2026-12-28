@@ -1,0 +1,102 @@
+/// Storage operations: paste, fill, bands, crop margins. Python has already clipped every rectangle;
+/// pointers address its first pixel.
+namespace turboimg.exports
+
+priv const TOO_BIG: u64 = 0x80000000
+
+priv fn covers(len: u64, stride: u64, row: u64, h: u64) -> bool {
+    stride >= row && stride < 0x10000000000 && len >= turboimg.ops.span(stride, row, h)
+}
+
+/// Pastes a `w` by `h` rectangle of `px`-byte pixels. `kind` is a `turboimg.ops.MASK_*`.
+@export("ti_paste")
+pub fn ti_paste(kind: u32, px: u64, src: [u8], src_stride: u64, mask: [u8], mask_stride: u64, mut dst: [u8], dst_stride: u64, w: u64, h: u64) -> i32 {
+    if w == 0 || h == 0 { return turboimg.OK }
+    if w >= TOO_BIG || h >= TOO_BIG || kind > turboimg.ops.MASK_L_OVER_ALPHA { return turboimg.BAD_ARG }
+    if px != 1 && px != 2 && px != 4 { return turboimg.BAD_ARG }
+    if !covers(src.len(), src_stride, w * px, h) || !covers(dst.len(), dst_stride, w * px, h) { return turboimg.BAD_ARG }
+    if kind != 0 && !covers(mask.len(), mask_stride, w * turboimg.ops.mask_step(kind), h) { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.ops.paste(kind, px, src, src_stride, mask, mask_stride, mut dst, dst_stride, w, h) }
+    turboimg.OK
+}
+
+/// Fills a rectangle with `word`, the pixel's bytes repeated to four.
+@export("ti_fill")
+pub fn ti_fill(kind: u32, px: u64, word: u32, mask: [u8], mask_stride: u64, mut dst: [u8], dst_stride: u64, w: u64, h: u64) -> i32 {
+    if w == 0 || h == 0 { return turboimg.OK }
+    if w >= TOO_BIG || h >= TOO_BIG || kind > turboimg.ops.MASK_L_OVER_ALPHA { return turboimg.BAD_ARG }
+    if px != 1 && px != 2 && px != 4 { return turboimg.BAD_ARG }
+    if !covers(dst.len(), dst_stride, w * px, h) { return turboimg.BAD_ARG }
+    if kind != 0 && !covers(mask.len(), mask_stride, w * turboimg.ops.mask_step(kind), h) { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.ops.fill(kind, px, word, mask, mask_stride, mut dst, dst_stride, w, h) }
+    turboimg.OK
+}
+
+/// Splits `n` four-byte pixels into `planes` planes of `n` bytes, back to back in `dst`. Byte `k` of
+/// `picks` says which source byte plane `k` takes.
+@export("ti_split")
+pub fn ti_split(src: [u8], n: u64, planes: u64, picks: u32, mut dst: [u8]) -> i32 {
+    if n == 0 { return turboimg.OK }
+    if planes == 0 || planes > 4 || (picks & 0xfcfcfcfc) != 0 { return turboimg.BAD_ARG }
+    if n >= 0x1000000000000 || src.len() < n * 4 || dst.len() < n * planes { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.ops.split_bands(src[0..n * 4], n, planes, picks, mut dst) }
+    turboimg.OK
+}
+
+/// Joins two to four planes of `n` bytes. Unused planes are empty.
+@export("ti_merge")
+pub fn ti_merge(a: [u8], b: [u8], c: [u8], d: [u8], planes: u64, n: u64, mut dst: [u8]) -> i32 {
+    if n == 0 { return turboimg.OK }
+    if planes < 2 || planes > 4 || n >= 0x1000000000000 || dst.len() < n * 4 { return turboimg.BAD_ARG }
+    if a.len() < n || b.len() < n || (planes > 2 && c.len() < n) || (planes > 3 && d.len() < n) { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.ops.merge_bands(a, b, c, d, planes, n, mut dst) }
+    turboimg.OK
+}
+
+/// Writes a plane into band `band` of `n` four-byte pixels.
+@export("ti_put_band")
+pub fn ti_put_band(src: [u8], band: u64, n: u64, mut dst: [u8]) -> i32 {
+    if n == 0 { return turboimg.OK }
+    if band > 3 || n >= 0x1000000000000 || src.len() < n || dst.len() < n * 4 { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.ops.put_band(mut dst, band, src, n) }
+    turboimg.OK
+}
+
+/// Copies four-byte pixels, ANDing `keep` and ORing `set`. An empty `src` works on `dst` in place.
+@export("ti_set_bits")
+pub fn ti_set_bits(src: [u8], mut dst: [u8], keep: u32, set: u32) -> i32 {
+    if dst.len() == 0 { return turboimg.OK }
+    if dst.len() % 4 != 0 || (src.len() != 0 && src.len() != dst.len()) { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } {
+        if src.len() == 0 { turboimg.ops.set_bits_inplace(mut dst, keep, set) } else { turboimg.ops.set_bits(src, mut dst, keep, set) }
+    }
+    turboimg.OK
+}
+
+@export("ti_expand")
+pub fn ti_expand(src: [u8], px: u64, w: u64, h: u64, margin: u64, mut dst: [u8]) -> i32 {
+    if px == 0 || px > 4 || w == 0 || h == 0 || w >= TOO_BIG || h >= TOO_BIG || margin >= 0x100000 { return turboimg.BAD_ARG }
+    if src.len() < w * h * px || dst.len() < (w + 2 * margin) * (h + 2 * margin) * px { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.ops.expand(src, px, w, h, margin, mut dst) }
+    turboimg.OK
+}
+
+/// Rolls an image of `h` rows of `row` bytes. `dx` is in bytes.
+@export("ti_roll")
+pub fn ti_roll(src: [u8], row: u64, h: u64, dx: u64, dy: u64, mut dst: [u8]) -> i32 {
+    if row == 0 || h == 0 || row >= 0x400000000 || h >= TOO_BIG || dx >= row || dy >= h { return turboimg.BAD_ARG }
+    if src.len() < row * h || dst.len() < row * h { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.ops.roll(src, row, h, dx, dy, mut dst) }
+    turboimg.OK
+}
+
+/// Stores doubles as pixels, for `putdata`. See `turboimg.ops.put_numbers` for `kind`.
+@export("ti_put_numbers")
+pub fn ti_put_numbers(kind: u32, scale: f64, offset: f64, src: [u8], mut dst: [u8]) -> i32 {
+    if kind > 3 && kind != 19 { return turboimg.BAD_MODE }
+    let px: u64 = if kind == 0 { 1 } else if kind == 1 || kind == 2 { 4 } else { 2 }
+    let n = src.len() / 8
+    if dst.len() < n * px { return turboimg.BAD_ARG }
+    turboimg.ops.put_numbers(kind, scale, offset, src, n, mut dst)
+    turboimg.OK
+}

@@ -1,0 +1,213 @@
+/// Raw file bytes to pixels: every unpacker in Pillow's `Unpack.c`, picked by op id.
+///
+/// `unpack_row` is what codecs call once per scanline. `unpack` runs it over a whole raster in
+/// parallel, for `frombytes` and uncompressed files. `_core/raw.py` maps Pillow's
+/// (mode, rawmode) pairs to these ids, so the numbers must not change.
+namespace turboimg.ops
+
+// Less than a byte a pixel. `I` inverts, `R` reads bits from the low end.
+pub const UNPACK_1: u32 = 1
+pub const UNPACK_1I: u32 = 2
+pub const UNPACK_1R: u32 = 3
+pub const UNPACK_1IR: u32 = 4
+pub const UNPACK_L2: u32 = 5
+pub const UNPACK_L2I: u32 = 6
+pub const UNPACK_L2R: u32 = 7
+pub const UNPACK_L2IR: u32 = 8
+pub const UNPACK_L4: u32 = 9
+pub const UNPACK_L4I: u32 = 10
+pub const UNPACK_L4R: u32 = 11
+pub const UNPACK_L4IR: u32 = 12
+pub const UNPACK_P1: u32 = 13
+pub const UNPACK_P2: u32 = 14
+pub const UNPACK_P4: u32 = 15
+pub const UNPACK_P2L: u32 = 16
+pub const UNPACK_P4L: u32 = 17
+pub const UNPACK_I12: u32 = 18
+// Bytes and words, unchanged or nearly.
+pub const UNPACK_BOOL: u32 = 19
+pub const UNPACK_LI: u32 = 20
+pub const UNPACK_LR: u32 = 21
+pub const UNPACK_L16: u32 = 22
+pub const UNPACK_L16B: u32 = 23
+pub const UNPACK_COPY1: u32 = 24
+pub const UNPACK_COPY2: u32 = 25
+pub const UNPACK_COPY4: u32 = 26
+pub const UNPACK_SWAP2: u32 = 27
+pub const UNPACK_SWAP4: u32 = 28
+pub const UNPACK_I16R: u32 = 29
+// One plane after another within the row.
+pub const UNPACK_LA_L: u32 = 30
+pub const UNPACK_RGB_L: u32 = 31
+pub const UNPACK_RGBA_L: u32 = 32
+// Byte shuffles to four-byte pixels; see `unpack_layout`.
+pub const UNPACK_LA: u32 = 40
+pub const UNPACK_LA16B: u32 = 41
+pub const UNPACK_RGB: u32 = 42
+pub const UNPACK_BGR: u32 = 43
+pub const UNPACK_LAB: u32 = 44
+pub const UNPACK_RGB16L: u32 = 45
+pub const UNPACK_RGB16B: u32 = 46
+pub const UNPACK_BGRX: u32 = 47
+pub const UNPACK_BGXR: u32 = 48
+pub const UNPACK_XRGB: u32 = 49
+pub const UNPACK_XBGR: u32 = 50
+pub const UNPACK_SKIP1: u32 = 51
+pub const UNPACK_SKIP2: u32 = 52
+pub const UNPACK_RGBAI: u32 = 53
+pub const UNPACK_CMYKI: u32 = 54
+pub const UNPACK_RGBA16L: u32 = 55
+pub const UNPACK_RGBA16B: u32 = 56
+pub const UNPACK_ARGB: u32 = 57
+pub const UNPACK_ABGR: u32 = 58
+pub const UNPACK_BGRA: u32 = 59
+pub const UNPACK_BGRA16L: u32 = 60
+pub const UNPACK_BGRA16B: u32 = 61
+pub const UNPACK_BGAR: u32 = 62
+pub const UNPACK_RGBR: u32 = 63
+// Premultiplied alpha, divided out.
+pub const UNPACK_RGBa: u32 = 64
+pub const UNPACK_RGBaX: u32 = 65
+pub const UNPACK_RGBaXX: u32 = 66
+pub const UNPACK_RGBa16L: u32 = 67
+pub const UNPACK_RGBa16B: u32 = 68
+pub const UNPACK_BGRa: u32 = 69
+// 16-bit packed colour and other arithmetic.
+pub const UNPACK_RGB15: u32 = 70
+pub const UNPACK_BGR15: u32 = 71
+pub const UNPACK_RGBA15: u32 = 72
+pub const UNPACK_BGRA15: u32 = 73
+pub const UNPACK_BGRA15Z: u32 = 74
+pub const UNPACK_RGB565: u32 = 75
+pub const UNPACK_BGR565: u32 = 76
+pub const UNPACK_RGB4B: u32 = 77
+pub const UNPACK_RGBA4B: u32 = 78
+pub const UNPACK_YCC: u32 = 79
+pub const UNPACK_YCCA: u32 = 80
+pub const UNPACK_CMYK2RGB: u32 = 81
+// To int32 and float32. `S` is signed, `B` big-endian.
+pub const UNPACK_I8: u32 = 90
+pub const UNPACK_I8S: u32 = 91
+pub const UNPACK_I16: u32 = 92
+pub const UNPACK_I16S: u32 = 93
+pub const UNPACK_I16B: u32 = 94
+pub const UNPACK_I16BS: u32 = 95
+pub const UNPACK_F8: u32 = 96
+pub const UNPACK_F8S: u32 = 97
+pub const UNPACK_F16: u32 = 98
+pub const UNPACK_F16S: u32 = 99
+pub const UNPACK_F16B: u32 = 100
+pub const UNPACK_F16BS: u32 = 101
+pub const UNPACK_F32: u32 = 102
+pub const UNPACK_F32S: u32 = 103
+pub const UNPACK_F32B: u32 = 104
+pub const UNPACK_F32BS: u32 = 105
+pub const UNPACK_F64F: u32 = 106
+pub const UNPACK_F64BF: u32 = 107
+// One band of a four-byte pixel; the others keep their value. Add the band number, 0 to 3.
+pub const UNPACK_BAND: u32 = 120
+pub const UNPACK_BAND_I: u32 = 124
+pub const UNPACK_BAND16L: u32 = 128
+pub const UNPACK_BAND16B: u32 = 132
+
+/// Bytes a pixel takes in memory once unpacked, or 0 for an id that doesn't exist.
+pub fn unpack_pixel_bytes(op: u32) -> u64 {
+    if op == 0 || op >= 136 { return 0 }
+    if op == UNPACK_I12 || op == UNPACK_COPY2 || op == UNPACK_SWAP2 || op == UNPACK_I16R { return 2 }
+    if op <= UNPACK_COPY1 { return 1 }
+    if op > UNPACK_RGBA_L && op < UNPACK_LA { return 0 }
+    if op > UNPACK_CMYK2RGB && op < UNPACK_I8 { return 0 }
+    if op > UNPACK_F64BF && op < UNPACK_BAND { return 0 }
+    4
+}
+
+/// Bits a pixel takes in the file.
+pub fn unpack_bits(op: u32) -> u64 {
+    if op >= UNPACK_BAND { return if op >= UNPACK_BAND16L { 16 } else { 8 } }
+    if op >= UNPACK_LA && op <= UNPACK_RGBR { return turboimg.ops.unpack_layout(op).step * 8 }
+    if op <= UNPACK_1IR || op == UNPACK_P1 { return 1 }
+    if op <= UNPACK_L2IR || op == UNPACK_P2 || op == UNPACK_P2L { return 2 }
+    if op <= UNPACK_L4IR || op == UNPACK_P4 || op == UNPACK_P4L { return 4 }
+    if op == UNPACK_I12 { return 12 }
+    if op <= UNPACK_LR || op == UNPACK_COPY1 { return 8 }
+    if op == UNPACK_COPY4 || op == UNPACK_SWAP4 || op == UNPACK_RGBA_L { return 32 }
+    if op == UNPACK_RGB_L { return 24 }
+    if op <= UNPACK_LA_L { return 16 }
+    if op == UNPACK_RGBaX { return 40 }
+    if op == UNPACK_RGBaXX { return 48 }
+    if op == UNPACK_RGBa16L || op == UNPACK_RGBa16B { return 64 }
+    if op == UNPACK_YCC { return 24 }
+    if op == UNPACK_RGBa || op == UNPACK_BGRa || op == UNPACK_YCCA || op == UNPACK_CMYK2RGB { return 32 }
+    if op <= UNPACK_RGBA4B { return 16 }
+    if op <= UNPACK_I8S || op == UNPACK_F8 || op == UNPACK_F8S { return 8 }
+    if op <= UNPACK_F16BS { return 16 }
+    if op <= UNPACK_F32BS { return 32 }
+    64
+}
+
+/// Bytes in one packed row of `pixels`, without any padding the format adds.
+pub fn unpack_row_bytes(op: u32, pixels: u64) -> u64 {
+    if op == UNPACK_P2L { return (pixels + 7) / 8 * 2 }
+    if op == UNPACK_P4L { return (pixels + 7) / 8 * 4 }
+    (pixels * turboimg.ops.unpack_bits(op) + 7) / 8
+}
+
+/// Unpacks one row. `s` holds at least `unpack_row_bytes(op, n)` bytes and `d` has room for `n`
+/// pixels. Bytes of `d` past those are never touched.
+pub fn unpack_row(op: u32, mut d: [u8], s: [u8], n: u64) {
+    if op >= UNPACK_BAND { turboimg.ops.unpack_band(op, mut d, s, n); return }
+    if op >= UNPACK_LA && op <= UNPACK_RGBR {
+        turboimg.ops.shuffle_to4(turboimg.ops.unpack_layout(op), mut d[0..n * 4], s, n)
+        if op == UNPACK_RGBR { turboimg.ops.flip_rgb_bits(mut d[0..n * 4]) }
+        return
+    }
+    if op <= UNPACK_I12 { turboimg.ops.unpack_bits_row(op, mut d, s, n); return }
+    if op >= UNPACK_I8 { turboimg.ops.unpack_number(op, mut d, s, n); return }
+    if op >= UNPACK_RGBa { turboimg.ops.unpack_colour(op, mut d, s, n); return }
+    match op {
+        24 => { let _ = std.slice.copy_bytes(mut d[0..n], s[0..n]) }
+        25 => { let _ = std.slice.copy_bytes(mut d[0..n * 2], s[0..n * 2]) }
+        26 => { let _ = std.slice.copy_bytes(mut d[0..n * 4], s[0..n * 4]) }
+        19 => turboimg.ops.nonzero_run(mut d[0..n], s[0..n])
+        20 => turboimg.ops.invert_run(mut d[0..n], s[0..n])
+        21 => turboimg.ops.flip_bits_run(mut d[0..n], s[0..n])
+        22 => turboimg.ops.every_other_byte(mut d[0..n], s[0..n * 2], 1)
+        23 => turboimg.ops.every_other_byte(mut d[0..n], s[0..n * 2], 0)
+        27 => turboimg.ops.swap2_run(mut d[0..n * 2], s[0..n * 2])
+        28 => turboimg.ops.swap4_run(mut d[0..n * 4], s[0..n * 4])
+        29 => turboimg.ops.flip_bits_run(mut d[0..n * 2], s[0..n * 2])
+        30 => turboimg.ops.interleave4(mut d[0..n * 4], s[0..n], s[0..n], s[0..n], s[n..n * 2], n)
+        31 => turboimg.ops.interleave3(mut d[0..n * 4], s[0..n], s[n..n * 2], s[n * 2..n * 3], n, 255)
+        32 => turboimg.ops.interleave4(mut d[0..n * 4], s[0..n], s[n..n * 2], s[n * 2..n * 3], s[n * 3..n * 4], n)
+        _ => {}
+    }
+}
+
+/// True when a pixel's bytes don't depend on where the row starts, so touching rows can be run
+/// together as one long row.
+priv fn unpack_joins(op: u32) -> bool {
+    op > UNPACK_I12 && (op < UNPACK_LA_L || op > UNPACK_RGBA_L)
+}
+
+/// Unpacks `h` rows of `w` pixels. Row `y` starts at `y * src_stride`, and lands at `y * dst_stride`,
+/// or that many rows up from the last one when `flip` is set.
+pub fn unpack(op: u32, src: [u8], src_stride: u64, mut dst: [u8], dst_stride: u64, w: u64, h: u64, flip: bool) needs { std.tasks.Tasks } {
+    let need = turboimg.ops.unpack_row_bytes(op, w)
+    let px = turboimg.ops.unpack_pixel_bytes(op)
+    let joined = !flip && need == src_stride && w * px == dst_stride && unpack_joins(op)
+    let cost: u64 = if op == UNPACK_COPY1 || op == UNPACK_COPY2 || op == UNPACK_COPY4 { 1 } else { 2 }
+    let step = turboimg.par.chunk_bytes(dst_stride, h, cost, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst, step) { i, mut band =>
+        let y0 = i * (step / dst_stride)
+        let rows = (band.len() + dst_stride - 1) / dst_stride
+        if joined {
+            turboimg.ops.unpack_row(op, mut band, src[y0 * src_stride..(y0 + rows) * src_stride], w * rows)
+        } else {
+            for r in 0..rows {
+                let y = if flip { h - 1 - (y0 + r) } else { y0 + r }
+                let at = r * dst_stride
+                turboimg.ops.unpack_row(op, mut band[at..at + w * px], src[y * src_stride..y * src_stride + need], w)
+            }
+        }
+    }
+}

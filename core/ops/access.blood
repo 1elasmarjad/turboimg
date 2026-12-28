@@ -1,0 +1,33 @@
+/// Python numbers to pixels, for `putdata`.
+namespace turboimg.ops
+
+/// C's `(int)` cast of a double as x86 does it: toward zero, and INT_MIN when it can't fit.
+@inline(always)
+priv fn c_int(v: f64) -> i32 {
+    if v > -2147483649.0 && v < 2147483648.0 { v.to_i32() } else { -2147483648 }
+}
+
+@inline(always)
+priv fn clip_byte(v: i32) -> u8 { std.num.max(0, std.num.min(255, v)).to_u8() }
+
+/// Writes `n` doubles as pixels, after `v * scale + offset`. `kind` is Pillow's image type: 0 bytes, 1 int32, 2 float32,
+/// 3 little-endian and 19 big-endian 16-bit.
+pub fn put_numbers(kind: u32, scale: f64, offset: f64, src: [u8], n: u64, mut dst: [u8]) {
+    for i in 0..n {
+        let v = std.f64.from_bits(std.bytes.load_u64_le(src, i * 8)) * scale + offset
+        if kind == 0 {
+            dst[i] = if v <= 0.0 { 0 } else if v < 256.0 { v.to_i32().to_u8() } else { 255 }
+        } else if kind == 1 {
+            std.bytes.store_u32_le_slice(mut dst, i * 4, c_int(v).to_u32())
+        } else if kind == 2 {
+            std.bytes.store_u32_le_slice(mut dst, i * 4, v.to_f32().to_bits())
+        } else {
+            // Not a plain split: a negative remainder and an oversized high half are both clipped.
+            let w = c_int(v)
+            let low = clip_byte(w % 256)
+            let high = clip_byte(w >> 8)
+            dst[i * 2] = if kind == 3 { low } else { high }
+            dst[i * 2 + 1] = if kind == 3 { high } else { low }
+        }
+    }
+}
