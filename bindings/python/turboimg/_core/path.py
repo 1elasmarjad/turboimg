@@ -5,6 +5,9 @@ import ctypes
 import math
 import operator
 from array import array
+from itertools import chain
+from marshal import dumps
+from struct import error as struct_error, iter_unpack, pack
 
 from .cargs import is_number, is_sequence, parse
 from .native import check, lib
@@ -81,9 +84,40 @@ def failed(pending: Exception) -> SystemError:
     return e
 
 
+def packed(data) -> bytes | None:
+    """A list or tuple of (x, y) tuples, or of floats, as doubles. None if it isn't quite that. It
+    takes the numbers `marshal` doesn't know, such as numpy's; for others `marshal` is quicker."""
+    types = set(map(type, data))
+    n = len(data)
+    if types == {tuple}:
+        if set(map(len, data)) != {2}:
+            return None
+        n, data = 2 * n, chain.from_iterable(data)
+    elif types != {float} or n & 1:
+        return None
+    try:
+        return pack(f"{n}d", *data)
+    except (struct_error, TypeError, OverflowError):
+        return None
+
+
 def flatten(data) -> tuple[array, Exception | None]:
     """Any coordinate argument as x, y doubles, with Pillow's rules, quirks and errors. The second
     value is an error C goes on from, with -1 for the number: raise `failed(it)` when done."""
+    if type(data) is list or type(data) is tuple:
+        try:
+            raw = dumps(data, 2)
+        except ValueError:
+            pass
+        else:
+            xy = array("d", bytes(min(len(raw) // 5, 2 * len(data)) * 8))
+            count = ctypes.c_uint64()
+            if lib.ti_path_read(raw, len(raw), _address(xy), len(xy), ctypes.addressof(count), 1) == 1:
+                del xy[count.value :]
+                return xy, None
+        raw = packed(data)
+        if raw is not None:
+            return array("d", raw), None
     if isinstance(data, Path):
         return data._xy[:], None
     try:
@@ -192,8 +226,7 @@ class Path:
 
     def tolist(self, *args) -> list:
         flat = args[0] if len(args) == 1 and type(args[0]) is bool else parse(args, "|i:tolist", 0)[0]
-        xy = self._xy.tolist()
-        return xy if flat else list(zip(xy[0::2], xy[1::2]))
+        return self._xy.tolist() if flat else list(iter_unpack("2d", self._xy))
 
     def compact(self, *args) -> int:
         if self._mapping:

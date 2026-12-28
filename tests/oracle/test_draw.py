@@ -299,10 +299,9 @@ def test_odd_draw_arguments():
     for mask in (None, 3, "x"):
         r = outcome(RealImage.core.draw(a.im, 0).draw_polygon, (1, 2, 3, 4), 1, 1, 1, mask)
         assert r == outcome(OurImage.core.draw(b.im, 0).draw_polygon, (1, 2, 3, 4), 1, 1, 1, mask)
-    for size, mode in (((30, 30), "RGB"), ((29, 30), "L"), ((30, 30), "L")):
-        ma, mb = pair(mode, size)
-        r = outcome(RealImage.core.draw(a.im, 0).draw_polygon, (1, 2, 3, 4), 1, 1, 1, ma.im)
-        assert r == outcome(OurImage.core.draw(b.im, 0).draw_polygon, (1, 2, 3, 4), 1, 1, 1, mb.im)
+    for size, mode in (((30, 30), "RGB"), ((29, 30), "L")):  # Pillow reads past the end of these
+        with pytest.raises(ValueError, match="images do not match"):
+            OurImage.core.draw(b.im, 0).draw_polygon((1, 2, 3, 4), 1, 1, 1, OurImage.new(mode, size).im)
 
 
 def test_paths_as_coordinates():

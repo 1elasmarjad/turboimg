@@ -6,6 +6,7 @@ import struct
 from .cargs import parse
 
 _signed = struct.Struct("<i").unpack
+_from_bytes = int.from_bytes
 _f32 = struct.Struct("<f")
 UINT8, INT32, FLOAT32, I16 = 0, 1, 2, 3
 
@@ -29,7 +30,9 @@ def getink(color, im) -> int:
             n = len(color)
             if (n == 3 or n == 4) and bands > 2:
                 try:
-                    return _signed(bytes(color) if n == 4 else bytes(color) + b"\xff")[0]
+                    if n == 3:
+                        return _from_bytes(bytes(color), "little") - 0x1000000
+                    return _signed(bytes(color))[0]
                 except (TypeError, ValueError):
                     pass  # out of range, or an error the slow path will word
         elif cls is int and -0x80000000 <= color <= 0x7FFFFFFF:

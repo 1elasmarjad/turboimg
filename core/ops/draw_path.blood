@@ -1,6 +1,82 @@
 /// Coordinate lists (`ImagePath`), Bezier outlines and bitmap font text.
 namespace turboimg.ops.draw
 
+const NOT_PLAIN: i64 = -1
+
+/// A coordinate list as Python's `marshal` version 2 writes it: `[` or `(`, a count, and the items.
+/// That is the quickest way to get a list of tuples out of Python, and it keeps the types, which
+/// matter: Pillow rounds ints to `float` everywhere except inside a tuple.
+pub struct Marshalled {
+    data: [u8]
+    at: u64
+    left: u64
+}
+
+pub fn marshalled(data: [u8]) -> Marshalled {
+    if data.len() < 5 || (data[0] != 40 && data[0] != 91) { return Marshalled { data: data, at: 0, left: 0 } }
+    Marshalled { data: data, at: 5, left: std.bytes.load_u32_le(data, 1).to_u64() }
+}
+
+/// Reads on until `out`, of an even length, is full or the list ends. Returns how many numbers it
+/// wrote, or `NOT_PLAIN` if there is anything but ints, floats and pairs of them.
+@overflow(wrap)
+pub fn coords(mut r: Marshalled, mut out: [f64]) -> i64 {
+    let data = r.data
+    let len = data.len()
+    let (at, left) = (r.at, r.left)
+    let n: u64 = 0
+    while left > 0 && n + 2 <= out.len() {
+        // A pair of floats is by far the most common item.
+        if at + 23 <= len && data[at] == 40 && data[at + 5] == 103 && data[at + 14] == 103 && std.bytes.load_u32_le(data, at + 1) == 2 {
+            out[n] = f64.from_bits(std.bytes.load_u64_le(data, at + 6))
+            out[n + 1] = f64.from_bits(std.bytes.load_u64_le(data, at + 15))
+            n += 2
+            at += 23
+            left -= 1
+            continue
+        }
+        let pair = at < len && data[at] == 40
+        let count: u64 = 1
+        if pair || (at < len && data[at] == 91) {
+            if at + 5 > len || std.bytes.load_u32_le(data, at + 1) != 2 { return NOT_PLAIN }
+            count = 2
+            at += 5
+        }
+        for _ in 0..count {
+            if at + 5 > len { return NOT_PLAIN }
+            if data[at] == 105 {
+                let v = std.bytes.load_i32_le(data, at + 1)
+                out[n] = if pair { v.to_f64() } else { v.to_f32().to_f64() }
+                at += 5
+            } else if data[at] == 103 && at + 9 <= len {
+                out[n] = f64.from_bits(std.bytes.load_u64_le(data, at + 1))
+                at += 9
+            } else {
+                return NOT_PLAIN
+            }
+            n += 1
+        }
+        left -= 1
+    }
+    if left == 0 && (at != len || n % 2 != 0) { return NOT_PLAIN }
+    r.at = at
+    r.left = left
+    n.to_i64()
+}
+
+/// The whole list as C ints, onto the end of `out`. False if it isn't plain.
+pub fn coord_ints(data: [u8], mut out: Vec<i32>) -> bool {
+    let r = marshalled(data)
+    out.reserve(std.num.min(data.len() / 5, 2 * r.left))
+    let some: [f64; 512] = [0.0; 512]
+    loop {
+        let n = coords(mut r, mut some)
+        if n < 0 { return false }
+        for v in some[0..n.to_u64()] { out.push(c_int(v)) }
+        if r.left == 0 { return true }
+    }
+}
+
 /// `x' = a x + b y + c`, `y' = d x + e y + f` over packed pairs. Pillow has a second form for pure
 /// scaling, which matters for infinities: it never multiplies by the zero terms.
 @overflow(wrap)
@@ -8,13 +84,22 @@ pub fn path_transform(mut xy: [f64], m: [f64]) {
     let (a, b, c) = (m[0], m[1], m[2])
     let (d, e, f) = (m[3], m[4], m[5])
     let plain = b == 0.0 && d == 0.0
+    let own = std.simd.f64x4.from_array([a, e, a, e])
+    let other = std.simd.f64x4.from_array([b, d, b, d])
+    let add = std.simd.f64x4.from_array([c, f, c, f])
     let i: u64 = 0
-    while i + 1 < xy.len() {
+    while i + 4 <= xy.len() {
+        let v = std.simd.f64x4.load_slice(xy, i)
+        let r = v * own
+        if !plain { r = r + std.simd.f64x4.from_array([v.lane(1), v.lane(0), v.lane(3), v.lane(2)]) * other }
+        std.simd.f64x4.store_slice(r + add, mut xy, i)
+        i += 4
+    }
+    if i + 1 < xy.len() {
         let x = xy[i]
         let y = xy[i + 1]
         xy[i] = if plain { a * x + c } else { a * x + b * y + c }
-        xy[i + 1] = if plain { e * y + f } else { d * x + e * y + f }
-        i += 2
+        xy[i + 1] = if plain { e * y + f } else { e * y + d * x + f }
     }
 }
 
@@ -35,12 +120,39 @@ pub fn path_compact(mut xy: [f64], limit: f64) -> u64 {
     j
 }
 
+priv fn least(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
 /// Smallest and largest x and y, compared the way Pillow does, so a NaN is skipped unless it is first.
 @overflow(wrap)
 pub fn path_bbox(xy: [f64], mut out: [f64]) {
     let (x0, y0) = (xy[0], xy[1])
     let (x1, y1) = (x0, y0)
     let i: u64 = 2
+    if xy.len() >= 32 {
+        let first = std.simd.f64x4.from_array([x0, y0, x0, y0])
+        let (lo, hi, lo2, hi2) = (first, first, first, first)
+        let k: u64 = 0
+        while k + 8 <= xy.len() {
+            let v = std.simd.f64x4.load_slice(xy, k)
+            let w = std.simd.f64x4.load_slice(xy, k + 4)
+            lo = std.simd.f64x4.min(v, lo)
+            hi = std.simd.f64x4.max(v, hi)
+            lo2 = std.simd.f64x4.min(w, lo2)
+            hi2 = std.simd.f64x4.max(w, hi2)
+            k += 8
+        }
+        lo = std.simd.f64x4.min(lo2, lo)
+        hi = std.simd.f64x4.max(hi2, hi)
+        let a = [least(lo.lane(2), lo.lane(0)), least(lo.lane(3), lo.lane(1)), -least(-hi.lane(2), -hi.lane(0)), -least(-hi.lane(3), -hi.lane(1))]
+        // Lanes lose which zero came first, 0.0 or -0.0, so an edge at zero is left to the plain loop.
+        if a[0] != 0.0 && a[1] != 0.0 && a[2] != 0.0 && a[3] != 0.0 {
+            x0 = a[0]
+            y0 = a[1]
+            x1 = a[2]
+            y1 = a[3]
+            i = k
+        }
+    }
     while i + 1 < xy.len() {
         let x = xy[i]
         let y = xy[i + 1]

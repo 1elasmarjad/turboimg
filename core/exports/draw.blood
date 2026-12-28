@@ -2,6 +2,16 @@
 /// thread and never open the thread pool, because most real drawing is tiny.
 namespace turboimg.exports
 
+/// The image being drawn on, apart from its bytes. Python makes this once for an image.
+@repr(C)
+pub struct DrawTarget {
+    /// Width in the low half, height in the high half.
+    size: u64
+    /// One of `PX_*`.
+    pixel: u32
+    spare: u32
+}
+
 /// Everything about a shape except its coordinate list, so that Python fills one struct instead of
 /// converting a dozen arguments.
 @repr(C)
@@ -10,16 +20,15 @@ pub struct DrawShape {
     y0: f64
     x1: f64
     y1: f64
-    /// Width in the low half, height in the high half.
-    size: u64
     /// The ink's four bytes, as Pillow's `getink` leaves them.
     ink: u32
-    /// Operation, pixel kind, nothing and exact flag, a byte each.
-    what: u32
     width: i32
     fill: i32
+    /// One of `OP_*`, plus `EXACT`.
+    what: u32
 }
 
+const EXACT: u32 = 256
 const OP_LINE: u32 = 0
 const OP_RECT: u32 = 1
 const OP_ELLIPSE: u32 = 2
@@ -47,10 +56,10 @@ const PX_QUAD: u32 = 3
 const PX_BLEND: u32 = 4
 
 @inline @overflow(wrap)
-priv fn canvas(s: DrawShape) -> turboimg.ops.draw.Canvas {
-    let w = s.size & 0xffffffff
-    let h = s.size >> 32
-    let pixel = (s.what >> 8) & 255
+priv fn canvas(t: DrawTarget, s: DrawShape) -> turboimg.ops.draw.Canvas {
+    let w = t.size & 0xffffffff
+    let h = t.size >> 32
+    let pixel = t.pixel
     let i = s.ink
     let (kind, px, ink) = if pixel == PX_BYTE {
         (turboimg.ops.draw.BYTE, 1u64, (i & 255) * 0x1010101)
@@ -76,7 +85,7 @@ priv fn inexact(v: f64) -> bool { v > EXACT_LIMIT || v < -EXACT_LIMIT }
 
 @inline
 priv fn corners_status(s: DrawShape) -> i32 {
-    if (s.what >> 24) == 0 && (inexact(s.x0) || inexact(s.y0) || inexact(s.x1) || inexact(s.y1)) { return NEED_EXACT }
+    if (s.what & EXACT) == 0 && (inexact(s.x0) || inexact(s.y0) || inexact(s.x1) || inexact(s.y1)) { return NEED_EXACT }
     if s.x1 < s.x0 { return X_ORDER }
     if s.y1 < s.y0 { return Y_ORDER }
     turboimg.OK
@@ -86,10 +95,10 @@ priv fn corners_status(s: DrawShape) -> i32 {
 /// an export may open the pool, so the shapes below are first turned into jobs.
 priv fn edges_small(x: turboimg.ops.draw.Extent, n: u64) -> bool { n <= turboimg.ops.draw.FEW && x.bytes < SHARE }
 
-/// A line, rectangle or ellipse between two points.
+/// A line, rectangle or ellipse between two points, or a single point.
 @export("ti_draw_shape")
-pub fn ti_draw_shape(mut px: [u8], s: DrawShape) -> i32 {
-    let c = canvas(s)
+pub fn ti_draw_shape(mut px: [u8], on: DrawTarget, s: DrawShape) -> i32 {
+    let c = canvas(on, s)
     if !fits(px, c) { return turboimg.BAD_ARG }
     let op = s.what & 255
     let x0 = turboimg.ops.draw.c_int(s.x0)
@@ -97,7 +106,7 @@ pub fn ti_draw_shape(mut px: [u8], s: DrawShape) -> i32 {
     let x1 = turboimg.ops.draw.c_int(s.x1)
     let y1 = turboimg.ops.draw.c_int(s.y1)
     if op == OP_LINE {
-        if (s.what >> 24) == 0 && (inexact(s.x0) || inexact(s.y0) || inexact(s.x1) || inexact(s.y1)) { return NEED_EXACT }
+        if (s.what & EXACT) == 0 && (inexact(s.x0) || inexact(s.y0) || inexact(s.x1) || inexact(s.y1)) { return NEED_EXACT }
         if s.width == 1 {
             turboimg.ops.draw.line(mut px, c, x0, y0, x1, y1)
             turboimg.ops.draw.point(mut px, c, x1.to_i64(), y1.to_i64())
@@ -114,6 +123,11 @@ pub fn ti_draw_shape(mut px: [u8], s: DrawShape) -> i32 {
         } else {
             provide { std.tasks.PoolTasks } { turboimg.ops.draw.polygon(mut px, c, e, x, b"") }
         }
+        return turboimg.OK
+    }
+    if op == OP_POINTS {
+        if inexact(s.x0) || inexact(s.y0) { return NEED_EXACT }
+        turboimg.ops.draw.point(mut px, c, x0.to_i64(), y0.to_i64())
         return turboimg.OK
     }
     let st = corners_status(s)
@@ -154,8 +168,8 @@ pub fn ti_draw_shape(mut px: [u8], s: DrawShape) -> i32 {
 /// An arc, chord or pie. `t` holds three angle sets of eight numbers: normalized once, normalized
 /// twice (what an arc uses) and mirrored (what a tall arc uses).
 @export("ti_draw_arc")
-pub fn ti_draw_arc(mut px: [u8], s: DrawShape, t: [f64]) -> i32 {
-    let c = canvas(s)
+pub fn ti_draw_arc(mut px: [u8], on: DrawTarget, s: DrawShape, t: [f64]) -> i32 {
+    let c = canvas(on, s)
     if !fits(px, c) || t.len() != 24 { return turboimg.BAD_ARG }
     let st = corners_status(s)
     if st != turboimg.OK { return st }
@@ -187,11 +201,11 @@ pub fn ti_draw_arc(mut px: [u8], s: DrawShape, t: [f64]) -> i32 {
 /// Lines, points or a polygon through packed x, y pairs. `mask`, if not empty, has a byte per pixel
 /// of the image; pixels where it is 0 stay as they are.
 @export("ti_draw_path")
-pub fn ti_draw_path(mut px: [u8], s: DrawShape, xy: [f64], mask: [u8]) -> i32 {
-    let c = canvas(s)
+pub fn ti_draw_path(mut px: [u8], on: DrawTarget, s: DrawShape, xy: [f64], mask: [u8]) -> i32 {
+    let c = canvas(on, s)
     if !fits(px, c) || xy.len() % 2 != 0 { return turboimg.BAD_ARG }
     if mask.len() != 0 && mask.len().to_i64() != c.w * c.h { return turboimg.BAD_ARG }
-    if (s.what >> 24) == 0 {
+    if (s.what & EXACT) == 0 {
         for v in xy {
             if inexact(v) { return NEED_EXACT }
         }
@@ -205,7 +219,16 @@ pub fn ti_draw_path(mut px: [u8], s: DrawShape, xy: [f64], mask: [u8]) -> i32 {
         many.reserve(n)
         for v in xy { many.push(turboimg.ops.draw.c_int(v)) }
     }
-    let ints: [i32] = if n <= 32 { few[0..n] } else { many.view_of() }
+    ti_draw_ints(mut px, on, s, if n <= 32 { few[0..n] } else { many.view_of() }, mask)
+}
+
+/// `ti_draw_path` for coordinates that are C ints already. Python has no use for it.
+@export("ti_draw_ints")
+pub fn ti_draw_ints(mut px: [u8], on: DrawTarget, s: DrawShape, ints: [i32], mask: [u8]) -> i32 {
+    let c = canvas(on, s)
+    if !fits(px, c) || ints.len() % 2 != 0 { return turboimg.BAD_ARG }
+    if mask.len() != 0 && mask.len().to_i64() != c.w * c.h { return turboimg.BAD_ARG }
+    let n = ints.len()
     let op = s.what & 255
     if op == OP_POINTS {
         if n < 65_536 || c.h == 0 {
@@ -243,10 +266,39 @@ pub fn ti_draw_path(mut px: [u8], s: DrawShape, xy: [f64], mask: [u8]) -> i32 {
     turboimg.OK
 }
 
+/// `ti_draw_path` for a list as `marshal` writes it; see `turboimg.ops.draw.Marshalled`.
+@export("ti_draw_list")
+pub fn ti_draw_list(mut px: [u8], on: DrawTarget, s: DrawShape, data: [u8]) -> i32 {
+    let least: u64 = if (s.what & 255) == OP_POLYGON { 4 } else { 0 }
+    if data.len() <= 256 {
+        let few: [f64; 52] = [0.0; 52]
+        let ints: [i32; 52] = [0; 52]
+        let r = turboimg.ops.draw.marshalled(data)
+        let n = turboimg.ops.draw.coords(mut r, mut few)
+        if n < least.to_i64() { return NEED_EXACT }
+        for i in 0..n.to_u64() { ints[i] = turboimg.ops.draw.c_int(few[i]) }
+        return ti_draw_ints(mut px, on, s, ints[0..n.to_u64()], b"")
+    }
+    let all: Vec<i32> = []
+    if !turboimg.ops.draw.coord_ints(data, mut all) || all.len() < least { return NEED_EXACT }
+    ti_draw_ints(mut px, on, s, all.view_of(), b"")
+}
+
+/// The numbers of such a list, for `ImagePath`. `out` needs room for one in every five bytes.
+@export("ti_path_read")
+pub fn ti_path_read(data: [u8], mut out: [f64], mut count: [u64]) -> i32 {
+    if count.len() != 1 { return turboimg.BAD_ARG }
+    let r = turboimg.ops.draw.marshalled(data)
+    let n = turboimg.ops.draw.coords(mut r, mut out)
+    if n < 0 || r.left != 0 { return NEED_EXACT }
+    count[0] = n.to_u64()
+    turboimg.OK
+}
+
 /// An outline's edges, four ints each: from x, y to x, y.
 @export("ti_draw_edges") @overflow(wrap)
-pub fn ti_draw_edges(mut px: [u8], s: DrawShape, sides: [i32]) -> i32 {
-    let c = canvas(s)
+pub fn ti_draw_edges(mut px: [u8], on: DrawTarget, s: DrawShape, sides: [i32]) -> i32 {
+    let c = canvas(on, s)
     if !fits(px, c) || sides.len() % 4 != 0 { return turboimg.BAD_ARG }
     if sides.len() == 0 { return turboimg.OK }
     let all: Vec<turboimg.ops.draw.Edge> = Vec.with_capacity<turboimg.ops.draw.Edge>(sides.len() / 4)
