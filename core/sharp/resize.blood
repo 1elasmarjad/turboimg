@@ -22,21 +22,29 @@ pub fn shrink(move im: Img, ax: Axis, ay: Axis) -> Img needs { std.tasks.Tasks }
     }
     let src = im.f.view_of()
     let out: Vec<f32> = Vec.filled(out_n, 0.0)
+    // 16-bit samples use the same 12-bit weights as bytes, and every pass ends in whole numbers.
+    let whole = im.fmt.is_int()
+    let short = im.fmt == .U16 || im.fmt == .I16
+    let wx = if short { eased(ax.fixed.view_of()) } else { ax.real.clone() }
+    let wy = if short { eased(ay.fixed.view_of()) } else { ay.real.clone() }
+    let (rx, ry) = (wx.view_of(), wy.view_of())
+    let limits = im.fmt.range()
     std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
-        strip_f32(src, bands, ax, ay, i * step / (ax.to * bands), mut band)
+        strip_f32(src, bands, ax, ay, rx, ry, i * step / (ax.to * bands), whole, limits, mut band)
     }
-    if im.fmt.is_int() { round_down(mut out, im.fmt) }
     Img.of_f32(ax.to, ay.to, bands, im.fmt, im.space, move out)
 }
 
-/// Integer formats round to nearest at the end of each pass; one rounding at the end is within one.
-priv fn round_down(mut f: Vec<f32>, fmt: Fmt) needs { std.tasks.Tasks } {
-    let (lo, hi) = fmt.range()
-    let step = turboimg.par.chunk_bytes(1024, f.len() / 1024 + 1, 4, std.tasks.Tasks.width())
-    std.tasks.par_for_chunks_mut(mut f[..], step) { i, mut band =>
-        let _ = i
-        for k in 0..band.len() { band[k] = std.num.clamp((band[k] + 0.5).floor(), lo, hi) }
-    }
+priv fn eased(w: [i16]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(w.len())
+    for v in w { out.push(v.to_f32() / 4096.0) }
+    out
+}
+
+/// Round to nearest, and clip what the kernel's lobes pushed out of range.
+priv fn to_whole(mut f: [f32], limits: (f32, f32)) {
+    let (lo, hi) = limits
+    for k in 0..f.len() { f[k] = std.num.clamp((f[k] + 0.5).floor(), lo, hi) }
 }
 
 // ---- 8-bit ----
@@ -317,7 +325,7 @@ priv fn sum_cols(row: [u8], bands: u64, ax: Axis, mut out: [u8]) {
 
 // ---- every other format ----
 
-priv fn strip_f32(src: [f32], bands: u64, ax: Axis, ay: Axis, first: u64, mut out: [f32]) {
+priv fn strip_f32(src: [f32], bands: u64, ax: Axis, ay: Axis, rx: [f32], ry: [f32], first: u64, whole: bool, limits: (f32, f32), mut out: [f32]) {
     let row_in = ax.from * bands
     let row_out = ax.to * bands
     let rows = out.len() / row_out
@@ -330,12 +338,13 @@ priv fn strip_f32(src: [f32], bands: u64, ax: Axis, ay: Axis, first: u64, mut ou
         for k in 0..taps_y {
             let line = if ay.points == 0 { oy }
                 else { std.num.clamp(ay.start[oy].to_i64() + k.to_i64(), 0, (ay.mid - 1).to_i64()).to_u64() }
-            let w = if ay.points == 0 { 1.0f32 } else { ay.real[ay.phase[oy].to_u64() * ay.points + k] }
+            let w = if ay.points == 0 { 1.0f32 } else { ry[ay.phase[oy].to_u64() * ay.points + k] }
             for j in 0..ay.box {
                 let r = std.num.min(line * ay.box + j, ay.from - 1) * row_in
                 add_scaled(src[r..r + row_in], w / ay.box.to_f32(), mut tall[..])
             }
         }
+        if whole { to_whole(mut tall[..], limits) }
         if ax.box > 1 {
             for x in 0..ax.mid {
                 for k in 0..bands {
@@ -347,6 +356,7 @@ priv fn strip_f32(src: [f32], bands: u64, ax: Axis, ay: Axis, first: u64, mut ou
         } else {
             for i in 0..row_in { slim[i] = tall[i] }
         }
+        if whole && ax.box > 1 { to_whole(mut slim[..], limits) }
         let o = y * row_out
         if ax.points == 0 {
             for i in 0..row_out { out[o + i] = slim[i] }
@@ -358,11 +368,12 @@ priv fn strip_f32(src: [f32], bands: u64, ax: Axis, ay: Axis, first: u64, mut ou
                 let s: f32 = 0.0
                 for i in 0..ax.points {
                     let c = std.num.clamp(ax.start[x].to_i64() + i.to_i64(), 0, (ax.mid - 1).to_i64()).to_u64()
-                    s += ax.real[p + i] * slim[c * bands + k]
+                    s += rx[p + i] * slim[c * bands + k]
                 }
                 out[o + x * bands + k] = s
             }
         }
+        if whole { to_whole(mut out[o..o + row_out], limits) }
     }
 }
 

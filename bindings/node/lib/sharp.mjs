@@ -38,6 +38,10 @@ const job = (kind, options, done) => {
     if (error) return done(new Error(error));
     const info = parse(json, blobs);
     if (info.error !== undefined) return done(new Error(info.error));
+    if (info.warnings) {
+      for (const warning of info.warnings) options.debuglog?.(warning);
+      delete info.warnings;
+    }
     done(null, info, data);
   });
 };

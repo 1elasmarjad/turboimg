@@ -22,6 +22,8 @@ pub struct Img {
     pub space: Space,
     pub b: Vec<u8>,
     pub f: Vec<f32>,
+    /// The file ended before the picture did, and the caller said to go on.
+    pub cut_short: bool,
 }
 
 pub fn Fmt.nick(f: Fmt) -> str {
@@ -128,11 +130,11 @@ pub fn Space.max_alpha(s: Space) -> f32 {
 }
 
 pub fn Img.of_u8(w: u64, h: u64, bands: u64, space: Space, move b: Vec<u8>) -> Img {
-    Img { w, h, bands, fmt: .U8, space, b: move b, f: [] }
+    Img { w, h, bands, fmt: .U8, space, b: move b, f: [], cut_short: false }
 }
 
 pub fn Img.of_f32(w: u64, h: u64, bands: u64, fmt: Fmt, space: Space, move f: Vec<f32>) -> Img {
-    Img { w, h, bands, fmt, space, b: [], f: move f }
+    Img { w, h, bands, fmt, space, b: [], f: move f, cut_short: false }
 }
 
 pub fn Img.stride(im: Img) -> u64 { im.w * im.bands }

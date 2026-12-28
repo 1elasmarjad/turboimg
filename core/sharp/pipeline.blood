@@ -11,8 +11,13 @@ pub struct Job {
     pub page_h: u64,
     pub premultiplied: bool,
     pub info: Info,
-    /// The profile the caller asked to convert to, if any.
-    pub icc_out: Vec<u8>,
+    /// The profile the picture is in now, if it has one.
+    pub icc_now: Vec<u8>,
+    /// Whether the pipeline works in 16-bit RGB, and so in P3 rather than sRGB.
+    pub deep: bool,
+    pub in_p3: bool,
+    /// Whether the picture is in the space profiles meet in, not yet a real device's.
+    pub in_pcs: bool,
     /// The size the caller ends up with; sharp reports it even where it differs from the picture.
     pub w: i64,
     pub h: i64,
@@ -130,14 +135,22 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.task
         .Some(done) => move done,
         .None => load(input, l, shrink, main, aux, table)?,
     }
+    let icc = l.head.icc.clone()
+    let pipe = Space.parse(cmyk_pipe) ?? .Srgb
+    // A profile leads straight to these spaces, so the conversion waits for it.
+    let wait = icc.len() > 0 && (pipe == .Lab || pipe == .Labs || pipe == .Lch || pipe == .ScRgb || pipe == .Xyz || pipe == .Yxy)
+    let keeps = o.int("keepMetadata", 0) & 8 != 0 && o.text("withIccProfile", "").len() == 0
     let j = Job {
-        im: to_space(move im, o),
+        im: if wait { move im } else { to_space(move im, o) },
         pages,
         page_h: 0,
         head: move l.head,
         premultiplied: false,
         info: move info,
-        icc_out: [],
+        icc_now: icc,
+        deep: false,
+        in_p3: false,
+        in_pcs: false,
         w: tw,
         h: th,
     }
@@ -186,10 +199,12 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.task
         all_to = page_to * pages
         vs = j.im.h.to_f64() / all_to.to_f64()
     }
-    if j.head.icc.len() > 0 && !input.on("ignoreIcc", false) && cmyk_pipe != "cmyk" && j.im.space != .Labs && j.im.space != .Grey16 {
-        j.im = icc_to_srgb(move j.im, j.head.icc.view_of())
+    j.deep = j.im.space == .Rgb16
+    if j.icc_now.len() > 0 && !keeps && !input.on("ignoreIcc", false) && cmyk_pipe != "cmyk" && j.im.space != .Labs && j.im.space != .Grey16 {
+        j = enter(move j, pipe)
     }
     if j.im.space == .Cmyk && cmyk_pipe != "cmyk" { j.im = convert(move j.im, .Srgb) }
+    if wait { j.im = to_space(move j.im, o) }
     if o.on("flatten", false) && j.im.has_alpha() {
         let k: f64 = if j.im.space.is16() { 256.0 } else { 1.0 }
         let ink: Vec<f32> = []

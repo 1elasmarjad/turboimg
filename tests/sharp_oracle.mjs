@@ -130,6 +130,15 @@ add('webp animated resize', (s) => s(WEBPA, { animated: true }).resize(41));
 add('gif animated extend', (s) => s(GIF, { animated: true }).extend({ top: 5, left: 6, background: 'red' }));
 add('joined', (s) => s([LAND, SMALL, OVER], { join: { across: 2, shim: 10, background: 'blue', halign: 'centre' } }));
 add('p3 keep', (s) => s(P3).withIccProfile('p3'));
+for (const c of ['lab', 'lch', 'xyz', 'yxy', 'scrgb', 'rgb16', 'labs']) add(`profile p3 ${c}`, (s) => s(P3).pipelineColourspace(c));
+for (const c of ['rgb16', 'scrgb']) add(`profile p3 ${c} keep`, (s) => s(P3).pipelineColourspace(c).withIccProfile('p3'));
+add('profile to p3', (s) => s(LAND).withIccProfile('p3'));
+add('profile ignored', (s) => s(at('prophoto.png'), { ignoreIcc: true }));
+add('profile kept', (s) => s(at('prophoto.png')).keepIccProfile());
+add('profile 16 bit', (s) => s(at('tifftag-photoshop.tiff')).toColourspace('rgb16').raw({ depth: 'ushort' }));
+for (const hue of [60, 150, 210, 240]) add(`modulate pattern ${hue}`, (s) => s(at('test-pattern.png')).resize(320).modulate({ hue }));
+add('clahe concert', (s) => s(at('concert.jpg')).clahe({ width: 5, height: 5, maxSlope: 0 }));
+add('composite premultiplied', (s) => s(at('input.below.composite.premultiplied.png')).composite([{ input: at('input.above.composite.premultiplied.png'), blend: 'colour-burn', top: 0, left: 0, premultiplied: true }]));
 add('cmyk resize', (s) => s(CMYK).resize(320));
 
 const words = process.argv.slice(2);

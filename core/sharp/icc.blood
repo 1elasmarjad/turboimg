@@ -1,16 +1,27 @@
-/// ICC colour profiles of the matrix kind: three primaries and a tone curve each. That covers sRGB,
-/// Display P3, Adobe RGB, ProPhoto and most camera profiles. Table-based profiles (printers,
-/// mostly) are left alone.
+/// ICC colour profiles of the matrix kind: three primaries with a tone curve each, or one grey curve.
+/// That covers sRGB, Display P3, Adobe RGB, ProPhoto and most camera profiles. Table-based profiles
+/// (printers, mostly) are not read.
+///
+/// The numbers follow Little CMS, which libvips uses. For 8-bit RGB it works in 14-bit fixed point,
+/// and for everything else it samples the whole conversion on a coarse grid and interpolates. Both
+/// leave small errors, and matching sharp means making the same ones.
 namespace turboimg.sharp
 
-pub struct Profile { m: [f64; 9], curves: Vec<Vec<f32>>, grey: bool }
+/// How encoded values turn to light: one of the five formulas of the format, or a table.
+pub struct Curve { kind: u64, p: [f64; 7], table: Vec<u16> }
+
+pub struct Profile { pub m: [f64; 9], pub curves: Vec<Curve>, pub grey: bool }
+
+/// What one end of a conversion is: a profile, or the space profiles meet in.
+@derive(Copy, Eq)
+pub enum End { Device, Xyz, Lab }
 
 priv fn s15(d: [u8], at: u64) -> f64 {
     let v = be32(d, at).to_i64()
     (if v >= 2147483648 { v - 4294967296 } else { v }).to_f64() / 65536.0
 }
 
-priv fn icc_tag(d: [u8], name: str) -> Option<[u8]> from { d } {
+pub fn icc_tag(d: [u8], name: str) -> Option<[u8]> from { d } {
     if d.len() < 132 { return .None }
     let n = std.num.min(be32(d, 128), 200)
     for i in 0..n {
@@ -26,61 +37,122 @@ priv fn icc_tag(d: [u8], name: str) -> Option<[u8]> from { d } {
     .None
 }
 
-/// A tone curve sampled at 4096 even steps, from encoded value to light.
-priv fn icc_curve(t: [u8]) -> Option<Vec<f32>> {
-    let out: Vec<f32> = Vec.with_capacity<f32>(4096)
+priv fn icc_curve(t: [u8]) -> Option<Curve> {
+    let c = Curve { kind: 1, p: [1.0f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], table: [] }
     if holds(t, 0, "curv") {
         let n = be32(t, 8)
-        if 12 + n * 2 > t.len() { return .None }
-        for i in 0..4096 {
-            let x = i.to_f64() / 4095.0
-            let v = if n == 0 {
-                x
-            } else if n == 1 {
-                x.pow(be16(t, 12).to_f64() / 256.0)
-            } else {
-                let p = x * (n - 1).to_f64()
-                let k = std.num.min(p.to_u64(), n - 2)
-                let a = be16(t, 12 + k * 2).to_f64()
-                let b = be16(t, 14 + k * 2).to_f64()
-                (a + (b - a) * (p - k.to_f64())) / 65535.0
-            }
-            out.push(v.to_f32())
+        if n > 65536 || 12 + n * 2 > t.len() { return .None }
+        if n == 0 { return .Some(move c) }
+        if n == 1 {
+            c.p[0] = be16(t, 12).to_f64() / 256.0
+            return .Some(move c)
         }
-        return .Some(move out)
+        c.kind = 0
+        for i in 0..n { c.table.push(be16(t, 12 + i * 2).to_u16()) }
+        return .Some(move c)
     }
     if holds(t, 0, "para") {
         let kind = be16(t, 8)
         let need: [u64; 5] = [1, 3, 4, 5, 7]
         if kind > 4 || 12 + need[kind] * 4 > t.len() { return .None }
-        let v = [0.0f64, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-        for i in 0..need[kind] { v[i] = s15(t, 12 + i * 4) }
-        let g = v[0]
-        for i in 0..4096 {
-            let x = i.to_f64() / 4095.0
-            let y = match kind {
-                0 => x.pow(g),
-                1 => if x >= -v[2] / v[1] { (v[1] * x + v[2]).pow(g) } else { 0.0 },
-                2 => if x >= -v[2] / v[1] { (v[1] * x + v[2]).pow(g) + v[3] } else { v[3] },
-                3 => if x >= v[4] { (v[1] * x + v[2]).pow(g) } else { v[3] * x },
-                _ => if x >= v[4] { (v[1] * x + v[2]).pow(g) + v[5] } else { v[3] * x + v[6] },
-            }
-            out.push(std.num.clamp(y, 0.0, 1.0).to_f32())
-        }
-        return .Some(move out)
+        c.kind = kind + 1
+        for i in 0..need[kind] { c.p[i] = s15(t, 12 + i * 4) }
+        return .Some(move c)
     }
     .None
 }
 
+priv fn power(base: f64, g: f64) -> f64 { if base > 0.0 { base.pow(g) } else { 0.0 } }
+
+/// Between two entries of a 16-bit table, in the library's fixed point.
+@inline
+@overflow(wrap)
+priv fn between(table: [u16], v: u64) -> u64 {
+    let top = table.len() - 1
+    if v >= 65535 { return table[top].to_u64() }
+    let at = v * top
+    at += (at + 0x7fff) / 65535
+    let i = at >> 16
+    let a = table[i].to_i64()
+    let b = table[std.num.min(i + 1, top)].to_i64()
+    (a + (((b - a) * (at & 65535).to_i64() + 0x8000) >> 16)).to_u64()
+}
+
+priv fn sat16(v: f64) -> u64 { std.num.clamp((v + 0.5).floor(), 0.0, 65535.0).to_u64() }
+
+/// From encoded value to light.
+pub fn Curve.light(c: Curve, x: f64) -> f64 {
+    let p = c.p
+    match c.kind {
+        0 => (between(c.table.view_of(), sat16(x * 65535.0)).to_f32() / 65535.0).to_f64(),
+        1 => power(x, p[0]),
+        2 => if p[1] != 0.0 && x >= -p[2] / p[1] { power(p[1] * x + p[2], p[0]) } else { 0.0 },
+        3 => if p[1] != 0.0 && x >= std.num.max(-p[2] / p[1], 0.0) { power(p[1] * x + p[2], p[0]) + p[3] } else { p[3] },
+        4 => if x >= p[4] { power(p[1] * x + p[2], p[0]) } else { x * p[3] },
+        _ => if x >= p[4] { power(p[1] * x + p[2], p[0]) + p[5] } else { x * p[3] + p[6] },
+    }
+}
+
+/// The curve turned round, for going from light to encoded values.
+pub struct Unlight { c: Curve, table: Vec<u16> }
+
+pub fn Curve.back(move c: Curve) -> Unlight {
+    let out: Vec<u16> = []
+    if c.kind == 0 {
+        let t = c.table.view_of()
+        let last = t.len() - 1
+        let step = 65535.0 / last.to_f64()
+        let a: f64 = 0.0
+        let b: f64 = 0.0
+        for i in 0..4096 {
+            let y = i.to_f64() * 65535.0 / 4095.0
+            let k = last
+            // The last stretch that holds the value, as the library looks for it.
+            while k > 0 {
+                k -= 1
+                let lo = std.num.min(t[k], t[k + 1]).to_f64()
+                let hi = std.num.max(t[k], t[k + 1]).to_f64()
+                if y >= lo && y <= hi {
+                    let x1 = t[k].to_f64()
+                    let x2 = t[k + 1].to_f64()
+                    if x1 == x2 {
+                        a = 0.0
+                        b = (k + 1).to_f64() * step
+                    } else {
+                        a = step / (x2 - x1)
+                        b = (k + 1).to_f64() * step - a * x2
+                    }
+                    break
+                }
+            }
+            out.push(sat16(a * y + b).to_u16())
+        }
+    }
+    Unlight { c: move c, table: move out }
+}
+
+pub fn Unlight.encoded(b: Unlight, y: f64) -> f64 {
+    let p = b.c.p
+    match b.c.kind {
+        0 => between(b.table.view_of(), sat16(y * 65535.0)).to_f64() / 65535.0,
+        1 => power(y, 1.0 / p[0]),
+        2 => (power(y, 1.0 / p[0]) - p[2]) / p[1],
+        3 => if y >= p[3] { (power(y - p[3], 1.0 / p[0]) - p[2]) / p[1] } else { -p[2] / p[1] },
+        4 => if y >= power(p[1] * p[4] + p[2], p[0]) { (power(y, 1.0 / p[0]) - p[2]) / p[1] } else { y / p[3] },
+        _ => if y >= power(p[1] * p[4] + p[2], p[0]) + p[5] { (power(y - p[5], 1.0 / p[0]) - p[2]) / p[1] } else { (y - p[6]) / p[3] },
+    }
+}
+
 pub fn icc_read(d: [u8]) -> Option<Profile> {
     if icc_tag(d, "A2B0") is .Some(_) { return .None }
-    if holds(d, 16, "GRAY") {
+    let p = Profile { m: [0.0; 9], curves: [], grey: holds(d, 16, "GRAY") }
+    if p.grey {
         let .Some(t) = icc_tag(d, "kTRC") else { return .None }
         let .Some(c) = icc_curve(t) else { return .None }
-        return .Some(Profile { m: [0.0; 9], curves: [move c], grey: true })
+        p.curves.push(move c)
+        return .Some(move p)
     }
     if !holds(d, 16, "RGB ") { return .None }
-    let p = Profile { m: [0.0; 9], curves: [], grey: false }
     let points: [str; 3] = ["rXYZ", "gXYZ", "bXYZ"]
     let tones: [str; 3] = ["rTRC", "gTRC", "bTRC"]
     for i in 0..3 {
@@ -94,89 +166,319 @@ pub fn icc_read(d: [u8]) -> Option<Profile> {
     .Some(move p)
 }
 
-pub fn srgb_encode(v: f64) -> f64 {
-    if v <= 0.0 { return 0.0 }
-    if v >= 1.0 { return 1.0 }
-    if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.pow(1.0 / 2.4) - 0.055 }
+/// How many bands a profile's own pictures have, or 0 for a kind this doesn't know.
+pub fn icc_bands(d: [u8]) -> u64 {
+    if d.len() < 132 { return 0 }
+    if holds(d, 16, "GRAY") { return 1 }
+    if holds(d, 16, "RGB ") || holds(d, 16, "Lab ") || holds(d, 16, "XYZ ") { return 3 }
+    if holds(d, 16, "CMYK") { return 4 }
+    0
 }
 
-/// XYZ under D50 to linear sRGB, as the sRGB profile's own primaries give it.
-priv const FROM_D50: [f64; 9] = [
-    3.1341359, -1.6173864, -0.4906620,
-    -0.9787955, 1.9161415, 0.0334540,
-    0.0719554, -0.2289769, 1.4053860,
-]
+priv fn inverse(m: [f64; 9]) -> [f64; 9] {
+    let a = m[4] * m[8] - m[5] * m[7]
+    let b = m[5] * m[6] - m[3] * m[8]
+    let c = m[3] * m[7] - m[4] * m[6]
+    let d = m[0] * a + m[1] * b + m[2] * c
+    let k = if d.abs() < 1.0e-12 { 0.0 } else { 1.0 / d }
+    [
+        a * k, (m[2] * m[7] - m[1] * m[8]) * k, (m[1] * m[5] - m[2] * m[4]) * k,
+        b * k, (m[0] * m[8] - m[2] * m[6]) * k, (m[2] * m[3] - m[0] * m[5]) * k,
+        c * k, (m[1] * m[6] - m[0] * m[7]) * k, (m[0] * m[4] - m[1] * m[3]) * k,
+    ]
+}
 
-/// Bring a picture from its embedded profile to sRGB. Profiles this can't read change nothing.
-pub fn icc_to_srgb(move im: Img, icc: [u8]) -> Img needs { std.tasks.Tasks } {
-    let colours = if im.has_alpha() { im.bands - 1 } else { im.bands }
-    if im.fmt != .U8 && im.fmt != .U16 { return im }
-    let .Some(p) = icc_read(icc) else { return im }
-    if p.grey != (colours == 1) || (!p.grey && colours != 3) { return im }
-    let m = [0.0f32; 9]
-    let plain = true
-    if !p.grey {
-        for r in 0..3 {
-            for c in 0..3 {
-                let v = FROM_D50[r * 3] * p.m[c] + FROM_D50[r * 3 + 1] * p.m[3 + c] + FROM_D50[r * 3 + 2] * p.m[6 + c]
-                m[r * 3 + c] = v.to_f32()
-                if (v - (if r == c { 1.0 } else { 0.0 })).abs() > 0.003 { plain = false }
+priv fn product(a: [f64; 9], b: [f64; 9]) -> [f64; 9] {
+    let o = [0.0f64; 9]
+    for r in 0..3 {
+        for c in 0..3 { o[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c] }
+    }
+    o
+}
+
+/// One end to the other, for a single colour, exactly.
+struct Way { from: Profile, to: End, out: [f64; 9], back: Vec<Unlight> }
+
+priv fn Way.new(move from: Profile, to: End, move dest: Profile) -> Way {
+    let out = inverse(dest.m)
+    let back: Vec<Unlight> = []
+    for c in move dest.curves { back.push((move c).back()) }
+    Way { from: move from, to, out, back: move back }
+}
+
+priv fn lab_bend(t: f64) -> f64 { if t <= 0.008856451679035631 { 7.787037037037037 * t + 16.0 / 116.0 } else { t.cbrt() } }
+
+/// Values as the library stores them, 0 to 1 for 16 bits.
+priv fn Way.of(w: Way, r: f64, g: f64, b: f64) -> [f64; 3] {
+    let x = [0.0f64; 3]
+    if w.from.grey {
+        let y = w.from.curves[0].light(r)
+        x = [y * 0.9642, y, y * 0.8249]
+    } else {
+        let l = [w.from.curves[0].light(r), w.from.curves[1].light(g), w.from.curves[2].light(b)]
+        let m = w.from.m
+        for k in 0..3 { x[k] = m[k * 3] * l[0] + m[k * 3 + 1] * l[1] + m[k * 3 + 2] * l[2] }
+    }
+    if w.to == .Xyz { return [x[0] * 32768.0 / 65535.0, x[1] * 32768.0 / 65535.0, x[2] * 32768.0 / 65535.0] }
+    if w.to == .Lab {
+        let fx = lab_bend(x[0] / 0.9642)
+        let fy = lab_bend(x[1])
+        let fz = lab_bend(x[2] / 0.8249)
+        return [(116.0 * fy - 16.0) / 100.0, (500.0 * (fx - fy) + 128.0) / 255.0, (200.0 * (fy - fz) + 128.0) / 255.0]
+    }
+    w.show(x)
+}
+
+/// From the meeting space to the output device.
+priv fn Way.show(w: Way, x: [f64; 3]) -> [f64; 3] {
+    let o = [0.0f64; 3]
+    let m = w.out
+    for k in 0..3 { o[k] = w.back[k].encoded(m[k * 3] * x[0] + m[k * 3 + 1] * x[1] + m[k * 3 + 2] * x[2]) }
+    o
+}
+
+/// The conversion sampled on a grid of 33 steps for each input band, three 16-bit values a node.
+priv fn Way.grid(w: Way) -> Vec<[u16; 3]> needs { std.tasks.Tasks } {
+    let n: u64 = 33
+    let line = w.from.grey
+    let out: Vec<[u16; 3]> = Vec.filled(if line { n } else { n * n * n }, [0u16; 3])
+    std.tasks.par_for_chunks_mut(mut out[..], n * n) { i, mut part =>
+        for k in 0..part.len() {
+            let at = i * n * n + k
+            let q = if line { [at, at, at] } else { [at / (n * n), at / n % n, at % n] }
+            let v = [0.0f64; 3]
+            for c in 0..3 { v[c] = sat16(q[c].to_f64() * 65535.0 / 32.0).to_f64() / 65535.0 }
+            let o = w.of(v[0], v[1], v[2])
+            for c in 0..3 { part[k][c] = sat16(o[c] * 65535.0).to_u16() }
+        }
+    }
+    if w.to == .Device { out[out.len() - 1] = [65535u16; 3] }
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn grid_place(v: u64) -> (u64, i64) {
+    let a = v * 32
+    a += (a + 0x7fff) / 65535
+    (a >> 16, (a & 65535).to_i64())
+}
+
+/// A colour from the grid: the four corners of the tetrahedron around it, weighted.
+@inline
+@overflow(wrap)
+priv fn from_grid(t: [[u16; 3]], r: u64, g: u64, b: u64) -> [u16; 3] {
+    let (x0, rx) = grid_place(r)
+    let (y0, ry) = grid_place(g)
+    let (z0, rz) = grid_place(b)
+    let sx: u64 = if r == 65535 { 0 } else { 33 * 33 }
+    let sy: u64 = if g == 65535 { 0 } else { 33 }
+    let sz: u64 = if b == 65535 { 0 } else { 1 }
+    let at = x0 * 33 * 33 + y0 * 33 + z0
+    let first = t[at]
+    let all = t[at + sx + sy + sz]
+    // The two corners in between depend on which axis goes furthest.
+    let (p, q, a, k, z) = if rx >= ry && ry >= rz {
+        (at + sx, at + sx + sy, rx, ry, rz)
+    } else if rx >= rz && rz >= ry {
+        (at + sx, at + sx + sz, rx, rz, ry)
+    } else if rz >= rx && rx >= ry {
+        (at + sz, at + sx + sz, rz, rx, ry)
+    } else if ry >= rx && rx >= rz {
+        (at + sy, at + sx + sy, ry, rx, rz)
+    } else if ry >= rz && rz >= rx {
+        (at + sy, at + sy + sz, ry, rz, rx)
+    } else {
+        (at + sz, at + sy + sz, rz, ry, rx)
+    }
+    let second = t[p]
+    let third = t[q]
+    let o = [0u16; 3]
+    for c in 0..3 {
+        let c0 = first[c].to_i64()
+        let c1 = second[c].to_i64()
+        let c2 = third[c].to_i64()
+        let rest = (c1 - c0) * a + (c2 - c1) * k + (all[c].to_i64() - c2) * z + 0x8001
+        o[c] = ((c0 + ((rest + (rest >> 16)) >> 16)) & 65535).to_u16()
+    }
+    o
+}
+
+@inline
+@overflow(wrap)
+priv fn from_line(t: [[u16; 3]], v: u64) -> [u16; 3] {
+    let (i, rest) = grid_place(v)
+    let a = t[i]
+    let b = t[std.num.min(i + 1, 32)]
+    let o = [0u16; 3]
+    for c in 0..3 { o[c] = (a[c].to_i64() + (((b[c].to_i64() - a[c].to_i64()) * rest + 0x8000) >> 16)).to_u16() }
+    o
+}
+
+/// The 14-bit tables for 8-bit RGB: light for each byte, the matrix, then the byte or word shown for
+/// each step of light.
+priv struct Shaper { first: [[i32; 256]; 3], m: [i32; 9], second: Vec<u16> }
+
+priv fn Shaper.new(w: Way, deep: bool) -> Shaper needs { std.tasks.Tasks } {
+    let s = Shaper { first: [[0i32; 256]; 3], m: [0i32; 9], second: Vec.filled(16385 * 3, 0) }
+    for c in 0..3 {
+        for i in 0..256u64 {
+            let y = w.from.curves[c].light((i.to_f32() / 255.0).to_f64()).to_f32()
+            s.first[c][i] = (y.to_f64() * 16384.0 + 0.5).floor().to_i32()
+        }
+    }
+    let m = product(w.out, w.from.m)
+    for i in 0..9 { s.m[i] = (m[i] * 16384.0 + 0.5).floor().to_i32() }
+    std.tasks.par_for_chunks_mut(mut s.second[..], 16385) { c, mut part =>
+        for i in 0..part.len() {
+            let v = sat16(std.num.clamp(w.back[c].encoded(i.to_f64() / 16384.0), 0.0, 1.0) * 65535.0)
+            part[i] = (if deep { v } else { (v * 65281 + 8388608) >> 24 }).to_u16()
+        }
+    }
+    s
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Shaper.of(s: Shaper, t: [u16], r: u8, g: u8, b: u8) -> [u16; 3] {
+    let x = s.first[0][r.to_u64()]
+    let y = s.first[1][g.to_u64()]
+    let z = s.first[2][b.to_u64()]
+    let o = [0u16; 3]
+    for c in 0..3 {
+        let v = (s.m[c * 3] * x + s.m[c * 3 + 1] * y + s.m[c * 3 + 2] * z + 0x2000) >> 14
+        o[c] = t[c * 16385 + std.num.clamp(v, 0, 16384).to_u64()]
+    }
+    o
+}
+
+/// Convert a picture from one profile to another, or to XYZ or Lab as floats. The answer is 8 or 16
+/// bits deep. `im` must have the bands `from` describes, and perhaps alpha, which only changes scale.
+pub fn icc_map(move im: Img, move from: Profile, to: End, move dest: Profile, deep: bool) -> Img needs { std.tasks.Tasks } {
+    let nc: u64 = if from.grey { 1 } else { 3 }
+    let n = im.bands
+    let m = 3 + n - nc
+    let w = im.w
+    let h = im.h
+    let was = im.space.max_alpha()
+    let way = Way.new(move from, to, move dest)
+    let step = turboimg.par.chunk_bytes(w * m, h, 16, std.tasks.Tasks.width())
+    let same = to == .Device && nc == 3 && way.same()
+    if to == .Device && nc == 3 && im.is8() {
+        if same && !deep { return im }
+        let s = Shaper.new(way, deep)
+        let second = s.second.view_of()
+        let src = im.b.view_of()
+        if !deep {
+            let out: Vec<u8> = Vec.filled(w * h * n, 0)
+            std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+                let from_ = src[i * step..i * step + band.len()]
+                let p: u64 = 0
+                while p + n <= band.len() {
+                    let o = s.of(second, from_[p], from_[p + 1], from_[p + 2])
+                    for c in 0..3 { band[p + c] = o[c].to_u8() }
+                    if n > 3 { band[p + 3] = from_[p + 3] }
+                    p += n
+                }
+            }
+            return Img.of_u8(w, h, n, .Srgb, move out)
+        }
+        let out: Vec<f32> = Vec.filled(w * h * n, 0.0)
+        std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+            for q in 0..band.len() / n {
+                let p = i * step + q * n
+                let o = s.of(second, src[p], src[p + 1], src[p + 2])
+                for c in 0..3 { band[q * n + c] = o[c].to_f32() }
+                if n > 3 { band[q * n + 3] = src[p + 3].to_f32() * 257.0 }
             }
         }
+        return Img.of_f32(w, h, n, .U16, .Rgb16, move out)
     }
-    // Light back to an encoded value, fine enough that 8-bit steps never merge.
-    let encode: Vec<f32> = Vec.with_capacity<f32>(16385)
-    for i in 0..16385 { encode.push(srgb_encode(i.to_f64() / 16384.0).to_f32()) }
-    for c in p.curves {
-        for i in 0..64 {
-            let k = i * 65
-            if (srgb_encode(c[k].to_f64()) - k.to_f64() / 4095.0).abs() > 0.002 { plain = false }
+    if same && !im.is8() {
+        im.space = .Rgb16
+        return if deep { im } else { convert(move im, .Srgb) }
+    }
+    let grid = way.grid()
+    let t = grid.view_of()
+    let small = im.is8()
+    let bytes = im.b.view_of()
+    let wide = im.f.view_of()
+    let space: Space = match to { .Xyz => .Xyz, .Lab => .Lab, .Device => if deep { .Rgb16 } else { .Srgb } }
+    let alpha = space.max_alpha() / was
+    let out: Vec<f32> = Vec.filled(w * h * m, 0.0)
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        for q in 0..band.len() / m {
+            let p = (i * step / m + q) * n
+            let v = [0u64; 3]
+            for c in 0..nc { v[c] = if small { bytes[p + c].to_u64() * 257 } else { std.num.clamp(wide[p + c], 0.0, 65535.0).to_u64() } }
+            let o = if nc == 1 { from_line(t, v[0]) } else { from_grid(t, v[0], v[1], v[2]) }
+            let d = q * m
+            match to {
+                .Device => {
+                    for c in 0..3 { band[d + c] = (if deep { o[c].to_u64() } else { (o[c].to_u64() * 65281 + 8388608) >> 24 }).to_f32() }
+                },
+                .Lab => {
+                    band[d] = (o[0].to_f64() / 655.35).to_f32()
+                    band[d + 1] = (o[1].to_f64() / 257.0 - 128.0).to_f32()
+                    band[d + 2] = (o[2].to_f64() / 257.0 - 128.0).to_f32()
+                },
+                .Xyz => {
+                    // D50 white to D65, by Bradford.
+                    let x = o[0].to_f32() / 327.68
+                    let y = o[1].to_f32() / 327.68
+                    let z = o[2].to_f32() / 327.68
+                    band[d] = 0.955513 * x - 0.023073 * y + 0.063309 * z
+                    band[d + 1] = -0.028325 * x + 1.009942 * y + 0.021055 * z
+                    band[d + 2] = 0.012329 * x - 0.020536 * y + 1.330714 * z
+                },
+            }
+            for c in nc..n { band[d + 3 + c - nc] = (if small { bytes[p + c].to_f32() } else { wide[p + c] }) * alpha }
         }
     }
-    if plain { return im }
-    let top: f32 = if im.fmt == .U8 { 255.0 } else { 65535.0 }
+    if to == .Device && !deep { return Img.of_u8(w, h, m, .Srgb, narrow(out.view_of())) }
+    Img.of_f32(w, h, m, if deep && to == .Device { .U16 } else { .F32 }, space, move out)
+}
+
+/// True when both ends have the same colours and curves, as far as 8 bits can tell.
+priv fn Way.same(w: Way) -> bool {
+    let m = product(w.out, w.from.m)
+    for i in 0..9 { if (m[i] - (if i % 4 == 0 { 1.0 } else { 0.0 })).abs() >= 1.0 / 65535.0 { return false } }
+    for c in 0..3 {
+        for i in 0..256u64 {
+            let x = i.to_f64() / 255.0
+            if (w.back[c].encoded(w.from.curves[c].light(x)) - x).abs() > 15.0 / 65535.0 { return false }
+        }
+    }
+    true
+}
+
+/// From XYZ under D65, as floats, to a profile. Out-of-range colours are clipped only here.
+pub fn icc_leave(move im: Img, move dest: Profile, deep: bool) -> Img needs { std.tasks.Tasks } {
     let w = im.w
     let h = im.h
     let n = im.bands
-    let fmt = im.fmt
-    let space = im.space
-    let flat: Vec<f32> = []
-    for c in p.curves { for v in c { flat.push(v) } }
-    let table = flat.view_of()
-    let enc = encode.view_of()
-    let grey = p.grey
+    let top: f64 = if deep { 65535.0 } else { 255.0 }
+    let alpha = top.to_f32() / im.space.max_alpha()
+    let none = Profile { m: [0.0; 9], curves: [], grey: false }
+    let way = Way.new(move none, .Device, move dest)
     let f = floats(move im)
-    let step = turboimg.par.chunk_bytes(w * n, h, 16, std.tasks.Tasks.width())
+    let step = turboimg.par.chunk_bytes(w * n, h, 64, std.tasks.Tasks.width())
     std.tasks.par_for_chunks_mut(mut f[..], step) { i, mut band =>
         let _ = i
-        let q: u64 = 0
-        while q + n <= band.len() {
-            if grey {
-                band[q] = encode_at(enc, curve_at(table, 0, band[q] / top)) * top
-            } else {
-                let r = curve_at(table, 0, band[q] / top)
-                let g = curve_at(table, 1, band[q + 1] / top)
-                let b = curve_at(table, 2, band[q + 2] / top)
-                for k in 0..3 { band[q + k] = encode_at(enc, m[k * 3] * r + m[k * 3 + 1] * g + m[k * 3 + 2] * b) * top }
-            }
-            for k in 0..colours { band[q + k] = (band[q + k] + 0.5).trunc() }
-            q += n
+        let p: u64 = 0
+        while p + n <= band.len() {
+            let x = band[p] / 100.0
+            let y = band[p + 1] / 100.0
+            let z = band[p + 2] / 100.0
+            let o = way.show([
+                (1.047886 * x + 0.022919 * y - 0.050216 * z).to_f64(),
+                (0.029582 * x + 0.990484 * y - 0.017079 * z).to_f64(),
+                (-0.009252 * x + 0.015073 * y + 0.751678 * z).to_f64(),
+            ])
+            for c in 0..3 { band[p + c] = (std.num.clamp(o[c], 0.0, 1.0) * top + 0.5).floor().to_f32() }
+            for c in 3..n { band[p + c] = band[p + c] * alpha }
+            p += n
         }
     }
-    from_floats(w, h, n, fmt, space, move f)
-}
-
-@inline
-pub fn curve_at(t: [f32], which: u64, v: f32) -> f32 {
-    let p = v * 4095.0
-    let k = std.num.min(p.to_u64(), 4094)
-    let a = t[which * 4096 + k]
-    a + (t[which * 4096 + k + 1] - a) * (p - k.to_f32())
-}
-
-@inline
-pub fn encode_at(t: [f32], v: f32) -> f32 {
-    let c = std.num.clamp(v, 0.0, 1.0) * 16384.0
-    let k = std.num.min(c.to_u64(), 16383)
-    t[k] + (t[k + 1] - t[k]) * (c - k.to_f32())
+    if deep { Img.of_f32(w, h, n, .U16, .Rgb16, move f) } else { Img.of_u8(w, h, n, .Srgb, narrow(f.view_of())) }
 }

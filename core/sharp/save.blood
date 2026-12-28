@@ -114,9 +114,10 @@ priv fn keepsakes(o: Opts, j: Job) -> Keep {
 }
 
 /// The profile to embed: the caller's choice, or the input's when it is being kept.
+/// One that describes another kind of picture would only mislead.
 priv fn profile_for(o: Opts, j: Job) -> Vec<u8> {
-    if o.text("withIccProfile", "").len() > 0 { return j.icc_out.clone() }
-    j.head.icc.clone()
+    let icc = if o.text("withIccProfile", "").len() > 0 { j.icc_now.clone() } else { j.head.icc.clone() }
+    if icc_bands(icc.view_of()) == j.im.space.colours() { icc } else { [] }
 }
 
 priv fn fresh_exif(o: Opts, j: Job, k: Keep) -> Vec<u8> {

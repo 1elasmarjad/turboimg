@@ -132,9 +132,9 @@ pub fn copy_bytes(src: [u8]) -> Vec<u8> {
 
 /// Writes the JSON object that goes back with a result. Binary fields are kept in `blobs` and
 /// named by offset, so JavaScript can cut them out of one buffer.
-pub struct Info { pub s: str, pub blobs: Vec<u8> }
+pub struct Info { pub s: str, pub blobs: Vec<u8>, pub warnings: Vec<str> }
 
-pub fn Info.new() -> Info { Info { s: "{", blobs: [] } }
+pub fn Info.new() -> Info { Info { s: "{", blobs: [], warnings: [] } }
 
 priv fn Info.key(mut i: Info, key: str) {
     if i.s.len() > 1 { i.s.push(",") }
@@ -142,6 +142,9 @@ priv fn Info.key(mut i: Info, key: str) {
     i.s.push(key)
     i.s.push("\":")
 }
+
+/// Something the caller should hear of that did not stop the job.
+pub fn Info.warn(mut i: Info, text: str) { i.warnings.push(text.clone()) }
 
 pub fn Info.int(mut i: Info, key: str, v: i64) {
     i.key(key)
@@ -210,6 +213,16 @@ pub fn Info.blob(mut i: Info, key: str, v: [u8]) {
 }
 
 pub fn Info.finish(move i: Info) -> (str, Vec<u8>) {
+    if i.warnings.len() > 0 {
+        let list = i.warnings.clone()
+        i.key("warnings")
+        i.s.push("[")
+        for k in 0..list.len() {
+            if k > 0 { i.s.push(",") }
+            i.push_text(list[k])
+        }
+        i.s.push("]")
+    }
     let s = move i.s
     s.push("}")
     (move s, move i.blobs)

@@ -379,7 +379,7 @@ priv fn write_levels(mut t: TiffOut, move page: Img, how: TiffHow, keep: Keep, k
     while true {
         let more = pyramid && (page.w > how.bw || page.h > how.bh) && page.w > 1 && page.h > 1
         let next = if more { box_halve(page) } else { Img.of_u8(0, 0, 1, .Bw, []) }
-        let head = Img { w: page.w, h: page.h, bands: page.bands, fmt: page.fmt, space: page.space, b: [], f: [] }
+        let head = Img { w: page.w, h: page.h, bands: page.bands, fmt: page.fmt, space: page.space, b: [], f: [], cut_short: false }
         let data = tiff_bytes(move page, how.bits)
         write_page(mut t, head, data.view_of(), how, keep, level, number)
         page = move next

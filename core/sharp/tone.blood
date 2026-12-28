@@ -187,7 +187,7 @@ pub fn tint(move im: Img, rgb: [f64]) -> Img needs { std.tasks.Tasks } {
 /// Stretch lightness so that the `lower` and `upper` percentiles become black and white.
 pub fn normalise(move im: Img, lower: i64, upper: i64) -> Img needs { std.tasks.Tasks } {
     let back: Space = if im.space == .Rgb { .Srgb } else { im.space }
-    let lab = convert(Img { w: im.w, h: im.h, bands: im.bands, fmt: im.fmt, space: im.space, b: im.b.clone(), f: im.f.clone() }, .Lab)
+    let lab = convert(Img { w: im.w, h: im.h, bands: im.bands, fmt: im.fmt, space: im.space, b: im.b.clone(), f: im.f.clone(), cut_short: false }, .Lab)
     let n = lab.bands
     let count = lab.w * lab.h
     let hist: [u64; 256] = [0; 256]
@@ -250,7 +250,7 @@ pub fn unflatten(move im: Img) -> Img needs { std.tasks.Tasks } {
     let space = im.space
     let has = im.has_alpha()
     let (colour, alpha) = if has { split_alpha(move im) } else { (move im, blank(0, 0, 1, .U8, .Bw)) }
-    let grey = convert(Img { w: colour.w, h: colour.h, bands: colour.bands, fmt: colour.fmt, space: colour.space, b: colour.b.clone(), f: colour.f.clone() }, .Bw)
+    let grey = convert(Img { w: colour.w, h: colour.h, bands: colour.bands, fmt: colour.fmt, space: colour.space, b: colour.b.clone(), f: colour.f.clone(), cut_short: false }, .Bw)
     let mask: Vec<u8> = Vec.with_capacity<u8>(grey.w * grey.h)
     for i in 0..grey.w * grey.h {
         let on: u8 = if grey.b[i * grey.bands] < 255 { 255 } else { 0 }

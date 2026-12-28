@@ -144,10 +144,12 @@ pub fn finish(move j: Job, o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job 
     if o.on("removeAlpha", false) { j.im = drop_alpha(move j.im) }
     let alpha = o.num("ensureAlpha", -1.0)
     if alpha != -1.0 { j.im = ensure_alpha(move j.im, alpha.to_f32()) }
-    if j.im.space.is16() { j.im = cast(move j.im, .U16) }
     let space = Space.parse(o.text("colourspace", "srgb")) ?? .Srgb
+    let want = chosen(o, main, aux, table)
+    j = leave_pcs(move j, want.view_of(), space.is16())
+    if j.im.space.is16() { j.im = cast(move j.im, .U16) }
+    if j.in_p3 && !space.is16() && o.text("withIccProfile", "").len() == 0 { j = from_p3(move j) }
     if j.im.space != space { j.im = convert(move j.im, space) }
-    j = to_profile(move j, o, main, aux, table)?
     let pick = o.int("extractChannel", -1)
     if pick > -1 {
         let n = j.im.bands.to_i64()
@@ -161,6 +163,7 @@ pub fn finish(move j: Job, o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job 
         let grey: Space = if j.im.space.is16() { .Grey16 } else { .Bw }
         j.im = take_bands(j.im, pick.to_u64(), 1, grey)
     }
+    j = to_profile(move j, o, move want)
     if o.on("negate", false) { j.im = negate(move j.im, o.on("negateAlpha", true)) }
     j
 }
