@@ -1,0 +1,103 @@
+/// All coefficients of an image, kept because a progressive file goes over them several times.
+///
+/// Most are zero, so a block is a head, `average << 16 | n`, and n words `value << 16 | zigzag position`.
+/// Each task fills one region: a small header, the offset of every block, then the blocks.
+namespace turboimg.jpeg_encode
+
+@derive(Copy)
+pub struct Store {
+    /// Words per region, and MCU rows in each.
+    len: u64,
+    rows: u64,
+}
+
+const BLOCKS_AT: u64 = 8
+
+/// Words before the first block's.
+pub fn store_head(f: Frame, rows: u64) -> u64 { BLOCKS_AT + rows * f.mcu_w * f.per }
+
+/// Blocks before component `c` in one MCU row's worth of offsets.
+@inline(always)
+fn blocks_before(f: Frame, c: u32) -> u64 {
+    let n: u64 = 0
+    for i in 0..c { n += (f.planes[i & 3].h * f.planes[i & 3].v).to_u64() }
+    n * f.mcu_w
+}
+
+/// Fills one region with MCU rows `r0..r1`. Its first word says if it ran out of room, the next four count
+/// the values of each component.
+@overflow(wrap)
+pub fn store_strip(src: [u8], f: Frame, r0: u64, r1: u64, mut out: [u32]) needs { turboimg.asm.Kernels } {
+    for i in 0..BLOCKS_AT { out[i] = 0 }
+    let b = new_bench(f)
+    let o = store_head(f, r1 - r0)
+    for r in r0..r1 {
+        let index = BLOCKS_AT + (r - r0) * f.mcu_w * f.per
+        let m0: u64 = 0
+        while m0 < f.mcu_w {
+            let count = std.num.min(RUN, f.mcu_w - m0)
+            blocks_run(src, f, r, m0, count, mut b)
+            if o + 64 * f.per * count > out.len() { out[0] = 1; return }
+            for c in 0..f.n {
+                let h = f.planes[c].h.to_u64()
+                let before = index + blocks_before(f, c)
+                let from = o
+                for y in 0..f.planes[c].v.to_u64() {
+                    for x in 0..count * h {
+                        let at = block_at(c, y) + x
+                        if at >= 330 { continue }
+                        out[before + y * f.mcu_w * h + m0 * h + x] = o.to_u32()
+                        o = store_block(b.coefs[at * 64..at * 64 + 64], b.masks[at], mut out, o)
+                    }
+                }
+                out[1 + c.to_u64()] += (o - from).to_u32()
+            }
+            m0 += count
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn store_block(blk: [i16], mask: u64, mut out: [u32], at: u64) -> u64 {
+    if blk.len() < 64 || at + 64 > out.len() { return at }
+    let left = mask & ~1u64
+    let o = at + 1
+    while left != 0 {
+        let k = left.trailing_zeros().to_u32()
+        left &= left - 1
+        if o < out.len() { out[o] = (blk[turboimg.jpeg.NATURAL[k & 127].to_u64() & 63].to_i32().to_u32() << 16) | k }
+        o += 1
+    }
+    out[at] = (blk[0].to_i32().to_u32() << 16) | (o - at - 1).to_u32()
+    o
+}
+
+/// Finds blocks of one component.
+@derive(Copy)
+pub struct Finder {
+    s: Store,
+    before: u64,
+    row_step: u64,
+    across: u64,
+    v: u64,
+}
+
+pub fn finder(f: Frame, s: Store, c: u32) -> Finder {
+    Finder { s, before: BLOCKS_AT + blocks_before(f, c), row_step: f.mcu_w * f.per, across: f.mcu_w * f.planes[c].h.to_u64(), v: f.planes[c].v.to_u64() }
+}
+
+/// Where the offset of the first block in block row `row` is; the rest of the row follows.
+@inline(always)
+pub fn row_offsets(g: Finder, row: u64) -> u64 {
+    let r = row / g.v
+    r / g.s.rows * g.s.len + g.before + r % g.s.rows * g.row_step + row % g.v * g.across
+}
+
+/// The words of block `x` in a row whose offsets start at `offsets`: first word, and how many follow it.
+@inline(always)
+@overflow(wrap)
+pub fn block_words(store: [u32], g: Finder, offsets: u64, x: u64) -> [u32] {
+    let at = offsets / g.s.len * g.s.len + store[offsets + x].to_u64()
+    store[at..at + 1 + (store[at] & 0xffff).to_u64()]
+}

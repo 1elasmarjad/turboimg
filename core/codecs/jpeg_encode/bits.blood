@@ -1,0 +1,189 @@
+/// Writing codes without knowing where in the file they will land.
+///
+/// Every task writes its bits from bit 0 of its own region, most significant first. `join.blood` shifts them
+/// into place later. A restart marker starts a new piece, because the bits before it are padded to a byte.
+namespace turboimg.jpeg_encode
+
+/// A region of 64-bit words: how many pieces, whether it ran out of room, two words per piece (where it
+/// starts, with the top bit set if a restart marker comes first, and its length in bits), then the bits.
+@derive(Copy)
+pub struct BitRoom {
+    len: u64,
+    pieces: u64,
+}
+
+pub const AFTER_RESTART: u64 = 1 << 63
+
+@inline(always)
+pub fn bits_at(r: BitRoom) -> u64 { 2 + r.pieces * 2 }
+
+/// The writer's place: `n` bits wait at the top of `acc`, whole words go to `o`.
+@derive(Copy)
+pub struct BitPen {
+    acc: u64,
+    n: u64,
+    o: u64,
+    start: u64,
+    piece: u64,
+}
+
+pub fn new_pen(r: BitRoom) -> BitPen { BitPen { acc: 0, n: 0, o: bits_at(r), start: bits_at(r), piece: 0 } }
+
+/// Appends the low `len` bits of `v`; the rest of `v` must be zero, and `len` 1 to 32.
+@inline(always)
+@overflow(wrap)
+pub fn put(mut p: BitPen, mut out: [u64], v: u64, len: u64) {
+    let n = p.n + len
+    if n < 64 {
+        p.acc |= v << ((64 - n) & 63)
+        p.n = n
+    } else {
+        let left = n - 64
+        if p.o < out.len() { out[p.o] = p.acc | (v >> (left & 63)) }
+        p.o += 1
+        p.acc = (v << ((63 - left) & 63)) << 1
+        p.n = left
+    }
+}
+
+/// Ends the current piece. `more` starts another, after a restart marker.
+@overflow(wrap)
+pub fn end_piece(mut p: BitPen, mut out: [u64], more: bool) {
+    let bits = (p.o - p.start) * 64 + p.n
+    if p.o < out.len() && p.piece * 2 + 3 < out.len() {
+        out[p.o] = p.acc
+        out[2 + p.piece * 2] |= p.start
+        out[3 + p.piece * 2] = bits
+        out[0] = p.piece + 1
+        if more { out[4 + p.piece * 2] = AFTER_RESTART }
+    } else {
+        out[1] = 1
+    }
+    p.piece += 1
+    p.o += 1
+    p.start = p.o
+    p.acc = 0
+    p.n = 0
+}
+
+/// The number of bits in a value's size, and the bits that follow its code.
+@inline(always)
+@overflow(wrap)
+pub fn magnitude(v: i32) -> (u32, u32) {
+    let sign = v >> 31
+    let bits = 32 - ((v ^ sign) - sign).to_u32().leading_zeros()
+    (bits, (v + sign).to_u32() & ((1u32 << (bits & 31)) - 1))
+}
+
+/// Which blocks one MCU has: component and place on the bench relative to the MCU's number.
+@derive(Copy)
+pub struct Order {
+    n: u32,
+    comp: [u32; 10],
+    /// First block on the bench, and how many blocks of its row an MCU covers.
+    at: [u64; 10],
+    step: [u64; 10],
+}
+
+pub fn mcu_order(f: Frame) -> Order {
+    let o = Order { n: 0, comp: [0; 10], at: [0; 10], step: [0; 10] }
+    for c in 0..f.n {
+        let p = f.planes[c]
+        for y in 0..p.v { for x in 0..p.h {
+            if o.n < 10 {
+                o.comp[o.n] = c
+                o.at[o.n] = block_at(c, y.to_u64()) + x.to_u64()
+                o.step[o.n] = p.h.to_u64()
+                o.n += 1
+            }
+        } }
+    }
+    o
+}
+
+/// The averages the MCU before (`r`, 0) ends with, which the next differences are taken from.
+pub fn averages_before(src: [u8], f: Frame, r: u64, mut b: Bench) -> [i32; 4] needs { turboimg.asm.Kernels } {
+    let last = [0i32; 4]
+    if r == 0 { return last }
+    blocks_run(src, f, r - 1, f.mcu_w - 1, 1, mut b)
+    for c in 0..f.n {
+        let p = f.planes[c]
+        last[c] = b.coefs[(block_at(c, (p.v - 1).to_u64()) + (p.h - 1).to_u64()) * 64].to_i32()
+    }
+    last
+}
+
+/// Codes one block's detail straight to bits.
+@inline(always)
+@overflow(wrap)
+fn put_block(blk: [i16], mask: u64, table: u32, t: Codes, mut p: BitPen, mut out: [u64]) {
+    if blk.len() < 64 { return }
+    let left = mask & ~1u64
+    let last: u32 = 0
+    while left != 0 {
+        let k = left.trailing_zeros().to_u32()
+        left &= left - 1
+        let run = k - last - 1
+        last = k
+        while run > 15 {
+            let z = t.joined[table | 0xf0]
+            put(mut p, mut out, (z >> 5).to_u64(), (z & 31).to_u64())
+            run -= 16
+        }
+        let (bits, low) = magnitude(blk[turboimg.jpeg.NATURAL[k & 127].to_u64() & 63].to_i32())
+        let e = t.joined[(table | (run << 4) | bits) & 1023]
+        put(mut p, mut out, ((e >> 5) | low).to_u64(), (e & 31).to_u64())
+    }
+    if last != 63 {
+        let e = t.joined[table]
+        put(mut p, mut out, (e >> 5).to_u64(), (e & 31).to_u64())
+    }
+}
+
+/// Codes MCU rows `r0..r1` with fixed tables.
+@overflow(wrap)
+pub fn write_strip(src: [u8], f: Frame, r0: u64, r1: u64, every: u64, t: Codes, room: BitRoom, mut out: [u64]) needs { turboimg.asm.Kernels } {
+    for i in 0..bits_at(room) { out[i] = 0 }
+    let b = new_bench(f)
+    let order = mcu_order(f)
+    let m = r0 * f.mcu_w
+    let pred = [0i32; 4]
+    if every > 0 && m % every == 0 {
+        if m > 0 { out[2] = AFTER_RESTART }
+    } else {
+        pred = averages_before(src, f, r0, mut b)
+    }
+    let to_go = if every > 0 { every - m % every } else { 0xffff_ffff_ffff }
+    let p = new_pen(room)
+    for r in r0..r1 {
+        let m0: u64 = 0
+        while m0 < f.mcu_w {
+            let count = std.num.min(RUN, f.mcu_w - m0)
+            blocks_run(src, f, r, m0, count, mut b)
+            // A block takes at most 27 words, and a restart marker wastes one.
+            if p.o + (27 * f.per + 1) * count + 4 > out.len() { out[1] = 1; return }
+            for i in 0..count {
+                if to_go == 0 {
+                    end_piece(mut p, mut out, true)
+                    pred = [0; 4]
+                    to_go = every
+                }
+                to_go -= 1
+                for j in 0..order.n {
+                    let c = order.comp[j]
+                    let at = order.at[j] + i * order.step[j]
+                    if at >= 330 { continue }
+                    let dc = b.coefs[at * 64].to_i32()
+                    let (bits, low) = magnitude(dc - pred[c])
+                    pred[c] = dc
+                    let table = f.planes[c].th & 1
+                    let e = t.joined[((table << 8) | bits) & 1023]
+                    put(mut p, mut out, ((e >> 5) | low).to_u64(), (e & 31).to_u64())
+                    put_block(b.coefs[at * 64..at * 64 + 64], b.masks[at], (2 + table) << 8, t, mut p, mut out)
+                }
+            }
+            m0 += count
+        }
+    }
+    end_piece(mut p, mut out, false)
+}

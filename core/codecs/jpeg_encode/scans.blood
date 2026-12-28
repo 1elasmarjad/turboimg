@@ -1,0 +1,320 @@
+/// The scans of a progressive file, and the tokens each of them needs.
+///
+/// Scans only read the stored coefficients, so all of them are written at once, each cut into strips. What
+/// makes strips awkward is that a run of finished blocks is one symbol: a strip has to know the run it
+/// starts in. It finds out by going back to the last block that ended a run and quietly redoing it.
+namespace turboimg.jpeg_encode
+
+@derive(Copy)
+pub struct Scan {
+    /// The component, or 4 for the averages of all of them.
+    comp: u32,
+    from: u32,
+    to: u32,
+    /// Bits left out before this scan (0: it is the first for these values), and after it.
+    high: u32,
+    low: u32,
+}
+
+pub const ALL: u32 = 4
+
+/// libjpeg's standard sequence (`jpeg_simple_progression`).
+pub fn script(f: Frame, ycc: bool) -> Vec<Scan> {
+    let s = Vec.with_capacity<Scan>(20)
+    s.push(Scan { comp: ALL, from: 0, to: 0, high: 0, low: 1 })
+    if ycc {
+        s.push(Scan { comp: 0, from: 1, to: 5, high: 0, low: 2 })
+        s.push(Scan { comp: 2, from: 1, to: 63, high: 0, low: 1 })
+        s.push(Scan { comp: 1, from: 1, to: 63, high: 0, low: 1 })
+        s.push(Scan { comp: 0, from: 6, to: 63, high: 0, low: 2 })
+        s.push(Scan { comp: 0, from: 1, to: 63, high: 2, low: 1 })
+        s.push(Scan { comp: ALL, from: 0, to: 0, high: 1, low: 0 })
+        s.push(Scan { comp: 2, from: 1, to: 63, high: 1, low: 0 })
+        s.push(Scan { comp: 1, from: 1, to: 63, high: 1, low: 0 })
+        s.push(Scan { comp: 0, from: 1, to: 63, high: 1, low: 0 })
+        return s
+    }
+    for c in 0..f.n { s.push(Scan { comp: c, from: 1, to: 5, high: 0, low: 2 }) }
+    for c in 0..f.n { s.push(Scan { comp: c, from: 6, to: 63, high: 0, low: 2 }) }
+    for c in 0..f.n { s.push(Scan { comp: c, from: 1, to: 63, high: 2, low: 1 }) }
+    s.push(Scan { comp: ALL, from: 0, to: 0, high: 1, low: 0 })
+    for c in 0..f.n { s.push(Scan { comp: c, from: 1, to: 63, high: 1, low: 0 }) }
+    s
+}
+
+/// MCUs between restart markers in a scan whose rows have `across` MCUs, or 0 for none.
+pub fn restart_every(o: Options, across: u64) -> u64 {
+    if o.restart_rows > 0 { std.num.min(o.restart_rows * across, 65_535) } else { o.restart_blocks }
+}
+
+/// The tokens of one scan for MCU rows `r0..r1`.
+pub fn scan_strip(store: [u32], f: Frame, s: Store, o: Options, scan: Scan, r0: u64, r1: u64, room: TokenRoom, mut out: [u32]) {
+    if scan.comp == ALL {
+        let every = restart_every(o, f.mcu_w)
+        if scan.high == 0 { first_averages(store, f, s, scan.low, every, r0, r1, room, mut out) }
+        else { more_averages(store, f, s, scan.low, every, r0, r1, room, mut out) }
+        return
+    }
+    let p = f.planes[scan.comp & 3]
+    let v = p.v.to_u64()
+    detail(store, finder(f, s, scan.comp & 3), scan, p.wb, (2 + (p.th & 1)) << 8, restart_every(o, p.wb), r0 * v, std.num.min(r1 * v, p.hb), p.hb, room, mut out)
+}
+
+@inline(always)
+@overflow(wrap)
+fn average(store: [u32], g: Finder, offsets: u64, x: u64) -> i32 {
+    store[offsets / g.s.len * g.s.len + store[offsets + x].to_u64()].to_i32() >> 16
+}
+
+@overflow(wrap)
+fn first_averages(store: [u32], f: Frame, s: Store, low: u32, every: u64, r0: u64, r1: u64, room: TokenRoom, mut out: [u32]) {
+    let g = [finder(f, s, 0); 4]
+    for c in 0..f.n { g[c] = finder(f, s, c) }
+    let m = r0 * f.mcu_w
+    let fresh = every > 0 && m % every == 0
+    open_tokens(room, mut out, fresh && m > 0)
+    let p = token_pen(room)
+    let pred = [0i32; 4]
+    if r0 > 0 && !fresh {
+        for c in 0..f.n {
+            let v = f.planes[c].v.to_u64()
+            pred[c] = average(store, g[c], row_offsets(g[c], r0 * v - 1), g[c].across - 1) >> low.to_i32()
+        }
+    }
+    let to_go = if every > 0 { every - m % every } else { 0xffff_ffff_ffff }
+    for r in r0..r1 {
+        let row = [[0u64; 2]; 4]
+        for c in 0..f.n { for y in 0..f.planes[c].v { row[c][y & 1] = row_offsets(g[c], r * f.planes[c].v.to_u64() + y.to_u64()) } }
+        for i in 0..f.mcu_w {
+            if to_go == 0 { end_tokens(mut p, mut out, true); pred = [0; 4]; to_go = every }
+            to_go -= 1
+            for c in 0..f.n {
+                let q = f.planes[c]
+                for y in 0..q.v { for x in 0..q.h {
+                    let dc = average(store, g[c], row[c][y & 1], i * q.h.to_u64() + x.to_u64()) >> low.to_i32()
+                    let (bits, more) = magnitude(dc - pred[c])
+                    pred[c] = dc
+                    symbol(mut p, mut out, ((q.th & 1) << 8) | bits, bits, more)
+                } }
+            }
+        }
+    }
+    end_tokens(mut p, mut out, false)
+    close_tokens(p, mut out)
+}
+
+@overflow(wrap)
+fn more_averages(store: [u32], f: Frame, s: Store, low: u32, every: u64, r0: u64, r1: u64, room: TokenRoom, mut out: [u32]) {
+    let m = r0 * f.mcu_w
+    open_tokens(room, mut out, every > 0 && m % every == 0 && m > 0)
+    let p = token_pen(room)
+    let to_go = if every > 0 { every - m % every } else { 0xffff_ffff_ffff }
+    let bits: u32 = 0
+    let n: u32 = 0
+    let g = [finder(f, s, 0); 4]
+    for c in 0..f.n { g[c] = finder(f, s, c) }
+    for r in r0..r1 {
+        let row = [[0u64; 2]; 4]
+        for c in 0..f.n { for y in 0..f.planes[c].v { row[c][y & 1] = row_offsets(g[c], r * f.planes[c].v.to_u64() + y.to_u64()) } }
+        for i in 0..f.mcu_w {
+            if to_go == 0 {
+                if n > 0 { raw(mut p, mut out, n, bits) }
+                n = 0; bits = 0
+                end_tokens(mut p, mut out, true)
+                to_go = every
+            }
+            to_go -= 1
+            for c in 0..f.n {
+                let q = f.planes[c]
+                for y in 0..q.v { for x in 0..q.h {
+                    let dc = average(store, g[c], row[c][y & 1], i * q.h.to_u64() + x.to_u64())
+                    bits = (bits << 1) | ((dc >> low.to_i32()) & 1).to_u32()
+                    n += 1
+                    if n == 16 { raw(mut p, mut out, n, bits); n = 0; bits = 0 }
+                } }
+            }
+        }
+    }
+    if n > 0 { raw(mut p, mut out, n, bits) }
+    end_tokens(mut p, mut out, false)
+    close_tokens(p, mut out)
+}
+
+/// A run of finished blocks not yet written: how many, and the correction bits that go after its symbol.
+struct Run {
+    table: u32,
+    blocks: u32,
+    bits: [u8; 1100],
+    n: u32,
+}
+
+/// Correction bits libjpeg lets pile up, less what one block can add.
+const MOST_BITS: u32 = 937
+
+@inline(always)
+@overflow(wrap)
+fn put_corrections(e: Run, from: u32, to: u32, mut p: TokenPen, mut out: [u32]) {
+    let i = from
+    while i < to {
+        let n = std.num.min(16, to - i)
+        let v: u32 = 0
+        for k in 0..n { if i + k < 1100 { v = (v << 1) | e.bits[i + k].to_u32() } }
+        raw(mut p, mut out, n, v)
+        i += n
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn end_run(mut e: Run, mut p: TokenPen, mut out: [u32]) {
+    if e.blocks == 0 { return }
+    let bits = 31 - e.blocks.leading_zeros()
+    symbol(mut p, mut out, e.table | (bits << 4), bits, e.blocks & ((1u32 << bits) - 1))
+    e.blocks = 0
+    if e.n > 0 { put_corrections(e, 0, e.n, mut p, mut out); e.n = 0 }
+}
+
+/// Whether a block has a value that this scan announces, which ends any run.
+@inline(always)
+@overflow(wrap)
+fn announces(words: [u32], scan: Scan) -> bool {
+    for i in 1..words.len() {
+        let k = words[i] & 127
+        if k < scan.from { continue }
+        if k > scan.to { break }
+        let v = words[i].to_i32() >> 16
+        let a = (if v < 0 { -v } else { v }) >> scan.low.to_i32()
+        if a == 1 || (a != 0 && scan.high == 0) { return true }
+    }
+    false
+}
+
+@inline(always)
+@overflow(wrap)
+fn first_block(words: [u32], scan: Scan, mut e: Run, mut p: TokenPen, mut out: [u32]) {
+    let last = scan.from - 1
+    for i in 1..words.len() {
+        let k = words[i] & 127
+        if k < scan.from { continue }
+        if k > scan.to { break }
+        let v = words[i].to_i32() >> 16
+        let sign = v >> 31
+        let a = ((v ^ sign) - sign) >> scan.low.to_i32()
+        if a == 0 { continue }
+        end_run(mut e, mut p, mut out)
+        let run = k - last - 1
+        last = k
+        while run > 15 { symbol(mut p, mut out, e.table | 0xf0, 0, 0); run -= 16 }
+        let bits = 32 - a.to_u32().leading_zeros()
+        symbol(mut p, mut out, e.table | (run << 4) | bits, bits, (a ^ sign).to_u32() & ((1u32 << bits) - 1))
+    }
+    if last < scan.to {
+        e.blocks += 1
+        if e.blocks == 0x7fff { end_run(mut e, mut p, mut out) }
+    }
+}
+
+/// One more bit for values already known, and symbols for those that only now stop being zero.
+@inline(always)
+@overflow(wrap)
+fn refine_block(words: [u32], scan: Scan, mut e: Run, mut p: TokenPen, mut out: [u32]) {
+    // The last value that is new; past it, runs of 16 zeros need no symbol.
+    let news: u32 = 0
+    for i in 1..words.len() {
+        let k = words[i] & 127
+        if k > scan.to { break }
+        let v = words[i].to_i32() >> 16
+        if k >= scan.from && ((if v < 0 { -v } else { v }) >> scan.low.to_i32()) == 1 { news = k }
+    }
+    let last = scan.from - 1
+    let run: u32 = 0
+    let held: u32 = 0
+    for i in 1..words.len() {
+        let k = words[i] & 127
+        if k < scan.from { continue }
+        if k > scan.to { break }
+        let v = words[i].to_i32() >> 16
+        let a = (if v < 0 { -v } else { v }) >> scan.low.to_i32()
+        if a == 0 { continue }
+        run += k - last - 1
+        last = k
+        while run > 15 && k <= news {
+            let n = e.n
+            end_run(mut e, mut p, mut out)
+            symbol(mut p, mut out, e.table | 0xf0, 0, 0)
+            put_corrections(e, n, n + held, mut p, mut out)
+            e.n = 0
+            held = 0
+            run -= 16
+        }
+        if a > 1 {
+            let at = e.n + held
+            if at < 1100 { e.bits[at] = (a & 1).to_u8() }
+            held += 1
+            continue
+        }
+        let n = e.n
+        end_run(mut e, mut p, mut out)
+        symbol(mut p, mut out, e.table | (run << 4) | 1, 1, if v < 0 { 0 } else { 1 })
+        put_corrections(e, n, n + held, mut p, mut out)
+        e.n = 0
+        held = 0
+        run = 0
+    }
+    if run > 0 || last < scan.to || held > 0 {
+        e.blocks += 1
+        e.n += held
+        if e.blocks == 0x7fff || e.n > MOST_BITS { end_run(mut e, mut p, mut out) }
+    }
+}
+
+/// Block rows `y0..y1` of one component, of `rows` in all.
+@overflow(wrap)
+fn detail(store: [u32], g: Finder, scan: Scan, across: u64, table: u32, every: u64, y0: u64, y1: u64, rows: u64, room: TokenRoom, mut out: [u32]) {
+    let a = y0 * across
+    let b = y1 * across
+    let fresh = every > 0 && a % every == 0
+    open_tokens(room, mut out, fresh && a > 0)
+    let p = token_pen(room)
+    let e = Run { table, blocks: 0, bits: [0; 1100], n: 0 }
+    let at = a
+    if !fresh && a > 0 && b > a {
+        let stop = if every > 0 { a / every * every } else { 0 }
+        let offsets = row_offsets(g, (a - 1) / across)
+        while at > stop {
+            at -= 1
+            if at % across == across - 1 { offsets = row_offsets(g, at / across) }
+            if announces(block_words(store, g, offsets, at % across), scan) { break }
+        }
+    }
+    let y = at / across
+    let x = at % across
+    let quiet = at < a
+    let to_go = if every > 0 { every - at % every } else { 0xffff_ffff_ffff }
+    while at < b {
+        let offsets = row_offsets(g, y)
+        while x < across && at < b {
+            if quiet && at == a {
+                // Whatever that wrote belongs to the strip before; the run it left open is ours.
+                p = token_pen(room)
+                quiet = false
+            }
+            if to_go == 0 {
+                end_run(mut e, mut p, mut out)
+                end_tokens(mut p, mut out, true)
+                to_go = every
+            }
+            to_go -= 1
+            let words = block_words(store, g, offsets, x)
+            if scan.high == 0 { first_block(words, scan, mut e, mut p, mut out) } else { refine_block(words, scan, mut e, mut p, mut out) }
+            x += 1
+            at += 1
+        }
+        x = 0
+        y += 1
+    }
+    if y1 >= rows || (every > 0 && b % every == 0) { end_run(mut e, mut p, mut out) }
+    if p.o > out.len() { out[1] = 1; return }
+    end_tokens(mut p, mut out, false)
+    close_tokens(p, mut out)
+}
