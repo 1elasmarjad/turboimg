@@ -1,0 +1,120 @@
+/// The LZW coding TIFF uses: codes of 9 to 12 bits, highest bit first, widening one code early.
+namespace turboimg.sharp
+
+pub fn lzw_unpack(src: [u8], need: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(need)
+    // Each code stands for a stretch of output already written.
+    let at: Vec<u32> = Vec.filled(4097, 0)
+    let len: Vec<u32> = Vec.filled(4097, 0)
+    let bit: u64 = 0
+    let width: u64 = 9
+    let next: u64 = 258
+    let prev_at: u64 = 0
+    let prev_len: u64 = 0
+    while out.len() < need {
+        let p = bit / 8
+        if bit + width > src.len() * 8 { break }
+        let word = (src[p].to_u64() << 16) | ((if p + 1 < src.len() { src[p + 1].to_u64() } else { 0 }) << 8) | (if p + 2 < src.len() { src[p + 2].to_u64() } else { 0 })
+        let code = (word >> (24 - bit % 8 - width)) & ((1 << width) - 1)
+        bit += width
+        if code == 257 { break }
+        if code == 256 {
+            width = 9
+            next = 258
+            prev_len = 0
+            continue
+        }
+        let start = out.len()
+        if code < 256 {
+            out.push(code.to_u8())
+        } else if code < next {
+            let a = at[code].to_u64()
+            for i in 0..len[code].to_u64() {
+                let v = out[a + i]
+                out.push(v)
+            }
+        } else if code == next && prev_len > 0 {
+            for i in 0..prev_len {
+                let v = out[prev_at + i]
+                out.push(v)
+            }
+            let v = out[prev_at]
+            out.push(v)
+        } else {
+            break
+        }
+        if prev_len > 0 && next < 4096 {
+            at[next] = prev_at.to_u32()
+            len[next] = (prev_len + 1).to_u32()
+            next += 1
+        }
+        prev_at = start
+        prev_len = out.len() - start
+        if next >= 2047 {
+            width = 12
+        } else if next >= 1023 {
+            width = 11
+        } else if next >= 511 {
+            width = 10
+        }
+    }
+    if out.len() > need { out.truncate(need) }
+    out
+}
+
+priv struct Msb { out: Vec<u8>, acc: u64, n: u64 }
+
+priv fn Msb.put(mut m: Msb, v: u64, width: u64) {
+    m.acc = ((m.acc << width) | v) & 0xffffffff
+    m.n += width
+    while m.n >= 8 {
+        m.n -= 8
+        m.out.push(((m.acc >> m.n) & 255).to_u8())
+    }
+}
+
+pub fn lzw_pack(src: [u8]) -> Vec<u8> {
+    let m = Msb { out: Vec.with_capacity<u8>(src.len() / 2 + 16), acc: 0, n: 0 }
+    // A hash of (prefix code, byte) to the code for the longer string.
+    let keys: Vec<u32> = Vec.filled(16384, 0xffffffff)
+    let codes: Vec<u16> = Vec.filled(16384, 0)
+    m.put(256, 9)
+    let width: u64 = 9
+    let next: u64 = 258
+    if src.len() > 0 {
+        let cur = src[0].to_u64()
+        for i in 1..src.len() {
+            let c = src[i].to_u64()
+            let key = ((cur << 8) | c).to_u32()
+            let slot = ((cur << 4) ^ (c * 67)) & 16383
+            while keys[slot] != 0xffffffff && keys[slot] != key { slot = (slot + 1) & 16383 }
+            if keys[slot] == key {
+                cur = codes[slot].to_u64()
+                continue
+            }
+            m.put(cur, width)
+            keys[slot] = key
+            codes[slot] = next.to_u16()
+            next += 1
+            if next == 4094 {
+                m.put(256, width)
+                for k in 0..16384 { keys[k] = 0xffffffff }
+                width = 9
+                next = 258
+            } else if next == 2047 + 1 {
+                width = 12
+            } else if next == 1023 + 1 {
+                width = 11
+            } else if next == 511 + 1 {
+                width = 10
+            }
+            cur = c
+        }
+        m.put(cur, width)
+        next += 1
+        if next == 2048 { width = 12 } else if next == 1024 { width = 11 } else if next == 512 { width = 10 }
+    }
+    m.put(257, width)
+    if m.n > 0 { m.put(0, 8 - m.n) }
+    move m.out
+}

@@ -1,0 +1,193 @@
+/// Numbers about a picture: per-channel statistics, entropy, sharpness, its dominant colour, and
+/// how far apart two pictures look.
+namespace turboimg.sharp
+
+@derive(Copy)
+priv struct Tally { lo: f64, hi: f64, sum: f64, squares: f64, lo_at: u64, hi_at: u64 }
+
+priv fn tally(im: Img, band: u64) -> Tally {
+    let first = im.at(0, 0, band).to_f64()
+    let t = Tally { lo: first, hi: first, sum: 0.0, squares: 0.0, lo_at: 0, hi_at: 0 }
+    let n = im.w * im.h
+    let bands = im.bands
+    if im.is8() {
+        // Count each value once, then do the sums on 256 numbers.
+        let count = [0u64; 256]
+        let from = [0u64; 256]
+        for i in 0..n {
+            let v = im.b[i * bands + band].to_u64()
+            if count[v] == 0 { from[v] = i }
+            count[v] += 1
+        }
+        let seen = false
+        for v in 0..256 {
+            if count[v] == 0 { continue }
+            let x = v.to_f64()
+            let c = count[v].to_f64()
+            t.sum += x * c
+            t.squares += x * x * c
+            if !seen {
+                t.lo = x
+                t.lo_at = from[v]
+                seen = true
+            }
+            t.hi = x
+            t.hi_at = from[v]
+        }
+        return t
+    }
+    for i in 0..n {
+        let v = im.f[i * bands + band].to_f64()
+        t.sum += v
+        t.squares += v * v
+        if v < t.lo {
+            t.lo = v
+            t.lo_at = i
+        }
+        if v > t.hi {
+            t.hi = v
+            t.hi_at = i
+        }
+    }
+    t
+}
+
+priv fn spread(sum: f64, squares: f64, n: f64) -> f64 {
+    if n < 2.0 { return 0.0 }
+    ((squares - sum * sum / n).abs() / (n - 1.0)).sqrt()
+}
+
+pub fn stats(im: Img, mut out: Info) needs { std.tasks.Tasks } {
+    let n = (im.w * im.h).to_f64()
+    let opaque = true
+    let list = "["
+    for k in 0..im.bands {
+        let t = tally(im, k)
+        let one = Info.new()
+        one.num("min", t.lo)
+        one.num("max", t.hi)
+        one.num("sum", t.sum)
+        one.num("squaresSum", t.squares)
+        one.num("mean", t.sum / n)
+        one.num("stdev", spread(t.sum, t.squares, n))
+        one.int("minX", (t.lo_at % im.w).to_i64())
+        one.int("minY", (t.lo_at / im.w).to_i64())
+        one.int("maxX", (t.hi_at % im.w).to_i64())
+        one.int("maxY", (t.hi_at / im.w).to_i64())
+        if k > 0 { list.push(",") }
+        let (text, _) = one.finish()
+        list.push(text)
+        if k == im.bands - 1 && im.has_alpha() && t.lo != im.space.max_alpha().to_f64() { opaque = false }
+    }
+    list.push("]")
+    out.raw("channels", list)
+    out.flag("isOpaque", opaque)
+    let grey = take_bands(convert(im.clone(), .Bw), 0, 1, .Bw)
+    let grey8 = if grey.is8() { move grey } else { cast(move grey, .U8) }
+    out.num("entropy", entropy(grey8))
+    out.num("sharpness", sharpness(grey8))
+    let (r, g, b) = dominant(cast(convert(drop_alpha(im.clone()), .Srgb), .U8))
+    out.raw("dominant", "{\"r\":$r,\"g\":$g,\"b\":$b}")
+}
+
+priv fn entropy(grey: Img) -> f64 {
+    let count = [0u64; 256]
+    for v in grey.b { count[v.to_u64()] += 1 }
+    let n = grey.b.len().to_f64()
+    let sum: f64 = 0.0
+    for c in count {
+        if c == 0 { continue }
+        let p = c.to_f64() / n
+        sum -= p * p.log2()
+    }
+    sum.abs()
+}
+
+/// How much the picture's Laplacian varies: crisp pictures score high.
+priv fn sharpness(grey: Img) -> f64 {
+    let w = grey.w
+    let h = grey.h
+    if w <= 1 && h <= 1 { return 0.0 }
+    let sum: i64 = 0
+    let squares: i64 = 0
+    for y in 0..h {
+        let up = (if y > 0 { y - 1 } else { 0 }) * w
+        let down = std.num.min(y + 1, h - 1) * w
+        let row = y * w
+        for x in 0..w {
+            let l = if x > 0 { x - 1 } else { 0 }
+            let r = std.num.min(x + 1, w - 1)
+            let v = grey.b[up + x].to_i64() + grey.b[down + x].to_i64() + grey.b[row + l].to_i64() + grey.b[row + r].to_i64() - 4 * grey.b[row + x].to_i64()
+            sum += v
+            squares += v * v
+        }
+    }
+    spread(sum.to_f64() / 9.0, squares.to_f64() / 81.0, (w * h).to_f64())
+}
+
+/// The middle of the fullest cell when each channel is cut into 16 steps.
+priv fn dominant(im: Img) -> (u64, u64, u64) {
+    let count: Vec<u32> = Vec.filled(4096, 0)
+    let n = im.bands
+    for i in 0..im.w * im.h {
+        let r = (im.b[i * n] >> 4).to_u64()
+        let g = (im.b[i * n + 1] >> 4).to_u64()
+        let b = (im.b[i * n + 2] >> 4).to_u64()
+        count[(g << 8) | (r << 4) | b] += 1
+    }
+    let best: u64 = 0
+    for i in 0..4096 {
+        if count[i] > count[best] { best = i }
+    }
+    (((best >> 4) & 15) * 16 + 8, (best >> 8) * 16 + 8, (best & 15) * 16 + 8)
+}
+
+/// The largest CIEDE2000 difference between two pictures of the same shape.
+pub fn furthest(move a: Img, move b: Img) -> f64 needs { std.tasks.Tasks } {
+    let la = convert(drop_alpha(move a), .Lab)
+    let lb = convert(drop_alpha(move b), .Lab)
+    let most: f64 = 0.0
+    for i in 0..la.w * la.h {
+        let p = i * 3
+        let d = de2000([la.f[p].to_f64(), la.f[p + 1].to_f64(), la.f[p + 2].to_f64()], [lb.f[p].to_f64(), lb.f[p + 1].to_f64(), lb.f[p + 2].to_f64()])
+        if d > most { most = d }
+    }
+    most
+}
+
+priv fn rad(v: f64) -> f64 { v * 0.017453292519943295 }
+
+/// CIEDE2000, following Sharma, Wu and Dalal (2005), with libvips' handling of hue wrap.
+priv fn de2000(p: [f64; 3], q: [f64; 3]) -> f64 {
+    if p[0] == q[0] && p[1] == q[1] && p[2] == q[2] { return 0.0 }
+    let c1 = (p[1] * p[1] + p[2] * p[2]).sqrt()
+    let c2 = (q[1] * q[1] + q[2] * q[2]).sqrt()
+    let mean = (c1 + c2) / 2.0
+    let m7 = mean * mean * mean * mean * mean * mean * mean
+    let p25: f64 = 6103515625.0
+    let g = 0.5 * (1.0 - (m7 / (m7 + p25)).sqrt())
+    let a1 = (1.0 + g) * p[1]
+    let a2 = (1.0 + g) * q[1]
+    let d1 = (a1 * a1 + p[2] * p[2]).sqrt()
+    let d2 = (a2 * a2 + q[2] * q[2]).sqrt()
+    let h1 = hue(a1, p[2])
+    let h2 = hue(a2, q[2])
+    let lb = (p[0] + q[0]) / 2.0
+    let cb = (d1 + d2) / 2.0
+    let hb = if (h1 - h2).abs() < 180.0 { (h1 + h2) / 2.0 } else { (h1 + h2 - 360.0).abs() / 2.0 }
+    let u = (hb - 275.0) / 25.0
+    let theta = 30.0 * (-(u * u)).exp()
+    let n7 = cb * cb * cb * cb * cb * cb * cb
+    let rc = 2.0 * (n7 / (n7 + p25)).sqrt()
+    let rt = -rad(2.0 * theta).sin() * rc
+    let t = 1.0 - 0.17 * rad(hb - 30.0).cos() + 0.24 * rad(2.0 * hb).cos() + 0.32 * rad(3.0 * hb + 6.0).cos() - 0.20 * rad(4.0 * hb - 63.0).cos()
+    let l50 = (lb - 50.0) * (lb - 50.0)
+    let sl = 1.0 + 0.015 * l50 / (20.0 + l50).sqrt()
+    let sc = 1.0 + 0.045 * cb
+    let sh = 1.0 + 0.015 * cb * t
+    let dh = if (h1 - h2).abs() < 180.0 { h1 - h2 } else { 360.0 - (h1 - h2) }
+    let nl = (p[0] - q[0]) / sl
+    let nc = (d1 - d2) / sc
+    let nh = 2.0 * (d1 * d2).sqrt() * rad(dh / 2.0).sin() / sh
+    std.num.max(nl * nl + nc * nc + nh * nh + rt * nc * nh, 0.0).sqrt()
+}

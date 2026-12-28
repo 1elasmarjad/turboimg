@@ -1,0 +1,284 @@
+/// Laying pictures over a base with any of the Porter-Duff and PDF blend modes.
+///
+/// Colour is scaled to 0..1 and multiplied by alpha before blending. Several layers blend in float
+/// one after another, and only the final colour is divided by alpha and cut back to whole numbers.
+namespace turboimg.sharp
+
+@derive(Copy, Eq)
+pub enum Blend {
+    Clear, Source, Over, In, Out, Atop, Dest, DestOver, DestIn, DestOut, DestAtop, Xor, Add, Saturate,
+    Multiply, Screen, Overlay, Darken, Lighten, Dodge, Burn, HardLight, SoftLight, Difference, Exclusion,
+}
+
+pub fn Blend.parse(name: str) -> Blend {
+    match name {
+        "clear" => .Clear,
+        "source" => .Source,
+        "in" => .In,
+        "out" => .Out,
+        "atop" => .Atop,
+        "dest" => .Dest,
+        "dest-over" => .DestOver,
+        "dest-in" => .DestIn,
+        "dest-out" => .DestOut,
+        "dest-atop" => .DestAtop,
+        "xor" => .Xor,
+        "add" => .Add,
+        "saturate" => .Saturate,
+        "multiply" => .Multiply,
+        "screen" => .Screen,
+        "overlay" => .Overlay,
+        "darken" => .Darken,
+        "lighten" => .Lighten,
+        "colour-dodge" => .Dodge,
+        "colour-burn" => .Burn,
+        "hard-light" => .HardLight,
+        "soft-light" => .SoftLight,
+        "difference" => .Difference,
+        "exclusion" => .Exclusion,
+        _ => .Over,
+    }
+}
+
+/// True when a clear layer pixel leaves the base alone, so only the covered part needs work.
+priv fn Blend.local(m: Blend) -> bool {
+    m != .Clear && m != .Source && m != .In && m != .Out && m != .DestIn && m != .DestAtop
+}
+
+pub struct Layer { pub im: Img, pub x: i64, pub y: i64, pub mode: Blend }
+
+/// A layer's place, with its samples kept in one shared list.
+@derive(Copy)
+priv struct Spot { at: u64, w: i64, h: i64, x: i64, y: i64, mode: Blend }
+
+/// Blend `layers` on to `base` in order. Every picture has the same bands, alpha last.
+pub fn composite(move base: Img, move layers: Vec<Layer>) -> Img needs { std.tasks.Tasks } fails { Fault } {
+    let n = base.bands
+    let all8 = base.is8()
+    for l in layers {
+        if l.im.bands != n { fail Fault { msg: "composite: images do not have same numbers of bands" } }
+        if !l.im.is8() { all8 = false }
+    }
+    let w = base.w
+    let h = base.h
+    let top = base.space.max_alpha()
+    let spots: Vec<Spot> = []
+    let small: Vec<u8> = []
+    let wide: Vec<f32> = []
+    for l in layers {
+        spots.push(Spot { at: if all8 { small.len() } else { wide.len() }, w: l.im.w.to_i64(), h: l.im.h.to_i64(), x: l.x, y: l.y, mode: l.mode })
+        if all8 {
+            small.push_bytes(l.im.b.view_of())
+        } else if l.im.is8() {
+            for v in l.im.b { wide.push(v.to_f32()) }
+        } else {
+            for v in l.im.f { wide.push(v) }
+        }
+    }
+    let step = turboimg.par.chunk_bytes(w * n, h, 12, std.tasks.Tasks.width())
+    let list = spots.view_of()
+    if all8 {
+        let src = small.view_of()
+        std.tasks.par_for_chunks_mut(mut base.b[..], step) { i, mut band =>
+            let row: Vec<f32> = Vec.filled(w * n, 0.0)
+            for r in 0..band.len() / (w * n) {
+                blend_row_u8(mut band[r * w * n..(r + 1) * w * n], mut row[..], list, src, (i * step / (w * n) + r).to_i64(), n)
+            }
+        }
+        return base
+    }
+    let fmt = wider(base.fmt, layers[0].im.fmt)
+    let space = base.space
+    let f = floats(move base)
+    let src = wide.view_of()
+    let whole = fmt.is_int()
+    std.tasks.par_for_chunks_mut(mut f[..], step) { i, mut band =>
+        for r in 0..band.len() / (w * n) {
+            blend_row(mut band[r * w * n..(r + 1) * w * n], list, src, (i * step / (w * n) + r).to_i64(), n, top)
+        }
+    }
+    let _ = whole
+    from_floats(w, h, n, fmt, space, move f)
+}
+
+/// The columns of row `y` that any layer can change.
+priv fn reach(list: [Spot], y: i64, w: i64) -> (i64, i64) {
+    let lo = w
+    let hi: i64 = 0
+    for s in list {
+        if !s.mode.local() { return (0, w) }
+        if y < s.y || y >= s.y + s.h { continue }
+        lo = std.num.min(lo, std.num.max(s.x, 0))
+        hi = std.num.max(hi, std.num.min(s.x + s.w, w))
+    }
+    (lo, hi)
+}
+
+priv fn blend_row_u8(mut out: [u8], mut row: [f32], list: [Spot], src: [u8], y: i64, n: u64) {
+    let w = (out.len() / n).to_i64()
+    let (lo, hi) = reach(list, y, w)
+    if lo >= hi { return }
+    let from = lo.to_u64()
+    let to = hi.to_u64()
+    if list.len() == 1 && n == 4 && list[0].mode == .Over {
+        let s = list[0]
+        let at = s.at + ((y - s.y) * s.w + lo - s.x).to_u64() * 4
+        over_row(mut out[from * 4..to * 4], src[at..at + (to - from) * 4])
+        return
+    }
+    for x in from..to {
+        let a = out[x * n + n - 1].to_f32() / 255.0
+        for k in 0..n - 1 { row[x * n + k] = out[x * n + k].to_f32() / 255.0 * a }
+        row[x * n + n - 1] = a
+    }
+    let clear = [0.0f32; 8]
+    for s in list {
+        let inside = y >= s.y && y < s.y + s.h
+        if !inside && s.mode.local() { continue }
+        let x0 = if s.mode.local() { std.num.max(s.x, lo) } else { lo }
+        let x1 = if s.mode.local() { std.num.min(s.x + s.w, hi) } else { hi }
+        for x in x0..x1 {
+            let a = clear
+            if inside && x >= s.x && x < s.x + s.w {
+                let p = s.at + ((y - s.y) * s.w + x - s.x).to_u64() * n
+                for k in 0..std.num.min(n, 8) { a[k] = src[p + k].to_f32() / 255.0 }
+            }
+            let o = x.to_u64() * n
+            blend_px(s.mode, a, mut row[o..o + n])
+        }
+    }
+    for x in from..to {
+        let a = row[x * n + n - 1]
+        for k in 0..n {
+            let v = if k == n - 1 { a } else if a == 0.0 { 0.0 } else { row[x * n + k] / a }
+            out[x * n + k] = trunc_u8(v * 255.0)
+        }
+    }
+}
+
+priv fn blend_row(mut out: [f32], list: [Spot], src: [f32], y: i64, n: u64, top: f32) {
+    let w = (out.len() / n).to_i64()
+    let (lo, hi) = reach(list, y, w)
+    if lo >= hi { return }
+    // Lab, for one, is not 0..max, but blending only needs the same scale going in and coming out.
+    for x in lo.to_u64()..hi.to_u64() {
+        let a = out[x * n + n - 1] / top
+        for k in 0..n - 1 { out[x * n + k] = out[x * n + k] / top * a }
+        out[x * n + n - 1] = a
+    }
+    let clear = [0.0f32; 8]
+    for s in list {
+        let inside = y >= s.y && y < s.y + s.h
+        for x in lo..hi {
+            let here = inside && x >= s.x && x < s.x + s.w
+            if !here && s.mode.local() { continue }
+            let a = clear
+            if here {
+                let p = s.at + ((y - s.y) * s.w + x - s.x).to_u64() * n
+                for k in 0..std.num.min(n, 8) { a[k] = src[p + k] / top }
+            }
+            let o = x.to_u64() * n
+            blend_px(s.mode, a, mut out[o..o + n])
+        }
+    }
+    for x in lo.to_u64()..hi.to_u64() {
+        let a = out[x * n + n - 1]
+        for k in 0..n {
+            let v = if k == n - 1 { a } else if a == 0.0 { 0.0 } else { out[x * n + k] / a }
+            out[x * n + k] = v * top
+        }
+    }
+}
+
+/// The everyday case: one RGBA layer over an RGBA base.
+priv fn over_row(mut out: [u8], src: [u8]) {
+    let n = std.num.min(out.len(), src.len()) / 4
+    let s = src[0..n * 4]
+    for x in 0..n {
+        let p = x * 4
+        let sa = s[p + 3]
+        if sa == 0 { continue }
+        let ba = out[p + 3]
+        if sa == 255 {
+            out[p] = s[p]
+            out[p + 1] = s[p + 1]
+            out[p + 2] = s[p + 2]
+            out[p + 3] = 255
+            continue
+        }
+        let a = sa.to_f32() / 255.0
+        let b = ba.to_f32() / 255.0
+        let t = 1.0 - a
+        let r = a + b * t
+        let ka = a / 255.0
+        let kb = b * t / 255.0
+        let k = 255.0 / r
+        out[p] = trunc_u8((s[p].to_f32() * ka + out[p].to_f32() * kb) * k)
+        out[p + 1] = trunc_u8((s[p + 1].to_f32() * ka + out[p + 1].to_f32() * kb) * k)
+        out[p + 2] = trunc_u8((s[p + 2].to_f32() * ka + out[p + 2].to_f32() * kb) * k)
+        out[p + 3] = trunc_u8(r * 255.0)
+    }
+}
+
+/// Blend one layer pixel `a` (not yet multiplied by its alpha) on to `b`, which already is.
+priv fn blend_px(mode: Blend, a: [f32; 8], mut b: [f32]) {
+    let n = std.num.min(b.len() - 1, 7)
+    let aa = a[n]
+    let ab = b[n]
+    let s = a
+    for k in 0..n { s[k] = a[k] * aa }
+    let ta = 1.0 - aa
+    let tb = 1.0 - ab
+    // Every plain mode is `s * p + b * q` with one pair of weights.
+    let (p, q, r): (f32, f32, f32) = match mode {
+        .Clear => (0.0, 0.0, 0.0),
+        .Source => (1.0, 0.0, aa),
+        .Over => (1.0, ta, aa + ab * ta),
+        .In => (ab, 0.0, aa * ab),
+        .Out => (tb, 0.0, aa * tb),
+        .Atop => (1.0, ta, ab),
+        .Dest => (0.0, 1.0, ab),
+        .DestOver => (tb, 1.0, ab + aa * tb),
+        .DestIn => (0.0, aa, aa * ab),
+        .DestOut => (0.0, ta, ta * ab),
+        .DestAtop => (tb, 1.0, aa),
+        .Xor => (tb, ta, aa + ab - 2.0 * aa * ab),
+        .Add => (1.0, 1.0, std.num.min(1.0, aa + ab)),
+        .Saturate => (std.num.min(aa, tb), 1.0, std.num.min(1.0, aa + ab)),
+        _ => (tb, ta, aa + ab * ta),
+    }
+    if mode.plain() {
+        for k in 0..n { b[k] = s[k] * p + b[k] * q }
+    } else {
+        for k in 0..n { b[k] = tb * s[k] + ta * b[k] + aa * ab * blend_mix(mode, s[k], b[k]) }
+    }
+    b[n] = r
+}
+
+@inline
+priv fn Blend.plain(m: Blend) -> bool {
+    match m {
+        .Multiply | .Screen | .Overlay | .Darken | .Lighten | .Dodge | .Burn | .HardLight | .SoftLight | .Difference | .Exclusion => false,
+        _ => true,
+    }
+}
+
+priv fn blend_mix(mode: Blend, a: f32, b: f32) -> f32 {
+    match mode {
+        .Multiply => a * b,
+        .Screen => a + b - a * b,
+        .Overlay => if b <= 0.5 { 2.0 * a * b } else { 1.0 - 2.0 * (1.0 - a) * (1.0 - b) },
+        .Darken => std.num.min(a, b),
+        .Lighten => std.num.max(a, b),
+        .Dodge => if a < 1.0 { std.num.min(1.0, b / (1.0 - a)) } else { 1.0 },
+        .Burn => if a > 0.0 { 1.0 - std.num.min(1.0, (1.0 - b) / a) } else { 0.0 },
+        .HardLight => if a <= 0.5 { 2.0 * a * b } else { 1.0 - 2.0 * (1.0 - a) * (1.0 - b) },
+        .SoftLight => {
+            let g = if b <= 0.25 { ((16.0 * b - 12.0) * b + 4.0) * b } else { b.sqrt() }
+            if a <= 0.5 { b - (1.0 - 2.0 * a) * b * (1.0 - b) } else { b + (2.0 * a - 1.0) * (g - b) }
+        },
+        .Difference => (b - a).abs(),
+        .Exclusion => a + b - 2.0 * a * b,
+        _ => 0.0,
+    }
+}

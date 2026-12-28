@@ -1,0 +1,186 @@
+/// The only place the sharp pipeline calls a pixel decoder. Swap a decoder here and nothing else
+/// has to know.
+namespace turboimg.sharp
+
+priv fn caps() -> image.Caps { image.Caps { max_pixels: image.MAX_RASTER_PIXELS, max_chunks: 1_000_000 } }
+
+priv fn said(e: image.Error, who: str) -> Fault {
+    match e {
+        .Malformed => Fault { msg: "$who: corrupt or truncated image data" },
+        .Unsupported => Fault { msg: "$who: unsupported image data" },
+        .PixelLimit { w, h } => Fault { msg: "$who: image of $w x $h pixels is too large" },
+    }
+}
+
+/// Keep the bands a picture really has out of RGBA pixels. Rows and columns past `w` by `h` go.
+priv fn from_rgba(move px: Vec<u8>, pw: u64, w: u64, h: u64, bands: u64) -> Img needs { std.tasks.Tasks } {
+    let space: Space = if bands < 3 { .Bw } else { .Srgb }
+    if bands == 4 && pw == w {
+        px.truncate(w * h * 4)
+        return Img.of_u8(w, h, 4, space, move px)
+    }
+    let out: Vec<u8> = Vec.filled(w * h * bands, 0)
+    let src = px.view_of()
+    let step = turboimg.par.chunk_bytes(w * bands, h, 2, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        let first = i * step / (w * bands)
+        for y in 0..band.len() / (w * bands) {
+            keep_bands(src[(first + y) * pw * 4..(first + y) * pw * 4 + w * 4], bands, mut band[y * w * bands..(y + 1) * w * bands])
+        }
+    }
+    Img.of_u8(w, h, bands, space, move out)
+}
+
+priv fn keep_bands(src: [u8], bands: u64, mut dst: [u8]) {
+    let n = src.len() / 4
+    if bands == 3 {
+        for x in 0..n {
+            dst[x * 3] = src[x * 4]
+            dst[x * 3 + 1] = src[x * 4 + 1]
+            dst[x * 3 + 2] = src[x * 4 + 2]
+        }
+    } else if bands == 1 {
+        for x in 0..n { dst[x] = src[x * 4] }
+    } else if bands == 2 {
+        for x in 0..n {
+            dst[x * 2] = src[x * 4]
+            dst[x * 2 + 1] = src[x * 4 + 3]
+        }
+    } else {
+        for x in 0..n * 4 { dst[x] = src[x] }
+    }
+}
+
+/// Decode at 1/`shrink` size. libjpeg rounds a shrunk size up and fills the part-pixel edge with
+/// guesses, so the last row and column are dropped as libvips does.
+pub fn jpeg_pixels(d: [u8], shrink: u64, bands: u64) -> Img needs { std.tasks.Tasks } fails { Fault } {
+    let px: Vec<u8> = []
+    let options = image.JpegOptions { scale: (8 / shrink).to_u32(), conversion: .Pillow }
+    let full = try { image.inspect(d, caps())? } catch { e => { fail said(e, "VipsJpeg") } }
+    let (pw, _) = try { image.decode_jpeg_into(d, caps(), options, mut px)? } catch { e => { fail said(e, "VipsJpeg") } }
+    let w = std.num.max(1, full.w.to_u64() / shrink)
+    let h = std.num.max(1, full.h.to_u64() / shrink)
+    from_rgba(move px, pw.to_u64(), w, h, bands)
+}
+
+priv fn png_pixels(d: [u8], h: Head) -> Img needs { std.tasks.Tasks } fails { Fault } {
+    if h.fmt == .U16 {
+        let wide = try { image.png_decode_16(d, caps())? } catch { e => { fail said(e, "pngload_buffer") } }
+        let src = wide.samples.view_of()
+        let have = wide.color.channels().to_u64()
+        let n = h.w * h.h
+        let out: Vec<f32> = Vec.filled(n * h.bands, 0.0)
+        let bands = h.bands
+        let step = turboimg.par.chunk_bytes(h.w * bands, h.h, 4, std.tasks.Tasks.width())
+        std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+            let first = i * step / bands
+            for p in 0..band.len() / bands {
+                for k in 0..bands { band[p * bands + k] = src[(first + p) * have + std.num.min(k, have - 1)].to_f32() }
+            }
+        }
+        return Img.of_f32(h.w, h.h, bands, .U16, h.space, move out)
+    }
+    let im = try { image.decode(d, caps())? } catch { e => { fail said(e, "pngload_buffer") } }
+    from_rgba(move im.pixels, h.w, h.w, h.h, h.bands)
+}
+
+/// Wrap the chunks of one animation frame as a file of its own.
+priv fn still_of(d: [u8], at: u64) -> Vec<u8> {
+    let end = std.num.min(at + 8 + le32(d, at + 4), d.len())
+    let w = le24(d, at + 14)
+    let h = le24(d, at + 17)
+    let body = d[at + 24..end]
+    let out: Vec<u8> = copy_bytes(b"RIFF\0\0\0\0WEBP")
+    if holds(body, 0, "ALPH") {
+        out.push_bytes(b"VP8X\x0a\0\0\0\x10\0\0\0")
+        for v in [w, h] {
+            out.push((v & 255).to_u8())
+            out.push(((v >> 8) & 255).to_u8())
+            out.push(((v >> 16) & 255).to_u8())
+        }
+    }
+    out.push_bytes(body)
+    let size = out.len() - 8
+    for i in 0..4 { out[4 + i] = ((size >> (i * 8)) & 255).to_u8() }
+    out
+}
+
+priv fn webp_pixels(d: [u8], h: Head, page: u64, pages: u64) -> Img needs { std.tasks.Tasks } fails { Fault } {
+    if h.pages == 0 {
+        let im = try { image.decode(d, caps())? } catch { e => { fail said(e, "webp") } }
+        return from_rgba(move im.pixels, im.w.to_u64(), h.w, h.h, h.bands)
+    }
+    let canvas: Vec<u8> = Vec.filled(h.w * h.h * 4, 0)
+    let out: Vec<u8> = Vec.with_capacity<u8>(h.w * h.h * 4 * pages)
+    for i in 0..page + pages {
+        let at = h.at[i]
+        let x = le24(d, at + 8) * 2
+        let y = le24(d, at + 11) * 2
+        let flags = d[at + 23]
+        let im = try { image.decode(still_of(d, at).view_of(), caps())? } catch { e => { fail said(e, "webp") } }
+        let fw = im.w.to_u64()
+        let fh = im.h.to_u64()
+        for r in 0..std.num.min(fh, h.h - std.num.min(y, h.h)) {
+            for c in 0..std.num.min(fw, h.w - std.num.min(x, h.w)) {
+                over_px(im.pixels.view_of(), (r * fw + c) * 4, mut canvas[..], ((y + r) * h.w + x + c) * 4, flags & 2 == 0)
+            }
+        }
+        if i >= page { out.push_bytes(canvas.view_of()) }
+        if flags & 1 == 1 {
+            for r in 0..std.num.min(fh, h.h - std.num.min(y, h.h)) {
+                let o = ((y + r) * h.w + x) * 4
+                for c in 0..std.num.min(fw, h.w - std.num.min(x, h.w)) * 4 { canvas[o + c] = 0 }
+            }
+        }
+    }
+    from_rgba(move out, h.w, h.w, h.h * pages, h.bands)
+}
+
+/// Lay one pixel over another as WebP animations do, or just copy it.
+priv fn over_px(src: [u8], s: u64, mut dst: [u8], t: u64, blend: bool) {
+    let a = src[s + 3].to_u32()
+    if !blend || a == 255 {
+        for k in 0..4 { dst[t + k] = src[s + k] }
+        return
+    }
+    if a == 0 { return }
+    let below = (dst[t + 3].to_u32() * (256 - a)) >> 8
+    let sum = a + below
+    let scale = (1u32 << 24) / sum
+    for k in 0..3 {
+        let v = src[s + k].to_u32() * a + dst[t + k].to_u32() * below
+        dst[t + k] = ((v.to_u64() * scale.to_u64()) >> 24).to_u8()
+    }
+    dst[t + 3] = sum.to_u8()
+}
+
+priv fn gif_pixels(d: [u8], h: Head, page: u64, pages: u64) -> Img needs { std.tasks.Tasks } fails { Fault } {
+    let r = try { image.gif_open(d, caps())? } catch { e => { fail said(e, "gifload_buffer") } }
+    let out: Vec<u8> = Vec.with_capacity<u8>(h.w * h.h * 4 * pages)
+    for i in 0..page + pages {
+        let next = try { image.gif_next(d, mut r)? } catch { e => { fail said(e, "gifload_buffer") } }
+        if next is .None { fail Fault { msg: "gifload_buffer: bad page number" } }
+        if i >= page { out.push_bytes(r.frame().pixels.view_of()) }
+    }
+    from_rgba(move out, h.w, h.w, h.h * pages, h.bands)
+}
+
+/// Decode `pages` pages from `page` on, one above the other.
+pub fn pixels(d: [u8], h: Head, page: u64, pages: u64, shrink: u64) -> Img needs { std.tasks.Tasks } fails { Fault } {
+    match h.kind {
+        .Jpeg => jpeg_pixels(d, shrink, if h.bands == 4 { 3 } else { h.bands })?,
+        .Png => png_pixels(d, h)?,
+        .Webp => webp_pixels(d, h, page, pages)?,
+        .Gif => gif_pixels(d, h, page, pages)?,
+        .Tiff => {
+            let (_, big, wide) = tiff_dirs(d)
+            let parts: Vec<Img> = []
+            for i in page..page + pages {
+                let (p, _) = tiff_page(d, h.at[i], big, wide)?
+                parts.push(tiff_pixels(d, p)?)
+            }
+            stack(move parts)
+        },
+        .Raw => { fail Fault { msg: "raw pixels need no decoder" } },
+    }
+}

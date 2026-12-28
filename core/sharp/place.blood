@@ -1,0 +1,97 @@
+/// The arithmetic of fitting: how far to shrink, where to crop, and where to embed.
+namespace turboimg.sharp
+
+@derive(Copy, Eq)
+pub enum Fit { Crop, Embed, Max, Min, Stretch }
+
+pub fn Fit.parse(name: str) -> Fit {
+    match name {
+        "embed" => .Embed,
+        "max" => .Max,
+        "min" => .Min,
+        "ignore_aspect" => .Stretch,
+        _ => .Crop,
+    }
+}
+
+/// How many input pixels go into one output pixel, across and down. A target below 1 means "pick
+/// one that keeps the shape".
+pub fn fit_shrink(w: u64, h: u64, tw: i64, th: i64, fit: Fit, no_grow: bool, no_shrink: bool) -> (f64, f64) {
+    let hs: f64 = 1.0
+    let vs: f64 = 1.0
+    if tw > 0 && th > 0 {
+        hs = w.to_f64() / tw.to_f64()
+        vs = h.to_f64() / th.to_f64()
+        if fit == .Crop || fit == .Min {
+            hs = std.num.min(hs, vs)
+            vs = hs
+        } else if fit != .Stretch {
+            hs = std.num.max(hs, vs)
+            vs = hs
+        }
+    } else if tw > 0 {
+        hs = w.to_f64() / tw.to_f64()
+        if fit != .Stretch { vs = hs }
+    } else if th > 0 {
+        vs = h.to_f64() / th.to_f64()
+        if fit != .Stretch { hs = vs }
+    }
+    if no_shrink {
+        hs = std.num.min(1.0, hs)
+        vs = std.num.min(1.0, vs)
+    } else if no_grow {
+        hs = std.num.max(1.0, hs)
+        vs = std.num.max(1.0, vs)
+    }
+    (std.num.min(hs, w.to_f64()), std.num.min(vs, h.to_f64()))
+}
+
+/// Corner of an `ow` by `oh` window placed in an `iw` by `ih` picture. Gravity counts clockwise from
+/// north at 1 to north-west at 8, and 0 is the centre.
+pub fn crop_corner(iw: i64, ih: i64, ow: i64, oh: i64, gravity: i64) -> (i64, i64) {
+    corner(iw - ow, ih - oh, 1, gravity)
+}
+
+pub fn embed_corner(iw: i64, ih: i64, ow: i64, oh: i64, gravity: i64) -> (i64, i64) {
+    corner(ow - iw, oh - ih, 0, gravity)
+}
+
+priv fn corner(dx: i64, dy: i64, up: i64, gravity: i64) -> (i64, i64) {
+    let mx = (dx + up) / 2
+    let my = (dy + up) / 2
+    match gravity {
+        1 => (mx, 0),
+        2 => (dx, my),
+        3 => (mx, dy),
+        4 => (0, my),
+        5 => (dx, 0),
+        6 => (dx, dy),
+        7 => (0, dy),
+        8 => (0, 0),
+        _ => (mx, my),
+    }
+}
+
+/// Like [[crop_corner]] with the corner given, held inside the picture.
+pub fn crop_at(iw: i64, ih: i64, ow: i64, oh: i64, x: i64, y: i64) -> (i64, i64) {
+    (std.num.min(x, iw - ow), std.num.min(y, ih - oh))
+}
+
+/// Degrees clockwise, and whether to mirror first, that put an EXIF orientation upright.
+pub fn upright(orientation: i64) -> (i64, bool) {
+    match orientation {
+        6 => (90, false),
+        3 => (180, false),
+        8 => (270, false),
+        2 => (0, true),
+        7 => (270, true),
+        4 => (180, true),
+        5 => (90, true),
+        _ => (0, false),
+    }
+}
+
+pub fn quarter(angle: i64) -> i64 {
+    let a = angle % 360
+    if a < 0 { a + 360 } else { a }
+}

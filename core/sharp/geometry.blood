@@ -200,6 +200,9 @@ priv fn turn_rows<T: std.Copy>(src: [T], sw: u64, sh: u64, bands: u64, right: bo
 
 /// Stack pages on top of each other. Every page has the same size.
 pub fn stack(move pages: Vec<Img>) -> Img {
+    if pages.len() == 1 {
+        return pages.swap_remove(0) ?? Img.of_u8(0, 0, 1, .Bw, [])
+    }
     let h: u64 = 0
     for p in pages { h += p.h }
     let w = pages[0].w

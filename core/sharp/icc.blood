@@ -1,0 +1,182 @@
+/// ICC colour profiles of the matrix kind: three primaries and a tone curve each. That covers sRGB,
+/// Display P3, Adobe RGB, ProPhoto and most camera profiles. Table-based profiles (printers,
+/// mostly) are left alone.
+namespace turboimg.sharp
+
+priv struct Profile { m: [f64; 9], curves: Vec<Vec<f32>>, grey: bool }
+
+priv fn s15(d: [u8], at: u64) -> f64 {
+    let v = be32(d, at).to_i64()
+    (if v >= 2147483648 { v - 4294967296 } else { v }).to_f64() / 65536.0
+}
+
+priv fn icc_tag(d: [u8], name: str) -> Option<[u8]> from { d } {
+    if d.len() < 132 { return .None }
+    let n = std.num.min(be32(d, 128), 200)
+    for i in 0..n {
+        let p = 132 + i * 12
+        if p + 12 > d.len() { return .None }
+        if holds(d, p, name) {
+            let at = be32(d, p + 4)
+            let len = be32(d, p + 8)
+            if at + len > d.len() || len < 12 { return .None }
+            return .Some(d[at..at + len])
+        }
+    }
+    .None
+}
+
+/// A tone curve sampled at 4096 even steps, from encoded value to light.
+priv fn icc_curve(t: [u8]) -> Option<Vec<f32>> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(4096)
+    if holds(t, 0, "curv") {
+        let n = be32(t, 8)
+        if 12 + n * 2 > t.len() { return .None }
+        for i in 0..4096 {
+            let x = i.to_f64() / 4095.0
+            let v = if n == 0 {
+                x
+            } else if n == 1 {
+                x.pow(be16(t, 12).to_f64() / 256.0)
+            } else {
+                let p = x * (n - 1).to_f64()
+                let k = std.num.min(p.to_u64(), n - 2)
+                let a = be16(t, 12 + k * 2).to_f64()
+                let b = be16(t, 14 + k * 2).to_f64()
+                (a + (b - a) * (p - k.to_f64())) / 65535.0
+            }
+            out.push(v.to_f32())
+        }
+        return .Some(move out)
+    }
+    if holds(t, 0, "para") {
+        let kind = be16(t, 8)
+        let need: [u64; 5] = [1, 3, 4, 5, 7]
+        if kind > 4 || 12 + need[kind] * 4 > t.len() { return .None }
+        let v = [0.0f64, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        for i in 0..need[kind] { v[i] = s15(t, 12 + i * 4) }
+        let g = v[0]
+        for i in 0..4096 {
+            let x = i.to_f64() / 4095.0
+            let y = match kind {
+                0 => x.pow(g),
+                1 => if x >= -v[2] / v[1] { (v[1] * x + v[2]).pow(g) } else { 0.0 },
+                2 => if x >= -v[2] / v[1] { (v[1] * x + v[2]).pow(g) + v[3] } else { v[3] },
+                3 => if x >= v[4] { (v[1] * x + v[2]).pow(g) } else { v[3] * x },
+                _ => if x >= v[4] { (v[1] * x + v[2]).pow(g) + v[5] } else { v[3] * x + v[6] },
+            }
+            out.push(std.num.clamp(y, 0.0, 1.0).to_f32())
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+priv fn icc_read(d: [u8]) -> Option<Profile> {
+    if icc_tag(d, "A2B0") is .Some(_) { return .None }
+    if holds(d, 16, "GRAY") {
+        let .Some(t) = icc_tag(d, "kTRC") else { return .None }
+        let .Some(c) = icc_curve(t) else { return .None }
+        return .Some(Profile { m: [0.0; 9], curves: [move c], grey: true })
+    }
+    if !holds(d, 16, "RGB ") { return .None }
+    let p = Profile { m: [0.0; 9], curves: [], grey: false }
+    let points: [str; 3] = ["rXYZ", "gXYZ", "bXYZ"]
+    let tones: [str; 3] = ["rTRC", "gTRC", "bTRC"]
+    for i in 0..3 {
+        let .Some(t) = icc_tag(d, points[i]) else { return .None }
+        if t.len() < 20 { return .None }
+        for k in 0..3 { p.m[k * 3 + i] = s15(t, 8 + k * 4) }
+        let .Some(c) = icc_tag(d, tones[i]) else { return .None }
+        let .Some(v) = icc_curve(c) else { return .None }
+        p.curves.push(move v)
+    }
+    .Some(move p)
+}
+
+priv fn srgb_encode(v: f64) -> f64 {
+    if v <= 0.0 { return 0.0 }
+    if v >= 1.0 { return 1.0 }
+    if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.pow(1.0 / 2.4) - 0.055 }
+}
+
+/// XYZ under D50 to linear sRGB, as the sRGB profile's own primaries give it.
+priv const FROM_D50: [f64; 9] = [
+    3.1341359, -1.6173864, -0.4906620,
+    -0.9787955, 1.9161415, 0.0334540,
+    0.0719554, -0.2289769, 1.4053860,
+]
+
+/// Bring a picture from its embedded profile to sRGB. Profiles this can't read change nothing.
+pub fn icc_to_srgb(move im: Img, icc: [u8]) -> Img needs { std.tasks.Tasks } {
+    let colours = if im.has_alpha() { im.bands - 1 } else { im.bands }
+    if im.fmt != .U8 && im.fmt != .U16 { return im }
+    let .Some(p) = icc_read(icc) else { return im }
+    if p.grey != (colours == 1) || (!p.grey && colours != 3) { return im }
+    let m = [0.0f32; 9]
+    let plain = true
+    if !p.grey {
+        for r in 0..3 {
+            for c in 0..3 {
+                let v = FROM_D50[r * 3] * p.m[c] + FROM_D50[r * 3 + 1] * p.m[3 + c] + FROM_D50[r * 3 + 2] * p.m[6 + c]
+                m[r * 3 + c] = v.to_f32()
+                if (v - (if r == c { 1.0 } else { 0.0 })).abs() > 0.003 { plain = false }
+            }
+        }
+    }
+    // Light back to an encoded value, fine enough that 8-bit steps never merge.
+    let encode: Vec<f32> = Vec.with_capacity<f32>(16385)
+    for i in 0..16385 { encode.push(srgb_encode(i.to_f64() / 16384.0).to_f32()) }
+    for c in p.curves {
+        for i in 0..64 {
+            let k = i * 65
+            if (srgb_encode(c[k].to_f64()) - k.to_f64() / 4095.0).abs() > 0.002 { plain = false }
+        }
+    }
+    if plain { return im }
+    let top: f32 = if im.fmt == .U8 { 255.0 } else { 65535.0 }
+    let w = im.w
+    let h = im.h
+    let n = im.bands
+    let fmt = im.fmt
+    let space = im.space
+    let flat: Vec<f32> = []
+    for c in p.curves { for v in c { flat.push(v) } }
+    let table = flat.view_of()
+    let enc = encode.view_of()
+    let grey = p.grey
+    let f = floats(move im)
+    let step = turboimg.par.chunk_bytes(w * n, h, 16, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut f[..], step) { i, mut band =>
+        let _ = i
+        let q: u64 = 0
+        while q + n <= band.len() {
+            if grey {
+                band[q] = encode_at(enc, curve_at(table, 0, band[q] / top)) * top
+            } else {
+                let r = curve_at(table, 0, band[q] / top)
+                let g = curve_at(table, 1, band[q + 1] / top)
+                let b = curve_at(table, 2, band[q + 2] / top)
+                for k in 0..3 { band[q + k] = encode_at(enc, m[k * 3] * r + m[k * 3 + 1] * g + m[k * 3 + 2] * b) * top }
+            }
+            for k in 0..colours { band[q + k] = (band[q + k] + 0.5).trunc() }
+            q += n
+        }
+    }
+    from_floats(w, h, n, fmt, space, move f)
+}
+
+@inline
+priv fn curve_at(t: [f32], which: u64, v: f32) -> f32 {
+    let p = v * 4095.0
+    let k = std.num.min(p.to_u64(), 4094)
+    let a = t[which * 4096 + k]
+    a + (t[which * 4096 + k + 1] - a) * (p - k.to_f32())
+}
+
+@inline
+priv fn encode_at(t: [f32], v: f32) -> f32 {
+    let c = std.num.clamp(v, 0.0, 1.0) * 16384.0
+    let k = std.num.min(c.to_u64(), 16383)
+    t[k] + (t[k + 1] - t[k]) * (c - k.to_f32())
+}
