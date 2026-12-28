@@ -1,0 +1,66 @@
+/// C entry points of the sharp engine. One call does a whole job; its answer waits in a box until the
+/// caller has copied it out.
+namespace turboimg.exports
+
+/// Kinds of job.
+priv const RUN: u32 = 0
+priv const ABOUT: u32 = 1
+priv const STATS: u32 = 2
+priv const DISTANCE: u32 = 3
+
+priv fn answer(kind: u32, opts: [u8], main: [u8], aux: [u8], table: [u64]) -> turboimg.sharp.Reply needs { std.tasks.Tasks } fails { turboimg.sharp.Fault } {
+    let o = turboimg.sharp.Opts { d: turboimg.sharp.copy_bytes(opts) }
+    if kind == RUN {
+        let j = turboimg.sharp.run(o, main, aux, table)?
+        return turboimg.sharp.save(move j, o)?
+    }
+    let info = if kind == ABOUT {
+        turboimg.sharp.about(o, main, aux, table)?
+    } else if kind == STATS {
+        let input = o.child("input") ?? turboimg.sharp.Opts { d: [] }
+        let (im, _) = turboimg.sharp.extra_input(input, main, aux, table)?
+        let i = turboimg.sharp.Info.new()
+        turboimg.sharp.stats(im, mut i)
+        i
+    } else {
+        turboimg.sharp.distance(o, main, aux, table)?
+    }
+    let (json, blobs) = info.finish()
+    turboimg.sharp.Reply { data: [], json: std.bytes.of_str(json), blobs: move blobs }
+}
+
+/// Run one job. `opts` is the options blob, `main` the bytes of the first input, `aux` those of all
+/// others, `table` three numbers for each input. `out` gets a handle and the sizes of the data, the
+/// JSON and the blobs. A job that fails in an ordinary way still answers OK, with the reason in the JSON.
+@export("ti_sharp_run")
+pub fn ti_sharp_run(kind: u32, opts: [u8], main: [u8], aux: [u8], table: [u64], mut out: [u64]) -> i32 {
+    if kind > DISTANCE || out.len() < 4 { return turboimg.BAD_ARG }
+    let reply = provide { std.tasks.PoolTasks } {
+        try { answer(kind, opts, main, aux, table)? } catch {
+            turboimg.sharp.Fault { msg } => {
+                let i = turboimg.sharp.Info.new()
+                i.text("error", msg)
+                let (json, blobs) = i.finish()
+                turboimg.sharp.Reply { data: [], json: std.bytes.of_str(json), blobs: move blobs }
+            },
+        }
+    }
+    out[1] = reply.data.len()
+    out[2] = reply.json.len()
+    out[3] = reply.blobs.len()
+    match std.hot.try_box_new_shared(move reply) {
+        .Ok(handle) => { out[0] = handle; turboimg.OK },
+        .Err(_) => turboimg.TOO_SMALL,
+    }
+}
+
+/// Copy an answer out and free it. Each buffer must be exactly the size `ti_sharp_run` gave.
+@export("ti_sharp_take")
+pub fn ti_sharp_take(handle: u64, mut data: [u8], mut json: [u8], mut blobs: [u8]) -> i32 {
+    let .Some(r) = std.hot.try_box_into_inner<turboimg.sharp.Reply>(handle) else { return turboimg.BAD_ARG }
+    if data.len() != r.data.len() || json.len() != r.json.len() || blobs.len() != r.blobs.len() { return turboimg.BAD_ARG }
+    let _ = std.slice.copy_bytes(mut data, r.data.view_of())
+    let _ = std.slice.copy_bytes(mut json, r.json.view_of())
+    let _ = std.slice.copy_bytes(mut blobs, r.blobs.view_of())
+    turboimg.OK
+}

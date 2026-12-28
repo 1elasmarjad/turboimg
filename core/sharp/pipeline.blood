@@ -11,6 +11,8 @@ pub struct Job {
     pub page_h: u64,
     pub premultiplied: bool,
     pub info: Info,
+    /// The profile the caller asked to convert to, if any.
+    pub icc_out: Vec<u8>,
     /// The size the caller ends up with; sharp reports it even where it differs from the picture.
     pub w: i64,
     pub h: i64,
@@ -135,6 +137,7 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.task
         head: move l.head,
         premultiplied: false,
         info: move info,
+        icc_out: [],
         w: tw,
         h: th,
     }
@@ -228,7 +231,8 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.task
         }
         j.im = join_bands(move j.im, move b, space)
     }
-    j = fit_canvas(move j, o, fit, if pages > 1 { page_to } else { j.im.h }, shrink)?
+    let high = if pages > 1 { page_to } else { j.im.h }
+    j = fit_canvas(move j, o, fit, high, shrink)?
     if free != 0.0 {
         one_page(pages, "Rotate")?
         j.im = rotate_free(move j.im, free, ink_of(o, "rotationBackground").view_of(), j.premultiplied)?

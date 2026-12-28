@@ -3,7 +3,7 @@
 /// mostly) are left alone.
 namespace turboimg.sharp
 
-priv struct Profile { m: [f64; 9], curves: Vec<Vec<f32>>, grey: bool }
+pub struct Profile { m: [f64; 9], curves: Vec<Vec<f32>>, grey: bool }
 
 priv fn s15(d: [u8], at: u64) -> f64 {
     let v = be32(d, at).to_i64()
@@ -72,7 +72,7 @@ priv fn icc_curve(t: [u8]) -> Option<Vec<f32>> {
     .None
 }
 
-priv fn icc_read(d: [u8]) -> Option<Profile> {
+pub fn icc_read(d: [u8]) -> Option<Profile> {
     if icc_tag(d, "A2B0") is .Some(_) { return .None }
     if holds(d, 16, "GRAY") {
         let .Some(t) = icc_tag(d, "kTRC") else { return .None }
@@ -94,7 +94,7 @@ priv fn icc_read(d: [u8]) -> Option<Profile> {
     .Some(move p)
 }
 
-priv fn srgb_encode(v: f64) -> f64 {
+pub fn srgb_encode(v: f64) -> f64 {
     if v <= 0.0 { return 0.0 }
     if v >= 1.0 { return 1.0 }
     if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.pow(1.0 / 2.4) - 0.055 }
@@ -167,7 +167,7 @@ pub fn icc_to_srgb(move im: Img, icc: [u8]) -> Img needs { std.tasks.Tasks } {
 }
 
 @inline
-priv fn curve_at(t: [f32], which: u64, v: f32) -> f32 {
+pub fn curve_at(t: [f32], which: u64, v: f32) -> f32 {
     let p = v * 4095.0
     let k = std.num.min(p.to_u64(), 4094)
     let a = t[which * 4096 + k]
@@ -175,7 +175,7 @@ priv fn curve_at(t: [f32], which: u64, v: f32) -> f32 {
 }
 
 @inline
-priv fn encode_at(t: [f32], v: f32) -> f32 {
+pub fn encode_at(t: [f32], v: f32) -> f32 {
     let c = std.num.clamp(v, 0.0, 1.0) * 16384.0
     let k = std.num.min(c.to_u64(), 16383)
     t[k] + (t[k + 1] - t[k]) * (c - k.to_f32())

@@ -1,0 +1,98 @@
+/// What `metadata()` reports: the header of one input, with no pixel decoded.
+namespace turboimg.sharp
+
+pub fn about(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Info fails { Fault } {
+    let input = o.child("input") ?? Opts { d: [] }
+    let l = look(input, main, aux, table)?
+    let h = l.head
+    let i = Info.new()
+    let kind = h.kind.nick()
+    i.text("format", kind)
+    if kind != "raw" { i.text("mediaType", "image/$kind") }
+    if !input.has("file") && !input.has("createChannels") { i.int("size", input_bytes(input.int("slot", 0).to_u64(), main, aux, table).len().to_i64()) }
+    let height = l.height().to_i64()
+    i.int("width", h.w.to_i64())
+    i.int("height", height)
+    i.text("space", h.space.nick())
+    i.int("channels", h.bands.to_i64())
+    i.text("depth", h.fmt.nick())
+    if h.xres > 1.0 { i.int("density", (h.xres * 25.4).round().to_i64()) }
+    if h.chroma.len() > 0 { i.text("chromaSubsampling", h.chroma) }
+    i.flag("isProgressive", h.interlaced)
+    i.flag("isPalette", h.palette)
+    if h.bits > 0 { i.int("bitsPerSample", h.bits.to_i64()) }
+    if h.pages > 0 { i.int("pages", h.pages.to_i64()) }
+    if l.pages > 1 { i.int("pageHeight", h.h.to_i64()) }
+    if h.loops >= 0 { i.int("loop", h.loops) }
+    if h.delay.len() > 0 {
+        let s: str = "["
+        for k in 0..h.delay.len() {
+            if k > 0 { s.push(",") }
+            std.text.push_i64(mut s, h.delay[k])
+        }
+        s.push("]")
+        i.raw("delay", s)
+    }
+    if h.unit.len() > 0 { i.text("resolutionUnit", if h.unit == "in" { "inch" } else { h.unit }) }
+    if h.subifds > 0 { i.int("subifds", h.subifds.to_i64()) }
+    if h.background.len() > 0 {
+        let b = Info.new()
+        if h.background.len() >= 3 {
+            b.num("r", h.background[0])
+            b.num("g", h.background[1])
+            b.num("b", h.background[2])
+        } else {
+            b.num("gray", (h.background[0] * 100.0 / 255.0).round())
+        }
+        i.raw("background", b.finish().0)
+    }
+    i.flag("hasProfile", h.icc.len() > 0)
+    i.flag("hasAlpha", h.bands == 2 || (h.bands == 4 && h.space != .Cmyk) || h.bands > 4)
+    if h.orientation > 0 { i.int("orientation", h.orientation) }
+    let turned = Info.new()
+    turned.int("width", if h.orientation >= 5 { height } else { h.w.to_i64() })
+    turned.int("height", if h.orientation >= 5 { h.w.to_i64() } else { height })
+    i.raw("autoOrient", turned.finish().0)
+    if h.exif.len() > 0 { i.blob("exif", h.exif.view_of()) }
+    if h.icc.len() > 0 { i.blob("icc", h.icc.view_of()) }
+    if h.iptc.len() > 0 { i.blob("iptc", h.iptc.view_of()) }
+    if h.xmp.len() > 0 {
+        let text = std.text.from_utf8_slice(h.xmp.view_of()) ?? ""
+        if text.len() > 0 { i.text("xmpAsString", text) }
+        i.blob("xmp", h.xmp.view_of())
+    }
+    if h.photoshop.len() > 0 { i.blob("tifftagPhotoshop", h.photoshop.view_of()) }
+    if h.comments.len() > 0 {
+        let s: str = "["
+        for k in 0..h.comments.len() {
+            let c = Info.new()
+            c.text("keyword", h.comments[k].0)
+            c.text("text", h.comments[k].1)
+            if k > 0 { s.push(",") }
+            s.push(c.finish().0)
+        }
+        s.push("]")
+        i.raw("comments", s)
+    }
+    i
+}
+
+/// The largest colour difference between two files, for sharp's own test suite.
+pub fn distance(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Info needs { std.tasks.Tasks } fails { Fault } {
+    let both = o.children("pair")
+    if both.len() != 2 { fail Fault { msg: "two files are needed" } }
+    let pics: Vec<Img> = []
+    for i in 0..2 {
+        let at = both[i].int("slot", 0).to_u64()
+        if at * 3 < table.len() && table[at * 3] != INPUT_OK { fail Fault { msg: "Input file ${i + 1} is of an unsupported image format" } }
+        let (im, _) = try { extra_input(both[i], main, aux, table)? } catch { Fault { msg: _ } => { fail Fault { msg: "Input file ${i + 1} is of an unsupported image format" } } }
+        pics.push(move im)
+    }
+    let b = pics.pop() ?? Img.of_u8(0, 0, 1, .Bw, [])
+    let a = pics.pop() ?? Img.of_u8(0, 0, 1, .Bw, [])
+    if a.bands != b.bands { fail Fault { msg: "mismatchedBands" } }
+    if a.w != b.w || a.h != b.h { fail Fault { msg: "mismatchedDimensions" } }
+    let i = Info.new()
+    i.num("distance", furthest(move a, move b))
+    i
+}

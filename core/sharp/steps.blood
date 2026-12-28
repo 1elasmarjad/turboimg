@@ -147,6 +147,7 @@ pub fn finish(move j: Job, o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job 
     if j.im.space.is16() { j.im = cast(move j.im, .U16) }
     let space = Space.parse(o.text("colourspace", "srgb")) ?? .Srgb
     if j.im.space != space { j.im = convert(move j.im, space) }
+    j = to_profile(move j, o, main, aux, table)?
     let pick = o.int("extractChannel", -1)
     if pick > -1 {
         let n = j.im.bands.to_i64()

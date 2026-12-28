@@ -1,0 +1,45 @@
+{
+  "name": "turboimg",
+  "description": "Fast image processing for Node.js with the API of sharp, on an engine written in Blood",
+  "version": "0.1.0",
+  "sharpVersion": "0.35.6",
+  "license": "Apache-2.0",
+  "type": "commonjs",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.mts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.mts",
+        "default": "./dist/index.mjs"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    }
+  },
+  "sideEffects": true,
+  "files": [
+    "dist",
+    "build/turboimg.node",
+    "build/libturboimg.*",
+    "lib/index.d.ts",
+    "NOTICE.md"
+  ],
+  "scripts": {
+    "build": "../../tools/dev.sh node-build"
+  },
+  "dependencies": {
+    "@img/colour": "^1.1.0",
+    "detect-libc": "^2.1.2",
+    "semver": "^7.8.6"
+  },
+  "engines": {
+    "node": ">=20.9.0"
+  },
+  "config": {
+    "libvips": ">=8.18.8"
+  }
+}

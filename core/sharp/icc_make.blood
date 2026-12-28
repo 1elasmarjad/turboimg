@@ -1,0 +1,151 @@
+/// Writing ICC profiles, and converting a finished picture to one.
+namespace turboimg.sharp
+
+priv const SRGB_D50: [f64; 9] = [0.43607, 0.38515, 0.14307, 0.22249, 0.71687, 0.06061, 0.01392, 0.09708, 0.71410]
+priv const P3_D50: [f64; 9] = [0.51512, 0.29198, 0.15710, 0.24120, 0.69225, 0.06657, -0.00105, 0.04189, 0.78407]
+
+priv fn fixed(mut out: Vec<u8>, v: f64) {
+    let n = (v * 65536.0).round().to_i64()
+    wr32(mut out, (if n < 0 { n + 4294967296 } else { n }).to_u64(), true)
+}
+
+/// Unicode text the way version 4 profiles hold it.
+priv fn words(text: str) -> Vec<u8> {
+    let out: Vec<u8> = copy_bytes(b"mluc\0\0\0\0\0\0\0\x01\0\0\0\x0cenUS")
+    wr32(mut out, text.len() * 2, true)
+    wr32(mut out, 28, true)
+    for b in std.bytes.of_str(text) { out.push(0); out.push(b) }
+    while out.len() % 4 != 0 { out.push(0) }
+    out
+}
+
+priv fn xyz(x: f64, y: f64, z: f64) -> Vec<u8> {
+    let out: Vec<u8> = copy_bytes(b"XYZ \0\0\0\0")
+    for v in [x, y, z] { fixed(mut out, v) }
+    out
+}
+
+/// A display profile with sRGB's tone curve and the given primaries.
+priv fn profile_of(name: str, m: [f64; 9]) -> Vec<u8> {
+    let curve: Vec<u8> = copy_bytes(b"para\0\0\0\0\0\x03\0\0")
+    for v in [2.4f64, 0.947867, 0.052133, 0.077399, 0.04045] { fixed(mut curve, v) }
+    let parts: Vec<Vec<u8>> = [
+        words(name), words("CC0"), xyz(0.9642, 1.0, 0.8249), xyz(m[0], m[3], m[6]), xyz(m[1], m[4], m[7]),
+        xyz(m[2], m[5], m[8]), move curve,
+    ]
+    let tags: [(str, u64); 9] = [
+        ("desc", 0u64), ("cprt", 1u64), ("wtpt", 2u64), ("rXYZ", 3u64), ("gXYZ", 4u64), ("bXYZ", 5u64), ("rTRC", 6u64), ("gTRC", 6u64), ("bTRC", 6u64),
+    ]
+    let table: Vec<u8> = []
+    wr32(mut table, 9, true)
+    let start = 132 + 9 * 12
+    let at: Vec<u64> = []
+    let body: Vec<u8> = []
+    for p in parts {
+        at.push(start + body.len())
+        body.push_bytes(p.view_of())
+    }
+    for (tag, i) in tags {
+        table.push_bytes(std.bytes.of_str(tag).view_of())
+        wr32(mut table, at[i], true)
+        wr32(mut table, parts[i].len(), true)
+    }
+    let out: Vec<u8> = []
+    wr32(mut out, start + body.len(), true)
+    out.push_bytes(b"\0\0\0\0\x04\x20\0\0mntrRGB XYZ \x07\xe6\0\x01\0\x01\0\0\0\0\0\0acsp")
+    while out.len() < 68 { out.push(0) }
+    fixed(mut out, 0.9642)
+    fixed(mut out, 1.0)
+    fixed(mut out, 0.8249)
+    while out.len() < 128 { out.push(0) }
+    out.push_bytes(table.view_of())
+    out.push_bytes(body.view_of())
+    out
+}
+
+priv fn inverse(m: [f64; 9]) -> [f64; 9] {
+    let a = m[4] * m[8] - m[5] * m[7]
+    let b = m[5] * m[6] - m[3] * m[8]
+    let c = m[3] * m[7] - m[4] * m[6]
+    let d = m[0] * a + m[1] * b + m[2] * c
+    let k = if d.abs() < 1.0e-12 { 0.0 } else { 1.0 / d }
+    [
+        a * k, (m[2] * m[7] - m[1] * m[8]) * k, (m[1] * m[5] - m[2] * m[4]) * k,
+        b * k, (m[0] * m[8] - m[2] * m[6]) * k, (m[2] * m[3] - m[0] * m[5]) * k,
+        c * k, (m[1] * m[6] - m[0] * m[7]) * k, (m[0] * m[4] - m[1] * m[3]) * k,
+    ]
+}
+
+/// Convert to the profile `withIccProfile` names, and remember its bytes for the file.
+pub fn to_profile(move j: Job, o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.tasks.Tasks } fails { Fault } {
+    let name = o.text("withIccProfile", "")
+    if name.len() == 0 { return j }
+    if name == "cmyk" { j.im = convert(move j.im, .Cmyk); return j }
+    let icc = if name == "srgb" {
+        profile_of("sRGB", SRGB_D50)
+    } else if name == "p3" {
+        profile_of("sP3C", P3_D50)
+    } else {
+        copy_bytes(input_bytes(o.int("iccSlot", 0).to_u64(), main, aux, table))
+    }
+    if name == "srgb" { j.icc_out = move icc; return j }
+    let .Some(p) = icc_read(icc.view_of()) else { fail Fault { msg: "icc_transform: unable to load target profile" } }
+    j.icc_out = move icc
+    let colours = if j.im.has_alpha() { j.im.bands - 1 } else { j.im.bands }
+    if p.grey || colours != 3 { return j }
+    j.im = from_srgb(move j.im, p)
+    j
+}
+
+priv fn from_srgb(move im: Img, p: Profile) -> Img needs { std.tasks.Tasks } {
+    let back = inverse(p.m)
+    let m = [0.0f32; 9]
+    for r in 0..3 {
+        for c in 0..3 {
+            let v: f64 = 0.0
+            for k in 0..3 { v += back[r * 3 + k] * SRGB_D50[k * 3 + c] }
+            m[r * 3 + c] = v.to_f32()
+        }
+    }
+    let light: Vec<f32> = []
+    for i in 0..4096 {
+        let x = i.to_f64() / 4095.0
+        light.push((if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) }).to_f32())
+    }
+    // Each curve turned round: from light to encoded value.
+    let enc: Vec<f32> = Vec.with_capacity<f32>(16385 * 3)
+    for c in p.curves {
+        let k: u64 = 0
+        for i in 0..16385 {
+            let y = i.to_f32() / 16384.0
+            while k < 4094 && c[k + 1] < y { k += 1 }
+            let span = c[k + 1] - c[k]
+            enc.push((k.to_f32() + (if span > 0.0 { std.num.clamp((y - c[k]) / span, 0.0, 1.0) } else { 0.0 })) / 4095.0)
+        }
+    }
+    let top: f32 = if im.fmt == .U8 { 255.0 } else { 65535.0 }
+    let w = im.w
+    let h = im.h
+    let n = im.bands
+    let fmt = im.fmt
+    let space = im.space
+    let l = light.view_of()
+    let e = enc.view_of()
+    let f = floats(move im)
+    let step = turboimg.par.chunk_bytes(w * n, h, 16, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut f[..], step) { i, mut band =>
+        let _ = i
+        let q: u64 = 0
+        while q + n <= band.len() {
+            let r = curve_at(l, 0, band[q] / top)
+            let g = curve_at(l, 0, band[q + 1] / top)
+            let b = curve_at(l, 0, band[q + 2] / top)
+            for k in 0..3 {
+                let v = encode_at(e[k * 16385..], m[k * 3] * r + m[k * 3 + 1] * g + m[k * 3 + 2] * b) * top
+                band[q + k] = (v + 0.5).trunc()
+            }
+            q += n
+        }
+    }
+    from_floats(w, h, n, fmt, space, move f)
+}

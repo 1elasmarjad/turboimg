@@ -1,0 +1,215 @@
+/// PNG files. Filtering, packing and compression are the shared PNG and DEFLATE codecs; this file
+/// arranges samples and chunks the way libvips does.
+namespace turboimg.sharp
+
+pub struct PngHow {
+    pub level: i32,
+    pub adaptive: bool,
+    pub interlace: bool,
+    pub palette: bool,
+    pub bits: u64,
+    pub quality: f64,
+    pub effort: u64,
+    pub dither: f64,
+}
+
+priv fn put_be32(mut out: Vec<u8>, v: u64) { wr32(mut out, v, true) }
+
+pub fn png_chunk(mut out: Vec<u8>, kind: [u8], body: [u8]) {
+    put_be32(mut out, body.len())
+    let at = out.len()
+    out.push_bytes(kind)
+    out.push_bytes(body)
+    let crc = std.hash.crc32(out[at..])
+    put_be32(mut out, crc.to_u64())
+}
+
+/// Compress `src` as a zlib stream, inside a chunk named by `prefix` if there is one.
+pub fn zipped(src: [u8], level: i32, prefix: [u8]) -> Vec<u8> needs { std.tasks.Tasks } {
+    let room = src.len() + src.len() / 512 + 4096 + (src.len() / 100000 + 1) * 1024
+    let out: Vec<u8> = Vec.with_capacity_u8(room)
+    let _ = out.write_zeroed_u8(room) { mut o => turboimg.deflate.write_zlib(src, 0, level, 0, prefix, mut o) }
+    out
+}
+
+/// Scanlines for one run of rows: each a filter byte and its samples. `row` gives sample bytes.
+priv fn scanlines(data: [u8], row: u64, h: u64, bpp: u64, adaptive: bool) -> Vec<u8> needs { std.tasks.Tasks } {
+    let line = row + 1
+    let out: Vec<u8> = Vec.filled(line * h, 0)
+    if row == 0 { return out }
+    let step = turboimg.par.chunk_bytes(line, h, if adaptive { 4 } else { 1 }, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        let first = i * step / line
+        if !adaptive {
+            for y in 0..band.len() / line {
+                let _ = std.slice.copy_bytes(mut band[y * line + 1..(y + 1) * line], data[(first + y) * row..(first + y + 1) * row])
+            }
+            return
+        }
+        let pad = turboimg.png.PAD
+        let cur: Vec<u8> = Vec.filled(pad + row + 64, 0)
+        let prev: Vec<u8> = Vec.filled(pad + row + 64, 0)
+        if first > 0 { let _ = std.slice.copy_bytes(mut prev[pad..pad + row], data[(first - 1) * row..first * row]) }
+        for y in 0..band.len() / line {
+            let _ = std.slice.copy_bytes(mut cur[pad..pad + row], data[(first + y) * row..(first + y + 1) * row])
+            let f = turboimg.png.choose_filter(cur.view_of(), prev.view_of(), row, bpp)
+            band[y * line] = f
+            let tmp: Vec<u8> = Vec.filled(row + 64, 0)
+            turboimg.png.apply_filter(cur.view_of(), prev.view_of(), row, bpp, f, mut tmp[..])
+            let _ = std.slice.copy_bytes(mut band[y * line + 1..(y + 1) * line], tmp[0..row])
+            let t = move prev
+            prev = move cur
+            cur = move t
+        }
+    }
+    out
+}
+
+/// Pack indices or grey levels of fewer than 8 bits, first pixel in the high bits.
+pub fn pack_low(src: [u8], w: u64, h: u64, bits: u64) -> Vec<u8> {
+    let row = (w * bits + 7) / 8
+    let out: Vec<u8> = Vec.filled(row * h, 0)
+    for y in 0..h {
+        for x in 0..w {
+            let at = x * bits
+            out[y * row + at / 8] |= src[y * w + x] << (8 - bits - at % 8).to_u8()
+        }
+    }
+    out
+}
+
+/// Samples as the file stores them: bytes as they are, wider ones high byte first.
+priv fn sample_bytes(move im: Img) -> Vec<u8> needs { std.tasks.Tasks } {
+    if im.is8() { return move im.b }
+    let src = im.f.view_of()
+    let out: Vec<u8> = Vec.filled(src.len() * 2, 0)
+    let step = turboimg.par.chunk_bytes(1024, src.len() / 512 + 1, 4, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        for k in 0..band.len() / 2 {
+            let v = src[i * step / 2 + k].to_u32()
+            band[k * 2] = ((v >> 8) & 255).to_u8()
+            band[k * 2 + 1] = (v & 255).to_u8()
+        }
+    }
+    out
+}
+
+priv const PASSES: [[u64; 4]; 7] = [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]]
+
+pub fn write_png(move im: Img, how: PngHow, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks } {
+    let w = im.w
+    let h = im.h
+    let bands = im.bands
+    let wide = !im.is8()
+    let bits: u64 = if wide { 16 } else { 8 }
+    let colour: u64 = match bands { 1 => 0, 2 => 4, 3 => 2, _ => 6 }
+    let table: Vec<[u8; 4]> = []
+    let data: Vec<u8> = []
+    if how.palette && !wide {
+        bits = how.bits
+        colour = 3
+        let px = to_rgba(move im)
+        let p = make_palette(px.view_of(), 1u64 << bits, how.quality, how.effort)
+        data = remap_to(px.view_of(), w, p, how.dither)
+        table = move p.rgba
+        bands = 1
+    } else {
+        if how.bits < 8 && bands == 1 && !wide {
+            bits = how.bits
+            for i in 0..im.b.len() { im.b[i] = im.b[i] >> (8 - bits).to_u8() }
+        }
+        data = sample_bytes(move im)
+    }
+    let out: Vec<u8> = copy_bytes(b"\x89PNG\r\n\x1a\n")
+    let ihdr: Vec<u8> = []
+    put_be32(mut ihdr, w)
+    put_be32(mut ihdr, h)
+    ihdr.push(bits.to_u8())
+    ihdr.push(colour.to_u8())
+    ihdr.push(0)
+    ihdr.push(0)
+    ihdr.push(if how.interlace { 1 } else { 0 })
+    png_chunk(mut out, b"IHDR", ihdr.view_of())
+    if keep.icc.len() > 0 {
+        let body: Vec<u8> = copy_bytes(b"icc\0\0")
+        body.push_bytes(zipped(keep.icc.view_of(), 6, []).view_of())
+        png_chunk(mut out, b"iCCP", body.view_of())
+    }
+    if table.len() > 0 {
+        let plte: Vec<u8> = []
+        let trns: Vec<u8> = []
+        let last: u64 = 0
+        for i in 0..table.len() {
+            plte.push(table[i][0])
+            plte.push(table[i][1])
+            plte.push(table[i][2])
+            trns.push(table[i][3])
+            if table[i][3] != 255 { last = i + 1 }
+        }
+        png_chunk(mut out, b"PLTE", plte.view_of())
+        if last > 0 { png_chunk(mut out, b"tRNS", trns[0..last]) }
+    }
+    let phys: Vec<u8> = []
+    put_be32(mut phys, round_even(keep.xres * 1000.0).to_u64())
+    put_be32(mut phys, round_even(keep.yres * 1000.0).to_u64())
+    phys.push(1)
+    png_chunk(mut out, b"pHYs", phys.view_of())
+    if keep.exif.len() > 6 { png_chunk(mut out, b"eXIf", keep.exif[6..]) }
+    if keep.xmp.len() > 0 {
+        let body: Vec<u8> = copy_bytes(b"XML:com.adobe.xmp\0\0\0\0\0")
+        body.push_bytes(keep.xmp.view_of())
+        png_chunk(mut out, b"iTXt", body.view_of())
+    }
+    let unit = bands * (if bits == 16 { 2 } else { 1 })
+    let bpp = std.num.max(1, unit * std.num.min(bits, 8) / 8)
+    // Low-colour pictures compress better unfiltered.
+    let filtered = how.adaptive && table.len() == 0
+    let lines: Vec<u8> = []
+    if how.interlace {
+        for p in PASSES {
+            let pw = if w > p[0] { (w - p[0] + p[2] - 1) / p[2] } else { 0 }
+            let ph = if h > p[1] { (h - p[1] + p[3] - 1) / p[3] } else { 0 }
+            if pw == 0 || ph == 0 { continue }
+            let some: Vec<u8> = Vec.with_capacity<u8>(pw * ph * unit)
+            for y in 0..ph {
+                for x in 0..pw {
+                    let at = ((p[1] + y * p[3]) * w + p[0] + x * p[2]) * unit
+                    some.push_bytes(data[at..at + unit])
+                }
+            }
+            if bits < 8 { some = pack_low(some.view_of(), pw, ph, bits) }
+            lines.push_bytes(scanlines(some.view_of(), some.len() / ph, ph, bpp, filtered).view_of())
+        }
+    } else {
+        if bits < 8 { data = pack_low(data.view_of(), w, h, bits) }
+        lines = scanlines(data.view_of(), data.len() / h, h, bpp, filtered)
+    }
+    out.push_bytes(zipped(lines.view_of(), how.level, b"IDAT").view_of())
+    png_chunk(mut out, b"IEND", [])
+    out
+}
+
+pub fn save_png(move im: Img, o: Opts, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks } fails { Fault } {
+    let bits = if im.space.is16() { 16 } else { o.int("pngBitdepth", 8).to_u64() }
+    let how = PngHow {
+        level: o.int("pngCompressionLevel", 6).to_i32(),
+        adaptive: o.on("pngAdaptiveFiltering", false),
+        interlace: o.on("pngProgressive", false),
+        palette: bits <= 8 && (o.on("pngPalette", false) || (bits < 8 && im.bands > 2)),
+        bits: std.num.min(bits, 8),
+        quality: o.num("pngQuality", 100.0),
+        effort: o.int("pngEffort", 7).to_u64(),
+        dither: o.num("pngDither", 1.0),
+    }
+    write_png(settle_for(move im, bits > 8, 4), how, keep)
+}
+
+/// Bring a picture to plain grey or RGB, 16-bit or 8-bit, with at most `most` bands.
+pub fn settle_for(move im: Img, wide: bool, most: u64) -> Img needs { std.tasks.Tasks } {
+    let grey = im.bands < 3
+    let goal: Space = if wide { if grey { .Grey16 } else { .Rgb16 } } else { if grey { .Bw } else { .Srgb } }
+    if im.space != goal && im.space != .Multi && !(im.space == .Rgb && !wide) { im = convert(move im, goal) }
+    if wide { im = cast(move im, .U16) } else { im = shift_to_8(move im) }
+    if im.bands > most { im = take_bands(im, 0, most, goal) }
+    im
+}

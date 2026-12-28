@@ -2,7 +2,7 @@
 namespace turboimg.sharp
 
 /// What goes back to JavaScript: the file, a JSON object, and any binary fields it points to.
-pub struct Reply { pub data: Vec<u8>, pub json: str, pub blobs: Vec<u8> }
+pub struct Reply { pub data: Vec<u8>, pub json: Vec<u8>, pub blobs: Vec<u8> }
 
 /// The metadata a writer may store. Fields the caller did not ask to keep are empty.
 pub struct Keep {
@@ -27,7 +27,7 @@ priv const KEEP_ICC: i64 = 8
 
 priv fn ends(name: str, tails: Vec<str>) -> bool {
     for t in tails {
-        if name.ends_with(t) || name.ends_with(t.to_upper()) { return true }
+        if name.ends_with(t) || name.ends_with(std.text.ascii_upper_str(t)) { return true }
     }
     false
 }
@@ -65,14 +65,14 @@ priv fn pick_format(o: Opts, from: Kind) -> str fails { Fault } {
     fail Fault { msg: "Unsupported output format $file" }
 }
 
-priv fn gather(o: Opts, j: Job) -> Keep {
+priv fn keepsakes(o: Opts, j: Job) -> Keep {
     let flags = o.int("keepMetadata", 0)
     let input = o.child("input") ?? Opts { d: [] }
     let density = o.num("withMetadataDensity", 0.0)
     let k = Keep {
         xres: if density > 0.0 { density / 25.4 } else { j.head.xres },
         yres: if density > 0.0 { density / 25.4 } else { j.head.yres },
-        unit: j.head.unit,
+        unit: j.head.unit.clone(),
         orientation: if input.on("autoOrient", false) { 0 } else { j.head.orientation },
         icc: [],
         exif: [],
@@ -110,12 +110,7 @@ priv fn gather(o: Opts, j: Job) -> Keep {
 
 /// The profile to embed: the caller's choice, or the input's when it is being kept.
 priv fn profile_for(o: Opts, j: Job) -> Vec<u8> {
-    let name = o.text("withIccProfile", "")
-    if name.len() > 0 {
-        let own = o.child("iccBytes")
-        if own is .Some(_) { return [] }
-        return builtin_profile(name, j.im.bands < 3)
-    }
+    if o.text("withIccProfile", "").len() > 0 { return j.icc_out.clone() }
     j.head.icc.clone()
 }
 
@@ -145,11 +140,18 @@ priv fn too_big(j: Job, most: u64, name: str) fails { Fault } {
 
 pub fn save(move j: Job, o: Opts) -> Reply needs { std.tasks.Tasks } fails { Fault } {
     let format = pick_format(o, j.head.kind)?
-    let keep = gather(o, j)
+    let keep = keepsakes(o, j)
     let w = j.im.w
     let h = j.im.h
     let bands = j.im.bands
     let alpha = j.im.has_alpha()
+    match format {
+        "jpeg" => { too_big(j, 65535, "JPEG")? },
+        "webp" => { too_big(j, 16383, "WebP")? },
+        "gif" => { too_big(j, 65535, "GIF")? },
+        "tiff" => { if o.text("tiffCompression", "jpeg") == "jpeg" { too_big(j, 65535, "JPEG")? } },
+        _ => {},
+    }
     let info = move j.info
     info.text("format", format)
     info.int("width", w.to_i64())
@@ -158,12 +160,6 @@ pub fn save(move j: Job, o: Opts) -> Reply needs { std.tasks.Tasks } fails { Fau
     if j.pages > 1 {
         info.int("pageHeight", j.page_h.to_i64())
         info.int("pages", j.pages.to_i64())
-    }
-    match format {
-        "jpeg" => { too_big(j, 65535, "JPEG")? },
-        "webp" => { too_big(j, 16383, "WebP")? },
-        "gif" => { too_big(j, 65535, "GIF")? },
-        _ => {},
     }
     let data: Vec<u8> = []
     if format == "raw" {
@@ -186,7 +182,6 @@ pub fn save(move j: Job, o: Opts) -> Reply needs { std.tasks.Tasks } fails { Fau
         data = save_gif(move j.im, o, keep)?
     } else {
         if o.text("tiffCompression", "jpeg") == "jpeg" {
-            too_big(j, 65535, "JPEG")?
             bands = std.num.min(bands, 3)
             alpha = false
         }
@@ -196,5 +191,5 @@ pub fn save(move j: Job, o: Opts) -> Reply needs { std.tasks.Tasks } fails { Fau
     info.flag("hasAlpha", alpha)
     info.int("size", data.len().to_i64())
     let (json, blobs) = info.finish()
-    Reply { data: move data, json: move json, blobs: move blobs }
+    Reply { data: move data, json: std.bytes.of_str(json), blobs: move blobs }
 }
