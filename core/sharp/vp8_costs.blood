@@ -3,10 +3,13 @@ namespace turboimg.sharp
 
 /// Cost tables for one set of probabilities, in 1/256 bit.
 pub struct VCosts {
-    /// By type, band, context: end of block, "not the end", then one per class of level.
-    pub t: Vec<[i32; 13]>,
+    /// By type, band, context: cost of ending the block here, and of "not the end".
+    pub stop: [[i32; 2]; 128],
+    /// The same rows: cost of each level up to 67 without its sign and extra bits. Rows that follow a
+    /// level include "not the end", for there it must be said.
+    pub level: [[i32; 68]; 128],
     /// Sign and extra bits of each level.
-    pub fixed: Vec<i32>,
+    pub fixed: [i32; 2048],
     /// Cost of each 4x4 mode, by mode above and to the left.
     pub modes: Vec<[i32; 10]>,
     pub bit: Vec<i32>,
@@ -43,7 +46,8 @@ pub fn VCosts.new(probs: [u8]) -> VCosts {
     let bit: Vec<i32> = [2048]
     for p in 1..257 { bit.push((-256.0 * (p.to_f64() / 256.0).log2()).round().to_i32()) }
     let b = bit.view_of()
-    let t: Vec<[i32; 13]> = Vec.filled(96, [0i32; 13])
+    let stop = [[0i32; 2]; 128]
+    let level = [[0i32; 68]; 128]
     for i in 0..96 {
         let p = probs[i * 11..i * 11 + 11]
         let c = [0i32; 13]
@@ -65,12 +69,13 @@ pub fn VCosts.new(probs: [u8]) -> VCosts {
         c[10] = big + bit_cost(b, false, p[8]) + bit_cost(b, true, p[9])
         c[11] = big + bit_cost(b, true, p[8]) + bit_cost(b, false, p[10])
         c[12] = big + bit_cost(b, true, p[8]) + bit_cost(b, true, p[10])
-        t[i] = c
+        stop[i] = [c[0], c[1]]
+        for v in 0..68 { level[i][v] = c[2 + level_class(v)] + (if i % 3 > 0 { c[1] } else { 0 }) }
     }
-    let fixed: Vec<i32> = [0]
+    let fixed = [0i32; 2048]
     for v in 1..2048u64 {
         let sign: i32 = 256
-        fixed.push(sign + match level_class(v) {
+        fixed[v] = sign + match level_class(v) {
             5 => bit_cost(b, v == 6, 159),
             6 => bit_cost(b, v >= 9, 165) + bit_cost(b, v % 2 == 0, 145),
             7 => extra_bits(b, v - 11, CAT3),
@@ -78,7 +83,7 @@ pub fn VCosts.new(probs: [u8]) -> VCosts {
             9 => extra_bits(b, v - 35, CAT5),
             10 => extra_bits(b, v - 67, CAT6),
             _ => 0,
-        })
+        }
     }
     let modes: Vec<[i32; 10]> = []
     for i in 0..100 {
@@ -93,7 +98,7 @@ pub fn VCosts.new(probs: [u8]) -> VCosts {
         }
         modes.push(m)
     }
-    VCosts { t: move t, fixed: move fixed, modes: move modes, bit: move bit }
+    VCosts { stop, level, fixed, modes: move modes, bit: move bit }
 }
 
 /// The branches that spell a 4x4 mode: which probability, and which way.
@@ -116,27 +121,60 @@ pub fn mode_path(mode: u64) -> (u64, [(u64, bool); 7]) {
     }
 }
 
-/// The cost of a block's levels, which come in zigzag order. `start` is the table row for the
-/// block's type, `first` is 1 when its DC is stored elsewhere.
+/// The bands of the format, one for each position in a block, times three; the last is never used.
+priv const ROW_OF: [u8; 17] = [0, 3, 6, 9, 18, 12, 15, 18, 18, 18, 18, 18, 18, 18, 18, 21, 0]
+
+/// Sizes of the levels of eight blocks, by position in zigzag order and then by lane.
+pub struct VSizes { pub a: [[i32; 8]; 16], pub last: [i32; 8], pub set: [i32; 8] }
+
+/// Look at the levels from position `first` on: `last` is one past the last that isn't zero, `set` how
+/// many there are after position 0.
+@inline(always)
+@overflow(wrap)
+pub fn sizes_of(g: Grid, first: u64) -> VSizes {
+    let s = VSizes { a: [[0i32; 8]; 16], last: [0i32; 8], set: [0i32; 8] }
+    let last = all8(first.to_i32())
+    let set = all8(0)
+    for i in first..16 {
+        let v = mag(g.v[VP_ZIGZAG[i].to_u64() & 15])
+        let none = v == all8(0)
+        last = std.simd.i32x8.select(none, last, all8(i.to_i32() + 1))
+        if i > 0 { set = set + std.simd.i32x8.select(none, all8(0), all8(1)) }
+        s.a[i] = std.simd.i32x8.to_array(v)
+    }
+    s.last = std.simd.i32x8.to_array(last)
+    s.set = std.simd.i32x8.to_array(set)
+    s
+}
+
+/// The cost of one lane's levels. `start` is the table row for the block's type, `first` is 1 when
+/// its DC is stored elsewhere.
 @inline
 @overflow(wrap)
-pub fn VCosts.block(c: VCosts, lev: [i16; 16], start: u64, first: u64, ctx: u64) -> i32 {
-    let last: u64 = 16
-    while last > first && lev[last - 1] == 0 { last -= 1 }
-    let row = start + VP_BANDS[first].to_u64() * 3 + ctx
-    if last == first { return c.t[row][0] }
-    let sum = c.t[row][1]
+pub fn VCosts.lane(c: VCosts, s: VSizes, lane: u64, start: u64, first: u64, ctx: u64) -> i32 {
+    let last = s.last[lane & 7].to_u64() & 31
+    let row = start + ROW_OF[first & 1].to_u64() + ctx
+    if last <= first { return c.stop[row & 127][0] }
+    let sum = if ctx == 0 { c.stop[row & 127][1] } else { 0 }
     let i = first
-    while true {
-        let v = (if lev[i] < 0 { -lev[i] } else { lev[i] }).to_u64()
-        sum += c.t[row][2 + level_class(v)] + c.fixed[v & 2047]
+    while i < last && i < 16 {
+        let v = s.a[i][lane & 7].to_u64() & 2047
+        sum += c.level[row & 127][std.num.min(v, 67)] + c.fixed[v]
         i += 1
-        if i == 16 { return sum }
-        row = start + VP_BANDS[i].to_u64() * 3 + std.num.min(v, 2)
-        if i == last { return sum + c.t[row][0] }
-        if v > 0 { sum += c.t[row][1] }
+        row = start + ROW_OF[i].to_u64() + std.num.min(v, 2)
     }
-    sum
+    if last < 16 { sum + c.stop[row & 127][0] } else { sum }
+}
+
+/// The cost of one block's levels in zigzag order.
+@overflow(wrap)
+pub fn VCosts.block(c: VCosts, lev: [i16; 16], start: u64, ctx: u64) -> i32 {
+    let s = VSizes { a: [[0i32; 8]; 16], last: [0i32; 8], set: [0i32; 8] }
+    for i in 0..16 {
+        s.a[i][0] = (if lev[i] < 0 { -lev[i] } else { lev[i] }).to_i32()
+        if lev[i] != 0 { s.last[0] = i.to_i32() + 1 }
+    }
+    c.lane(s, 0, start, 0, ctx)
 }
 
 /// Counts of the branches taken, two numbers each: ones, then all.

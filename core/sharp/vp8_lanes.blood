@@ -30,7 +30,7 @@ pub fn Grid.spread(g: Grid) -> [[i32; 8]; 16] {
 
 @inline(always)
 @overflow(wrap)
-priv fn mag(v: simd<i32, 8>) -> simd<i32, 8> { std.simd.i32x8.max(v, all8(0) - v) }
+pub fn mag(v: simd<i32, 8>) -> simd<i32, 8> { std.simd.i32x8.max(v, all8(0) - v) }
 
 @inline(always)
 @overflow(wrap)

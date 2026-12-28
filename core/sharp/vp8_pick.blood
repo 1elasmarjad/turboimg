@@ -111,43 +111,54 @@ pub fn predict_square(mode: u64, n: u64, top: [u8], left: [u8], has_top: bool, h
     }
 }
 
-/// Eight 4x4 blocks starting at block `first` of a picture part `n` wide, as lanes.
-@inline
-pub fn blocks_of(px: [u8], n: u64, first: u64) -> Grid {
-    let a = [[0i32; 8]; 16]
-    let across = n / 4
-    for b in 0..8 {
-        let at = (first + b) / across * 4 * n + (first + b) % across * 4
-        let row = px[at..at + 3 * n + 4]
-        for y in 0..4 {
-            for x in 0..4 { a[y * 4 + x][b] = row[y * n + x].to_i32() }
-        }
-    }
-    grid_of(a)
-}
-
-priv fn put_blocks(mut px: [u8], n: u64, first: u64, g: Grid) {
-    let a = g.spread()
-    let across = n / 4
-    for b in 0..8 {
-        let at = (first + b) / across * 4 * n + (first + b) % across * 4
-        for y in 0..4 {
-            for x in 0..4 { px[at + y * n + x] = a[y * 4 + x][b].to_u8() }
-        }
-    }
-}
-
-/// Copy a lane's levels out in zigzag order and say whether any is set.
+/// Where the four rows of pixels behind each row of a grid start: the first and second four blocks of
+/// a part 16 wide, or two blocks each of U above and below, then of V, from parts 8 wide.
 @inline(always)
-priv fn take_lane(a: [[i32; 8]; 16], lane: u64) -> ([i16; 16], bool) {
-    let o = [0i16; 16]
-    let any: i32 = 0
-    for i in 0..16 {
-        let v = a[VP_ZIGZAG[i].to_u64()][lane]
-        o[i] = v.to_i16()
-        any = any | v
+priv fn row_at(n: u64, first: u64, y: u64) -> [u64; 4] {
+    if n == 16 {
+        let at = (first / 4 * 4 + y) * 16
+        return [at, at + 8, at + 64, at + 72]
     }
-    (o, any != 0)
+    [y * 8, y * 8 + 32, y * 8 + 64, y * 8 + 96]
+}
+
+/// Eight 4x4 blocks as lanes: from block `first` of a part 16 wide, or U and then V, each 8 wide.
+@inline(always)
+@overflow(wrap)
+pub fn blocks_of(px: [u8], n: u64, first: u64) -> Grid {
+    let g = Grid.zero()
+    for y in 0..4 {
+        let at = row_at(n, first, y)
+        let b = [0u8; 32]
+        for k in 0..4 { std.bytes.store_u64_le_slice(mut b, k * 8, std.bytes.load_u64_le(px, at[k])) }
+        // Each lane now has one block's row of four pixels.
+        let r = std.simd.i32x8.load(b, 0)
+        g.v[y * 4] = r & all8(255)
+        g.v[y * 4 + 1] = (r >> all8(8)) & all8(255)
+        g.v[y * 4 + 2] = (r >> all8(16)) & all8(255)
+        g.v[y * 4 + 3] = (r >> all8(24)) & all8(255)
+    }
+    g
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_blocks(mut px: [u8], n: u64, first: u64, g: Grid) {
+    for y in 0..4 {
+        let r = g.v[y * 4] | (g.v[y * 4 + 1] << all8(8)) | (g.v[y * 4 + 2] << all8(16)) | (g.v[y * 4 + 3] << all8(24))
+        let b = [0u8; 32]
+        std.simd.i32x8.store(r, mut b, 0)
+        let at = row_at(n, first, y)
+        for k in 0..4 { std.bytes.store_u64_le_slice(mut px, at[k], std.bytes.load_u64_le(b, k * 8)) }
+    }
+}
+
+/// Copy a lane's levels out in zigzag order.
+@inline
+priv fn take_lane(a: [[i32; 8]; 16], lane: u64) -> [i16; 16] {
+    let o = [0i16; 16]
+    for i in 0..16 { o[i] = a[VP_ZIGZAG[i].to_u64()][lane].to_i16() }
+    o
 }
 
 @inline(always)
@@ -160,7 +171,7 @@ priv fn lanes_sum(v: simd<i32, 8>) -> i32 { std.simd.i32x8.reduce_add(v) }
 priv fn scaled(t: i32, v: i32) -> i32 { (t * v + 128) >> 8 }
 
 /// Everything about one way of coding the luma as a whole.
-priv struct Try16 { lev: [[i16; 16]; 16], dc: [i16; 16], nz: u32, d: i32, sd: i32, h: i32, r: i32, score: i64, px: [u8; 256], mode: u64 }
+priv struct Try16 { lev: (Grid, Grid), dc: [i16; 16], nz: u32, d: i32, sd: i32, h: i32, r: i32, score: i64, px: [u8; 256], mode: u64 }
 
 priv fn try_whole(mode: u64, src: (Grid, Grid), near: VNear, has_top: bool, has_left: bool, s: VSeg, c: VCosts, flat: bool, texture: (simd<i32, 8>, simd<i32, 8>)) -> Try16 {
     let px = [0u8; 256]
@@ -177,7 +188,7 @@ priv fn try_whole(mode: u64, src: (Grid, Grid), near: VNear, has_top: bool, has_
         dc[8 + i] = d1[i]
     }
     let t = dc_forward(dc)
-    let out = Try16 { lev: [[0i16; 16]; 16], dc: [0i16; 16], nz: 0, d: 0, sd: 0, h: COST16[mode], r: 0, score: 0, px, mode }
+    let out = Try16 { lev: (Grid.zero(), Grid.zero()), dc: [0i16; 16], nz: 0, d: 0, sd: 0, h: COST16[mode], r: 0, score: 0, px, mode }
     let back = [0i32; 16]
     for i in 0..16 {
         let z = VP_ZIGZAG[i].to_u64()
@@ -204,12 +215,12 @@ priv fn try_whole(mode: u64, src: (Grid, Grid), near: VNear, has_top: bool, has_
     out.d = lanes_sum(grid_sse(src.0, r0) + grid_sse(src.1, r1))
     let gap = lanes_sum(texture_gap(texture.0, grid_texture(r0)) + texture_gap(texture.1, grid_texture(r1)))
     out.sd = if s.texture > 0 { scaled(s.texture, gap) } else { 0 }
-    let a0 = l0.spread()
-    let a1 = l1.spread()
-    for b in 0..16 {
-        let (l, any) = take_lane(if b < 8 { a0 } else { a1 }, b % 8)
-        out.lev[b] = l
-        if any { out.nz = out.nz | (1u32 << b.to_u32()) }
+    out.lev = (l0, l1)
+    let z0 = sizes_of(l0, 1)
+    let z1 = sizes_of(l1, 1)
+    for b in 0..8 {
+        if z0.last[b] > 1 { out.nz = out.nz | (1u32 << b.to_u32()) }
+        if z1.last[b] > 1 { out.nz = out.nz | (256u32 << b.to_u32()) }
     }
     if flat && out.nz & 0xffff == 0 {
         out.d *= 2
@@ -217,8 +228,9 @@ priv fn try_whole(mode: u64, src: (Grid, Grid), near: VNear, has_top: bool, has_
     }
     // Bits: the DC block, then each block's AC levels.
     let ctx = ((near.nz_top >> 24) & 1) + ((near.nz_left >> 24) & 1)
-    out.r = c.block(out.dc, 24, 0, ctx.to_u64())
-    for b in 0..16 { out.r += c.block(out.lev[b], 0, 1, luma_ctx(out.nz, near, b)) }
+    out.r = c.block(out.dc, 24, ctx.to_u64())
+    for b in 0..8 { out.r += c.lane(z0, b, 0, 1, luma_ctx(out.nz, near, b)) }
+    for b in 0..8 { out.r += c.lane(z1, b, 0, 1, luma_ctx(out.nz, near, 8 + b)) }
     out.score = score(out.r + out.h, s.l16, out.d + out.sd)
     out
 }
@@ -347,38 +359,34 @@ priv fn try_small(src: [u8], near: VNear, s: VSeg, c: VCosts, most: i64) -> Opti
         let above = if b < 4 { near.modes_top[b] } else { t.modes[b - 4] }
         let beside = if b % 4 == 0 { near.modes_left[b / 4] } else { t.modes[b - 1] }
         let heads = c.modes[above.to_u64() * 10 + beside.to_u64()]
-        let aa = la.spread()
-        let ab = lb.spread()
+        let za = sizes_of(la, 0)
+        let zb = sizes_of(lb, 0)
         let ctx = luma_ctx(t.nz, near, b)
         let best: i64 = std.i64.MAX
         let chosen: u64 = 0
         let err: i32 = 0
         let rate: i32 = 0
-        let kept = [0i16; 16]
         for m in 0..10 {
             let d = if m < 8 { da[m] } else { db[m - 8] }
             let sd = if s.texture > 0 { scaled(s.texture, if m < 8 { ta[m] } else { tb[m - 8] }) } else { 0 }
             let part = score(heads[m], s.l4, d + sd)
             if part >= best { continue }
-            let (l, _) = take_lane(if m < 8 { aa } else { ab }, m % 8)
-            let r = c.block(l, 72, 0, ctx)
-            if m > 0 && nearly_flat(l, 3) { r += FLAT }
+            let r = if m < 8 { c.lane(za, m, 72, 0, ctx) } else { c.lane(zb, m - 8, 72, 0, ctx) }
+            // A block with hardly any detail should not pay for a fancy mode.
+            if m > 0 && (if m < 8 { za.set[m] } else { zb.set[m - 8] }) <= 3 { r += FLAT }
             let sc = part + r.to_i64() * s.l4.to_i64()
             if sc < best {
                 best = sc
                 chosen = m
                 err = d + sd
                 rate = r + heads[m]
-                kept = l
             }
         }
         t.score += score(rate, s.lmode, err)
         if t.score >= most { return .None }
-        t.lev[b] = kept
+        t.lev[b] = take_lane((if chosen < 8 { la } else { lb }).spread(), chosen % 8)
         t.modes[b] = chosen.to_u8()
-        for i in 0..16 {
-            if kept[i] != 0 { t.nz = t.nz | (1u32 << b.to_u32()) }
-        }
+        if (if chosen < 8 { za.last[chosen] } else { zb.last[chosen - 8] }) > 0 { t.nz = t.nz | (1u32 << b.to_u32()) }
         let out = (if chosen < 8 { ra } else { rb }).spread()
         for y in 0..4 {
             for x in 0..4 {
@@ -391,15 +399,7 @@ priv fn try_small(src: [u8], near: VNear, s: VSeg, c: VCosts, most: i64) -> Opti
     .Some(t)
 }
 
-/// At most `most` levels besides the DC.
-@inline(always)
-priv fn nearly_flat(l: [i16; 16], most: u64) -> bool {
-    let n: u64 = 0
-    for i in 1..16 { if l[i] != 0 { n += 1 } }
-    n <= most
-}
-
-priv struct TryUv { lev: [[i16; 16]; 8], nz: u32, score: i64, px: [[u8; 64]; 2], err_top: [i32; 4], err_left: [i32; 4], mode: u64 }
+priv struct TryUv { lev: Grid, nz: u32, score: i64, px: [u8; 128], err_top: [i32; 4], err_left: [i32; 4], mode: u64 }
 
 /// Quantise a chroma DC and return the error to hand on.
 @inline
@@ -413,7 +413,7 @@ priv fn nudge(mut v: i32, m: VQuant) -> i32 {
 
 @overflow(wrap)
 priv fn try_chroma(mode: u64, src: Grid, near: VNear, has_top: bool, has_left: bool, s: VSeg, c: VCosts) -> TryUv {
-    let out = TryUv { lev: [[0i16; 16]; 8], nz: 0, score: 0, px: [[0u8; 64]; 2], err_top: [0i32; 4], err_left: [0i32; 4], mode }
+    let out = TryUv { lev: Grid.zero(), nz: 0, score: 0, px: [0u8; 128], err_top: [0i32; 4], err_left: [0i32; 4], mode }
     let both = [0u8; 128]
     predict_square(mode, 8, near.tu, near.lu, has_top, has_left, mut both[0..64])
     predict_square(mode, 8, near.tv, near.lv, has_top, has_left, mut both[64..128])
@@ -441,26 +441,28 @@ priv fn try_chroma(mode: u64, src: Grid, near: VNear, has_top: bool, has_left: b
     g.v[0] = std.simd.i32x8.from_array(dc)
     let (l, b) = grid_quant(g, s.uv)
     let r = grid_idct(b, p)
-    let px = [0u8; 128]
-    put_blocks(mut px, 8, 0, r)
-    for i in 0..64 {
-        out.px[0][i] = px[i]
-        out.px[1][i] = px[64 + i]
-    }
-    let a = l.spread()
+    put_blocks(mut out.px, 8, 0, r)
+    out.lev = l
     let rate = COSTUV[mode]
     let flat = mode > 0
-    let set: u64 = 0
+    let z = sizes_of(l, 0)
+    let set: i32 = 0
     for i in 0..8 {
-        let (one, any) = take_lane(a, i)
-        out.lev[i] = one
-        if any { out.nz = out.nz | (1u32 << (16 + i.to_u32())) }
-        for k in 1..16 { if one[k] != 0 { set += 1 } }
+        if z.last[i] > 0 { out.nz = out.nz | (1u32 << (16 + i.to_u32())) }
+        set += z.set[i]
     }
-    for i in 0..8 { rate += c.block(out.lev[i], 48, 0, ctx_uv(out.nz, near.nz_top, near.nz_left, i)) }
+    for i in 0..8 { rate += c.lane(z, i, 48, 0, ctx_uv(out.nz, near.nz_top, near.nz_left, i)) }
     if flat && set <= 2 { rate += FLAT * 8 }
     out.score = score(rate, s.luv, lanes_sum(grid_sse(src, r)))
     out
+}
+
+/// The levels of eight blocks one after another, each in zigzag order.
+priv fn put_levels(g: Grid, mut out: [i16]) {
+    for i in 0..16 {
+        let a = std.simd.i32x8.to_array(g.v[VP_ZIGZAG[i].to_u64() & 15])
+        for b in 0..8 { out[b * 16 + i] = a[b].to_i16() }
+    }
 }
 
 /// Code one macroblock. `y`, `u` and `v` are its own pixels, 16 and 8 to a row.
@@ -496,7 +498,8 @@ pub fn choose_block(y: [u8], uv: [u8], near: VNear, has_top: bool, has_left: boo
             m.modes = [best.mode.to_u8(); 16]
             m.nz = best.nz
             px = best.px
-            for b in 0..16 { for i in 0..16 { m.lev[b * 16 + i] = best.lev[b][i] } }
+            put_levels(best.lev.0, mut m.lev[0..128])
+            put_levels(best.lev.1, mut m.lev[128..256])
             for i in 0..16 { m.lev[384 + i] = best.dc[i] }
         },
     }
@@ -508,7 +511,7 @@ pub fn choose_block(y: [u8], uv: [u8], near: VNear, has_top: bool, has_left: boo
     }
     m.uv = c0.mode.to_u8()
     m.nz = m.nz | c0.nz
-    for b in 0..8 { for i in 0..16 { m.lev[256 + b * 16 + i] = c0.lev[b][i] } }
+    put_levels(c0.lev, mut m.lev[256..384])
     m.err_top = c0.err_top
     m.err_left = c0.err_left
     m.nz_top = near.nz_top
@@ -520,9 +523,9 @@ pub fn choose_block(y: [u8], uv: [u8], near: VNear, has_top: bool, has_left: boo
         m.right[i] = px[i * 16 + 15]
     }
     for i in 0..8 {
-        m.bottom[16 + i] = c0.px[0][56 + i]
-        m.bottom[24 + i] = c0.px[1][56 + i]
-        m.right[16 + i] = c0.px[0][i * 8 + 7]
-        m.right[24 + i] = c0.px[1][i * 8 + 7]
+        m.bottom[16 + i] = c0.px[56 + i]
+        m.bottom[24 + i] = c0.px[120 + i]
+        m.right[16 + i] = c0.px[i * 8 + 7]
+        m.right[24 + i] = c0.px[71 + i * 8]
     }
 }
