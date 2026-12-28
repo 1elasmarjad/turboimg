@@ -21,7 +21,7 @@ priv fn halve_run(mut d: [u8], a: [u8], b: [u8]) {
     zip_bytes(mut d, a, b, { x, y => ((x.to_u16().wrapping_add(y.to_u16())) >> 1).to_u8() })
 }
 
-pub fn blend(a: [u8], b: [u8], alpha: f32, stride: u64, h: u64, mut dst: [u8]) needs { std.tasks.Tasks } {
+pub fn blend_images(a: [u8], b: [u8], alpha: f32, stride: u64, h: u64, mut dst: [u8]) needs { std.tasks.Tasks } {
     let step = turboimg.par.chunk_bytes(stride, h, if alpha == 0.5 { 1 } else { 6 }, std.tasks.Tasks.width())
     std.tasks.par_for_chunks_mut(mut dst[0..stride * h], step) { i, mut band =>
         let from = i * step

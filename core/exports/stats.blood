@@ -25,7 +25,7 @@ pub fn ti_blend(a: [u8], b: [u8], alpha: f32, stride: u64, h: u64, mut dst: [u8]
         return turboimg.BAD_ARG
     }
     if stride == 0 || h == 0 { return turboimg.OK }
-    provide { std.tasks.PoolTasks } { turboimg.ops.blend(a, b, alpha, stride, h, mut dst) }
+    provide { std.tasks.PoolTasks } { turboimg.ops.blend_images(a, b, alpha, stride, h, mut dst) }
     turboimg.OK
 }
 
