@@ -44,7 +44,11 @@ case "$cmd" in
     mv bindings/node/build/libturboimg.so.new bindings/node/build/libturboimg.so
     [ -d bindings/node/node_modules ] || (cd bindings/node && npm install --omit=dev --ignore-scripts --no-package-lock --no-audit --no-fund)
     node bindings/node/scripts/build.mjs ;;
-  sharp) exec node tests/run_sharp_suite.mjs "$@" ;;
+  sharp)
+    export SHARP_TEST_MODULES="${SHARP_TEST_MODULES:-$PWD/build/sharp-tests/node_modules}"
+    [ -d "$SHARP_TEST_MODULES" ] || npm install --prefix build/sharp-tests --ignore-scripts --no-audit --no-fund \
+      @img/colour@1 detect-libc@2 exif-reader@2 icc@4 semver@7 yauzl@3
+    exec node tests/run_sharp_suite.mjs "$@" ;;
   node-bench) exec flock /tmp/turboimg-bench.lock node benchmarks/sharp_bench.mjs "$@" ;;
   node) exec node "$@" ;;
   bench) exec flock /tmp/turboimg-bench.lock "$PY" "$@" ;;

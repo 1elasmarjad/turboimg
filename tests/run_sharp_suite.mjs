@@ -6,11 +6,14 @@
 // each run gets a scratch folder laid out like sharp's repository: a fresh copy of its tests, with
 // `dist` and `package.json` being ours. Nothing here loads the real sharp.
 //
-// SHARP_SRC (default ~/ti/sharp-src) is a checkout of sharp 0.35.6. SHARP_TEST_MODULES (default
-// ~/ti/sharp-tests/node_modules) holds the tests' own packages: exif-reader, icc, semver, yauzl.
+// SHARP_SRC (default ~/ti/sharp-src) is a checkout of sharp 0.35.6. SHARP_TEST_MODULES holds the
+// tests' own packages; `tools/dev.sh sharp` sets it.
+//
+// Failures listed in sharp_known_failures.txt are counted and printed like any other, by cause, but
+// the exit status is 1 only when something else failed.
 
 import { spawn } from 'node:child_process';
-import { cpSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from 'node:fs';
+import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -86,6 +89,9 @@ const read = (file, out, stopped) => {
   return result;
 };
 
+const print = (r, f) => console.log(
+  `FAIL ${r.file}: ${f.name}\n     ${f.text.slice(0, verbose ? 2000 : 240)}${verbose ? '\n     ' + f.where : ''}`);
+
 const results = [];
 const queue = files.slice();
 try {
@@ -98,8 +104,22 @@ try {
 
 results.sort((a, b) => a.file.localeCompare(b.file));
 const total = { pass: 0, fail: 0, skip: 0 };
+const known = new Map();
+let cause = '';
+for (const line of readFileSync(path.join(root, 'tests/sharp_known_failures.txt'), 'utf8').split(/\r?\n/)) {
+  if (line.startsWith('## ')) cause = line.slice(3);
+  else if (line && !line.startsWith('#')) known.set(line, cause);
+}
+const causes = new Map();
+let fresh = 0;
 for (const r of results) {
-  for (const f of r.failures) console.log(`FAIL ${r.file}: ${f.name}\n     ${f.text.slice(0, verbose ? 2000 : 240)}${verbose ? '\n     ' + f.where : ''}`);
+  for (const f of r.failures) {
+    const why = known.get(`${r.file}: ${f.name}`);
+    if (why) causes.set(why, (causes.get(why) || 0) + 1);
+    else fresh++;
+    known.delete(`${r.file}: ${f.name}`);
+    if (!why || verbose) print(r, f);
+  }
   if (r.crash) console.log(`CRASH ${r.file}\n${r.crash}`);
 }
 console.log('\nfile                              pass  fail  skip');
@@ -108,4 +128,10 @@ for (const r of results) {
   for (const k in total) total[k] += r[k];
 }
 console.log(`${'total'.padEnd(32)}${String(total.pass).padStart(6)}${String(total.fail).padStart(6)}${String(total.skip).padStart(6)}`);
-process.exitCode = total.fail || results.some((r) => r.crash || r.stopped) ? 1 : 0;
+
+if (causes.size) console.log('\nKnown failures, by cause (tests/sharp_known_failures.txt)');
+for (const [why, n] of [...causes].sort((a, b) => b[1] - a[1])) console.log(`${String(n).padStart(6)}  ${why}`);
+const ran = new Set(results.filter((r) => !r.crash && !r.stopped).map((r) => r.file));
+for (const name of known.keys()) if (ran.has(name.split(': ')[0])) console.log(`  now passes, take it off the list: ${name}`);
+console.log(`${fresh} failures not on the list`);
+process.exitCode = fresh || results.some((r) => r.crash || r.stopped) ? 1 : 0;
