@@ -11,9 +11,9 @@ namespace turboimg.ops
 /// Palette entries, one array per band. Unused slots sit too far away to matter.
 pub struct Entries { r: [i32; 256], g: [i32; 256], b: [i32; 256], id: [u32; 256], n: u64 }
 
-const FAR: i32 = 10_000
+const ENTRY_FAR: i32 = 10_000
 
-pub fn entries_none() -> Entries { Entries { r: [FAR; 256], g: [0i32; 256], b: [0i32; 256], id: [0u32; 256], n: 0 } }
+pub fn entries_none() -> Entries { Entries { r: [ENTRY_FAR; 256], g: [0i32; 256], b: [0i32; 256], id: [0u32; 256], n: 0 } }
 
 pub fn entries_of(palette: [u32]) -> Entries {
     let e = entries_none()
@@ -29,7 +29,7 @@ pub fn entries_of(palette: [u32]) -> Entries {
 
 @inline(always)
 @overflow(wrap)
-pub fn distance(a: u32, b: u32) -> u32 {
+pub fn colour_distance(a: u32, b: u32) -> u32 {
     let r = (a & 255).to_i32() - (b & 255).to_i32()
     let g = ((a >> 8) & 255).to_i32() - ((b >> 8) & 255).to_i32()
     let c = ((a >> 16) & 255).to_i32() - ((b >> 16) & 255).to_i32()
@@ -39,7 +39,7 @@ pub fn distance(a: u32, b: u32) -> u32 {
 /// Squared distance along one axis to the nearest and farthest point of `lo..=lo + side`.
 @inline(always)
 @overflow(wrap)
-priv fn reach(lo: i32, side: i32, v: simd<i32, 8>) -> (simd<i32, 8>, simd<i32, 8>) {
+priv fn entries_reach(lo: i32, side: i32, v: simd<i32, 8>) -> (simd<i32, 8>, simd<i32, 8>) {
     let a = v - std.simd.i32x8.splat(lo)
     let b = v - std.simd.i32x8.splat(lo + side)
     let zero = std.simd.i32x8.splat(0)
@@ -50,18 +50,18 @@ priv fn reach(lo: i32, side: i32, v: simd<i32, 8>) -> (simd<i32, 8>, simd<i32, 8
 
 /// Keeps the entries that may be nearest to some colour of the cube at `corner`.
 @overflow(wrap)
-priv fn narrow_to(from: Entries, corner: u32, side: i32, mut to: Entries) {
+priv fn entries_near(from: Entries, corner: u32, side: i32, mut to: Entries) {
     let near = [0i32; 256]
     let worst = std.simd.i32x8.splat(std.i32.MAX)
     let sets = (from.n + 7) / 8
     for q in 0..sets {
-        let (rn, rf) = reach((corner & 255).to_i32(), side, std.simd.i32x8.load_slice(from.r, q * 8))
-        let (gn, gf) = reach(((corner >> 8) & 255).to_i32(), side, std.simd.i32x8.load_slice(from.g, q * 8))
-        let (bn, bf) = reach(((corner >> 16) & 255).to_i32(), side, std.simd.i32x8.load_slice(from.b, q * 8))
+        let (rn, rf) = entries_reach((corner & 255).to_i32(), side, std.simd.i32x8.load_slice(from.r, q * 8))
+        let (gn, gf) = entries_reach(((corner >> 8) & 255).to_i32(), side, std.simd.i32x8.load_slice(from.g, q * 8))
+        let (bn, bf) = entries_reach(((corner >> 16) & 255).to_i32(), side, std.simd.i32x8.load_slice(from.b, q * 8))
         (rn + gn + bn).store_slice(mut near, q * 8)
         worst = worst.min(rf + gf + bf)
     }
-    let limit = std.simd.i32x8.splat(least(worst))
+    let limit = std.simd.i32x8.splat(entries_least(worst))
     let n: u64 = 0
     for q in 0..sets {
         let hit = std.simd.boolx8.bitmask(std.simd.i32x8.load_slice(near, q * 8) <= limit)
@@ -78,28 +78,28 @@ priv fn narrow_to(from: Entries, corner: u32, side: i32, mut to: Entries) {
     to.n = n
     // The last vector may hold leftovers of a longer list.
     while n % 8 != 0 {
-        to.r[n & 255] = FAR
+        to.r[n & 255] = ENTRY_FAR
         n += 1
     }
 }
 
 @inline(always)
-priv fn least(v: simd<i32, 8>) -> i32 {
+priv fn entries_least(v: simd<i32, 8>) -> i32 {
     let a = v.to_array()
     let m = a[0]
     for k in 1..8u64 { m = std.num.min(m, a[k]) }
     m
 }
 
-/// Settles a tie for colour `c`, whose nearest entries are `reach` away.
-priv fn settle_tie(near: Entries, palette: [u32], c: u32, reach: u32, start: u32) -> u8 {
+/// Settles a tie for colour `c`, whose nearest entries are `entries_reach` away.
+priv fn entries_settle_tie(near: Entries, palette: [u32], c: u32, reach: u32, start: u32) -> u8 {
     let from = palette[start.to_u64()]
-    if distance(from, c) == reach { return start.to_u8() }
+    if colour_distance(from, c) == reach { return start.to_u8() }
     let best: u32 = 0xffff_ffff
     for k in 0..near.n {
         let id = near.id[k]
         let p = palette[id.to_u64()]
-        if distance(p, c) == reach { best = std.num.min(best, (distance(from, p) << 8) | id) }
+        if colour_distance(p, c) == reach { best = std.num.min(best, (colour_distance(from, p) << 8) | id) }
     }
     (best & 255).to_u8()
 }
@@ -107,7 +107,7 @@ priv fn settle_tie(near: Entries, palette: [u32], c: u32, reach: u32, start: u32
 /// Nearest entries of `rgb`, which must be in key order to be quick. `start` holds the entry each
 /// colour starts from; empty means entry 0.
 @overflow(wrap)
-pub fn nearest(palette: [u32], rgb: [u32], start: [u8], mut out: [u8]) {
+pub fn nearest_entries(palette: [u32], rgb: [u32], start: [u8], mut out: [u8]) {
     let all = entries_of(palette)
     let wide = entries_none()
     let near = entries_none()
@@ -121,9 +121,9 @@ pub fn nearest(palette: [u32], rgb: [u32], start: [u8], mut out: [u8]) {
         // A lone colour, common in small images, doesn't repay the first pass.
         if block & 0xe0_e0e0 != area {
             area = block & 0xe0_e0e0
-            narrow_to(all, area, 31, mut wide)
+            entries_near(all, area, 31, mut wide)
         }
-        narrow_to(wide, block, 7, mut near)
+        entries_near(wide, block, 7, mut near)
         while i < to {
             let c = if i + 8 <= n {
                 std.simd.u32x8.load_slice(rgb, i)
@@ -154,7 +154,7 @@ pub fn nearest(palette: [u32], rgb: [u32], start: [u8], mut out: [u8]) {
             while tied != 0 {
                 let k = tied.trailing_zeros().to_u64() & 7
                 tied &= tied - 1
-                out[i + k] = settle_tie(near, palette, rgb[i + k], a[k] >> 8, if start.len() == 0 { 0 } else { start[i + k].to_u32() })
+                out[i + k] = entries_settle_tie(near, palette, rgb[i + k], a[k] >> 8, if start.len() == 0 { 0 } else { start[i + k].to_u32() })
             }
             i += m
         }

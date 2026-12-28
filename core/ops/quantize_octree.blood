@@ -4,18 +4,18 @@ namespace turboimg.ops
 
 /// A cell's pixel count and band sums. Pillow counts in 32 bits and lets them wrap.
 @derive(Copy)
-priv struct Cell { count: u32, r: u64, g: u64, b: u64, a: u64 }
+priv struct OctCell { count: u32, r: u64, g: u64, b: u64, a: u64 }
 
 /// Bits per band of a grid of cells: red, green, blue, alpha from the top.
 @derive(Copy)
-priv struct Grid { r: u32, g: u32, b: u32, a: u32 }
+priv struct OctGrid { r: u32, g: u32, b: u32, a: u32 }
 
-priv fn no_cell() -> Cell { Cell { count: 0, r: 0, g: 0, b: 0, a: 0 } }
-priv fn fine_grid(alpha: bool) -> Grid { if alpha { Grid { r: 3, g: 4, b: 3, a: 3 } } else { Grid { r: 4, g: 4, b: 4, a: 0 } } }
-priv fn coarse_grid(alpha: bool) -> Grid { if alpha { Grid { r: 2, g: 2, b: 2, a: 2 } } else { Grid { r: 2, g: 2, b: 2, a: 0 } } }
-priv fn grid_size(g: Grid) -> u64 { 1u64 << (g.r + g.g + g.b + g.a).to_u64() }
+priv fn oct_no_cell() -> OctCell { OctCell { count: 0, r: 0, g: 0, b: 0, a: 0 } }
+priv fn oct_fine_grid(alpha: bool) -> OctGrid { if alpha { OctGrid { r: 3, g: 4, b: 3, a: 3 } } else { OctGrid { r: 4, g: 4, b: 4, a: 0 } } }
+priv fn oct_coarse_grid(alpha: bool) -> OctGrid { if alpha { OctGrid { r: 2, g: 2, b: 2, a: 2 } } else { OctGrid { r: 2, g: 2, b: 2, a: 0 } } }
+priv fn oct_grid_size(g: OctGrid) -> u64 { 1u64 << (g.r + g.g + g.b + g.a).to_u64() }
 
-priv fn cell_at(g: Grid, c: u32) -> u64 {
+priv fn oct_cell_at(g: OctGrid, c: u32) -> u64 {
     let r = (c & 255) >> (8 - g.r)
     let v = ((c >> 8) & 255) >> (8 - g.g)
     let b = ((c >> 16) & 255) >> (8 - g.b)
@@ -23,9 +23,9 @@ priv fn cell_at(g: Grid, c: u32) -> u64 {
     ((((r << g.g | v) << g.b | b) << g.a) | a).to_u64()
 }
 
-/// `cell_at` on the fine grid, for 8 pixels.
+/// `oct_cell_at` on the fine grid, for 8 pixels.
 @inline(always)
-priv fn fine_cells(p: simd<u32, 8>, alpha: bool) -> simd<u32, 8> {
+priv fn oct_fine_cells(p: simd<u32, 8>, alpha: bool) -> simd<u32, 8> {
     if alpha {
         ((p & cs_u32x8(0xe0)) << cs_u32x8(5)) | ((p & cs_u32x8(0xf000)) >> cs_u32x8(6)) | ((p & cs_u32x8(0xe0_0000)) >> cs_u32x8(18)) | (p >> cs_u32x8(29))
     } else {
@@ -35,14 +35,14 @@ priv fn fine_cells(p: simd<u32, 8>, alpha: bool) -> simd<u32, 8> {
 
 /// Counts and sums of one stretch of pixels. `sums` holds, per cell, `r | b << 32` and
 /// `g | a << 32`. Fully transparent pixels stay out: they all take the colour of the first one.
-priv struct Tally { sums: Vec<u64>, count: Vec<u32>, clear: u32, first_clear: u64 }
+priv struct OctTally { sums: Vec<u64>, count: Vec<u32>, clear: u32, first_clear: u64 }
 
-const TALLY_PX: u64 = 1 << 20
+const OCT_SPAN: u64 = 1 << 20
 
 @overflow(wrap)
-priv fn tally(px: [u8], alpha: bool) -> Tally {
-    let cells = grid_size(fine_grid(alpha))
-    let t = Tally { sums: std.Vec.filled<u64>(cells * 2, 0), count: std.Vec.filled<u32>(cells, 0), clear: 0, first_clear: std.u64.MAX }
+priv fn oct_tally(px: [u8], alpha: bool) -> OctTally {
+    let cells = oct_grid_size(oct_fine_grid(alpha))
+    let t = OctTally { sums: std.Vec.filled<u64>(cells * 2, 0), count: std.Vec.filled<u32>(cells, 0), clear: 0, first_clear: std.u64.MAX }
     let n = px.len() / 4
     let at: u64 = 0
     while at < n {
@@ -53,7 +53,7 @@ priv fn tally(px: [u8], alpha: bool) -> Tally {
             for k in 0..n - at { tail[k] = std.bytes.load_u32_le(px, (at + k) * 4) }
             std.simd.u32x8.from_array(tail)
         }
-        let cell = fine_cells(p, alpha).to_array()
+        let cell = oct_fine_cells(p, alpha).to_array()
         let v = p.to_array()
         for k in 0..std.num.min(8, n - at) {
             if alpha && v[k] >> 24 == 0 {
@@ -72,7 +72,7 @@ priv fn tally(px: [u8], alpha: bool) -> Tally {
 }
 
 @overflow(wrap)
-priv fn add_cell(mut to: Cell, c: Cell) {
+priv fn oct_add_cell(mut to: OctCell, c: OctCell) {
     to.count += c.count
     to.r += c.r
     to.g += c.g
@@ -81,7 +81,7 @@ priv fn add_cell(mut to: Cell, c: Cell) {
 }
 
 /// The cell's average colour, in the C's single precision.
-priv fn mean_of(c: Cell) -> u32 {
+priv fn oct_mean_of(c: OctCell) -> u32 {
     if c.count == 0 { return 0 }
     let n = c.count.to_f32()
     let r = std.num.min((c.r.to_f32() / n).to_u32(), 255)
@@ -92,16 +92,16 @@ priv fn mean_of(c: Cell) -> u32 {
 }
 
 /// Cells from fullest to emptiest; equal ones keep their order.
-priv fn by_count(cells: [Cell]) -> Vec<Cell> {
+priv fn oct_by_count(cells: [OctCell]) -> Vec<OctCell> {
     let keys: Vec<u64> = []
     for i in 0..cells.len() { keys.push(((cells[i].count ^ 0x7fff_ffff).to_u64() << 32) | i) }
     std.slice.sort_u64(mut keys)
-    let out: Vec<Cell> = []
+    let out: Vec<OctCell> = []
     for k in keys { out.push(cells[k & 0xffff_ffff]) }
     out
 }
 
-priv fn cells_used(cells: [Cell]) -> u64 {
+priv fn oct_cells_used(cells: [OctCell]) -> u64 {
     let n: u64 = 0
     for c in cells { if c.count > 0 { n += 1 } }
     n
@@ -109,10 +109,10 @@ priv fn cells_used(cells: [Cell]) -> u64 {
 
 /// Takes the chosen fine cells out of the coarse cells their average colour falls in.
 @overflow(wrap)
-priv fn take_out(mut coarse: Vec<Cell>, grid: Grid, chosen: [Cell]) {
+priv fn oct_take_out(mut coarse: Vec<OctCell>, grid: OctGrid, chosen: [OctCell]) {
     for c in chosen {
         if c.count == 0 { continue }
-        let at = cell_at(grid, mean_of(c))
+        let at = oct_cell_at(grid, oct_mean_of(c))
         coarse[at].count -= c.count
         coarse[at].r -= c.r
         coarse[at].g -= c.g
@@ -122,12 +122,12 @@ priv fn take_out(mut coarse: Vec<Cell>, grid: Grid, chosen: [Cell]) {
 }
 
 /// Palette colours, and the palette index for every fine cell.
-priv struct Plan { palette: Vec<u32>, table: Vec<u8> }
+priv struct OctPlan { palette: Vec<u32>, table: Vec<u8> }
 
-priv fn plan_of(fine: [Cell], alpha: bool, entries: u64) -> Plan {
-    let fg = fine_grid(alpha)
-    let cg = coarse_grid(alpha)
-    let coarse = std.Vec.filled<Cell>(grid_size(cg), no_cell())
+priv fn oct_plan_of(fine: [OctCell], alpha: bool, entries: u64) -> OctPlan {
+    let fg = oct_fine_grid(alpha)
+    let cg = oct_coarse_grid(alpha)
+    let coarse = std.Vec.filled<OctCell>(oct_grid_size(cg), oct_no_cell())
     let parent: Vec<u32> = []
     for i in 0..fine.len() {
         let c = i.to_u32()
@@ -135,33 +135,33 @@ priv fn plan_of(fine: [Cell], alpha: bool, entries: u64) -> Plan {
         let b = ((c >> fg.a) & ((1u32 << fg.b) - 1)) << (8 - fg.b)
         let g = ((c >> (fg.a + fg.b)) & ((1u32 << fg.g) - 1)) << (8 - fg.g)
         let r = (c >> (fg.a + fg.b + fg.g)) << (8 - fg.r)
-        parent.push(cell_at(cg, r | (g << 8) | (b << 16) | (if alpha { a << 24 } else { 0 })).to_u32())
-        add_cell(mut coarse[parent[i].to_u64()], fine[i])
+        parent.push(oct_cell_at(cg, r | (g << 8) | (b << 16) | (if alpha { a << 24 } else { 0 })).to_u32())
+        oct_add_cell(mut coarse[parent[i].to_u64()], fine[i])
     }
-    let ranked = by_count(fine)
-    let few = std.num.min(cells_used(coarse), entries)
+    let ranked = oct_by_count(fine)
+    let few = std.num.min(oct_cells_used(coarse), entries)
     let many = entries - few
-    take_out(mut coarse, cg, ranked[0..many])
+    oct_take_out(mut coarse, cg, ranked[0..many])
     // Coarse cells emptied that way leave room for more fine ones.
-    while few > cells_used(coarse) {
-        few = cells_used(coarse)
-        take_out(mut coarse, cg, ranked[many..entries - few])
+    while few > oct_cells_used(coarse) {
+        few = oct_cells_used(coarse)
+        oct_take_out(mut coarse, cg, ranked[many..entries - few])
         many = entries - few
     }
-    let rough = by_count(coarse)
+    let rough = oct_by_count(coarse)
     let palette: Vec<u32> = []
-    for i in 0..few { palette.push(mean_of(rough[i])) }
-    for i in 0..many { palette.push(mean_of(ranked[i])) }
+    for i in 0..few { palette.push(oct_mean_of(rough[i])) }
+    for i in 0..many { palette.push(oct_mean_of(ranked[i])) }
     // Lower indices win a shared cell, and fine cells win over coarse ones.
     let rough_index = std.Vec.filled<u8>(coarse.len(), 0)
-    for i in 0..few { rough_index[cell_at(cg, palette[few - 1 - i])] = (few - 1 - i).to_u8() }
+    for i in 0..few { rough_index[oct_cell_at(cg, palette[few - 1 - i])] = (few - 1 - i).to_u8() }
     let table = std.Vec.filled<u8>(fine.len(), 0)
     for i in 0..fine.len() { table[i] = rough_index[parent[i].to_u64()] }
-    for i in 0..many { table[cell_at(fg, palette[entries - 1 - i])] = (entries - 1 - i).to_u8() }
-    Plan { palette: palette, table: table }
+    for i in 0..many { table[oct_cell_at(fg, palette[entries - 1 - i])] = (entries - 1 - i).to_u8() }
+    OctPlan { palette: palette, table: table }
 }
 
-priv fn map_cells(table: [u8], alpha: bool, clear: u32, s: [u8], mut d: [u8]) {
+priv fn oct_map_cells(table: [u8], alpha: bool, clear: u32, s: [u8], mut d: [u8]) {
     let n = std.num.min(s.len() / 4, d.len())
     let mask = (table.len() - 1).to_u32()
     let at: u64 = 0
@@ -174,7 +174,7 @@ priv fn map_cells(table: [u8], alpha: bool, clear: u32, s: [u8], mut d: [u8]) {
             for k in 0..m { tail[k] = std.bytes.load_u32_le(s, (at + k) * 4) }
             std.simd.u32x8.from_array(tail)
         }
-        let c = fine_cells(p, alpha)
+        let c = oct_fine_cells(p, alpha)
         if alpha { c = std.simd.u32x8.select(p < cs_u32x8(0x100_0000), cs_u32x8(clear), c) }
         let a = (c & cs_u32x8(mask)).to_array()
         for k in 0..m { d[at + k] = table[a[k].to_u64()] }
@@ -186,13 +186,13 @@ priv fn map_cells(table: [u8], alpha: bool, clear: u32, s: [u8], mut d: [u8]) {
 @overflow(wrap)
 pub fn octree(px: [u8], alpha: bool, entries: u64, mut dst: [u8]) -> Vec<u32> needs { std.tasks.Tasks } {
     let n = px.len() / 4
-    let grid = fine_grid(alpha)
-    let fine = std.Vec.filled<Cell>(grid_size(grid), no_cell())
+    let grid = oct_fine_grid(alpha)
+    let fine = std.Vec.filled<OctCell>(oct_grid_size(grid), oct_no_cell())
     // Few stretches, since each brings its own table to merge; short enough that no sum overflows.
     let width = if n < 16384 { 1 } else { std.tasks.Tasks.width() * 2 }
-    let span = std.num.min(n / width + 1, TALLY_PX)
+    let span = std.num.min(n / width + 1, OCT_SPAN)
     let at = std.Vec.from_fn<u64>((n + span - 1) / span, { i => i * span })
-    let parts = std.tasks.par_map_dynamic(at, 1, { i => tally(px[i * 4..std.num.min(i + span, n) * 4], alpha) })
+    let parts = std.tasks.par_map_dynamic(at, 1, { i => oct_tally(px[i * 4..std.num.min(i + span, n) * 4], alpha) })
     let clear: u32 = 0
     let clear_colour: u32 = 0
     for i in 0..parts.len() {
@@ -203,21 +203,21 @@ pub fn octree(px: [u8], alpha: bool, entries: u64, mut dst: [u8]) -> Vec<u32> ne
             if t.count[c] == 0 { continue }
             let rb = t.sums[c * 2]
             let ga = t.sums[c * 2 + 1]
-            add_cell(mut fine[c], Cell { count: t.count[c], r: rb & 0xffff_ffff, g: ga & 0xffff_ffff, b: rb >> 32, a: ga >> 32 })
+            oct_add_cell(mut fine[c], OctCell { count: t.count[c], r: rb & 0xffff_ffff, g: ga & 0xffff_ffff, b: rb >> 32, a: ga >> 32 })
         }
     }
-    let clear_cell = cell_at(grid, clear_colour)
+    let clear_cell = oct_cell_at(grid, clear_colour)
     if clear > 0 {
         let m = clear.to_u64()
-        add_cell(mut fine[clear_cell], Cell {
+        oct_add_cell(mut fine[clear_cell], OctCell {
             count: clear, r: (clear_colour & 255).to_u64() * m, g: ((clear_colour >> 8) & 255).to_u64() * m,
             b: ((clear_colour >> 16) & 255).to_u64() * m, a: 0,
         })
     }
-    let plan = plan_of(fine, alpha, entries)
+    let plan = oct_plan_of(fine, alpha, entries)
     let step = turboimg.par.chunk_bytes(BLOCK, (dst.len() + BLOCK - 1) / BLOCK, 8, std.tasks.Tasks.width())
     std.tasks.par_for_chunks_mut(mut dst, step) { i, mut band =>
-        map_cells(plan.table, alpha, clear_cell.to_u32(), px[i * step * 4..(i * step + band.len()) * 4], mut band)
+        oct_map_cells(plan.table, alpha, clear_cell.to_u32(), px[i * step * 4..(i * step + band.len()) * 4], mut band)
     }
     plan.palette
 }
@@ -226,16 +226,16 @@ pub fn octree(px: [u8], alpha: bool, entries: u64, mut dst: [u8]) -> Vec<u32> ne
 /// Also returns the index for each byte.
 @overflow(wrap)
 pub fn octree_bytes(uses: [u64], colour: [u32], entries: u64) -> (Vec<u32>, Vec<u8>) {
-    let grid = fine_grid(false)
-    let fine = std.Vec.filled<Cell>(grid_size(grid), no_cell())
+    let grid = oct_fine_grid(false)
+    let fine = std.Vec.filled<OctCell>(oct_grid_size(grid), oct_no_cell())
     for v in 0..256u64 {
         let c = colour[v]
         let m = uses[v]
-        add_cell(mut fine[cell_at(grid, c)], Cell {
+        oct_add_cell(mut fine[oct_cell_at(grid, c)], OctCell {
             count: (m & 0xffff_ffff).to_u32(), r: (c & 255).to_u64() * m, g: ((c >> 8) & 255).to_u64() * m,
             b: ((c >> 16) & 255).to_u64() * m, a: 0,
         })
     }
-    let plan = plan_of(fine, false, entries)
-    (plan.palette, std.Vec.from_fn<u8>(256, { v => plan.table[cell_at(grid, colour[v])] }))
+    let plan = oct_plan_of(fine, false, entries)
+    (plan.palette, std.Vec.from_fn<u8>(256, { v => plan.table[oct_cell_at(grid, colour[v])] }))
 }

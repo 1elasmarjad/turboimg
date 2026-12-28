@@ -49,7 +49,7 @@ pub fn lut_sizes(kind: Lut) -> (u64, u64, u64) {
 /// indices in its own block of 16 and giving 0 for the rest.
 @inline(always)
 @overflow(wrap)
-priv fn look(t: [simd<u8, 32>; 16], v: simd<u8, 32>) -> simd<u8, 32> {
+priv fn lut_look(t: [simd<u8, 32>; 16], v: simd<u8, 32>) -> simd<u8, 32> {
     let r = std.simd.u8x32.swizzle(t[0], v)
     for i in 1..16u64 {
         r = r | std.simd.u8x32.swizzle(t[i], v - std.simd.u8x32.splat((i * 16).to_u8()))
@@ -70,7 +70,7 @@ priv fn rows16(table: [u8]) -> [simd<u8, 32>; 16] {
 
 priv fn bytes_run(table: [u8], s: [u8], mut d: [u8]) {
     let t = rows16(table)
-    cs_blocks(s, mut d, 1, 1, { a, mut b => look(t, std.simd.u8x32.load(a, 0)).store(mut b, 0) })
+    cs_blocks(s, mut d, 1, 1, { a, mut b => lut_look(t, std.simd.u8x32.load(a, 0)).store(mut b, 0) })
 }
 
 /// One table for the colour bytes; `keep` marks bytes copied from the source and `set` bytes forced on.
@@ -81,28 +81,28 @@ priv fn color_run(table: [u8], s: [u8], mut d: [u8], keep: u32, set: u32) {
     cs_blocks(s, mut d, 4, 4, { a, mut b =>
         for q in 0..4u64 {
             let v = std.simd.u8x32.load(a, q * 32)
-            let r = look(t, v)
+            let r = lut_look(t, v)
             (((r ^ v) & k) ^ r | f).store(mut b, q * 32)
         }
     })
 }
 
 @inline(always)
-priv fn words(table: [u8]) -> [u32; 256] {
+priv fn dither_words(table: [u8]) -> [u32; 256] {
     let t = [0u32; 256]
     for i in 0..256u64 { t[i] = std.bytes.load_u32_le(table, i * 4) }
     t
 }
 
 priv fn wide_run(table: [u8], s: [u8], mut d: [u8]) {
-    let t = words(table)
+    let t = dither_words(table)
     let n = std.num.min(s.len(), d.len() / 4)
     for i in 0..n { std.bytes.store_u32_le_slice(mut d, i * 4, t[s[i].to_u64()]) }
 }
 
 @inline(always)
 priv fn first_run(table: [u8], s: [u8], mut d: [u8], keep: u32) {
-    let t = words(table)
+    let t = dither_words(table)
     let n = std.num.min(s.len(), d.len()) / 4
     for i in 0..n {
         let p = std.bytes.load_u32_le(s, i * 4)
@@ -146,9 +146,9 @@ priv fn deep_run(table: [u8], s: [u8], mut d: [u8]) {
 }
 
 /// How the fourth table relates to the first three when those are equal.
-priv enum Fourth { Same, Identity, Opaque, Other }
+priv enum LutFourth { Same, Identity, Opaque, Other }
 
-priv fn fourth(table: [u8]) -> Fourth {
+priv fn lut_fourth(table: [u8]) -> LutFourth {
     if table[0..256] != table[256..512] || table[0..256] != table[512..768] { return .Other }
     let same = true
     let identity = true
@@ -167,7 +167,7 @@ pub fn lut_apply(kind: Lut, table: [u8], s: [u8], mut d: [u8]) needs { std.tasks
     let (spx, dpx, _) = lut_sizes(kind)
     if d.len() == 0 { return }
     let step = px_chunk(d.len() / dpx, spx, dpx)
-    let rest = match kind { .Bands => fourth(table), _ => Fourth.Other }
+    let rest = match kind { .Bands => lut_fourth(table), _ => LutFourth.Other }
     std.tasks.par_for_chunks_mut(mut d, step) { i, mut band =>
         let from = i * step / dpx * spx
         let part = s[from..from + band.len() / dpx * spx]

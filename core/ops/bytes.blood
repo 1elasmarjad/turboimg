@@ -1,0 +1,86 @@
+/// Small byte loops several domains share: bit flips, byte swaps, thinning and widening.
+namespace turboimg.ops
+
+/// 255 where the source is non-zero, 0 elsewhere: how mode `1` stores a flag.
+@inline
+pub fn nonzero_run(mut d: [u8], s: [u8]) {
+    let n = std.num.min(d.len(), s.len())
+    let zero = std.simd.u8x32.splat(0)
+    let ones = std.simd.u8x32.splat(255)
+    let i: u64 = 0
+    while i + 32 <= n {
+        std.simd.u8x32.select(std.simd.u8x32.load(s, i) == zero, zero, ones).store(mut d, i)
+        i += 32
+    }
+    while i < n {
+        d[i] = if s[i] == 0 { 0 } else { 255 }
+        i += 1
+    }
+}
+
+/// Reverses the bits of every byte.
+pub fn flip_bits_run(mut d: [u8], s: [u8]) {
+    let n = std.num.min(d.len(), s.len())
+    for i in 0..n { d[i] = turboimg.ops.flip_bits(s[i]) }
+}
+
+/// Reverses the bits of R, G and B but leaves the fourth byte.
+pub fn flip_rgb_bits(mut d: [u8]) {
+    for i in 0..d.len() {
+        if i % 4 != 3 { d[i] = turboimg.ops.flip_bits(d[i]) }
+    }
+}
+
+/// Byte `which` of each pair: the high or low half of 16-bit samples.
+pub fn every_other_byte(mut d: [u8], s: [u8], which: u64) {
+    let n = d.len()
+    let i: u64 = 0
+    while i + 16 <= n {
+        let a = std.simd.u8x16.load(s, i * 2).to_array()
+        let b = std.simd.u8x16.load(s, i * 2 + 16).to_array()
+        if which == 0 {
+            std.simd.u8x16.from_array([a[0], a[2], a[4], a[6], a[8], a[10], a[12], a[14],
+                b[0], b[2], b[4], b[6], b[8], b[10], b[12], b[14]]).store(mut d, i)
+        } else {
+            std.simd.u8x16.from_array([a[1], a[3], a[5], a[7], a[9], a[11], a[13], a[15],
+                b[1], b[3], b[5], b[7], b[9], b[11], b[13], b[15]]).store(mut d, i)
+        }
+        i += 16
+    }
+    while i < n {
+        d[i] = s[i * 2 + which]
+        i += 1
+    }
+}
+
+priv fn reorder_run(mut d: [u8], s: [u8], order: [u8; 16]) -> u64 {
+    let n = std.num.min(d.len(), s.len())
+    let o = order
+    let pick = std.simd.u8x32.from_array([o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8], o[9], o[10], o[11], o[12], o[13], o[14], o[15],
+        o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8], o[9], o[10], o[11], o[12], o[13], o[14], o[15]])
+    let i: u64 = 0
+    while i + 32 <= n {
+        std.simd.u8x32.swizzle(std.simd.u8x32.load(s, i), pick).store(mut d, i)
+        i += 32
+    }
+    i
+}
+
+/// Swaps the bytes of every 16-bit sample.
+pub fn swap2_run(mut d: [u8], s: [u8]) {
+    let i = reorder_run(mut d, s, [1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14])
+    while i + 2 <= d.len() {
+        d[i] = s[i + 1]
+        d[i + 1] = s[i]
+        i += 2
+    }
+}
+
+/// Reverses the bytes of every 32-bit sample.
+pub fn swap4_run(mut d: [u8], s: [u8]) {
+    let i = reorder_run(mut d, s, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12])
+    while i + 4 <= d.len() {
+        std.bytes.store_u32_le_slice(mut d, i, std.bytes.load_u32_le(s, i).swap_bytes())
+        i += 4
+    }
+}

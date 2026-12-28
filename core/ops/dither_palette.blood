@@ -2,18 +2,18 @@
 namespace turboimg.ops
 
 @inline(always)
-priv fn sub(a: Lanes, b: Lanes) -> Lanes { Lanes { lo: a.lo.wrapping_sub(b.lo), hi: a.hi.wrapping_sub(b.hi) } }
+priv fn dither_sub(a: DitherLanes, b: DitherLanes) -> DitherLanes { DitherLanes { lo: a.lo.wrapping_sub(b.lo), hi: a.hi.wrapping_sub(b.hi) } }
 
 @inline(always)
-priv fn levels(v: Lanes) -> Lanes {
-    Lanes { lo: cs_i16_of_u16(web_level(cs_u16_of_i16(v.lo))), hi: cs_i16_of_u16(web_level(cs_u16_of_i16(v.hi))) }
+priv fn dither_levels(v: DitherLanes) -> DitherLanes {
+    DitherLanes { lo: cs_i16_of_u16(web_level(cs_u16_of_i16(v.lo))), hi: cs_i16_of_u16(web_level(cs_u16_of_i16(v.hi))) }
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn off_level(v: Lanes, l: Lanes) -> Lanes {
+priv fn off_level(v: DitherLanes, l: DitherLanes) -> DitherLanes {
     let k = std.simd.i16x16.splat(51)
-    Lanes { lo: v.lo - l.lo * k, hi: v.hi - l.hi * k }
+    DitherLanes { lo: v.lo - l.lo * k, hi: v.hi - l.hi * k }
 }
 
 @inline(always)
@@ -25,19 +25,19 @@ priv fn web_index(r: simd<i16, 16>, g: simd<i16, 16>, b: simd<i16, 16>) -> simd<
 
 /// Entry indices for 32 pixels, and those entries' colours.
 @inline(always)
-priv fn look_up(cells: [u8], pal: [u32; 256], r: Lanes, g: Lanes, b: Lanes) -> ([u8; 32], Lanes, Lanes, Lanes) {
+priv fn dither_look_up(cells: [u8], pal: [u32; 256], r: DitherLanes, g: DitherLanes, b: DitherLanes) -> ([u8; 32], DitherLanes, DitherLanes, DitherLanes) {
     let idx = [0u8; 32]
-    let (a0, r0, g0, b0) = look_half(cells, pal, r.lo, g.lo, b.lo)
-    let (a1, r1, g1, b1) = look_half(cells, pal, r.hi, g.hi, b.hi)
+    let (a0, r0, g0, b0) = lut3d_look_half(cells, pal, r.lo, g.lo, b.lo)
+    let (a1, r1, g1, b1) = lut3d_look_half(cells, pal, r.hi, g.hi, b.hi)
     for k in 0..16u64 {
         idx[k] = a0[k]
         idx[k + 16] = a1[k]
     }
-    (idx, Lanes { lo: r0, hi: r1 }, Lanes { lo: g0, hi: g1 }, Lanes { lo: b0, hi: b1 })
+    (idx, DitherLanes { lo: r0, hi: r1 }, DitherLanes { lo: g0, hi: g1 }, DitherLanes { lo: b0, hi: b1 })
 }
 
 @inline(always)
-priv fn look_half(
+priv fn lut3d_look_half(
     cells: [u8], pal: [u32; 256], r: simd<i16, 16>, g: simd<i16, 16>, b: simd<i16, 16>,
 ) -> ([u8; 16], simd<i16, 16>, simd<i16, 16>, simd<i16, 16>) {
     let low = ((cs_u16_of_i16(r) >> std.simd.u16x16.splat(2)) | ((cs_u16_of_i16(g) & std.simd.u16x16.splat(0xfc)) << std.simd.u16x16.splat(4))).to_array()
@@ -58,7 +58,7 @@ priv fn look_half(
 
 /// Splits 32 pixels into their red, green and blue bytes.
 @inline(always)
-priv fn planes(b: [u8]) -> (simd<u8, 32>, simd<u8, 32>, simd<u8, 32>) {
+priv fn dither_planes(b: [u8]) -> (simd<u8, 32>, simd<u8, 32>, simd<u8, 32>) {
     let order = cs_twice([0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15])
     let v = [[0u32; 8]; 4]
     for q in 0..4u64 { v[q] = cs_u32_of_u8(std.simd.u8x32.swizzle(std.simd.u8x32.load(b, q * 32), order)).to_array() }
@@ -69,12 +69,12 @@ priv fn planes(b: [u8]) -> (simd<u8, 32>, simd<u8, 32>, simd<u8, 32>) {
 }
 
 @inline(always)
-priv fn fetch_planes(row: [u8], w: u64, t: u64, lag: u64) -> (simd<u8, 32>, simd<u8, 32>, simd<u8, 32>) {
-    if t >= lag && t - lag + 32 <= w { return planes(row[(t - lag) * 4..(t - lag) * 4 + 128]) }
-    let (from, x, n) = overlap(t, lag, w)
+priv fn dither_fetch_planes(row: [u8], w: u64, t: u64, lag: u64) -> (simd<u8, 32>, simd<u8, 32>, simd<u8, 32>) {
+    if t >= lag && t - lag + 32 <= w { return dither_planes(row[(t - lag) * 4..(t - lag) * 4 + 128]) }
+    let (from, x, n) = dither_overlap(t, lag, w)
     let b = [0u8; 128]
     if n > 0 { let _ = std.slice.copy_bytes(mut b[from * 4..(from + n) * 4], row[x * 4..(x + n) * 4]) }
-    planes(b)
+    dither_planes(b)
 }
 
 /// `bilevel_band` for three channels. An empty `cells` means the default 6x6x6 palette.
@@ -88,14 +88,14 @@ priv fn palette_band(
     let eg = errors_zero()
     let eb = errors_zero()
     let t: u64 = 0
-    let end = if rows == ROWS { w + 2 * ROWS } else { w + 2 * rows - 2 }
+    let end = if rows == DITHER_ROWS { w + 2 * DITHER_ROWS } else { w + 2 * rows - 2 }
     while t < end {
-        wait_for(up_ready, std.num.min(w, t + 32))
+        dither_wait_for(up_ready, std.num.min(w, t + 32))
         let vr = [std.simd.u8x32.splat(0); 32]
         let vg = [std.simd.u8x32.splat(0); 32]
         let vb = [std.simd.u8x32.splat(0); 32]
         for k in 0..rows {
-            let (r, g, b) = fetch_planes(s[k * w * 4..(k * w + w) * 4], w, t, k * 2)
+            let (r, g, b) = dither_fetch_planes(s[k * w * 4..(k * w + w) * 4], w, t, k * 2)
             vr[k] = r
             vg[k] = g
             vb[k] = b
@@ -103,60 +103,60 @@ priv fn palette_band(
         flip32(mut vr)
         flip32(mut vg)
         flip32(mut vb)
-        let edge = t < 2 * ROWS || t + 32 > w
+        let edge = t < 2 * DITHER_ROWS || t + 32 > w
         for j in 0..32u64 {
             let at = t + j
             let carry = if at < w { up[at].load(std.sync.Ordering.Relaxed) } else { 0 }
-            let sr = send(er)
-            let sg = send(eg)
-            let sb = send(eb)
+            let sr = dither_send(er)
+            let sg = dither_send(eg)
+            let sb = dither_send(eb)
             if edge && at > w {
                 // Pillow ends each row by storing three of its blue counters as the red, green and
                 // blue error of the last pixel below.
-                let m = just_ended(at, w)
-                sr = choose(m, send(Errors { a: lanes_zero(), b: eb.b, c: eb.c }), sr)
-                sg = choose(m, eb.b, sg)
-                sb = choose(m, eb.b, sb)
+                let m = dither_just_ended(at, w)
+                sr = dither_choose(m, dither_send(DitherErrors { a: lanes_zero(), b: eb.b, c: eb.c }), sr)
+                sg = dither_choose(m, eb.b, sg)
+                sb = dither_choose(m, eb.b, sb)
             }
-            let r = receive(vr[j], er, sr, (carry & 0xffff).to_u16())
-            let g = receive(vg[j], eg, sg, ((carry >> 16) & 0xffff).to_u16())
-            let b = receive(vb[j], eb, sb, ((carry >> 32) & 0xffff).to_u16())
+            let r = dither_receive(vr[j], er, sr, (carry & 0xffff).to_u16())
+            let g = dither_receive(vg[j], eg, sg, ((carry >> 16) & 0xffff).to_u16())
+            let b = dither_receive(vb[j], eb, sb, ((carry >> 32) & 0xffff).to_u16())
             let dr = lanes_zero()
             let dg = lanes_zero()
             let db = lanes_zero()
             if web {
-                let lr = levels(r)
-                let lg = levels(g)
-                let lb = levels(b)
+                let lr = dither_levels(r)
+                let lg = dither_levels(g)
+                let lb = dither_levels(b)
                 dr = off_level(r, lr)
                 dg = off_level(g, lg)
                 db = off_level(b, lb)
-                vr[j] = narrow16(Lanes { lo: web_index(lr.lo, lg.lo, lb.lo), hi: web_index(lr.hi, lg.hi, lb.hi) })
+                vr[j] = narrow16(DitherLanes { lo: web_index(lr.lo, lg.lo, lb.lo), hi: web_index(lr.hi, lg.hi, lb.hi) })
             } else {
-                let (idx, pr, pg, pb) = look_up(cells, pal, r, g, b)
-                dr = sub(r, pr)
-                dg = sub(g, pg)
-                db = sub(b, pb)
+                let (idx, pr, pg, pb) = dither_look_up(cells, pal, r, g, b)
+                dr = dither_sub(r, pr)
+                dg = dither_sub(g, pg)
+                db = dither_sub(b, pb)
                 vr[j] = std.simd.u8x32.from_array(idx)
             }
             if edge {
-                let m = inside(at, w)
-                dr = only(dr, m)
-                dg = only(dg, m)
-                db = only(db, m)
+                let m = dither_inside(at, w)
+                dr = dither_only(dr, m)
+                dg = dither_only(dg, m)
+                db = dither_only(db, m)
             }
-            remember(mut er, dr)
-            remember(mut eg, dg)
-            remember(mut eb, db)
-            if at >= 2 * ROWS && at - 2 * ROWS < w {
+            dither_remember(mut er, dr)
+            dither_remember(mut eg, dg)
+            dither_remember(mut eb, db)
+            if at >= 2 * DITHER_ROWS && at - 2 * DITHER_ROWS < w {
                 let all = last_lane(sr).to_u64() | (last_lane(sg).to_u64() << 16) | (last_lane(sb).to_u64() << 32)
-                down[at - 2 * ROWS].store(all, std.sync.Ordering.Relaxed)
+                down[at - 2 * DITHER_ROWS].store(all, std.sync.Ordering.Relaxed)
             }
         }
         flip32(mut vr)
-        for k in 0..rows { deliver(mut d[k * w..k * w + w], t, k * 2, vr[k]) }
+        for k in 0..rows { dither_deliver(mut d[k * w..k * w + w], t, k * 2, vr[k]) }
         t += 32
-        if t > 2 * ROWS { down_ready.store(std.num.min(w, t - 2 * ROWS), std.sync.Ordering.Release) }
+        if t > 2 * DITHER_ROWS { down_ready.store(std.num.min(w, t - 2 * DITHER_ROWS), std.sync.Ordering.Release) }
     }
 }
 
@@ -176,7 +176,7 @@ pub fn dither_palette(s: [u8], cells: [u8], pal: [u8], mut d: [u8], w: u64) need
     if d.len() == 0 || w == 0 { return }
     let entries = [0u32; 256]
     for i in 0..256u64 { entries[i] = std.bytes.load_u32_le(pal, i * 4) }
-    let step = ROWS * w
+    let step = DITHER_ROWS * w
     let bands = (d.len() + step - 1) / step
     let ring = relay_new(bands, w)
     let ready = relay_progress(bands, w)

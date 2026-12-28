@@ -7,20 +7,20 @@ namespace turboimg.ops
 
 /// `lo..hi` are the box's colours. `low` and `high` hold its smallest and largest value per band.
 @derive(Copy)
-priv struct Box { lo: u64, hi: u64, pixels: u32, low: u32, high: u32 }
+priv struct CutBox { lo: u64, hi: u64, pixels: u32, low: u32, high: u32 }
 
 /// Pillow's binary heap, move for move: which of two equally full boxes splits first decides the
 /// result. Slot 0 is unused.
-priv struct Heap { slots: [u32; 520], count: u64 }
+priv struct CutHeap { slots: [u32; 520], count: u64 }
 
 @overflow(wrap)
-priv fn more(boxes: [Box], a: u32, b: u32) -> i32 { boxes[a.to_u64()].pixels.to_i32() - boxes[b.to_u64()].pixels.to_i32() }
+priv fn cut_fuller(boxes: [CutBox], a: u32, b: u32) -> i32 { boxes[a.to_u64()].pixels.to_i32() - boxes[b.to_u64()].pixels.to_i32() }
 
-priv fn heap_add(mut h: Heap, boxes: [Box], x: u32) {
+priv fn cut_heap_add(mut h: CutHeap, boxes: [CutBox], x: u32) {
     h.count += 1
     let k = h.count
     while k != 1 {
-        if more(boxes, x, h.slots[k / 2]) <= 0 { break }
+        if cut_fuller(boxes, x, h.slots[k / 2]) <= 0 { break }
         h.slots[k] = h.slots[k / 2]
         k /= 2
     }
@@ -28,15 +28,15 @@ priv fn heap_add(mut h: Heap, boxes: [Box], x: u32) {
 }
 
 /// Takes the fullest box. The heap must not be empty.
-priv fn heap_take(mut h: Heap, boxes: [Box]) -> u32 {
+priv fn cut_heap_take(mut h: CutHeap, boxes: [CutBox]) -> u32 {
     let top = h.slots[1]
     let v = h.slots[h.count]
     h.count -= 1
     let k: u64 = 1
     while k * 2 <= h.count {
         let l = k * 2
-        if l < h.count && more(boxes, h.slots[l], h.slots[l + 1]) < 0 { l += 1 }
-        if more(boxes, v, h.slots[l]) > 0 { break }
+        if l < h.count && cut_fuller(boxes, h.slots[l], h.slots[l + 1]) < 0 { l += 1 }
+        if cut_fuller(boxes, v, h.slots[l]) > 0 { break }
         h.slots[k] = h.slots[l]
         k = l
     }
@@ -45,25 +45,25 @@ priv fn heap_take(mut h: Heap, boxes: [Box]) -> u32 {
 }
 
 @inline(always)
-priv fn bytes_of(v: simd<u64, 4>) -> simd<u8, 32> {
+priv fn cut_bytes_of(v: simd<u64, 4>) -> simd<u8, 32> {
     let b = [0u8; 32]
     v.store(mut b, 0)
     std.simd.u8x32.load(b, 0)
 }
 
 /// Smallest and largest value of each band over `items[lo..hi]`.
-priv fn bounds(items: [u64], lo: u64, hi: u64) -> (u32, u32) {
+priv fn cut_bounds(items: [u64], lo: u64, hi: u64) -> (u32, u32) {
     let low = std.simd.u8x32.splat(255)
     let high = std.simd.u8x32.splat(0)
     let at = lo
     while at + 4 <= hi {
-        let v = bytes_of(std.simd.u64x4.load_slice(items, at))
+        let v = cut_bytes_of(std.simd.u64x4.load_slice(items, at))
         low = low.min(v)
         high = high.max(v)
         at += 4
     }
     while at < hi {
-        let v = bytes_of(std.simd.u64x4.splat(items[at]))
+        let v = cut_bytes_of(std.simd.u64x4.splat(items[at]))
         low = low.min(v)
         high = high.max(v)
         at += 1
@@ -88,7 +88,7 @@ priv fn bounds(items: [u64], lo: u64, hi: u64) -> (u32, u32) {
 /// Cuts a box across its widest band, weighted by how bright that band looks. The half with the
 /// higher values comes first. `spare` is scratch.
 @overflow(wrap)
-priv fn cut(mut items: [u64], mut ids: [u32], b: Box, mut spare: [u64], mut spare_ids: [u32]) -> (Box, Box) {
+priv fn cut_box(mut items: [u64], mut ids: [u32], b: CutBox, mut spare: [u64], mut spare_ids: [u32]) -> (CutBox, CutBox) {
     let wide: u32 = 0
     let band: u32 = 0
     for k in 0..3u32 {
@@ -126,9 +126,9 @@ priv fn cut(mut items: [u64], mut ids: [u32], b: Box, mut spare: [u64], mut spar
     }
     std.slice.copy_from(mut items[keep..b.hi], spare[0..away])
     std.slice.copy_from(mut ids[keep..b.hi], spare_ids[0..away])
-    let (l0, h0) = bounds(items, b.lo, keep)
-    let (l1, h1) = bounds(items, keep, b.hi)
-    (Box { lo: b.lo, hi: keep, pixels: taken, low: l0, high: h0 }, Box { lo: keep, hi: b.hi, pixels: b.pixels - taken, low: l1, high: h1 })
+    let (l0, h0) = cut_bounds(items, b.lo, keep)
+    let (l1, h1) = cut_bounds(items, keep, b.hi)
+    (CutBox { lo: b.lo, hi: keep, pixels: taken, low: l0, high: h0 }, CutBox { lo: keep, hi: b.hi, pixels: b.pixels - taken, low: l1, high: h1 })
 }
 
 /// Splits colours into at most `limit` boxes and gives each colour its box number. An item is
@@ -140,28 +140,28 @@ pub fn median_cut(mut items: [u64], pixels: u32, limit: u64) -> (Vec<u8>, u64) {
     for i in 0..n { ids[i] = i.to_u32() }
     let spare = std.Vec.filled<u64>(n, 0)
     let spare_ids = std.Vec.filled<u32>(n, 0)
-    let (low, high) = bounds(items, 0, n)
-    let boxes: Vec<Box> = []
-    boxes.push(Box { lo: 0, hi: n, pixels: pixels, low: low, high: high })
-    let heap = Heap { slots: [0u32; 520], count: 0 }
-    heap_add(mut heap, boxes, 0)
+    let (low, high) = cut_bounds(items, 0, n)
+    let boxes: Vec<CutBox> = []
+    boxes.push(CutBox { lo: 0, hi: n, pixels: pixels, low: low, high: high })
+    let heap = CutHeap { slots: [0u32; 520], count: 0 }
+    cut_heap_add(mut heap, boxes, 0)
     let split = [false; 520]
     for _ in 1..limit {
         // A box of one colour can't be cut, and leaves the heap for good.
         let found = false
         let b: u32 = 0
         while heap.count > 0 && !found {
-            b = heap_take(mut heap, boxes)
+            b = cut_heap_take(mut heap, boxes)
             found = boxes[b.to_u64()].low != boxes[b.to_u64()].high
         }
         if !found { break }
-        let (first, second) = cut(mut items, mut ids, boxes[b.to_u64()], mut spare, mut spare_ids)
+        let (first, second) = cut_box(mut items, mut ids, boxes[b.to_u64()], mut spare, mut spare_ids)
         split[b.to_u64()] = true
         let at = boxes.len().to_u32()
         boxes.push(first)
         boxes.push(second)
-        heap_add(mut heap, boxes, at)
-        heap_add(mut heap, boxes, at + 1)
+        cut_heap_add(mut heap, boxes, at)
+        cut_heap_add(mut heap, boxes, at + 1)
     }
     // Boxes are numbered depth first, which is their order in the array.
     let leaves: Vec<u64> = []

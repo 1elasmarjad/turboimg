@@ -61,7 +61,7 @@ pub fn ti_dither_bilevel(src: [u8], spx: u64, mut dst: [u8], w: u64, h: u64) -> 
 /// Fills the 262144-byte nearest-entry table of a palette with `size` RGBx entries.
 @export("ti_palette_cells")
 pub fn ti_palette_cells(pal: [u8], size: u64, mut cells: [u8]) -> i32 {
-    if size == 0 || size > 256 || pal.len() < size * 4 || cells.len() < turboimg.ops.CELLS { return turboimg.BAD_ARG }
+    if size == 0 || size > 256 || pal.len() < size * 4 || cells.len() < turboimg.ops.PALETTE_CELLS { return turboimg.BAD_ARG }
     provide { std.tasks.PoolTasks } { turboimg.ops.palette_cells(pal, size, mut cells) }
     turboimg.OK
 }
@@ -70,7 +70,7 @@ pub fn ti_palette_cells(pal: [u8], size: u64, mut cells: [u8]) -> i32 {
 @export("ti_to_palette")
 pub fn ti_to_palette(src: [u8], w: u64, h: u64, mut dst: [u8], cells: [u8], pal: [u8], dither: u32) -> i32 {
     if w > 0xffff_ffff || h > 0xffff_ffff || pal.len() < 1024 { return turboimg.BAD_ARG }
-    if cells.len() != 0 && cells.len() != turboimg.ops.CELLS { return turboimg.BAD_ARG }
+    if cells.len() != 0 && cells.len() != turboimg.ops.PALETTE_CELLS { return turboimg.BAD_ARG }
     let n = w * h
     if n > src.len() / 4 || n > dst.len() { return turboimg.BAD_ARG }
     provide { std.tasks.PoolTasks } {

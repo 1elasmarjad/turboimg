@@ -11,13 +11,13 @@ pub const ALPHA: u32 = 0xff00_0000
 @overflow(wrap)
 pub fn luma_hi(px: simd<u32, 8>) -> simd<u32, 8> {
     let g = ((px >> cs_u32x8(7)) & cs_u32x8(0x1fe)) | cs_u32x8(0x0002_0000)
-    let sum = weigh(px & cs_u32x8(0x00ff_00ff), 19595, 7471) + weigh(g, 19235, 16384)
+    let sum = gray_weigh(px & cs_u32x8(0x00ff_00ff), 19595, 7471) + gray_weigh(g, 19235, 16384)
     sum & cs_u32x8(0x00ff_0000)
 }
 
 /// `low half * a + high half * b` in every lane (`vpmaddwd`).
 @inline(always)
-priv fn weigh(v: simd<u32, 8>, a: i16, b: i16) -> simd<u32, 8> {
+priv fn gray_weigh(v: simd<u32, 8>, a: i16, b: i16) -> simd<u32, 8> {
     cs_u32_of_i32(std.simd.i16x16.madd(cs_i16_of_u32(v), std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b])))
 }
 
@@ -26,7 +26,7 @@ priv fn weigh(v: simd<u32, 8>, a: i16, b: i16) -> simd<u32, 8> {
 @overflow(wrap)
 pub fn luma_1000(px: simd<u32, 8>) -> simd<u32, 8> {
     let mask = cs_u32x8(0x00ff_00ff)
-    weigh(px & mask, 299, 114) + weigh((px >> cs_u32x8(8)) & mask, 587, 0)
+    gray_weigh(px & mask, 299, 114) + gray_weigh((px >> cs_u32x8(8)) & mask, 587, 0)
 }
 
 @inline(always)

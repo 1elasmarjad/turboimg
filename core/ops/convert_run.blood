@@ -123,7 +123,7 @@ priv fn run_16(op: u32, s: [u8], mut d: [u8]) -> bool {
 }
 
 /// Pixels per step between the conversion and the transparency test, so both stay in L1.
-const STEP: u64 = 2048
+const DITHER_STEP: u64 = 2048
 
 /// `convert_run`, then every pixel equal to `key` becomes `with`. `on_source` compares the source
 /// colour, for targets that no longer hold it.
@@ -132,16 +132,16 @@ pub fn convert_keyed(op: u32, s: [u8], mut d: [u8], key: u32, with: u32, on_sour
     let n = d.len() / 4
     let at: u64 = 0
     while at < n {
-        let end = std.num.min(n, at + STEP)
+        let end = std.num.min(n, at + DITHER_STEP)
         let from = s[at * spx..end * spx]
         if !convert_run(op, from, mut d[at * dpx..end * dpx]) { return false }
-        if on_source { replace_by(from, mut d[at * 4..end * 4], key, with) } else { replace(mut d[at * 4..end * 4], key, with) }
+        if on_source { replace_by(from, mut d[at * 4..end * 4], key, with) } else { convert_replace(mut d[at * 4..end * 4], key, with) }
         at = end
     }
     true
 }
 
-priv fn replace(mut d: [u8], key: u32, with: u32) {
+priv fn convert_replace(mut d: [u8], key: u32, with: u32) {
     let i: u64 = 0
     while i + 32 <= d.len() {
         let v = std.simd.u32x8.load(d, i)

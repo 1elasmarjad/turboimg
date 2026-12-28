@@ -2,40 +2,40 @@
 namespace turboimg.ops
 
 @inline(always)
-priv fn affine(a: [f64; 8], at: u64, scale: f64, offset: f64) -> [f64; 4] {
+priv fn point_affine(a: [f64; 8], at: u64, scale: f64, offset: f64) -> [f64; 4] {
     (std.simd.f64x4.from_array([a[at], a[at + 1], a[at + 2], a[at + 3]]) * std.simd.f64x4.splat(scale) + std.simd.f64x4.splat(offset)).to_array()
 }
 
 /// C's cast on x86: what doesn't fit, NaN included, becomes `INT_MIN`.
 @inline(always)
-priv fn c_int(x: f64) -> i32 { if x < 2147483648.0 { x.to_i32() } else { -2147483648 } }
+priv fn point_c_int(x: f64) -> i32 { if x < 2147483648.0 { x.to_i32() } else { -2147483648 } }
 
 @inline(always)
-priv fn affine_i(v: simd<i32, 8>, scale: f64, offset: f64) -> simd<i32, 8> {
+priv fn point_affine_i(v: simd<i32, 8>, scale: f64, offset: f64) -> simd<i32, 8> {
     let x = v.to_array()
     let w = [x[0].to_f64(), x[1].to_f64(), x[2].to_f64(), x[3].to_f64(), x[4].to_f64(), x[5].to_f64(), x[6].to_f64(), x[7].to_f64()]
-    let a = affine(w, 0, scale, offset)
-    let b = affine(w, 4, scale, offset)
-    std.simd.i32x8.from_array([c_int(a[0]), c_int(a[1]), c_int(a[2]), c_int(a[3]), c_int(b[0]), c_int(b[1]), c_int(b[2]), c_int(b[3])])
+    let a = point_affine(w, 0, scale, offset)
+    let b = point_affine(w, 4, scale, offset)
+    std.simd.i32x8.from_array([point_c_int(a[0]), point_c_int(a[1]), point_c_int(a[2]), point_c_int(a[3]), point_c_int(b[0]), point_c_int(b[1]), point_c_int(b[2]), point_c_int(b[3])])
 }
 
 @inline(always)
-priv fn affine_f(v: simd<f32, 8>, scale: f64, offset: f64) -> simd<f32, 8> {
+priv fn point_affine_f(v: simd<f32, 8>, scale: f64, offset: f64) -> simd<f32, 8> {
     let x = v.to_array()
     let w = [x[0].to_f64(), x[1].to_f64(), x[2].to_f64(), x[3].to_f64(), x[4].to_f64(), x[5].to_f64(), x[6].to_f64(), x[7].to_f64()]
-    let a = affine(w, 0, scale, offset)
-    let b = affine(w, 4, scale, offset)
+    let a = point_affine(w, 0, scale, offset)
+    let b = point_affine(w, 4, scale, offset)
     std.simd.f32x8.from_array([
         a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32(), b[0].to_f32(), b[1].to_f32(), b[2].to_f32(), b[3].to_f32(),
     ])
 }
 
-priv fn affine_run(kind: u32, s: [u8], mut d: [u8], scale: f64, offset: f64) {
+priv fn point_affine_run(kind: u32, s: [u8], mut d: [u8], scale: f64, offset: f64) {
     match kind {
-        0 => cs_lanes(s, mut d, 4, 4, { p => cs_u32_of_i32(affine_i(cs_i32_of_u32(p), scale, offset)) }),
-        1 => cs_lanes(s, mut d, 4, 4, { p => cs_u32_of_f32(affine_f(cs_f32_of_u32(p), scale, offset)) }),
+        0 => cs_lanes(s, mut d, 4, 4, { p => cs_u32_of_i32(point_affine_i(cs_i32_of_u32(p), scale, offset)) }),
+        1 => cs_lanes(s, mut d, 4, 4, { p => cs_u32_of_f32(point_affine_f(cs_f32_of_u32(p), scale, offset)) }),
         // 16-bit results wrap: the low half of the int is what Pillow stores.
-        _ => cs_lanes(s, mut d, 2, 2, { p => cs_u32_of_i32(affine_i(cs_i32_of_u32(p), scale, offset)) & cs_u32x8(0xffff) }),
+        _ => cs_lanes(s, mut d, 2, 2, { p => cs_u32_of_i32(point_affine_i(cs_i32_of_u32(p), scale, offset)) & cs_u32x8(0xffff) }),
     }
 }
 
@@ -45,6 +45,6 @@ pub fn point_transform(kind: u32, px: u64, s: [u8], mut d: [u8], scale: f64, off
     let step = px_chunk(d.len() / px, px, px)
     std.tasks.par_for_chunks_mut(mut d, step) { i, mut band =>
         let from = i * step
-        affine_run(kind, s[from..from + band.len()], mut band, scale, offset)
+        point_affine_run(kind, s[from..from + band.len()], mut band, scale, offset)
     }
 }

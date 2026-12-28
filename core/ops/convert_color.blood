@@ -11,14 +11,14 @@ pub fn cs_muldiv255(x: simd<u32, 8>, y: simd<u32, 8>) -> simd<u32, 8> {
     cs_u32_of_u16(((t >> eight) + t) >> eight)
 }
 
-const EVEN: u32 = 0x00ff_00ff
+const DITHER_EVEN: u32 = 0x00ff_00ff
 
 /// Colour times alpha.
 @inline(always)
 pub fn px_premultiply(p: simd<u32, 8>) -> simd<u32, 8> {
     let a = p >> cs_u32x8(24)
     let a2 = a | (a << cs_u32x8(16))
-    let rb = cs_muldiv255(p & cs_u32x8(EVEN), a2)
+    let rb = cs_muldiv255(p & cs_u32x8(DITHER_EVEN), a2)
     let g = cs_muldiv255((p >> cs_u32x8(8)) & cs_u32x8(0xff), a)
     rb | (g << cs_u32x8(8)) | px_alpha(p)
 }
@@ -49,7 +49,7 @@ pub fn px_rgb_cmyk(p: simd<u32, 8>) -> simd<u32, 8> { (p ^ cs_u32x8(0x00ff_ffff)
 pub fn px_cmyk_rgb(p: simd<u32, 8>) -> simd<u32, 8> {
     let nk = (p >> cs_u32x8(24)) ^ cs_u32x8(0xff)
     let nk2 = nk | (nk << cs_u32x8(16))
-    let rb = nk2 - cs_muldiv255(p & cs_u32x8(EVEN), nk2)
+    let rb = nk2 - cs_muldiv255(p & cs_u32x8(DITHER_EVEN), nk2)
     let g = nk - cs_muldiv255((p >> cs_u32x8(8)) & cs_u32x8(0xff), nk)
     rb | (g << cs_u32x8(8)) | cs_u32x8(ALPHA)
 }
@@ -102,9 +102,9 @@ pub fn px_hsv_rgb(p: simd<u32, 8>) -> simd<u32, 8> {
     // v, down, lo and up sit in bytes 0 to 3; each sextant picks three of them. Five bits a sextant.
     let four = v | (down << cs_u32x8(8)) | (lo << cs_u32x8(16)) | (up << cs_u32x8(24))
     let at = i * cs_u32x8(5)
-    let red = pick(four, at, sextants(0, 8, 16, 16, 24, 0))
-    let green = pick(four, at, sextants(24, 0, 0, 8, 16, 16))
-    let blue = pick(four, at, sextants(16, 16, 24, 0, 0, 8))
+    let red = dither_pick(four, at, sextants(0, 8, 16, 16, 24, 0))
+    let green = dither_pick(four, at, sextants(24, 0, 0, 8, 16, 16))
+    let blue = dither_pick(four, at, sextants(16, 16, 24, 0, 0, 8))
     red | (green << cs_u32x8(8)) | (blue << cs_u32x8(16)) | px_alpha(p)
 }
 
@@ -112,7 +112,7 @@ pub fn px_hsv_rgb(p: simd<u32, 8>) -> simd<u32, 8> {
 priv fn sextants(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32) -> u32 { a | (b << 5) | (c << 10) | (d << 15) | (e << 20) | (f << 25) }
 
 @inline(always)
-priv fn pick(four: simd<u32, 8>, at: simd<u32, 8>, table: u32) -> simd<u32, 8> {
+priv fn dither_pick(four: simd<u32, 8>, at: simd<u32, 8>, table: u32) -> simd<u32, 8> {
     px_low(four >> ((cs_u32x8(table) >> at) & cs_u32x8(31)))
 }
 
