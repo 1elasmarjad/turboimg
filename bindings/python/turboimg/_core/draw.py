@@ -15,7 +15,7 @@ from struct import Struct, error as struct_error
 from . import font, path
 from .cargs import parse
 from .ink import getink
-from .native import _dll, check, lib
+from .native import _dll, check
 from .path import Outline, Path, failed, flatten, packed
 
 # Drawing holds the GIL, as in Pillow: two threads drawing on one image never interleave. Pointers
@@ -27,12 +27,14 @@ _arc = _gil.ti_draw_arc
 _path = _gil.ti_draw_path
 _list = _gil.ti_draw_list
 _edges = _gil.ti_draw_edges
-for _f in (_shape, _arc, _path, _list, _edges):
+_through = _gil.ti_draw_stencil
+for _f in (_shape, _arc, _path, _list, _edges, _through):
     _f.restype = ctypes.c_int
 del _f
 
 _from_bytes = int.from_bytes
 _pack = Struct("<4d4i").pack
+_mask_pack = Struct("<QqqiIII").pack
 _target = Struct("<QII").pack
 _size_t = ctypes.c_size_t.from_param
 _pointer = ctypes.c_void_p.from_param
@@ -295,9 +297,23 @@ class ImagingDraw:
             if len(c) != 2:
                 raise TypeError("coordinate list must contain exactly 1 coordinate") from None
             x, y = path._c_int(c[0]), path._c_int(c[1])
-        stencil(self.im, ink, bitmap, x, y)
+        self._stencil(ink, bitmap, x, y)
         if pending is not None:
             raise failed(pending)
+
+    def _stencil(self, ink: int, mask, x: int, y: int) -> None:
+        """Pillow's `ImagingFill2` with a mask whose top left corner is at `(x, y)`."""
+        im = self.im
+        w, h = mask.xsize, mask.ysize
+        if x >= im.xsize or y >= im.ysize or x + w <= 0 or y + h <= 0 or not w or not h:
+            return
+        kind = _MASKS.get(mask.mode)
+        if kind is None:
+            raise ValueError("bad transparency mask")
+        s = _mask_pack(w | h << 32, x, y, ink, kind, im.mode in _OPACITY, 0)
+        if self._buf is not im.buf or im.buf.shares != 1:
+            self._attach()
+        check(_through(self._px, self._len, self._on, s, _pointer(mask.buf.ptr), _size_t(mask.nbytes)))
 
 
 _WHOLE = 1 << 24
@@ -305,20 +321,6 @@ _NUMBERS = {int, float}
 _TURNS = _size_t(24)
 _MASKS = {"1": 0, "L": 1, "RGBA": 2, "RGBa": 3}
 _OPACITY = frozenset(("RGBa", "RGBA", "La", "LA", "PA"))
-
-
-def stencil(im, ink: int, mask, x: int, y: int) -> None:
-    """Pillow's `ImagingFill2` with a mask whose top left corner is at `(x, y)`."""
-    if x >= im.xsize or y >= im.ysize or x + mask.xsize <= 0 or y + mask.ysize <= 0 or not mask.xsize or not mask.ysize:
-        return
-    kind = _MASKS.get(mask.mode)
-    if kind is None:
-        raise ValueError("bad transparency mask")
-    out = im.wptr()
-    check(lib.ti_draw_stencil(
-        out, im.nbytes, im.xsize, im.ysize, im.pixelsize, ink & 0xFFFFFFFF, im.mode in _OPACITY,
-        mask.buf.ptr, mask.nbytes, mask.xsize, mask.ysize, kind, x, y,
-    ))
 
 
 def _pair(p):

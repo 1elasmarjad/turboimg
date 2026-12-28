@@ -319,13 +319,30 @@ pub fn ti_draw_edges(mut px: [u8], on: DrawTarget, s: DrawShape, sides: [i32]) -
     turboimg.OK
 }
 
-/// Lays an ink on an image through a mask of `mw` by `mh` pixels whose corner is at `(x, y)`.
-/// `mask_kind` is one of `turboimg.ops.draw.MASK_*`.
+/// An ink laid on an image through a mask whose top left corner is at `(x, y)`.
+@repr(C)
+pub struct DrawStencil {
+    /// Width in the low half, height in the high half.
+    mask_size: u64
+    x: i64
+    y: i64
+    ink: u32
+    /// One of `turboimg.ops.draw.MASK_*`.
+    mask_kind: u32
+    /// 1 if the image has an alpha band that ends up as opaque as the mask.
+    alpha: u32
+    spare: u32
+}
+
 @export("ti_draw_stencil") @overflow(wrap)
-pub fn ti_draw_stencil(mut dst: [u8], w: u64, h: u64, px: u64, ink: u32, alpha: u32, mask: [u8], mw: u64, mh: u64, mask_kind: u32, x: i64, y: i64) -> i32 {
+pub fn ti_draw_stencil(mut dst: [u8], on: DrawTarget, s: DrawStencil, mask: [u8]) -> i32 {
+    let (w, h) = (on.size & 0xffffffff, on.size >> 32)
+    let (mw, mh) = (s.mask_size & 0xffffffff, s.mask_size >> 32)
+    let (ink, alpha, mask_kind, x, y) = (s.ink, s.alpha, s.mask_kind, s.x, s.y)
+    let px: u64 = if on.pixel == PX_BYTE { 1 } else if on.pixel <= PX_WORD_BE { 2 } else { 4 }
     let m_px: u64 = if mask_kind >= 2 { 4 } else { 1 }
     let most: u64 = 0x7fffffff
-    if w > most || h > most || mw > most || mh > most || mask_kind > 3 || (px != 1 && px != 2 && px != 4) { return turboimg.BAD_ARG }
+    if w > most || h > most || mw > most || mh > most || mask_kind > 3 { return turboimg.BAD_ARG }
     if dst.len() / px < w * h || mask.len() / m_px < mw * mh { return turboimg.BAD_ARG }
     let x0 = std.num.max(x, 0)
     let y0 = std.num.max(y, 0)
@@ -341,7 +358,7 @@ pub fn ti_draw_stencil(mut dst: [u8], w: u64, h: u64, px: u64, ink: u32, alpha: 
         h: (y1 - y0).to_u64(),
     }
     let s = turboimg.ops.draw.Stencil { px: px, ink: ink, mask: mask_kind.to_u8(), alpha: alpha != 0 }
-    if r.w * r.h * px < 65_536 {
+    if r.w * r.h * px < 1_048_576 {
         turboimg.ops.draw.stencil_rows(mut dst, w * px, mask, mw * m_px, m_px, r, s)
     } else {
         provide { std.tasks.PoolTasks } { turboimg.ops.draw.stencil(mut dst, w * px, mask, mw * m_px, m_px, r, s) }

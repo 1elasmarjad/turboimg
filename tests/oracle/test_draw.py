@@ -346,6 +346,16 @@ def test_bitmap(mode, mask_mode):
             same(a, b, f"{xy} {ink}")
 
 
+@pytest.mark.parametrize("mask_mode", ("1", "L", "RGBA", "RGBa"))
+@pytest.mark.parametrize("mode", ("L", "I;16", "RGB", "RGBA", "PA"))
+def test_large_bitmap(mode, mask_mode):
+    a, b = pair(mode, (1500, 900))
+    ma, mb = pair(mask_mode, (1501, 903), 2)
+    for im, m, module in ((a, ma, RealImage), (b, mb, OurImage)):
+        module.core.draw(im.im, 0).draw_bitmap((-3, 5), m.im, 0x7F123456)
+    same(a, b)
+
+
 def test_odd_bitmap_arguments():
     a, b = pair("RGB", (30, 30))
     ma, mb = pair("L", (9, 9))
