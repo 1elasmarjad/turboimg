@@ -74,3 +74,28 @@ def _(P, im):
 @case("color", "point F scale", of_mode("F"))
 def _(P, im):
     return im.point(lambda x: x * 1.5 + 3)
+
+
+@case("color", "convert RGB>P given palette", lambda P, size: (photo(P, size), _paletted(P, (64, 64))))
+def _(P, x):
+    return x[0].quantize(palette=x[1])
+
+
+def _cube(P, size):
+    lut = P.Image  # the filter is pure Python; both libraries build the same table
+    from importlib import import_module
+
+    f = import_module(lut.__name__.rsplit(".", 1)[0] + ".ImageFilter")
+    return photo(P, size), f.Color3DLUT.generate(33, lambda r, g, b: (r * r, (g + b) / 2, b ** 0.5))
+
+
+@case("color", "lut3d 33 RGB", _cube)
+def _(P, x):
+    return x[0].filter(x[1])
+
+
+for _name, _args in (("median cut", dict(method=0)), ("max coverage", dict(method=1)), ("octree", dict(method=2)),
+                     ("median cut 16", dict(colors=16, method=0)), ("median cut kmeans", dict(method=0, kmeans=1000))):
+    case("color", f"quantize {_name}")(lambda P, im, a=_args: im.quantize(**a))
+case("color", "quantize RGBA octree", of_mode("RGBA"))(lambda P, im: im.quantize(method=2))
+case("color", "quantize L", of_mode("L"))(lambda P, im: im.quantize())

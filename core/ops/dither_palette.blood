@@ -173,6 +173,10 @@ priv fn cells_band(
 /// Dithers `RGBx` rows to palette indices. `cells` comes from `palette_cells`, or is empty for
 /// Pillow's default palette; `pal` holds 256 RGBx entries.
 pub fn dither_palette(s: [u8], cells: [u8], pal: [u8], mut d: [u8], w: u64) needs { std.tasks.Tasks } {
+    provide { FewTasks } { palette_wave(s, cells, pal, mut d, w) }
+}
+
+priv fn palette_wave(s: [u8], cells: [u8], pal: [u8], mut d: [u8], w: u64) needs { std.tasks.Tasks } {
     if d.len() == 0 || w == 0 { return }
     let entries = [0u32; 256]
     for i in 0..256u64 { entries[i] = std.bytes.load_u32_le(pal, i * 4) }

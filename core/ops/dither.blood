@@ -257,6 +257,14 @@ pub fn dither_choose(mask: simd<u8, 32>, a: DitherLanes, b: DitherLanes) -> Dith
 @inline(always)
 pub fn dither_only(v: DitherLanes, mask: simd<u8, 32>) -> DitherLanes { dither_choose(mask, v, lanes_zero()) }
 
+/// Runs a wave on at most 6 threads. Bands wait for the one above them, so one thread that loses its
+/// CPU stops all behind it. On a busy machine with 24 threads, a 1080p wave over all of them often
+/// took 10 to 100 ms; over 6 it took about 0.4 ms, and an idle machine gains little from more.
+pub layer FewTasks: std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.num.min(std.tasks.Tasks.width(), 6) }
+    ..
+}
+
 /// Room for the errors that pass between bands. Bands start in order and none can finish before the
 /// one above it, so at most `width` of them are running, and a ring of one more error row than that
 /// never overwrites one still being read.
@@ -280,6 +288,10 @@ pub const DITHER_SERIAL: u64 = 60_000
 
 /// Dithers `L` (`spx` 1) or `RGB` (4) rows to mode `1`.
 pub fn dither_bilevel(s: [u8], spx: u64, mut d: [u8], w: u64) needs { std.tasks.Tasks } {
+    provide { FewTasks } { bilevel_wave(s, spx, mut d, w) }
+}
+
+priv fn bilevel_wave(s: [u8], spx: u64, mut d: [u8], w: u64) needs { std.tasks.Tasks } {
     if d.len() == 0 || w == 0 { return }
     let step = DITHER_ROWS * w
     let bands = (d.len() + step - 1) / step
