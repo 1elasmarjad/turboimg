@@ -1462,6 +1462,8 @@ class Image:
             raise TypeError(msg)
 
         multiband = isinstance(filter, ImageFilter.MultibandFilter)
+        if getattr(type(filter), "filter", None) in (ImageFilter.RankFilter.filter, ImageFilter.ModeFilter.filter):
+            multiband = self.mode != "PA"  # the engine takes the bands together
         if self.im.bands == 1 or multiband:
             return self._new(filter.filter(self.im))
 
@@ -1577,7 +1579,7 @@ class Image:
 
         self.load()
         if self.im.bands > 1:
-            return tuple(self.im.getband(i).getextrema() for i in range(self.im.bands))
+            return self.im.band_extrema()
         return self.im.getextrema()
 
     def getxmp(self, *, strip_namespaces: bool = True) -> dict[str, Any]:

@@ -1,0 +1,197 @@
+/// Any rank over windows too large to sort, in constant time per pixel (Perreault and Hebert). Every
+/// column keeps a histogram of its `size` pixels. The window's histogram is a running sum of them, held
+/// at two levels: 16 coarse bins, always up to date, say which 16 of the 256 values to look at, and only
+/// those are brought up to date.
+namespace turboimg.ops
+
+/// Columns per strip. A strip's histograms take 544 bytes a column and should stay in L2.
+priv const HIST_STRIP: u64 = 256
+
+/// Sixteen window counts.
+priv trait Tally {
+    /// Adds the column counts in `add` and takes off those in `sub`.
+    fn slide(v: Self, add: simd<u16, 16>, sub: simd<u16, 16>) -> Self from {}
+    /// The first bin whose running total exceeds `rank`, and the total before it.
+    fn find(v: Self, rank: u32) -> (u64, u32) from {}
+}
+
+@inline(always) @overflow(wrap)
+priv fn add_u16(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> { a + b }
+
+@inline(always) @overflow(wrap)
+priv fn sub_u16(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> { a - b }
+
+/// Running totals of 16 lanes.
+@inline(always)
+priv fn running(v: simd<u16, 16>) -> simd<u16, 16> {
+    let z: u16 = 0
+    let a = v.to_array()
+    let b = add_u16(v, std.simd.u16x16.from_array([z, a[0], a[1], a[2], a[3], a[4], a[5], a[6], z, a[8], a[9], a[10], a[11], a[12], a[13], a[14]]))
+    let c = b.to_array()
+    let d = add_u16(b, std.simd.u16x16.from_array([z, z, c[0], c[1], c[2], c[3], c[4], c[5], z, z, c[8], c[9], c[10], c[11], c[12], c[13]]))
+    let e = d.to_array()
+    let f = add_u16(d, std.simd.u16x16.from_array([z, z, z, z, e[0], e[1], e[2], e[3], z, z, z, z, e[8], e[9], e[10], e[11]]))
+    let g = f.to_array()
+    add_u16(f, std.simd.u16x16.from_array([z, z, z, z, z, z, z, z, g[7], g[7], g[7], g[7], g[7], g[7], g[7], g[7]]))
+}
+
+/// Counts for windows up to 255 pixels square, which hold fewer than `2^16`.
+@derive(Copy)
+priv struct SmallTally { v: simd<u16, 16> }
+
+priv impl Tally for SmallTally {
+    @inline(always) fn slide(v: SmallTally, add: simd<u16, 16>, sub: simd<u16, 16>) -> SmallTally { SmallTally { v: sub_u16(add_u16(v.v, add), sub) } }
+    @inline(always)
+    fn find(v: SmallTally, rank: u32) -> (u64, u32) {
+        let total = running(v.v)
+        let over = (total > std.simd.u16x16.splat(rank.to_u16())).bitmask()
+        let i = std.num.min(over.trailing_zeros().to_u64(), 15)
+        let b = [0u8; 32]
+        total.store(mut b, 0)
+        (i, if i == 0 { 0 } else { std.bytes.load_u16_le(b, i * 2 - 2).to_u32() })
+    }
+}
+
+/// Counts for larger ones.
+@derive(Copy)
+priv struct LargeTally {
+    lo: simd<u32, 8>
+    hi: simd<u32, 8>
+}
+
+@inline(always)
+priv fn widen_counts(v: simd<u16, 16>) -> LargeTally {
+    let a = v.to_array()
+    LargeTally {
+        lo: std.simd.u32x8.from_array([a[0].to_u32(), a[1].to_u32(), a[2].to_u32(), a[3].to_u32(), a[4].to_u32(), a[5].to_u32(), a[6].to_u32(), a[7].to_u32()]),
+        hi: std.simd.u32x8.from_array([a[8].to_u32(), a[9].to_u32(), a[10].to_u32(), a[11].to_u32(), a[12].to_u32(), a[13].to_u32(), a[14].to_u32(), a[15].to_u32()]),
+    }
+}
+
+priv impl Tally for LargeTally {
+    @inline(always)
+    fn slide(v: LargeTally, add: simd<u16, 16>, sub: simd<u16, 16>) -> LargeTally {
+        let a = widen_counts(add)
+        let s = widen_counts(sub)
+        LargeTally { lo: sub8(add8(v.lo, a.lo), s.lo), hi: sub8(add8(v.hi, a.hi), s.hi) }
+    }
+    @inline(always)
+    fn find(v: LargeTally, rank: u32) -> (u64, u32) {
+        let before: u32 = 0
+        let lo = v.lo.to_array()
+        let hi = v.hi.to_array()
+        for i in 0..16 {
+            let n = if i < 8 { lo[i] } else { hi[i - 8] }
+            if before + n > rank { return (i, before) }
+            before += n
+        }
+        (15, before)
+    }
+}
+
+/// The histograms of `count` columns. Fine bins are stored coarse bin by coarse bin, so that sliding one
+/// of them reads consecutive memory.
+priv struct Columns {
+    count: u64
+    coarse: Vec<u8>
+    fine: Vec<u8>
+}
+
+@inline(always) @overflow(wrap)
+priv fn count_bin(mut counts: [u8], at: u64, by: u16) {
+    std.bytes.store_u16_le_slice(mut counts, at, std.bytes.load_u16_le(counts, at) + by)
+}
+
+/// Adds `by` (modulo `2^16`) to the bins of one row's pixels. `first` is the row's virtual column 0.
+priv fn Columns.count_row(mut c: Columns, row: [u8], v: Windows, first: u64, channel: u64, by: u16) {
+    let half = v.lead() / v.px
+    let inside = std.num.clamp(half.saturating_sub(first), 0, c.count)
+    let end = std.num.clamp((v.w + half).saturating_sub(first), inside, c.count)
+    for x in 0..inside { c.count_pixel(x, row[channel], by) }
+    for x in inside..end { c.count_pixel(x, row[(first + x - half) * v.px + channel], by) }
+    for x in end..c.count { c.count_pixel(x, row[(v.w - 1) * v.px + channel], by) }
+}
+
+@inline(always)
+priv fn Columns.count_pixel(mut c: Columns, x: u64, value: u8, by: u16) {
+    let p = value.to_u64()
+    count_bin(mut c.coarse, (x * 16 + (p >> 4)) * 2, by)
+    count_bin(mut c.fine, (((p >> 4) * c.count + x) * 16 + (p & 15)) * 2, by)
+}
+
+/// Rows `y0..` of any rank for 8-bit channels.
+priv fn histogram_band(src: [u8], v: Windows, channels: u64, rank: u64, y0: u64, mut band: [u8]) {
+    let w = v.out_width()
+    let widest = std.num.min(HIST_STRIP, w) + v.size - 1
+    let c = Columns { count: 0, coarse: std.Vec.zeroed_u8(widest * 32), fine: std.Vec.zeroed_u8(widest * 512) }
+    for channel in 0..v.px {
+        let wanted = if channels == 2 { channel % 3 == 0 } else { channel < channels }
+        if wanted {
+            let x: u64 = 0
+            while x < w {
+                let n = std.num.min(HIST_STRIP, w - x)
+                if v.size <= 255 { histogram_strip<SmallTally>(SmallTally { v: std.simd.u16x16.splat(0) }, src, v, channel, rank.to_u32(), y0, x, n, mut c, mut band) }
+                else { histogram_strip<LargeTally>(widen_counts(std.simd.u16x16.splat(0)), src, v, channel, rank.to_u32(), y0, x, n, mut c, mut band) }
+                x += n
+            }
+        }
+    }
+}
+
+/// Output columns `x0..x0 + n`.
+priv fn histogram_strip<T: std.Copy + Tally>(none: T, src: [u8], v: Windows, channel: u64, rank: u32, y0: u64, x0: u64, n: u64, mut c: Columns, mut band: [u8]) {
+    let bytes = v.out_width() * v.px
+    c.count = n + v.size - 1
+    std.slice.fill(mut c.coarse[0..c.count * 32], 0)
+    std.slice.fill(mut c.fine[0..c.count * 512], 0)
+    // Border rows repeat, so each distinct row is counted once with its weight.
+    let i: u64 = 0
+    while i < v.size {
+        let y = v.row(y0 + i)
+        let same: u64 = 1
+        while i + same < v.size && v.row(y0 + i + same) == y { same += 1 }
+        c.count_row(src[y * v.stride..], v, x0, channel, same.to_u16())
+        i += same
+    }
+    for y in 0..band.len() / bytes {
+        if y > 0 {
+            let old = v.row(y0 + y - 1)
+            let new = v.row(y0 + y + v.size - 1)
+            if old != new {
+                c.count_row(src[old * v.stride..], v, x0, channel, 0xffff)
+                c.count_row(src[new * v.stride..], v, x0, channel, 1)
+            }
+        }
+        histogram_row<T>(none, c, v.size, rank, v.px, mut band[y * bytes + x0 * v.px + channel..(y + 1) * bytes], n)
+    }
+}
+
+@inline(always)
+priv fn counts_at(counts: [u8], group: u64) -> simd<u16, 16> { std.simd.u16x16.load(counts, group * 32) }
+
+priv fn histogram_row<T: std.Copy + Tally>(none: T, c: Columns, size: u64, rank: u32, step: u64, mut out: [u8], n: u64) {
+    let zero = std.simd.u16x16.splat(0)
+    let coarse = none.clone()
+    for i in 0..size { coarse = Tally.slide(coarse, counts_at(c.coarse, i), zero) }
+    let fine = [none; 16]
+    // `fine[k]` counts the window that starts at `at[k]`; far off the strip means never filled.
+    let at = [1u64 << 40; 16]
+    for x in 0..n {
+        if x > 0 { coarse = Tally.slide(coarse, counts_at(c.coarse, x + size - 1), counts_at(c.coarse, x - 1)) }
+        let (k, before) = Tally.find(coarse, rank)
+        let k = k & 15
+        let from = k * c.count
+        let sum = fine[k].clone()
+        let have = at[k]
+        if have <= x && x - have < size {
+            for i in have..x { sum = Tally.slide(sum, counts_at(c.fine, from + i + size), counts_at(c.fine, from + i)) }
+        } else {
+            sum = none.clone()
+            for i in x..x + size { sum = Tally.slide(sum, counts_at(c.fine, from + i), zero) }
+        }
+        fine[k] = sum.clone()
+        at[k] = x
+        let (f, _) = Tally.find(sum, rank - before)
+        out[x * step] = (k * 16 + f).to_u8()
+    }
+}

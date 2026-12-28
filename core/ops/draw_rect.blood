@@ -1,0 +1,86 @@
+/// Rectangles. An outline is four blocks: Pillow draws its sides a column at a time, but the same
+/// pixels are hit the same number of times, so whole rows give the same picture sooner.
+namespace turboimg.ops.draw
+
+/// Pixels `x0..=x1` of rows `y0..=y1`.
+@derive(Copy)
+pub struct Block {
+    pub x0: i64
+    pub y0: i64
+    pub x1: i64
+    pub y1: i64
+}
+
+/// A block between two corners. Only the rows are put in order; Pillow leaves x to its caller.
+pub fn block_of(x0: i32, y0: i32, x1: i32, y1: i32) -> Block {
+    let flip = y0 > y1
+    Block { x0: x0.to_i64(), y0: (if flip { y1 } else { y0 }).to_i64(), x1: x1.to_i64(), y1: (if flip { y0 } else { y1 }).to_i64() }
+}
+
+const NOTHING: Block = Block { x0: 0, y0: 0, x1: -1, y1: -1 }
+
+/// The blocks of an outline `width` pixels thick. Where a thick outline meets itself the blocks
+/// overlap, and a blended ink lands twice there, as it does in Pillow.
+@overflow(wrap)
+pub fn outline_blocks(b: Block, width: i64) -> [Block; 4] {
+    // The sides run from `y0 + width` to `y1 - width + 1`, last pixel left out, in either direction.
+    let from = b.y0 + width
+    let to = b.y1 - width + 1
+    let (a, z) = if from < to { (from, to - 1) } else { (to + 1, from) }
+    let left = if from == to { NOTHING } else { Block { x0: b.x0, y0: a, x1: b.x0 + width - 1, y1: z } }
+    let right = if from == to { NOTHING } else { Block { x0: b.x1 - width + 1, y0: a, x1: b.x1, y1: z } }
+    [
+        Block { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y0 + width - 1 },
+        Block { x0: b.x0, y0: b.y1 - width + 1, x1: b.x1, y1: b.y1 },
+        left,
+        right,
+    ]
+}
+
+@overflow(wrap)
+pub fn block(mut px: [u8], c: Canvas, b: Block) {
+    let x0 = if b.x0 < 0 { 0 } else { b.x0 }
+    let x1 = if b.x1 >= c.w { c.w - 1 } else { b.x1 }
+    let y0 = if b.y0 < c.top { c.top } else { b.y0 }
+    let y1 = if b.y1 >= c.end { c.end - 1 } else { b.y1 }
+    if x0 > x1 || y0 > y1 { return }
+    let n = (x1 - x0 + 1).to_u64()
+    let rows = (y1 - y0 + 1).to_u64()
+    let at = (y0 - c.top).to_u64() * c.stride + x0.to_u64() * c.px
+    if n * c.px == c.stride {
+        run(mut px, c, at, n * rows)
+        return
+    }
+    for _ in 0..rows {
+        run(mut px, c, at, n)
+        at += c.stride
+    }
+}
+
+@overflow(wrap)
+pub fn block_bytes(c: Canvas, b: Block) -> u64 {
+    let wide = std.num.min(b.x1, c.w - 1) - std.num.max(b.x0, 0) + 1
+    let tall = std.num.min(b.y1, c.h - 1) - std.num.max(b.y0, 0) + 1
+    if wide <= 0 || tall <= 0 { 0 } else { wide.to_u64() * tall.to_u64() * c.px }
+}
+
+/// Large blocks, by bands of rows.
+pub fn blocks_shared(mut px: [u8], c: Canvas, all: [Block], bytes: u64) needs { std.tasks.Tasks } {
+    let y0: i64 = c.h
+    let y1: i64 = -1
+    for b in all {
+        if block_bytes(c, b) == 0 { continue }
+        y0 = std.num.min(y0, std.num.max(b.y0, 0))
+        y1 = std.num.max(y1, std.num.min(b.y1, c.h - 1))
+    }
+    if y0 > y1 { return }
+    let rows = (y1 - y0 + 1).to_u64()
+    let cost: u64 = if c.kind == BLEND { 3 } else { 1 }
+    let step = turboimg.par.rows_per_chunk(bytes / rows + 1, rows, cost, std.tasks.Tasks.width())
+    let at = y0.to_u64() * c.stride
+    std.tasks.par_for_chunks_mut(mut px[at..at + rows * c.stride], step * c.stride) { i, mut band =>
+        let top = y0 + (i * step).to_i64()
+        let part = Canvas { top: top, end: top + (band.len() / c.stride).to_i64(), ..c }
+        for b in all { block(mut band, part, b) }
+    }
+}

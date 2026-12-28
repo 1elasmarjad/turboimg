@@ -30,26 +30,58 @@ if TYPE_CHECKING:
 class _Operand:
     """Wraps an image operand, providing standard operators"""
 
-    def __init__(self, im: Image.Image):
-        self.im = im
+    # turboimg: an operand is an image, or an expression the engine runs in one pass
+    # when somebody asks for its pixels.
+    def __init__(
+        self, im: Image.Image | _imagingmath.Node, source: Image.Image | None = None
+    ):
+        self._im = im
+        # An image that converts to this very result, and keeps its info.
+        self._source = source
 
-    def __fixup(self, im1: _Operand | float) -> Image.Image:
+    @property
+    def im(self) -> Image.Image:
+        if isinstance(self._im, _imagingmath.Node):
+            if self._source is not None:
+                self._im = self._source.convert(self._im.mode)
+            else:
+                self._im = Image.Image()._new(self._im.pixels())
+        return self._im
+
+    def __fixup(self, im1: _Operand | float) -> _imagingmath.Node:
         # convert image to suitable mode
         if isinstance(im1, _Operand):
             # argument was an image.
-            if im1.im.mode in ("1", "L"):
-                return im1.im.convert("I")
-            elif im1.im.mode in ("I", "F"):
-                return im1.im
-            else:
-                msg = f"unsupported mode: {im1.im.mode}"
-                raise ValueError(msg)
+            node = im1._node()
+            if im1._im.mode in ("1", "L"):
+                return node.convert("I")
+            return node
         else:
             # argument was a constant
-            if isinstance(im1, int) and self.im.mode in ("1", "L", "I"):
-                return Image.new("I", self.im.size, im1)
-            else:
-                return Image.new("F", self.im.size, im1)
+            mode = "F"
+            if isinstance(im1, int) and self._im.mode in ("1", "L", "I"):
+                mode = "I"
+            bits = _imagingmath.number_bits(mode, im1)
+            if bits is None:  # Image.new knows what else is a colour
+                bits = _imagingmath.pixel_bits(Image.new(mode, (1, 1), im1).im)
+            return _imagingmath.Node(mode, self._im.size, bits=bits)
+
+    def _node(self) -> _imagingmath.Node:
+        if isinstance(self._im, _imagingmath.Node):
+            return self._im
+        if self._im.mode not in ("1", "L", "I", "F"):
+            msg = f"unsupported mode: {self._im.mode}"
+            raise ValueError(msg)
+        self._im.load()
+        return _imagingmath.Node.of(self._im.im)
+
+    def convert(self, mode: str) -> _Operand:
+        if mode in ("L", "I", "F") and self._im.mode in ("1", "L", "I", "F"):
+            node = self._node()
+            if isinstance(self._im, _imagingmath.Node):
+                return _Operand(node.convert(mode))
+            return _Operand(node.convert(mode), self._im._new(node.core))
+        return _Operand(self.im.convert(mode))
 
     def apply(
         self,
@@ -59,42 +91,26 @@ class _Operand:
         mode: str | None = None,
     ) -> _Operand:
         im_1 = self.__fixup(im1)
-        if im2 is None:
-            # unary operation
-            out = Image.new(mode or im_1.mode, im_1.size, None)
-            try:
-                op = getattr(_imagingmath, f"{op}_{im_1.mode}")
-            except AttributeError as e:
-                msg = f"bad operand type for '{op}'"
-                raise TypeError(msg) from e
-            _imagingmath.unop(op, out.getim(), im_1.getim())
-        else:
+        args = (im_1,)
+        if im2 is not None:
             # binary operation
             im_2 = self.__fixup(im2)
             if im_1.mode != im_2.mode:
                 # convert both arguments to floating point
-                if im_1.mode != "F":
-                    im_1 = im_1.convert("F")
-                if im_2.mode != "F":
-                    im_2 = im_2.convert("F")
-            if im_1.size != im_2.size:
-                # crop both arguments to a common size
-                size = (
-                    min(im_1.size[0], im_2.size[0]),
-                    min(im_1.size[1], im_2.size[1]),
-                )
-                if im_1.size != size:
-                    im_1 = im_1.crop((0, 0, *size))
-                if im_2.size != size:
-                    im_2 = im_2.crop((0, 0, *size))
-            out = Image.new(mode or im_1.mode, im_1.size, None)
-            try:
-                op = getattr(_imagingmath, f"{op}_{im_1.mode}")
-            except AttributeError as e:
-                msg = f"bad operand type for '{op}'"
-                raise TypeError(msg) from e
-            _imagingmath.binop(op, out.getim(), im_1.getim(), im_2.getim())
-        return _Operand(out)
+                im_1 = im_1.convert("F")
+                im_2 = im_2.convert("F")
+            # crop both arguments to a common size
+            size = (
+                min(im_1.size[0], im_2.size[0]),
+                min(im_1.size[1], im_2.size[1]),
+            )
+            args = (im_1.crop(size), im_2.crop(size))
+        try:
+            function = getattr(_imagingmath, f"{op}_{im_1.mode}")
+        except AttributeError as e:
+            msg = f"bad operand type for '{op}'"
+            raise TypeError(msg) from e
+        return _Operand(_imagingmath.operation(function, mode or im_1.mode, *args))
 
     # unary operators
     def __bool__(self) -> bool:
@@ -197,11 +213,11 @@ class _Operand:
 
 # conversions
 def imagemath_int(self: _Operand) -> _Operand:
-    return _Operand(self.im.convert("I"))
+    return self.convert("I")
 
 
 def imagemath_float(self: _Operand) -> _Operand:
-    return _Operand(self.im.convert("F"))
+    return self.convert("F")
 
 
 # logical
@@ -222,7 +238,7 @@ def imagemath_max(self: _Operand, other: _Operand | float | None) -> _Operand:
 
 
 def imagemath_convert(self: _Operand, mode: str) -> _Operand:
-    return _Operand(self.im.convert(mode))
+    return self.convert(mode)
 
 
 ops = {
