@@ -87,12 +87,12 @@ pub struct Axis {
     pub tail: u64
 }
 
-/// [[Axis]]'s `head..tail`, narrowed so that kernels which write four outputs at a time can do the ends
+/// [[Axis]]'s `head..tail`, narrowed so that kernels which write eight outputs at a time can do the ends
 /// on their own. Everything, if there are too few to bother.
 pub fn Axis.middle(a: Axis) -> (u64, u64) {
     let n = a.start.len()
-    let left = (a.head + 3) / 4 * 4
-    let right = (n - a.tail + 3) / 4 * 4
+    let left = (a.head + 7) / 8 * 8
+    let right = (n - a.tail + 7) / 8 * 8
     if left + right + 16 > n { (0, n) } else { (left, n - right) }
 }
 

@@ -212,8 +212,8 @@
 .endm
 
     .text
-FUNC SYM(tiasm_squeeze)
-    ENTER
+/* Row a in rdi and b at rdi + r11, outputs at rcx and rcx + r9, r10 outputs, rbx groups, rax digits. */
+.macro LOAD_ROWS
     add rdi, [r8 + SHAPE_A]
     mov r11, [r8 + SHAPE_B]
     sub r11, [r8 + SHAPE_A]
@@ -226,6 +226,11 @@ FUNC SYM(tiasm_squeeze)
     vpbroadcastd ymm12, [r8 + SHAPE_KEEP]
     vpbroadcastd ymm13, [r8 + SHAPE_SHIFT]
     vpbroadcastd ymm14, [r8 + SHAPE_ROUND]
+.endm
+
+FUNC SYM(tiasm_squeeze)
+    ENTER
+    LOAD_ROWS
     vbroadcasti128 ymm15, [rip + by_channel]
     cmp rax, 1
     je 10f
@@ -236,6 +241,124 @@ FUNC SYM(tiasm_squeeze)
     SQUEEZE_BY_SIZE 1
 20:
     SQUEEZE_BY_SIZE 2
+
+/* ---- Horizontal, one byte a pixel: 16 taps give four partial sums, which are added up for four
+ * outputs together. ---- */
+
+.macro TAPS16 at, w, D
+    vmovdqu xmm7, [r12 + \at]
+    vinserti128 ymm7, ymm7, [r12 + r11 + \at], 1
+    vbroadcasti128 ymm8, [r13 + \w]
+    {vex} vpdpbusd ymm4, ymm7, ymm8
+.if \D > 1
+    vbroadcasti128 ymm8, [r13 + \w + 16]
+    {vex} vpdpbusd ymm5, ymm7, ymm8
+.endif
+.if \D > 2
+    vbroadcasti128 ymm8, [r13 + \w + 32]
+    {vex} vpdpbusd ymm6, ymm7, ymm8
+.endif
+.endm
+
+/* The partial sums of output `slot`. G is the number of 16-tap blocks, 0 for "as many as rbx says". */
+.macro PARTIAL out, slot, D, G
+    mov r12d, [rsi + 8 * \slot]
+    mov r13d, [rsi + 8 * \slot + 4]
+    add r12, rdi
+    lea r13, [rdx + r13 * 4]
+    vpxor xmm4, xmm4, xmm4
+.if \D > 1
+    vpxor xmm5, xmm5, xmm5
+.endif
+.if \D > 2
+    vpxor xmm6, xmm6, xmm6
+.endif
+.if \G == 0
+    mov r14, rbx
+7:
+    TAPS16 0, 0, \D
+    add r12, 16
+    add r13, 16 * \D
+    dec r14
+    jnz 7b
+.else
+    TAPS16 0, 0, \D
+.if \G > 1
+    TAPS16 16, 16*\D, \D
+.endif
+.endif
+.if \D == 3
+    vpslld ymm6, ymm6, 8
+    vpaddd ymm5, ymm5, ymm6
+.endif
+.if \D > 1
+    vpslld ymm5, ymm5, 8
+    vpaddd ymm4, ymm4, ymm5
+.endif
+    vmovdqa \out, ymm4
+.endm
+
+.macro FOUR out, s0, s1, s2, s3, D, G
+    PARTIAL ymm0, \s0, \D, \G
+    PARTIAL ymm1, \s1, \D, \G
+    PARTIAL ymm2, \s2, \D, \G
+    PARTIAL ymm3, \s3, \D, \G
+    vphaddd ymm0, ymm0, ymm1
+    vphaddd ymm2, ymm2, ymm3
+    vphaddd ymm0, ymm0, ymm2
+    vpaddd ymm0, ymm0, ymm14
+    vpsravd \out, ymm0, ymm13
+.endm
+
+.macro SQUEEZE1 D, G
+    .p2align 5
+8:
+    FOUR ymm9, 0, 1, 2, 3, \D, \G
+    FOUR ymm0, 4, 5, 6, 7, \D, \G
+    vpackssdw ymm0, ymm9, ymm0
+    vpackuswb ymm0, ymm0, ymm0
+    vextracti128 xmm1, ymm0, 1
+    vmovq [rcx], xmm0
+    vmovq [rcx + r9], xmm1
+    /* As in SQUEEZE, the last step backs up. */
+    add rsi, 64
+    add rcx, 8
+    sub r10, 8
+    jz 9f
+    cmp r10, 8
+    jae 8b
+    lea rsi, [rsi + r10 * 8 - 64]
+    lea rcx, [rcx + r10 - 8]
+    mov r10d, 8
+    jmp 8b
+9:
+    LEAVE
+.endm
+
+.macro SQUEEZE1_BY_SIZE D
+    cmp rbx, 1
+    je 1f
+    cmp rbx, 2
+    je 2f
+    SQUEEZE1 \D, 0
+1:
+    SQUEEZE1 \D, 1
+2:
+    SQUEEZE1 \D, 2
+.endm
+
+FUNC SYM(tiasm_squeeze1)
+    ENTER
+    LOAD_ROWS
+    cmp rax, 1
+    je 10f
+    cmp rax, 2
+    je 20f
+    SQUEEZE1_BY_SIZE 3
+10:
+    SQUEEZE1_BY_SIZE 1
+20:
+    SQUEEZE1_BY_SIZE 2
 
 /* ---- Vertical: 32 bytes at a time, in two halves of 16 so that the sums fit in registers. ---- */
 
@@ -428,11 +551,13 @@ vnni_state:
     .p2align 2
     .globl SYM(tiasm_has_vnni)
     .globl SYM(tiasm_squeeze)
+    .globl SYM(tiasm_squeeze1)
     .globl SYM(tiasm_blend)
 SYM(tiasm_has_vnni):
     mov w0, #0
     ret
 SYM(tiasm_squeeze):
+SYM(tiasm_squeeze1):
 SYM(tiasm_blend):
     brk #1
 
