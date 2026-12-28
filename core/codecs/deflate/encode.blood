@@ -51,46 +51,40 @@ priv fn few_bytes(freq: [u32; 288]) -> bool {
 }
 
 /// The bits a block with these counts would take, to about 1%, without extra bits.
+priv fn estimate(c: Counts) -> u64 { table_bits(c) + symbol_bits(c) }
+
+/// Roughly what sending the code lengths takes.
 @overflow(wrap)
-priv fn estimate(c: Counts) -> u64 {
+priv fn table_bits(c: Counts) -> u64 {
+    let used: u64 = 0
+    for i in 0..286u64 { if c.lit[i] != 0 { used += 1 } }
+    for i in 0..30u64 { if c.dist[i] != 0 { used += 1 } }
+    used * 6 + 80
+}
+
+@overflow(wrap)
+priv fn symbol_bits(c: Counts) -> u64 {
     let lens = [0u8; 288]
     let freq = c.lit
     freq[256] = 1
     if few_lengths(freq, mut lens) {
         let bits: u64 = 0
-        for i in 0..286u64 { bits += freq[i].to_u64() * lens[i].to_u64() + (if freq[i] != 0 { 6u64 } else { 0 }) }
-        return bits + 80 + estimate_dist(c.dist)
+        for i in 0..286u64 { bits += freq[i].to_u64() * lens[i].to_u64() }
+        return bits + entropy(c.dist)
     }
-    let sum: u64 = 0
-    for i in 0..286u64 { sum += c.lit[i].to_u64() }
-    let whole = log2_256(sum + 1)
-    let bits: u64 = 0
-    let head: u64 = 80
-    for i in 0..286u64 {
-        let f = c.lit[i].to_u64()
-        if f != 0 {
-            bits += f * std.num.max(256, whole.saturating_sub(log2_256(f)))
-            head += 6
-        }
-    }
-    bits / 256 + head + estimate_dist(c.dist)
+    entropy(c.lit) + entropy(c.dist)
 }
 
 @overflow(wrap)
-priv fn estimate_dist(dist: [u32; 32]) -> u64 {
+priv fn entropy(freq: [u32]) -> u64 {
     let sum: u64 = 0
-    for i in 0..30u64 { sum += dist[i].to_u64() }
+    for f in freq { sum += f.to_u64() }
     let whole = log2_256(sum + 1)
     let bits: u64 = 0
-    let head: u64 = 0
-    for i in 0..30u64 {
-        let f = dist[i].to_u64()
-        if f != 0 {
-            bits += f * std.num.max(256, whole.saturating_sub(log2_256(f)))
-            head += 6
-        }
+    for f in freq {
+        if f != 0 { bits += f.to_u64() * std.num.max(256, whole.saturating_sub(log2_256(f.to_u64()))) }
     }
-    bits / 256 + head
+    bits / 256
 }
 
 /// The bits that follow the length and distance codes.
@@ -167,8 +161,8 @@ priv fn parse(src: [u8], from: u64, to: u64, level: i32, stride: u64, mut steps:
     let counts = Counts.new()
     // The search proper needs only a fair idea of the prices, so a quarter of a big part will do.
     let n = to - from
-    let looks: u64 = if n > 40_000 { 4 } else { 1 }
-    let look = if looks == 1 { n } else if level == 1 { n / 32 } else { n / 16 }
+    let looks: u64 = if src.len() > 100_000 && n > 40_000 { 2 } else { 1 }
+    let look = if looks == 1 { n } else if level == 1 { n / 16 } else { n / 8 }
     let seen = Counts.new()
     for k in 0..looks {
         let a = from + k * (n / looks)
@@ -177,10 +171,12 @@ priv fn parse(src: [u8], from: u64, to: u64, level: i32, stride: u64, mut steps:
         let _ = count_steps(src, a, steps, mut counts)
         if looks > 1 { count_bytes(src[a..a + look], mut seen.lit) }
     }
-    let before = if looks > 1 { estimate(seen) } else { alone }
-    let size = estimate(counts) + extra_bits(counts)
+    let before = symbol_bits(if looks > 1 { seen } else { plain })
+    let size = symbol_bits(counts) + extra_bits(counts)
+    // Chance repeats alone save a little on paper.
+    let useless = size + before / 256 >= before
     if level == 1 && looks > 1 {
-        if size + size / 512 >= before {
+        if useless {
             size = alone
         } else {
             steps.clear()
@@ -190,7 +186,7 @@ priv fn parse(src: [u8], from: u64, to: u64, level: i32, stride: u64, mut steps:
     } else if level > 1 {
         // With few different bytes, matches and literals cost nearly the same and guesses go wrong.
         let hard = level >= 8 && few_bytes(plain.lit)
-        let rounds: u64 = if size + size / 512 >= before { 0 } else if hard { 2 } else { 1 }
+        let rounds: u64 = if useless { 0 } else if hard { 2 } else { 1 }
         let e = effort_of(level, stride)
         let bytes = look * looks
         size = if rounds == 0 { alone } else { size }
