@@ -281,12 +281,12 @@ static void complete(napi_env env, napi_status status, void *arg) {
   if (status != napi_ok && !job->error[0]) snprintf(job->error, sizeof job->error, "The job was cancelled");
   answer(env, job, argv);
   napi_get_reference_value(env, job->callback, &callback);
-  napi_get_undefined(env, &self);
+  napi_get_global(env, &self);
   napi_delete_reference(env, job->callback);
   napi_delete_reference(env, job->keep);
   napi_delete_async_work(env, job->work);
   free_job(job);
-  napi_make_callback(env, NULL, self, callback, 4, argv, NULL);
+  napi_call_function(env, self, callback, 4, argv, NULL);
 }
 
 static char *text_of(napi_env env, napi_value v) {
