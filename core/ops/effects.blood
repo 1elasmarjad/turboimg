@@ -35,14 +35,15 @@ priv struct Orbit {
     y2: simd<f64, 4>
     /// Steps survived, as floats so that no lane has to change type.
     n: simd<f64, 4>
-    live: simd<bool, 4>
+    /// 1 until the lane escapes, then 0. A mask would have to be packed and unpacked on every step.
+    live: simd<f64, 4>
 }
 
 @inline(always)
 priv fn start(cr: simd<f64, 4>, ci: simd<f64, 4>, steps: f64) -> Orbit {
     let zero = f64s(0.0)
     let stuck = trapped(cr, ci)
-    Orbit { cr, x: zero, y: zero, x2: zero, y2: zero, n: std.simd.f64x4.select(stuck, f64s(steps), zero), live: !stuck }
+    Orbit { cr, x: zero, y: zero, x2: zero, y2: zero, n: std.simd.f64x4.select(stuck, f64s(steps), zero), live: std.simd.f64x4.select(stuck, zero, f64s(1.0)) }
 }
 
 @inline(always)
@@ -51,8 +52,8 @@ priv fn step(o: Orbit, ci: simd<f64, 4>) -> Orbit {
     let x = o.x2 - o.y2 + o.cr
     let x2 = x * x
     let y2 = y * y
-    let live = o.live & !(x2 + y2 > f64s(100.0))
-    Orbit { cr: o.cr, x, y, x2, y2, n: std.simd.f64x4.select(live, o.n + f64s(1.0), o.n), live }
+    let live = std.simd.f64x4.select(x2 + y2 > f64s(100.0), f64s(0.0), o.live)
+    Orbit { cr: o.cr, x, y, x2, y2, n: o.n + live, live }
 }
 
 @inline(always)
@@ -74,21 +75,28 @@ priv fn escape16(p: Plane, x: u64, ci: f64, mut out: [u8; 16]) {
     let c = start(columns4(p, x + 8), im, steps)
     let d = start(columns4(p, x + 12), im, steps)
     let left = p.quality.to_i64() + 1
-    while left > 0 && (a.live | b.live | c.live | d.live).any() {
+    while left > 0 && ((a.live + b.live) + (c.live + d.live) > f64s(0.0)).any() {
         a = step(a, im)
         b = step(b, im)
         c = step(c, im)
         d = step(d, im)
         left -= 1
     }
-    let i: u64 = 0
-    for o in [a, b, c, d] {
-        for n in o.n.to_array() {
-            // `n` is the step before the one that escaped. Pillow lets `k * 255 / quality` wrap.
-            out[i] = if n >= steps { 0 } else { (((n.to_i64() + 1) * 255) / p.quality.to_i64()).to_u8() }
-            i += 1
-        }
-    }
+    let q = f64s(p.quality.to_f64())
+    let v = [shade(a.n, q), shade(b.n, q), shade(c.n, q), shade(d.n, q)]
+    for i in 0..16 { out[i] = v[i / 4][i % 4].to_u8() }
+}
+
+/// `k * 255 / quality` for the step `k = n + 1` that escaped, or 0. The low byte of each lane is the
+/// answer: adding 2^52 rounds to an integer in the low bits, and just under a half taken off first makes
+/// that a floor (the quotient is never closer than `1 / quality` to the next integer). Past 255 it wraps,
+/// as it does in C.
+@inline(always)
+priv fn shade(n: simd<f64, 4>, q: simd<f64, 4>) -> [u64; 4] {
+    let k = n + f64s(1.0)
+    let v = std.simd.f64x4.select(k > q + f64s(1.0), f64s(0.0), (k * f64s(255.0)).div(q) - f64s(0.4999999999))
+    let a = (v + f64s(4503599627370496.0)).to_array()
+    [a[0].to_bits(), a[1].to_bits(), a[2].to_bits(), a[3].to_bits()]
 }
 
 /// `quality` is at least 2. Coordinates that are NaN or infinite come out as they do in C.
