@@ -1,0 +1,104 @@
+/// Oklab and CMC, the two less common spaces, with libvips' constants.
+///
+/// CMC has no neat inverse. libvips tabulates the forward curves and reads the tables backwards,
+/// and the same is done here so that a round trip lands on the same numbers.
+namespace turboimg.sharp
+
+pub fn xyz_to_oklab(px: f32, py: f32, pz: f32) -> (f32, f32, f32) {
+    let x = px / 100.0
+    let y = py / 100.0
+    let z = pz / 100.0
+    let l = (x * 0.8189330101 + y * 0.3618667424 - z * 0.1288597137).cbrt()
+    let m = (x * 0.0329845436 + y * 0.9293118715 + z * 0.0361456387).cbrt()
+    let s = (x * 0.0482003018 + y * 0.2643662691 + z * 0.6338517070).cbrt()
+    (l * 0.2104542553 + m * 0.7936177850 - s * 0.0040720468,
+        l * 1.9779984951 - m * 2.4285922050 + s * 0.4505937099,
+        l * 0.0259040371 + m * 0.7827717662 - s * 0.8086757660)
+}
+
+pub fn oklab_to_xyz(p: f32, a: f32, b: f32) -> (f32, f32, f32) {
+    let l = p + a * 0.39633779 + b * 0.21580376
+    let m = p * 1.00000001 - a * 0.10556134 - b * 0.06385417
+    let s = p * 1.00000005 - a * 0.08948418 - b * 1.29148554
+    let l3 = l * l * l
+    let m3 = m * m * m
+    let s3 = s * s * s
+    ((l3 * 1.22701385 - m3 * 0.55779998 + s3 * 0.28125615) * 100.0,
+        (l3 * -0.04058018 + m3 * 1.11225687 - s3 * 0.07167668) * 100.0,
+        (l3 * -0.07638128 - m3 * 0.42148198 + s3 * 1.58616322) * 100.0)
+}
+
+priv fn cmc_light(l: f32) -> f32 {
+    if l < 16.0 { 1.744 * l } else { 21.75 * l.ln() + 0.3838 * l - 38.54 }
+}
+
+priv fn cmc_chroma(c: f32) -> f32 {
+    std.num.max(0.162 * c + 10.92 * (0.638 + 0.07216 * c).ln() + 4.907, 0.0)
+}
+
+priv fn cmc_hue(c: f32, h: f32) -> f32 {
+    let (k4, k5, k6, k7, k8): (f32, f32, f32, f32, f32) =
+        if h < 49.1 { (133.87, -134.5, -0.924, 1.727, 340.0) }
+        else if h < 110.1 { (11.78, -12.7, -0.218, 2.12, 333.0) }
+        else if h < 269.6 { (13.87, 10.93, 0.14, 1.0, -83.0) }
+        else { (0.14, 5.23, 0.17, 1.61, 233.0) }
+    let p = ((k7 * h + k8) * (std.f64.PI / 180.0).to_f32()).cos()
+    let d = k4 + k5 * p * p.abs().pow(k6)
+    let g = c * c * c * c
+    h + d * (g / (g + 1900.0)).sqrt()
+}
+
+pub fn lch_to_cmc(l: f32, c: f32, h: f32) -> (f32, f32, f32) { (cmc_light(l), cmc_chroma(c), cmc_hue(c, h)) }
+
+const LIGHTS: u64 = 1001
+const CHROMAS: u64 = 3001
+const HUES: u64 = 361
+const RINGS: u64 = 101
+
+/// Read a rising curve sampled at tenths backwards, at every tenth.
+priv fn turned(curve: [f32], mut out: Vec<f32>) {
+    let n = curve.len()
+    let j: u64 = 0
+    for i in 0..n {
+        let want = i.to_f64() / 10.0
+        while j < n - 1 && curve[j].to_f64() <= want { j += 1 }
+        let k = std.num.max(j, 1) - 1
+        out.push((k.to_f64() / 10.0 + (want - curve[k].to_f64()) / ((curve[k + 1] - curve[k]).to_f64() * 10.0)).to_f32())
+    }
+}
+
+/// The inverse tables for lightness, chroma, and hue at 101 chromas, one after another.
+pub fn cmc_tables() -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(LIGHTS + CHROMAS + HUES * RINGS)
+    let light: Vec<f32> = []
+    for i in 0..LIGHTS { light.push(cmc_light(i.to_f32() / 10.0)) }
+    turned(light.view_of(), mut out)
+    let chroma: Vec<f32> = []
+    for i in 0..CHROMAS { chroma.push(cmc_chroma(i.to_f32() / 10.0)) }
+    turned(chroma.view_of(), mut out)
+    for r in 0..RINGS {
+        let h: Vec<f32> = []
+        for i in 0..HUES { h.push(cmc_hue(r.to_f32() * 2.0, i.to_f32())) }
+        let k: u64 = 1
+        for i in 0..HUES {
+            while k < 360 && h[k] <= i.to_f32() { k += 1 }
+            out.push((k - 1).to_f32() + (i.to_f32() - h[k - 1]) / (h[k] - h[k - 1]))
+        }
+    }
+    out
+}
+
+@inline
+priv fn read_back(t: [f32], v: f32) -> f32 {
+    let i = std.num.clamp((v.to_f64() * 10.0).floor().to_i64(), 0, t.len().to_i64() - 2).to_u64()
+    t[i] + (t[i + 1] - t[i]) * (v * 10.0 - i.to_f32())
+}
+
+pub fn cmc_to_lch(t: [f32], lc: f32, cc: f32, hc: f32) -> (f32, f32, f32) {
+    let l = read_back(t[0..LIGHTS], lc)
+    let c = read_back(t[LIGHTS..LIGHTS + CHROMAS], cc)
+    let r = std.num.clamp(((c.to_f64() + 1.0) / 2.0).to_i64(), 0, 99).to_u64()
+    let k = std.num.clamp(hc.floor().to_i64(), 0, 359).to_u64()
+    let ring = t[LIGHTS + CHROMAS + r * HUES..LIGHTS + CHROMAS + (r + 1) * HUES]
+    (l, c, ring[k] + (ring[(k + 1) % 360] - ring[k]) * (hc - k.to_f32()))
+}

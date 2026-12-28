@@ -137,6 +137,7 @@ pub fn convolve_both(move im: Img, m: Mask) -> Img needs { std.tasks.Tasks } {
     let row = w * bands
     if im.is8() {
         if squeeze(m) is .Some(q) {
+            if im.bands <= 8 { if bends_of(q.at.view_of(), q.w.view_of(), m.w) is .Some(b) { return blur_wide(im, b, q.bits) } }
             let src = im.b.view_of()
             let half = m.w / 2
             let across: Vec<u64> = []
@@ -145,7 +146,6 @@ pub fn convolve_both(move im: Img, m: Mask) -> Img needs { std.tasks.Tasks } {
             let ys = q.at.view_of()
             let ws = q.w.view_of()
             let bits = q.bits
-            let wide = (w + m.w - 1) * bands
             let out: Vec<u8> = Vec.filled(row * h, 0)
             let step = turboimg.par.chunk_bytes(row, h, ws.len() * 2 + 8, std.tasks.Tasks.width())
             std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
@@ -158,7 +158,6 @@ pub fn convolve_both(move im: Img, m: Mask) -> Img needs { std.tasks.Tasks } {
                     let pad = padded_rows(src[y * row..(y + 1) * row], w, 1, bands, 0, 1, half, half, 0u8)
                     sum_rows_shift(pad.view_of(), xs, ws, bits, 0, mut mid[(y - lo) * row..(y - lo + 1) * row])
                 }
-                let _ = wide
                 let offs: Vec<u64> = Vec.filled(ys.len(), 0)
                 for y in 0..rows {
                     for k in 0..ys.len() {

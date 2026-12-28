@@ -30,6 +30,7 @@ pub struct TiffPage {
     pub yres: f64,
     pub unit: u64,
     pub sub: Vec<u64>,
+    pub odd_tag: u64,
     pub tables: Vec<u8>,
     pub icc: Vec<u8>,
     pub xmp: Vec<u8>,
@@ -95,6 +96,7 @@ pub fn tiff_page(d: [u8], at: u64, big: bool, wide: bool) -> (TiffPage, u64) fai
         yres: 1.0,
         unit: 2,
         sub: [],
+        odd_tag: 0,
         tables: [],
         icc: [],
         xmp: [],
@@ -118,6 +120,7 @@ pub fn tiff_page(d: [u8], at: u64, big: bool, wide: bool) -> (TiffPage, u64) fai
         let from = if count * tiff_kind_bytes(kind) <= room { v } else if wide && big { rd32(d, v + 4, big) } else { rd32(d, v, big) }
         let f = Field { id, kind, n: count, at: from }
         let one = tiff_num(d, f, 0, big)
+        if kind == 2 && count > 0 && from + count <= d.len() && d[from + count - 1] != 0 { p.odd_tag = id }
         match id {
             256 => { p.w = one },
             257 => { p.h = one },
@@ -218,6 +221,22 @@ pub fn head_tiff(d: [u8]) -> Head fails { Fault } {
     tiff_head_of(move p, move dirs)
 }
 
+pub fn odd_tag_note(id: u64) -> str {
+    "ASCII value for ASCII array tag \"Tag $id\" does not end in null byte. Forcing it to be null"
+}
+
+/// Open one of the smaller pictures that hang off page `page`.
+pub fn head_subifd(d: [u8], page: u64, n: u64) -> Head fails { Fault } {
+    let (dirs, big, wide) = tiff_dirs(d)
+    if page >= dirs.len() { fail Fault { msg: "tiff2vips: TIFF does not contain page $page" } }
+    let (p, _) = tiff_page(d, dirs[page], big, wide)?
+    if p.sub.len() == 0 { fail Fault { msg: "tiff2vips: no SUBIFD tag" } }
+    if n >= p.sub.len() { fail Fault { msg: "tiff2vips: subifd $n out of range, only 0-${p.sub.len() - 1} available" } }
+    let at = p.sub[n]
+    let (q, _) = tiff_page(d, at, big, wide)?
+    tiff_head_of(move q, [at])
+}
+
 pub fn tiff_head_of(move p: TiffPage, move dirs: Vec<u64>) -> Head {
     let h = Head.new(.Tiff)
     let (fmt, bands, space) = p.shape()
@@ -232,6 +251,7 @@ pub fn tiff_head_of(move p: TiffPage, move dirs: Vec<u64>) -> Head {
     h.bits = p.bits
     h.orientation = if p.orientation >= 1 && p.orientation <= 8 { p.orientation } else { 1 }
     h.subifds = p.sub.len()
+    h.odd_tag = p.odd_tag
     let scale = if p.unit == 2 { 25.4 } else if p.unit == 3 { 10.0 } else { 1.0 }
     h.xres = p.xres / scale
     h.yres = p.yres / scale

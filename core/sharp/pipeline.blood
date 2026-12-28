@@ -18,9 +18,17 @@ pub struct Job {
     pub in_p3: bool,
     /// Whether the picture is in the space profiles meet in, not yet a real device's.
     pub in_pcs: bool,
+    /// When the job began, in nanoseconds, for the caller's time limit.
+    pub began: u64,
     /// The size the caller ends up with; sharp reports it even where it differs from the picture.
     pub w: i64,
     pub h: i64,
+}
+
+/// Give up once the caller's time limit has passed. The steps in between run to their end.
+pub fn on_time(o: Opts, began: u64, done: u64) fails { Fault } {
+    let limit = o.num("timeoutSeconds", 0.0)
+    if limit > 0.0 && (std.perf.now_ns() - began).to_f64() > limit * 1e9 { fail Fault { msg: "timeout: $done% complete" } }
 }
 
 pub fn one_page(pages: u64, what: str) fails { Fault } {
@@ -89,6 +97,7 @@ pub fn extra_input(o: Opts, main: [u8], aux: [u8], table: [u64]) -> (Img, Head) 
 
 /// Everything up to the output colour space.
 pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
+    let began = std.perf.now_ns()
     let input = o.child("input") ?? Opts { d: [] }
     let joined = o.children("join")
     let l = if joined.len() > 0 { Look { head: Head.new(.Png), page: 0, pages: 1, made: true } } else { look(input, main, aux, table)? }
@@ -135,6 +144,9 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.task
         .Some(done) => move done,
         .None => load(input, l, shrink, main, aux, table)?,
     }
+    on_time(o, began, 25)?
+    if im.cut_short { info.warn(if l.head.kind == .Png { "vipspng: libpng read error: not enough data" } else { "VipsJpeg: premature end of JPEG image" }) }
+    if l.head.odd_tag > 0 { info.warn(odd_tag_note(l.head.odd_tag)) }
     let icc = l.head.icc.clone()
     let pipe = Space.parse(cmyk_pipe) ?? .Srgb
     // A profile leads straight to these spaces, so the conversion waits for it.
@@ -151,6 +163,7 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.task
         deep: false,
         in_p3: false,
         in_pcs: false,
+        began,
         w: tw,
         h: th,
     }
@@ -262,6 +275,7 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.task
     // Turning or padding with a clear colour may have brought an alpha band after all.
     if j.premultiplied && j.im.has_alpha() { j.im = if j.im.is8() { unpremultiply_bytes(move j.im) } else { cast(unpremultiply(move j.im), was) } }
     if late { j.im = ensure_alpha(move j.im, 1.0) }
+    on_time(o, began, 75)?
     if layers.len() > 0 { j.im = lay(move j.im, layers, o, main, aux, table)? }
     finish(move j, o, main, aux, table)?
 }

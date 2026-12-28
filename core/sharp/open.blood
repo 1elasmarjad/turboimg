@@ -85,9 +85,11 @@ priv fn look_data(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Look fails { 
     }
     let who = if from_file { "file" } else { "buffer" }
     let .Some(kind) = sniff(d) else { fail Fault { msg: "Input $who contains unsupported image format" } }
-    let h = try { head(d, kind)? } catch { Fault { msg } => { fail Fault { msg: "Input $who has corrupt header: $msg" } } }
+    let sub = o.int("tiffSubifd", -1)
+    let from = std.num.max(o.int("page", 0), 0).to_u64()
+    let h = try { if kind == .Tiff && sub >= 0 { head_subifd(d, from, sub.to_u64())? } else { head(d, kind)? } } catch { Fault { msg } => { fail Fault { msg: "Input $who has corrupt header: $msg" } } }
     let have = std.num.max(h.pages, 1)
-    let page = std.num.max(o.int("page", 0), 0).to_u64()
+    let page = if kind == .Tiff && sub >= 0 { 0u64 } else { from }
     let want = o.int("pages", 1)
     if h.pages == 0 { return Look { head: move h, page: 0, pages: 1, made: false } }
     let n = if want < 0 { if page < have { have - page } else { 0 } } else { want.to_u64() }
@@ -130,6 +132,9 @@ pub fn load(o: Opts, l: Look, shrink: u64, main: [u8], aux: [u8], table: [u64]) 
         let im = raw_pixels(d, w, h, bands, l.head.fmt, l.head.space)
         if !o.on("rawPremultiplied", false) { return im }
         return unpremultiply(move im)
+    }
+    if l.head.odd_tag > 0 && o.text("failOn", "warning") == "warning" {
+        fail Fault { msg: "Warning treated as error due to failOn setting\n${odd_tag_note(l.head.odd_tag)}" }
     }
     pixels(d, l.head, l.page, l.pages, shrink, Care { strict: o.text("failOn", "warning") != "none" })?
 }

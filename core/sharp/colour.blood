@@ -19,6 +19,8 @@ pub struct Gamma {
     pub to_linear16: Vec<f32>,
     pub from_linear: Vec<f32>,
     pub from_linear16: Vec<f32>,
+    /// What it takes to leave CMC, when that is where the picture is.
+    pub cmc: Vec<f32>,
 }
 
 priv fn encode_gamma(f: f32) -> f32 {
@@ -41,7 +43,8 @@ priv fn curve(n: u64, encode: bool) -> Vec<f32> {
 }
 
 pub fn Gamma.new(from: Space, to: Space) -> Gamma {
-    let g = Gamma { to_linear: curve(256, false), to_linear16: [], from_linear: curve(256, true), from_linear16: [] }
+    let g = Gamma { to_linear: curve(256, false), to_linear16: [], from_linear: curve(256, true), from_linear16: [], cmc: [] }
+    if from == .Cmc { g.cmc = cmc_tables() }
     if from.is16() { g.to_linear16 = curve(65536, false) }
     if to.is16() { g.from_linear16 = curve(65536, true) }
     g
@@ -212,9 +215,19 @@ priv fn to_hub(from: Space, g: Gamma, p0: f32, p1: f32, p2: f32, p3: f32) -> (Hu
         },
         .Lab => (.Lab, p0, p1, p2),
         .Labs => (.Lab, p0 / 327.67, p1 / 256.0, p2 / 256.0),
-        .Lch | .Cmc => {
-            let r = p2 * (std.f64.PI / 180.0).to_f32()
-            (.Lab, p0, p1 * r.cos(), p1 * r.sin())
+        .Lch => {
+            let (a, b) = round_the_axis(p1, p2)
+            (.Lab, p0, a, b)
+        },
+        .Cmc => {
+            let (l, c, h) = cmc_to_lch(g.cmc.view_of(), p0, p1, p2)
+            let (a, b) = round_the_axis(c, h)
+            (.Lab, l, a, b)
+        },
+        .Oklab | .Oklch => {
+            let (a, b) = if from == .Oklch { round_the_axis(p1, p2) } else { (p1, p2) }
+            let (x, y, z) = oklab_to_xyz(p0, a, b)
+            (.Xyz, x, y, z)
         },
         .Yxy => {
             if p2 == 0.0 { (.Xyz, 0.0, p0, 0.0) } else {
@@ -224,6 +237,13 @@ priv fn to_hub(from: Space, g: Gamma, p0: f32, p1: f32, p2: f32, p3: f32) -> (Hu
         },
         _ => (.Xyz, p0, p1, p2),
     }
+}
+
+/// Chroma and hue back to the two axes they came from.
+@inline
+priv fn round_the_axis(c: f32, h: f32) -> (f32, f32) {
+    let r = h * (std.f64.PI / 180.0).to_f32()
+    (c * r.cos(), c * r.sin())
 }
 
 @inline
@@ -266,6 +286,16 @@ priv fn from_hub(hub: Hub, to: Space, g: Gamma, a: f32, b: f32, c: f32) -> (f32,
             }
             (r8, g8, b8, 0.0)
         },
+        .Oklab | .Oklch => {
+            let (x, y, z) = match hub {
+                .Linear => linear_to_xyz(a, b, c),
+                .Xyz => (a, b, c),
+                .Lab => lab_to_xyz(a, b, c),
+            }
+            let (l, p, q) = xyz_to_oklab(x, y, z)
+            if to == .Oklab { return (l, p, q, 0.0) }
+            (l, (p * p + q * q).sqrt(), hue(p.to_f64(), q.to_f64()).to_f32(), 0.0)
+        },
         _ => {
             let (l, aa, bb) = if hub == .Lab { (a, b, c) } else {
                 let (x, y, z) = if hub == .Xyz { (a, b, c) } else { linear_to_xyz(a, b, c) }
@@ -282,7 +312,13 @@ priv fn from_hub(hub: Hub, to: Space, g: Gamma, a: f32, b: f32, c: f32) -> (f32,
                     (x, y, z, 0.0)
                 },
                 .Labs => (l * 327.67, aa * 256.0, bb * 256.0, 0.0),
-                .Lch | .Cmc => (l, (aa * aa + bb * bb).sqrt(), hue(aa.to_f64(), bb.to_f64()).to_f32(), 0.0),
+                .Lch | .Cmc => {
+                    let ch = (aa * aa + bb * bb).sqrt()
+                    let h = hue(aa.to_f64(), bb.to_f64()).to_f32()
+                    if to == .Lch { return (l, ch, h, 0.0) }
+                    let (lc, cc, hc) = lch_to_cmc(l, ch, h)
+                    (lc, cc, hc, 0.0)
+                },
                 _ => (l, aa, bb, 0.0),
             }
         },

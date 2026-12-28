@@ -63,13 +63,20 @@ pub fn jpeg_pixels(d: [u8], shrink: u64, bands: u64, care: Care) -> Img needs { 
     if st != turboimg.OK && care.strict { fail Fault { msg: "VipsJpeg: premature end of JPEG image" } }
     // What never arrived is mid-grey, as libjpeg leaves it.
     if done < ph { std.slice.fill(mut dst[done * pw * px..ph * pw * px], 128u8) }
-    if bands == 3 { return Img.of_u8(w, rows, 3, .Srgb, pack_rgb(dst.view_of(), pw, w, rows)) }
+    let cut = st != turboimg.OK
+    if bands == 3 {
+        let im = Img.of_u8(w, rows, 3, .Srgb, pack_rgb(dst.view_of(), pw, w, rows))
+        im.cut_short = cut
+        return im
+    }
     let space: Space = if bands == 1 { .Bw } else { .Cmyk }
     if pw != w {
         for y in 0..rows { for x in 0..w * px { dst[y * w * px + x] = dst[y * pw * px + x] } }
     }
     dst.truncate(w * rows * px)
-    Img.of_u8(w, rows, px, space, move dst)
+    let im = Img.of_u8(w, rows, px, space, move dst)
+    im.cut_short = cut
+    im
 }
 
 /// The palette, or the one colour that is clear, of a PNG.
@@ -93,8 +100,9 @@ priv fn png_extras(d: [u8]) -> PngExtras {
     e
 }
 
-/// The samples of a PNG, 8 or 16 bits each, exactly as wide as the file's own colour type.
-priv fn png_samples(d: [u8], h: Head, first: u64, stored: u64, care: Care) -> Vec<u8> needs { std.tasks.Tasks } fails { Fault } {
+/// The samples of a PNG, 8 or 16 bits each, exactly as wide as the file's own colour type, and
+/// whether some never arrived.
+priv fn png_samples(d: [u8], h: Head, first: u64, stored: u64, care: Care) -> (Vec<u8>, bool) needs { std.tasks.Tasks } fails { Fault } {
     let bits = stored * h.bits
     let f = turboimg.png.Format {
         kind: if h.bits < 8 { turboimg.png.TO_BYTES } else { turboimg.png.TO_FLAT },
@@ -126,21 +134,28 @@ priv fn png_samples(d: [u8], h: Head, first: u64, stored: u64, care: Care) -> Ve
         if have < size && care.strict { fail Fault { msg: "vipspng: libpng read error" } }
     }
     let out: Vec<u8> = Vec.filled(h.w * h.h * f.px, 0)
-    if !turboimg.png.decode_image(raw.view_of(), have, f, h.w, h.h, h.interlaced, mut out[..]) && care.strict {
-        fail Fault { msg: "vipspng: libpng read error" }
-    }
-    out
+    let whole = turboimg.png.decode_image(raw.view_of(), have, f, h.w, h.h, h.interlaced, mut out[..]) && have >= size
+    if !whole && care.strict { fail Fault { msg: "vipspng: libpng read error" } }
+    (move out, !whole)
 }
 
 pub fn png_pixels(d: [u8], h: Head, care: Care) -> Img needs { std.tasks.Tasks } fails { Fault } {
     let e = png_extras(d)
     let stored: u64 = match d[25] { 2 => 3, 4 => 2, 6 => 4, _ => 1 }
-    let raw = png_samples(d, h, e.first, stored, care)?
+    let (raw, cut) = png_samples(d, h, e.first, stored, care)?
+    let im = png_shaped(move raw, e, stored, d[25] == 3, h)
+    im.cut_short = cut
+    im
+}
+
+/// Turn a PNG's own samples into plain ones: palette looked up, small ones scaled, clear colour made
+/// an alpha band.
+priv fn png_shaped(move raw: Vec<u8>, e: PngExtras, stored: u64, mapped: bool, h: Head) -> Img needs { std.tasks.Tasks } {
     let w = h.w
     let n = w * h.h
     let bands = h.bands
     if h.fmt == .U16 { return png_wide(raw.view_of(), h, stored, e.trns.view_of()) }
-    if d[25] == 3 {
+    if mapped {
         let table = [0u8; 1024]
         for i in 0..256 {
             for k in 0..3 { if i * 3 + k < e.plte.len() { table[i * 4 + k] = e.plte[i * 3 + k] } }
