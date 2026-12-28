@@ -244,7 +244,8 @@ class MorphOp:
             msg = "Image mode must be 1 or L"
             raise ValueError(msg)
         outimage = Image.new(image.mode, image.size)
-        count = _imagingmorph.apply(bytes(self.lut), image.getim(), outimage.getim())
+        image.load()  # turboimg: the core objects go in as they are, without capsules
+        count = _imagingmorph.apply(bytes(self.lut), image.im, outimage.im)
         return count, outimage
 
     def match(self, image: Image.Image) -> list[tuple[int, int]]:
@@ -264,7 +265,8 @@ class MorphOp:
         if image.mode not in ("1", "L"):
             msg = "Image mode must be 1 or L"
             raise ValueError(msg)
-        return _imagingmorph.match(bytes(self.lut), image.getim())
+        image.load()
+        return _imagingmorph.match(bytes(self.lut), image.im)
 
     def get_on_pixels(self, image: Image.Image) -> list[tuple[int, int]]:
         """Get a list of all turned on pixels in a 1 or L mode image.
@@ -278,7 +280,8 @@ class MorphOp:
         if image.mode not in ("1", "L"):
             msg = "Image mode must be 1 or L"
             raise ValueError(msg)
-        return _imagingmorph.get_on_pixels(image.getim())
+        image.load()
+        return _imagingmorph.get_on_pixels(image.im)
 
     def load_lut(self, filename: str) -> None:
         """

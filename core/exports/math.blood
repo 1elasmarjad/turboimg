@@ -29,3 +29,28 @@ pub fn ti_math(n: u64, code: [u32], consts: [u32], out: u32, out_px: u64, a: [u8
     }
     turboimg.OK
 }
+
+/// Applies a 512-entry table to a `w` by `h` byte image. `care` says which bits of an entry count.
+/// `changed[0]` is the number of pixels whose low bit changed.
+@export("ti_morph")
+pub fn ti_morph(lut: [u8], care: u32, src: [u8], w: u64, h: u64, mut dst: [u8], mut changed: [u64]) -> i32 {
+    if lut.len() < 512 || changed.is_empty() || !rows_fit(src.len(), w, w, h) || !rows_fit(dst.len(), w, w, h) { return turboimg.BAD_ARG }
+    changed[0] = 0
+    if w == 0 || h == 0 { return turboimg.OK }
+    changed[0] = provide { std.tasks.PoolTasks } { turboimg.ops.morph(turboimg.ops.morph_table(lut, (care & 255).to_u8()), w, h, src, mut dst) }
+    turboimg.OK
+}
+
+/// Lists the nonzero bytes of a `w`-wide image with `counts.len()` rows: columns in `xs`, and how many
+/// each row has in `counts`. Call it with an empty `xs` first to learn the total.
+@export("ti_positions")
+pub fn ti_positions(src: [u8], w: u64, mut xs: [u32], mut counts: [u32], mut total: [u64]) -> i32 {
+    if total.is_empty() || w > 0xffff_ffff || !rows_fit(src.len(), w, w, counts.len()) { return turboimg.BAD_ARG }
+    let empty: [u32; 0] = []
+    let n = turboimg.ops.positions(w, src, mut empty, mut counts)
+    total[0] = n
+    if xs.is_empty() { return turboimg.OK }
+    if xs.len() < n { return turboimg.TOO_SMALL }
+    let _ = turboimg.ops.positions(w, src, mut xs, mut counts)
+    turboimg.OK
+}

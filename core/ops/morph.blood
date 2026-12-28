@@ -1,0 +1,136 @@
+/// Binary morphology (`_imagingmorph.c`): each pixel's 3x3 neighbourhood of low bits picks one of 512
+/// table entries.
+namespace turboimg.ops
+
+/// The 512 entries as bits: byte `middle row | bottom row << 3`, bit `top row`.
+@derive(Copy)
+pub struct MorphTable {
+    bits: [u8; 64]
+}
+
+/// Entry `i` is set when `lut[i] & care` is not zero. `lut` has at least 512 bytes.
+pub fn morph_table(lut: [u8], care: u8) -> MorphTable {
+    let t: [u8; 64] = [0; 64]
+    for i in 0..512 {
+        if lut[i] & care != 0 { t[i >> 3] |= (1 << (i & 7)).to_u8() }
+    }
+    MorphTable { bits: t }
+}
+
+@inline(always)
+priv fn u8s(v: u8) -> simd<u8, 32> { std.simd.u8x32.splat(v) }
+
+/// The low bits of `row[x - 1..=x + 1]` as a number, for 32 values of `x`.
+@inline(always) @overflow(wrap)
+priv fn three(row: [u8], x: u64) -> simd<u8, 32> {
+    let one = u8s(1)
+    let a = std.simd.u8x32.load(row, x - 1) & one
+    let b = std.simd.u8x32.load(row, x) & one
+    let c = std.simd.u8x32.load(row, x + 1) & one
+    let bc = b + (c + c)
+    a + (bc + bc)
+}
+
+@inline(always)
+priv fn twice(t: [u8; 64], k: u64) -> simd<u8, 32> {
+    let b = std.simd.u8x16.load(t, k * 16).to_array()
+    std.simd.u8x32.from_array([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+    ])
+}
+
+/// 255 where the table has a bit for the pixel. The first and last columns are always 0. Returns how
+/// many results differ from the pixel's own low bit.
+@inline(never) @overflow(wrap)
+priv fn morph_row(t: MorphTable, up: [u8], mid: [u8], down: [u8], mut out: [u8]) -> u64 {
+    let w = out.len()
+    if w == 0 || up.len() < w || mid.len() < w || down.len() < w { return 0 }
+    out[0] = 0
+    out[w - 1] = 0
+    let (t0, t1, t2, t3) = (twice(t.bits, 0), twice(t.bits, 1), twice(t.bits, 2), twice(t.bits, 3))
+    let pick = std.simd.u8x32.from_array([
+        1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0,
+    ])
+    let zero = u8s(0)
+    let changed: u64 = 0
+    let x: u64 = 1
+    while x + 33 <= w {
+        let d = three(down, x)
+        let d2 = d + d
+        let d4 = d2 + d2
+        let i = three(mid, x) + (d4 + d4)
+        // An index outside a table's 16 entries reads 0, so the four lookups can be merged.
+        let row = t0.swizzle(i) | t1.swizzle(i - u8s(16)) | t2.swizzle(i - u8s(32)) | t3.swizzle(i - u8s(48))
+        let hit = (row & pick.swizzle(three(up, x))) != zero
+        hit.select_u8(255, 0).store(mut out, x)
+        let was = (std.simd.u8x32.load(mid, x) & u8s(1)) != zero
+        changed += (hit ^ was).bitmask().popcount().to_u64()
+        x += 32
+    }
+    while x + 1 < w {
+        let top = up[x - 1] & 1 | (up[x] & 1) << 1 | (up[x + 1] & 1) << 2
+        let i = mid[x - 1] & 1 | (mid[x] & 1) << 1 | (mid[x + 1] & 1) << 2 | (down[x - 1] & 1) << 3 | (down[x] & 1) << 4 | (down[x + 1] & 1) << 5
+        let hit = (t.bits[(i & 63).to_u64()] >> top) & 1
+        out[x] = 0 - hit
+        changed += (hit ^ (mid[x] & 1)).to_u64()
+        x += 1
+    }
+    changed
+}
+
+/// Applies the table to `h` rows of `w` bytes and returns the number of changed pixels. The border is
+/// 0 and never counts.
+pub fn morph(t: MorphTable, w: u64, h: u64, src: [u8], mut dst: [u8]) -> u64 needs { std.tasks.Tasks } {
+    let total = std.sync.Atomic.new(0u64)
+    let step = turboimg.par.chunk_bytes(w, h, 8, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst[0..w * h], step) { i, mut band =>
+        let y0 = i * step / w
+        let n: u64 = 0
+        for k in 0..band.len() / w {
+            let y = y0 + k
+            if y == 0 || y + 1 == h {
+                for x in k * w..(k + 1) * w { band[x] = 0 }
+            } else {
+                let at = y * w
+                n += morph_row(t, src[at - w..at], src[at..at + w], src[at + w..at + 2 * w], mut band[k * w..(k + 1) * w])
+            }
+        }
+        let _ = total.fetch_add(n, .Relaxed)
+    }
+    total.load(.Relaxed)
+}
+
+/// Column numbers of the nonzero bytes, row after row, and how many each row has. With no room in
+/// `xs` it only counts. Returns the total.
+pub fn positions(w: u64, src: [u8], mut xs: [u32], mut counts: [u32]) -> u64 {
+    let total: u64 = 0
+    let zero = u8s(0)
+    for y in 0..counts.len() {
+        let row = src[y * w..(y + 1) * w]
+        let before = total
+        let x: u64 = 0
+        while x + 32 <= w {
+            let m = (std.simd.u8x32.load(row, x) != zero).bitmask()
+            if xs.is_empty() {
+                total += m.popcount().to_u64()
+            } else {
+                while m != 0 {
+                    xs[total] = x.to_u32() + m.trailing_zeros()
+                    total += 1
+                    m &= m - 1
+                }
+            }
+            x += 32
+        }
+        while x < w {
+            if row[x] != 0 {
+                if !xs.is_empty() { xs[total] = x.to_u32() }
+                total += 1
+            }
+            x += 1
+        }
+        counts[y] = (total - before).to_u32()
+    }
+    total
+}

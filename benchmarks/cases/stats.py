@@ -157,3 +157,20 @@ math("gamma", lambda v: v["convert"]((v["float"](v["a"]) / 255) ** 2.2 * 255, "L
 math("a / b, I", lambda v: v["a"] / v["b"], "II")
 math("a % 7, F", lambda v: v["a"] % 7, "FF")
 math("a ** 2, I", lambda v: v["a"] ** 2, "II")
+
+
+# -- ImageMorph -----------------------------------------------------------------------------------
+def morph(label, setup, run):
+    @case("stats", f"morph {label}", lambda P, size: (P.ImageMorph.MorphOp(op_name="edge"), setup(P, size)))
+    def _(P, x):
+        return run(*x)
+
+
+def shapes(P, size):
+    """Black and white with solid areas, as morphology usually sees."""
+    return photo(P, size, "L").point(lambda v: 255 if v > 128 else 0).convert("1")
+
+
+morph("apply", shapes, lambda op, im: op.apply(im))
+morph("match", shapes, lambda op, im: op.match(im))
+morph("get_on_pixels", shapes, lambda op, im: op.get_on_pixels(im))
