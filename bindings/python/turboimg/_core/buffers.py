@@ -12,6 +12,10 @@ _free: dict[int, list[tuple[bytearray, int]]] = {}
 _held = 0
 _lock = threading.Lock()
 
+# glibc hands freed memory back to the kernel until it has seen one big block freed. Without this, the
+# engine's work buffers cost page faults on every call: 60 us for a blur that takes 10.
+bytearray(1 << 24)
+
 
 def _size_class(n: int) -> int:
     """Rounds up to one of 8 steps per power of two, so a buffer wastes at most 12.5%."""

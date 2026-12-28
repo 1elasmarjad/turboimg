@@ -1,0 +1,38 @@
+/// Blur, convolution, rank and mode filters.
+namespace turboimg.exports
+
+/// The status `ImagingBoxBlur` would raise: bad pass count, negative or NaN radius, radius too large.
+priv fn blur_status(xr: f32, yr: f32, passes: i32) -> i32 {
+    if passes < 1 { return -10 }
+    if !(xr >= 0.0f32) || !(yr >= 0.0f32) { return -11 }
+    if xr >= 2147483648.0f32 || yr >= 2147483648.0f32 { return -12 }
+    turboimg.OK
+}
+
+/// Whether `h` rows of `stride` bytes fit in `len`.
+priv fn fits(stride: u64, h: u64, len: u64) -> bool { h == 0 || stride <= len / h }
+
+/// `gaussian`: the radii are standard deviations. `scratch` may be empty; see `turboimg.ops.box_blur`.
+/// Returns 2 when the result is in `scratch` instead of `dst`.
+@export("ti_blur")
+pub fn ti_blur(
+    src: [u8], stride: u64, h: u64, px: u64, xr: f32, yr: f32, passes: i32, gaussian: bool, mut dst: [u8], mut scratch: [u8],
+) -> i32 {
+    if (px != 1 && px != 4) || stride % px != 0 { return turboimg.BAD_ARG }
+    if !fits(stride, h, src.len()) || !fits(stride, h, dst.len()) { return turboimg.BAD_ARG }
+    let x = if gaussian { turboimg.ops.gaussian_box_radius(xr, passes) } else { xr }
+    let y = if gaussian { turboimg.ops.gaussian_box_radius(yr, passes) } else { yr }
+    let status = blur_status(x, y, passes)
+    if status != turboimg.OK { return status }
+    let xa = turboimg.ops.box_axis(x)
+    let ya = turboimg.ops.box_axis(y)
+    if stride * h == 0 { return turboimg.OK }
+    if !xa.on && !ya.on {
+        let _ = std.slice.copy_bytes(mut dst[0..stride * h], src[0..stride * h])
+        return turboimg.OK
+    }
+    provide { std.tasks.PoolTasks } {
+        let r = turboimg.ops.box_blur(src, stride, h, px, xa, ya, passes.to_u64(), mut dst, mut scratch)
+        if r == .InScratch { 2 } else { turboimg.OK }
+    }
+}
