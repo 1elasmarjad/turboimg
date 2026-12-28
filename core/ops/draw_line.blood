@@ -1,0 +1,218 @@
+/// Lines and points. Pillow walks Bresenham's algorithm from the first pixel and tests every pixel
+/// against the image. Here the walk is entered in closed form at the first visible pixel, so a line
+/// costs only what it paints, and any band of rows can draw its own share of it.
+namespace turboimg.ops.draw
+
+/// Smallest `i >= 0` for which `floor((2 * minor * i + major) / (2 * major)) >= k`.
+@inline @overflow(wrap)
+priv fn first_step(k: i64, major: i64, minor: i64) -> i64 {
+    if k <= 0 { return 0 }
+    let need = 2 * major * k - major
+    (need + 2 * minor - 1) / (2 * minor)
+}
+
+/// Draws `n` pixels from byte `at`. Each step moves by `along`, and by `across` too when the error
+/// says so. `e` is the error before the first test.
+@inline(always) @overflow(wrap)
+priv fn walk(mut px: [u8], kind: u8, ink: u32, at: i64, n: i64, along: i64, across: i64, e0: i64, up: i64, down: i64) {
+    let p = at
+    let e = e0
+    let i: i64 = 0
+    while i < n {
+        put(mut px, kind, p.to_u64(), ink)
+        // All ones when the line steps sideways, so the loop has no branch to mispredict.
+        let side = ~(e >> 63)
+        p += along + (across & side)
+        e += up - (down & side)
+        i += 1
+    }
+}
+
+/// Pillow's `line`: every pixel from the first point up to, but not including, the last one.
+/// Coordinates are C ints, so the differences wrap like C's.
+@overflow(wrap)
+pub fn line(mut px: [u8], c: Canvas, x0: i32, y0: i32, x1: i32, y1: i32) {
+    let dyw = y1 - y0
+    if dyw == 0 {
+        if x1 > x0 {
+            hline(mut px, c, x0.to_i64(), y0.to_i64(), x1.to_i64() - 1)
+        } else if x0 > x1 {
+            hline(mut px, c, x1.to_i64() + 1, y0.to_i64(), x0.to_i64())
+        }
+        return
+    }
+    let dxw = x1 - x0
+    let dy = if dyw < 0 { - (dyw.to_i64()) } else { dyw.to_i64() }
+    let dx = if dxw < 0 { - (dxw.to_i64()) } else { dxw.to_i64() }
+    let ys: i64 = if dyw < 0 { -1 } else { 1 }
+    let xs: i64 = if dxw < 0 { -1 } else { 1 }
+    let x = x0.to_i64()
+    let y = y0.to_i64()
+    let steep = dx <= dy
+    // `u` runs one pixel a step, `v` only sometimes.
+    let major = if steep { dy } else { dx }
+    let minor = if steep { dx } else { dy }
+    let (u, us, u_lo, u_hi) = if steep { (y, ys, c.top, c.end) } else { (x, xs, 0i64, c.w) }
+    let (v, vs, v_lo, v_hi) = if steep { (x, xs, 0i64, c.w) } else { (y, ys, c.top, c.end) }
+    let from: i64 = if us > 0 { u_lo - u } else { u - u_hi + 1 }
+    let to: i64 = if us > 0 { u_hi - u } else { u - u_lo + 1 }
+    if from < 0 { from = 0 }
+    if to > major { to = major }
+    // The sideways offsets that stay inside, first to last.
+    let k0: i64 = if vs > 0 { v_lo - v } else { v - v_hi + 1 }
+    let k1: i64 = if vs > 0 { v_hi - v } else { v - v_lo + 1 }
+    if k1 <= 0 || k0 > minor { return }
+    if minor > 0 {
+        from = std.num.max(from, first_step(k0, major, minor))
+        if k1 <= minor { to = std.num.min(to, first_step(k1, major, minor)) }
+    }
+    if from >= to { return }
+    let k = (2 * minor * from + major) / (2 * major)
+    let e = 2 * minor * (from + 1) - major - 2 * major * k
+    let stride = c.stride.to_i64()
+    let bpp = c.px.to_i64()
+    let fu = u + us * from
+    let fv = v + vs * k
+    let at = if steep { (fu - c.top) * stride + fv * bpp } else { (fv - c.top) * stride + fu * bpp }
+    let along = if steep { us * stride } else { us * bpp }
+    let across = if steep { vs * bpp } else { vs * stride }
+    let n = to - from
+    if c.kind == QUAD {
+        walk(mut px, QUAD, c.ink, at, n, along, across, e, 2 * minor, 2 * major)
+    } else if c.kind == BYTE {
+        walk(mut px, BYTE, c.ink, at, n, along, across, e, 2 * minor, 2 * major)
+    } else if c.kind == BLEND {
+        if c.ink >> 24 != 0 { walk(mut px, BLEND, c.ink, at, n, along, across, e, 2 * minor, 2 * major) }
+    } else {
+        walk(mut px, WORD, c.ink, at, n, along, across, e, 2 * minor, 2 * major)
+    }
+}
+
+@inline(always)
+priv fn round_up64(f: f64) -> i32 {
+    if f >= 0.0 { c_int((f + 0.5).floor()) } else { c_int(-((-f + 0.5).floor())) }
+}
+
+@inline(always)
+priv fn round_down64(f: f64) -> i32 {
+    if f >= 0.0 { c_int((f - 0.5).ceil()) } else { c_int(-((-f - 0.5).ceil())) }
+}
+
+/// The four sides of a line `width` pixels wide. False when both ends are the same point, which
+/// Pillow draws as one pixel.
+@overflow(wrap)
+pub fn wide_edges(x0: i32, y0: i32, x1: i32, y1: i32, width: i32, mut e: [Edge]) -> bool {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    if dx == 0 && dy == 0 { return false }
+    let fx = dx.to_f64()
+    let fy = dy.to_f64()
+    let long = (fx * fx + fy * fy).sqrt()
+    let half = (width - 1).to_f64() / 2.0
+    let rmax = round_up64(half).to_f64() / long
+    let rmin = round_down64(half).to_f64() / long
+    let dxmin = round_down64(rmin * fy)
+    let dxmax = round_down64(rmax * fy)
+    let dymin = round_down64(rmin * fx)
+    let dymax = round_down64(rmax * fx)
+    let ax = x0 - dxmin
+    let ay = y0 + dymax
+    let bx = x1 - dxmin
+    let by = y1 + dymax
+    let cx = x1 + dxmax
+    let cy = y1 - dymin
+    let ex = x0 + dxmax
+    let ey = y0 - dymin
+    e[0] = edge(ax, ay, bx, by, 0)
+    e[1] = edge(bx, by, cx, cy, 1)
+    e[2] = edge(cx, cy, ex, ey, 2)
+    e[3] = edge(ex, ey, ax, ay, 3)
+    true
+}
+
+/// One wide line, limited to the canvas's rows.
+pub fn wide_line(mut px: [u8], c: Canvas, x0: i32, y0: i32, x1: i32, y1: i32, width: i32, mask: [u8]) {
+    let e: [Edge; 4] = [NO_EDGE; 4]
+    if !wide_edges(x0, y0, x1, y1, width, mut e) {
+        point(mut px, c, x0.to_i64(), y0.to_i64())
+        return
+    }
+    let x = extent(e, c)
+    if x.from.to_i64() >= c.end || x.last.to_i64() < c.top { return }
+    small_polygon(mut px, c, e, x, mask)
+}
+
+/// A polyline over packed x, y pairs. `closed` adds the side back to the first point, as polygon
+/// outlines do; an open thin line gets its last point instead.
+@overflow(wrap)
+pub fn polyline(mut px: [u8], c: Canvas, xy: [i32], width: i32, closed: bool, mask: [u8]) {
+    let n = xy.len() / 2
+    if n == 0 { return }
+    let thin = width == 1
+    let sides = if closed { n } else { n - 1 }
+    for i in 0..sides {
+        let j = if i + 1 == n { 0 } else { i + 1 }
+        let x0 = xy[2 * i]
+        let y0 = xy[2 * i + 1]
+        let x1 = xy[2 * j]
+        let y1 = xy[2 * j + 1]
+        if thin {
+            line(mut px, c, x0, y0, x1, y1)
+        } else {
+            wide_line(mut px, c, x0, y0, x1, y1, width, mask)
+        }
+    }
+    if thin && !closed && n > 1 { point(mut px, c, xy[2 * n - 2].to_i64(), xy[2 * n - 1].to_i64()) }
+}
+
+@overflow(wrap)
+pub fn points(mut px: [u8], c: Canvas, xy: [i32]) {
+    let i: u64 = 0
+    while i + 1 < xy.len() {
+        point(mut px, c, xy[i].to_i64(), xy[i + 1].to_i64())
+        i += 2
+    }
+}
+
+/// A guess at the bytes a polyline paints, to decide whether to share it out.
+@overflow(wrap)
+pub fn line_bytes(xy: [i32], c: Canvas, width: i32) -> u64 {
+    let sum: i64 = 0
+    let i: u64 = 2
+    let cap = c.w + c.h
+    while i + 1 < xy.len() {
+        let dx = xy[i].to_i64() - xy[i - 2].to_i64()
+        let dy = xy[i + 1].to_i64() - xy[i - 1].to_i64()
+        sum += std.num.min(cap, (if dx < 0 { -dx } else { dx }) + (if dy < 0 { -dy } else { dy }))
+        i += 2
+    }
+    // A wide line paints runs, so its pixels are cheaper than a thin line's.
+    let per = if width == 1 { 8 } else { 24 + (if width > 1 { width.to_i64() } else { 1 }) }
+    (sum * per).to_u64()
+}
+
+/// A long polyline: each thread takes a band of rows and draws the part of every line inside it.
+pub fn polyline_shared(mut px: [u8], c: Canvas, xy: [i32], width: i32, closed: bool, mask: [u8]) needs { std.tasks.Tasks } {
+    let work = line_bytes(xy, c, width)
+    let threads = std.tasks.Tasks.width()
+    let rows = c.h.to_u64()
+    // Every band scans every line, so bands only pay while the painting outweighs the scan.
+    let bands = std.num.min(threads, work / (turboimg.par.SERIAL_BYTES + 8 * xy.len()) + 1)
+    let step = (rows + bands - 1) / bands
+    std.tasks.par_for_chunks_mut(mut px[0..rows * c.stride], step * c.stride) { i, mut band =>
+        let y = (i * step).to_i64()
+        let part = Canvas { top: y, end: y + (band.len() / c.stride).to_i64(), ..c }
+        polyline(mut band, part, xy, width, closed, mask)
+    }
+}
+
+/// Many points at once, shared by rows the same way.
+pub fn points_shared(mut px: [u8], c: Canvas, xy: [i32]) needs { std.tasks.Tasks } {
+    let rows = c.h.to_u64()
+    let bands = std.num.min(std.tasks.Tasks.width(), xy.len() / 32_768 + 1)
+    let step = (rows + bands - 1) / bands
+    std.tasks.par_for_chunks_mut(mut px[0..rows * c.stride], step * c.stride) { i, mut band =>
+        let y = (i * step).to_i64()
+        points(mut band, Canvas { top: y, end: y + (band.len() / c.stride).to_i64(), ..c }, xy)
+    }
+}

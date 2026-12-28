@@ -1,6 +1,373 @@
-"""draw, outline, path, font."""
+"""`core.draw`: one engine call per shape.
+
+Tiny shapes dominate real drawing, so each method first tries a path that builds one packed struct
+and makes one ctypes call. Whatever that path can't take goes through `_slow`, which reads the
+arguments the way Pillow's C does and raises what it raises.
+"""
 from __future__ import annotations
+
+import ctypes
+import math
+from array import array
+from functools import lru_cache
+from itertools import chain
+from struct import Struct, error as struct_error
+
+from . import font, path
+from .cargs import parse
+from .ink import getink
+from .native import _dll, check, lib
+from .path import Outline, Path, flatten
+
+# Drawing holds the GIL, as in Pillow: two threads drawing on one image never interleave. Arguments
+# are ready-made ctypes objects, so argtypes would only add a second conversion.
+_gil = ctypes.PyDLL(None, handle=_dll._handle)
+_shape = _gil.ti_draw_shape
+_arc = _gil.ti_draw_arc
+_path = _gil.ti_draw_path
+_edges = _gil.ti_draw_edges
+for _f in (_shape, _arc, _path, _edges):
+    _f.restype = ctypes.c_int
+del _f
+
+_pack = Struct("<4dQiIii").pack
+_size_t = ctypes.c_size_t
+_pointer = ctypes.c_void_p
+_ZERO = _size_t(0)
+
+_LINE, _RECT, _ELLIPSE, _ARC, _CHORD, _PIE, _LINES, _POINTS, _POLYGON = range(9)
+_FILL, _EXACT = 1 << 16, 1 << 24
+_NEED_EXACT, _X_ORDER, _Y_ORDER = 2, -20, -21
+
+_TWO = "coordinate list must contain exactly 2 coordinates"
+_BAD = (TypeError, ValueError, OverflowError, struct_error)
+
+# Packers and lengths for the coordinate lists people really pass.
+_PACKERS = [Struct(f"<{n}d").pack for n in range(65)]
+_LENGTHS = [_size_t(n) for n in range(65)]
+
+
+def _image(x, n: int):
+    if type(x).__name__ != "ImagingCore":
+        raise TypeError(f"argument {n} must be ImagingCore, not {type(x).__name__}")
+    return x
+
+
+def _pixel_kind(im, blend) -> int:
+    if im.pixelsize == 4:
+        return 4 if blend else 3
+    if im.pixelsize == 2:
+        return 2 if im.mode == "I;16B" else 1
+    return 0
+
+
+def _plain(xy):
+    """`xy` as (packed doubles, count), or None if it isn't a plain list or tuple of numbers or pairs."""
+    kind = type(xy)
+    if (kind is not list and kind is not tuple) or not xy:
+        return None
+    first = type(xy[0])
+    if first is tuple or first is list:
+        if set(map(len, xy)) != {2} or not set(map(type, xy)) <= {tuple, list}:
+            return None
+        xy = list(chain.from_iterable(xy))
+    n = len(xy)
+    if n & 1:
+        return None
+    if n <= 64:
+        return _PACKERS[n](*xy), _LENGTHS[n]
+    a = array("d", xy)
+    return a, _size_t(n)
+
+
+class ImagingDraw:
+    __slots__ = ("im", "blend", "_buf", "_px", "_len", "_wh", "_kind")
+
+    def __init__(self, im, blend=0):
+        self.im, self.blend = im, blend
+        self._wh = im.xsize | im.ysize << 32
+        self._kind = _pixel_kind(im, blend) << 8
+        self._buf = None
+
+    def _attach(self) -> None:
+        """Finds the image's memory. Splits it from any copy that shares it, as every write must."""
+        im = self.im
+        self._px = _pointer(im.wptr())
+        self._len = _size_t(im.nbytes)
+        self._buf = im.buf
+
+    def _failed(self, status: int) -> None:
+        if status == _X_ORDER:
+            raise ValueError("x1 must be greater than or equal to x0")
+        if status == _Y_ORDER:
+            raise ValueError("y1 must be greater than or equal to y0")
+        check(status)
+
+    def draw_ink(self, color, /) -> int:
+        return getink(color, self.im)
+
+    # -- shapes between two points -----------------------------------------------
+    def _two(self, what: int, xy, ink, width) -> None:
+        kind = type(xy)
+        if kind is list or kind is tuple:
+            try:
+                if len(xy) == 2:
+                    a, b = xy
+                    if type(a) is not tuple or type(b) is not tuple:
+                        return self._two_slow(what, xy, ink, width)
+                    x0, y0 = a
+                    x1, y1 = b
+                else:
+                    x0, y0, x1, y1 = xy
+                s = _pack(x0, y0, x1, y1, self._wh, ink, self._kind | what, width, 0)
+            except _BAD:
+                return self._two_slow(what, xy, ink, width)
+            buf = self._buf
+            if buf is not self.im.buf or buf.shares != 1:
+                self._attach()
+            status = _shape(self._px, self._len, s)
+            if status == 1:
+                return None
+            if status != _NEED_EXACT:
+                return self._failed(status)
+        return self._two_slow(what, xy, ink, width)
+
+    def _two_slow(self, what: int, xy, ink, width) -> None:
+        ink, width = parse((ink, width), "ii")
+        self._shape_exact(what, self._corners(xy), ink, width)
+
+    @staticmethod
+    def _corners(xy) -> array:
+        c = flatten(xy)
+        if len(c) != 4:
+            raise TypeError(_TWO)
+        return c
+
+    def _shape_exact(self, what: int, c: array, ink: int, width: int) -> None:
+        self._attach()
+        status = _shape(self._px, self._len, _pack(*c, self._wh, ink, self._kind | what | _EXACT, width, 0))
+        if status != 1:
+            self._failed(status)
+
+    def draw_rectangle(self, xy, ink, fill=0, width=0, /) -> None:
+        self._two(_RECT | _FILL if fill else _RECT, xy, ink, width)
+
+    def draw_ellipse(self, xy, ink, fill=0, width=0, /) -> None:
+        self._two(_ELLIPSE | _FILL if fill else _ELLIPSE, xy, ink, width)
+
+    # -- coordinate lists ----------------------------------------------------------
+    def _points(self, what: int, xy, ink, width, mask=None, least=0) -> None:
+        try:
+            packed = _plain(xy)
+            s = _pack(0, 0, 0, 0, self._wh, ink, self._kind | what, width, 0) if packed else None
+        except _BAD:
+            packed = None
+        if packed is None:
+            ink, width = parse((ink, width), "ii")
+            return self._points_exact(what, xy, ink, width, mask, least)
+        data, n = packed
+        if n.value < least:
+            return self._points_exact(what, xy, ink, width, mask, least)
+        buf = self._buf
+        if buf is not self.im.buf or buf.shares != 1:
+            self._attach()
+        if type(data) is array:
+            data = _pointer(data.buffer_info()[0])
+        m, mn = (None, _ZERO) if mask is None else (_pointer(mask.buf.ptr), _size_t(mask.nbytes))
+        status = _path(self._px, self._len, s, data, n, m, mn)
+        if status == _NEED_EXACT:
+            return self._points_exact(what, xy, ink, width, mask, least)
+        if status != 1:
+            self._failed(status)
+
+    def _points_exact(self, what: int, xy, ink: int, width: int, mask, least: int) -> None:
+        c = xy._xy if type(xy) is Path else flatten(xy)
+        if len(c) < least:
+            raise TypeError("coordinate list must contain at least 2 coordinates")
+        if not c:
+            return
+        self._attach()
+        s = _pack(0, 0, 0, 0, self._wh, ink, self._kind | what | _EXACT, width, 0)
+        m, mn = (None, _ZERO) if mask is None else (_pointer(mask.buf.ptr), _size_t(mask.nbytes))
+        status = _path(self._px, self._len, s, _pointer(c.buffer_info()[0]), _size_t(len(c)), m, mn)
+        if status != 1:
+            self._failed(status)
+
+    def draw_lines(self, xy, ink, width, /) -> None:
+        kind = type(xy)
+        if kind is list or kind is tuple:
+            n = len(xy)
+            if n == 4:
+                if type(xy[0]) is not tuple and type(xy[0]) is not list:
+                    return self._line(xy, ink, width)
+            elif n == 2:
+                a, b = xy
+                if type(a) is tuple and type(b) is tuple and len(a) == 2 == len(b):
+                    return self._line(a + b, ink, width)
+        self._points(_LINES, xy, ink, width)
+
+    def _line(self, c, ink, width) -> None:
+        try:
+            s = _pack(*c, self._wh, ink, self._kind, width, 0)
+        except _BAD:
+            return self._points(_LINES, c, ink, width)
+        buf = self._buf
+        if buf is not self.im.buf or buf.shares != 1:
+            self._attach()
+        status = _shape(self._px, self._len, s)
+        if status != 1:
+            if status != _NEED_EXACT:
+                return self._failed(status)
+            self._points(_LINES, c, ink, width)
+
+    def draw_points(self, xy, ink, /) -> None:
+        self._points(_POINTS, xy, ink, 0)
+
+    def draw_polygon(self, xy, ink, fill=0, width=0, mask=None, /) -> None:
+        if mask is not None:
+            _image(mask, 5)
+            if mask.pixelsize != 1 or mask.size != self.im.size:
+                raise ValueError("images do not match")
+        self._points(_POLYGON | _FILL if fill else _POLYGON, xy, ink, width, mask, 4)
+
+    def draw_outline(self, outline, ink, fill=0, /) -> None:
+        ink, fill = parse((ink, fill), "ii")
+        if type(outline) is not Outline:
+            raise TypeError("expected outline object")
+        sides = outline.sides
+        if not sides:
+            return
+        self._attach()
+        s = _pack(0, 0, 0, 0, self._wh, ink, self._kind | _EXACT, 0, 0)
+        check(_edges(self._px, self._len, s, _pointer(sides.buffer_info()[0]), _size_t(len(sides))))
+
+    # -- arcs ------------------------------------------------------------------------
+    def _curve(self, what: int, xy, start, end, ink, width) -> None:
+        try:
+            turns = _angles(start, end)
+        except _BAD:
+            turns = _angles(*parse((start, end), "ff"))
+        kind = type(xy)
+        if kind is list or kind is tuple:
+            try:
+                x0, y0, x1, y1 = xy if len(xy) != 2 else (*_pair(xy[0]), *_pair(xy[1]))
+                s = _pack(x0, y0, x1, y1, self._wh, ink, self._kind | what, width, 0)
+            except _BAD:
+                pass
+            else:
+                buf = self._buf
+                if buf is not self.im.buf or buf.shares != 1:
+                    self._attach()
+                status = _arc(self._px, self._len, s, turns, _TURNS)
+                if status == 1:
+                    return
+                if status != _NEED_EXACT:
+                    return self._failed(status)
+        ink, width = parse((ink, width), "ii")
+        c = self._corners(xy)
+        self._attach()
+        s = _pack(*c, self._wh, ink, self._kind | what | _EXACT, width, 0)
+        status = _arc(self._px, self._len, s, turns, _TURNS)
+        if status != 1:
+            self._failed(status)
+
+    def draw_arc(self, xy, start, end, ink, width=0, /) -> None:
+        self._curve(_ARC, xy, start, end, ink, width)
+
+    def draw_chord(self, xy, start, end, ink, fill, width=0, /) -> None:
+        self._curve(_CHORD | _FILL if fill else _CHORD, xy, start, end, ink, width)
+
+    def draw_pieslice(self, xy, start, end, ink, fill, width=0, /) -> None:
+        self._curve(_PIE | _FILL if fill else _PIE, xy, start, end, ink, width)
+
+    # -- masks -------------------------------------------------------------------------
+    def draw_bitmap(self, xy, bitmap, ink, /) -> None:
+        _image(bitmap, 2)
+        if type(ink) is not int or not -0x80000000 <= ink <= 0x7FFFFFFF:
+            ink = parse((ink,), "i")[0]
+        try:
+            x, y = xy
+            x, y = int(x), int(y)
+            if type(xy) not in (list, tuple) or not (-_WHOLE < x < _WHOLE and -_WHOLE < y < _WHOLE):
+                raise ValueError
+        except _BAD:
+            c = flatten(xy)
+            if len(c) != 2:
+                raise TypeError("coordinate list must contain exactly 1 coordinate") from None
+            x, y = path._c_int(c[0]), path._c_int(c[1])
+        stencil(self.im, ink, bitmap, x, y)
+
+
+_WHOLE = 1 << 24
+_TURNS = _size_t(24)
+_MASKS = {"1": 0, "L": 1, "RGBA": 2, "RGBa": 3}
+_OPACITY = frozenset(("RGBa", "RGBA", "La", "LA", "PA"))
+
+
+def stencil(im, ink: int, mask, x: int, y: int) -> None:
+    """Pillow's `ImagingFill2` with a mask whose top left corner is at `(x, y)`."""
+    if x >= im.xsize or y >= im.ysize or x + mask.xsize <= 0 or y + mask.ysize <= 0 or not mask.xsize or not mask.ysize:
+        return
+    kind = _MASKS.get(mask.mode)
+    if kind is None:
+        raise ValueError("bad transparency mask")
+    out = im.wptr()
+    check(lib.ti_draw_stencil(
+        out, im.nbytes, im.xsize, im.ysize, im.pixelsize, ink & 0xFFFFFFFF, im.mode in _OPACITY,
+        mask.buf.ptr, mask.nbytes, mask.xsize, mask.ysize, kind, x, y,
+    ))
+
+
+def _pair(p):
+    if type(p) is not tuple:
+        raise TypeError
+    x, y = p
+    return x, y
+
+
+def _single(v: float) -> float:
+    return ctypes.c_float(v).value
+
+
+def _mod(x: float, y: float) -> float:
+    return math.fmod(x, y) if math.isfinite(x) else math.nan
+
+
+def _normalized(al: float, ar: float) -> tuple[float, float]:
+    """`normalize_angles`: 0 <= al < 360 and al <= ar <= al + 360, rounded to `float` where C does."""
+    if _single(ar - al) >= 360:
+        return 0.0, 360.0
+    al = _single(_mod(360 - _mod(-al, 360) if al < 0 else al, 360))
+    turn = 360 - _mod(_single(al - ar), 360) if ar < al else _single(ar - al)
+    return al, _single(al + _mod(turn, 360))
+
+
+def _trig(al: float, ar: float) -> tuple[float, ...]:
+    if not (math.isfinite(al) and math.isfinite(ar)):
+        return (math.nan,) * 8
+    a, b, sin, cos = al * math.pi, ar * math.pi, math.sin, math.cos
+    return al, ar, sin(a / 180.0), cos(a / 180.0), sin(a / 90.0), sin(b / 180.0), cos(b / 180.0), sin(b / 90.0)
+
+
+@lru_cache(maxsize=1024)
+def _angles(start, end) -> bytes:
+    """The three angle sets `ti_draw_arc` takes. The sines come from Python because it calls the same
+    libm as Pillow; the engine's own differ in the last bit, which can move an edge by a pixel."""
+    start, end = parse((start, end), "ff")
+    al, ar = _normalized(start, end)
+    return Struct("<24d").pack(
+        *_trig(al, ar), *_trig(*_normalized(al, ar)), *_trig(*_normalized(_single(90 - ar), _single(90 - al))))
+
+
+def draw(im, blend=0, /) -> ImagingDraw:
+    _image(im, 1)
+    if type(blend) is not int:
+        blend = parse((blend,), "i")[0]
+    return ImagingDraw(im, blend)
 
 
 def install(cls, module) -> None:
-    pass
+    module.ImagingDraw = ImagingDraw
+    module.draw = draw
+    path.install(cls, module)
+    font.install(cls, module)

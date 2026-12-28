@@ -1,0 +1,333 @@
+/// Drawing. Each call draws one whole shape or list of shapes. Small jobs run on the calling
+/// thread and never open the thread pool, because most real drawing is tiny.
+namespace turboimg.exports
+
+/// Everything about a shape except its coordinate list, so that Python fills one struct instead of
+/// converting a dozen arguments.
+@repr(C)
+pub struct DrawShape {
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+    /// Width in the low half, height in the high half.
+    size: u64
+    /// The ink's four bytes, as Pillow's `getink` leaves them.
+    ink: u32
+    /// Operation, pixel kind, fill flag and exact flag, a byte each.
+    what: u32
+    width: i32
+    spare: i32
+}
+
+const OP_LINE: u32 = 0
+const OP_RECT: u32 = 1
+const OP_ELLIPSE: u32 = 2
+const OP_ARC: u32 = 3
+const OP_CHORD: u32 = 4
+const OP_PIE: u32 = 5
+const OP_LINES: u32 = 6
+const OP_POINTS: u32 = 7
+const OP_POLYGON: u32 = 8
+
+/// Pillow rounds an int coordinate to `float` on its way in, but not a float one. Past 2^24 that
+/// shows, and only Python knows which it was: this answer asks it to say.
+const NEED_EXACT: i32 = 2
+const X_ORDER: i32 = -20
+const Y_ORDER: i32 = -21
+const EXACT_LIMIT: f64 = 16777216.0
+
+/// Bytes of painting that are worth waking other threads for.
+const SHARE: u64 = 262_144
+
+const PX_BYTE: u32 = 0
+const PX_WORD: u32 = 1
+const PX_WORD_BE: u32 = 2
+const PX_QUAD: u32 = 3
+const PX_BLEND: u32 = 4
+
+@inline @overflow(wrap)
+priv fn canvas(s: DrawShape) -> turboimg.ops.draw.Canvas {
+    let w = s.size & 0xffffffff
+    let h = s.size >> 32
+    let pixel = (s.what >> 8) & 255
+    let i = s.ink
+    let (kind, px, ink) = if pixel == PX_BYTE {
+        (turboimg.ops.draw.BYTE, 1u64, (i & 255) * 0x1010101)
+    } else if pixel == PX_WORD {
+        (turboimg.ops.draw.WORD, 2u64, (i & 0xffff) * 0x10001)
+    } else if pixel == PX_WORD_BE {
+        (turboimg.ops.draw.WORD, 2u64, (((i & 255) << 8) | ((i >> 8) & 255)) * 0x10001)
+    } else if pixel == PX_BLEND {
+        (turboimg.ops.draw.BLEND, 4u64, i)
+    } else {
+        (turboimg.ops.draw.QUAD, 4u64, i)
+    }
+    turboimg.ops.draw.Canvas { w: w.to_i64(), h: h.to_i64(), top: 0, end: h.to_i64(), stride: w * px, px: px, kind: kind, ink: ink }
+}
+
+@inline
+priv fn fits(px: [u8], c: turboimg.ops.draw.Canvas) -> bool {
+    c.w <= 0x7fffffff && c.h <= 0x7fffffff && px.len().to_i64() >= 0 && c.stride.saturating_mul(c.end.to_u64()) <= px.len()
+}
+
+@inline
+priv fn inexact(v: f64) -> bool { v > EXACT_LIMIT || v < -EXACT_LIMIT }
+
+@inline
+priv fn corners_status(s: DrawShape) -> i32 {
+    if (s.what >> 24) == 0 && (inexact(s.x0) || inexact(s.y0) || inexact(s.x1) || inexact(s.y1)) { return NEED_EXACT }
+    if s.x1 < s.x0 { return X_ORDER }
+    if s.y1 < s.y0 { return Y_ORDER }
+    turboimg.OK
+}
+
+/// One export body for each kind of job: small ones stay on this thread, big ones get the pool. Only
+/// an export may open the pool, so the shapes below are first turned into jobs.
+priv fn edges_small(x: turboimg.ops.draw.Extent, n: u64) -> bool { n <= turboimg.ops.draw.FEW && x.bytes < SHARE }
+
+/// A line, rectangle or ellipse between two points.
+@export("ti_draw_shape")
+pub fn ti_draw_shape(mut px: [u8], s: DrawShape) -> i32 {
+    let c = canvas(s)
+    if !fits(px, c) { return turboimg.BAD_ARG }
+    let op = s.what & 255
+    let x0 = turboimg.ops.draw.c_int(s.x0)
+    let y0 = turboimg.ops.draw.c_int(s.y0)
+    let x1 = turboimg.ops.draw.c_int(s.x1)
+    let y1 = turboimg.ops.draw.c_int(s.y1)
+    if op == OP_LINE {
+        if (s.what >> 24) == 0 && (inexact(s.x0) || inexact(s.y0) || inexact(s.x1) || inexact(s.y1)) { return NEED_EXACT }
+        if s.width == 1 {
+            turboimg.ops.draw.line(mut px, c, x0, y0, x1, y1)
+            turboimg.ops.draw.point(mut px, c, x1.to_i64(), y1.to_i64())
+            return turboimg.OK
+        }
+        let e: [turboimg.ops.draw.Edge; 4] = [turboimg.ops.draw.NO_EDGE; 4]
+        if !turboimg.ops.draw.wide_edges(x0, y0, x1, y1, s.width, mut e) {
+            turboimg.ops.draw.point(mut px, c, x0.to_i64(), y0.to_i64())
+            return turboimg.OK
+        }
+        let x = turboimg.ops.draw.extent(e, c)
+        if edges_small(x, 4) {
+            turboimg.ops.draw.small_polygon(mut px, c, e, x, b"")
+        } else {
+            provide { std.tasks.PoolTasks } { turboimg.ops.draw.polygon(mut px, c, e, x, b"") }
+        }
+        return turboimg.OK
+    }
+    let st = corners_status(s)
+    if st != turboimg.OK { return st }
+    let fill = ((s.what >> 16) & 255) != 0
+    if op == OP_RECT {
+        let b = turboimg.ops.draw.block_of(x0, y0, x1, y1)
+        if fill {
+            let bytes = turboimg.ops.draw.block_bytes(c, b)
+            if bytes < SHARE {
+                turboimg.ops.draw.block(mut px, c, b)
+            } else {
+                let one: [turboimg.ops.draw.Block; 1] = [b]
+                provide { std.tasks.PoolTasks } { turboimg.ops.draw.blocks_shared(mut px, c, one, bytes) }
+            }
+            return turboimg.OK
+        }
+        if s.width < 0 { return turboimg.OK }
+        let four = turboimg.ops.draw.outline_blocks(b, if s.width == 0 { 1 } else { s.width.to_i64() })
+        let bytes: u64 = 0
+        for k in four { bytes += turboimg.ops.draw.block_bytes(c, k) }
+        if bytes < SHARE {
+            for k in four { turboimg.ops.draw.block(mut px, c, k) }
+        } else {
+            provide { std.tasks.PoolTasks } { turboimg.ops.draw.blocks_shared(mut px, c, four, bytes) }
+        }
+        return turboimg.OK
+    }
+    let j = turboimg.ops.draw.ellipse_job(x0, y0, x1, y1, fill, s.width)
+    if turboimg.ops.draw.job_bytes(c, j) < SHARE {
+        turboimg.ops.draw.ring_serial(mut px, c, j)
+    } else {
+        provide { std.tasks.PoolTasks } { turboimg.ops.draw.ring_shared(mut px, c, j) }
+    }
+    turboimg.OK
+}
+
+/// An arc, chord or pie. `t` holds three angle sets of eight numbers: normalized once, normalized
+/// twice (what an arc uses) and mirrored (what a tall arc uses).
+@export("ti_draw_arc")
+pub fn ti_draw_arc(mut px: [u8], s: DrawShape, t: [f64]) -> i32 {
+    let c = canvas(s)
+    if !fits(px, c) || t.len() != 24 { return turboimg.BAD_ARG }
+    let st = corners_status(s)
+    if st != turboimg.OK { return st }
+    let x0 = turboimg.ops.draw.c_int(s.x0)
+    let y0 = turboimg.ops.draw.c_int(s.y0)
+    let x1 = turboimg.ops.draw.c_int(s.x1)
+    let y1 = turboimg.ops.draw.c_int(s.y1)
+    let op = s.what & 255
+    let fill = ((s.what >> 16) & 255) != 0
+    let jobs: [turboimg.ops.draw.Job; 4] = [turboimg.ops.draw.NO_JOB; 4]
+    let n = if op == OP_ARC {
+        turboimg.ops.draw.arc_jobs(x0, y0, x1, y1, s.width, t, mut jobs)
+    } else if op == OP_CHORD {
+        turboimg.ops.draw.chord_jobs(x0, y0, x1, y1, fill, s.width, t, mut jobs)
+    } else {
+        turboimg.ops.draw.pie_jobs(x0, y0, x1, y1, fill, s.width, t, mut jobs)
+    }
+    for i in 0..n {
+        let j = jobs[i]
+        if turboimg.ops.draw.job_bytes(c, j) < SHARE {
+            turboimg.ops.draw.ring_serial(mut px, c, j)
+        } else {
+            provide { std.tasks.PoolTasks } { turboimg.ops.draw.ring_shared(mut px, c, j) }
+        }
+    }
+    turboimg.OK
+}
+
+/// Lines, points or a polygon through packed x, y pairs. `mask`, if not empty, has a byte per pixel
+/// of the image; pixels where it is 0 stay as they are.
+@export("ti_draw_path")
+pub fn ti_draw_path(mut px: [u8], s: DrawShape, xy: [f64], mask: [u8]) -> i32 {
+    let c = canvas(s)
+    if !fits(px, c) || xy.len() % 2 != 0 { return turboimg.BAD_ARG }
+    if mask.len() != 0 && mask.len().to_i64() != c.w * c.h { return turboimg.BAD_ARG }
+    if (s.what >> 24) == 0 {
+        for v in xy {
+            if inexact(v) { return NEED_EXACT }
+        }
+    }
+    let n = xy.len()
+    let few: [i32; 32] = [0; 32]
+    let many: Vec<i32> = []
+    if n <= 32 {
+        for i in 0..n { few[i] = turboimg.ops.draw.c_int(xy[i]) }
+    } else {
+        many.reserve(n)
+        for v in xy { many.push(turboimg.ops.draw.c_int(v)) }
+    }
+    let ints: [i32] = if n <= 32 { few[0..n] } else { many.view_of() }
+    let op = s.what & 255
+    if op == OP_POINTS {
+        if n < 65_536 || c.h == 0 {
+            turboimg.ops.draw.points(mut px, c, ints)
+        } else {
+            provide { std.tasks.PoolTasks } { turboimg.ops.draw.points_shared(mut px, c, ints) }
+        }
+        return turboimg.OK
+    }
+    if op == OP_POLYGON && ((s.what >> 16) & 255) != 0 {
+        if n <= 2 * turboimg.ops.draw.FEW {
+            let e: [turboimg.ops.draw.Edge; 16] = [turboimg.ops.draw.NO_EDGE; 16]
+            let k = turboimg.ops.draw.polygon_edges(ints, mut e)
+            let x = turboimg.ops.draw.extent(e[0..k], c)
+            if k == 0 { return turboimg.OK }
+            if edges_small(x, k) {
+                turboimg.ops.draw.small_polygon(mut px, c, e[0..k], x, mask)
+            } else {
+                provide { std.tasks.PoolTasks } { turboimg.ops.draw.polygon(mut px, c, e[0..k], x, mask) }
+            }
+        } else {
+            let all = Vec.filled<turboimg.ops.draw.Edge>(n / 2, turboimg.ops.draw.NO_EDGE)
+            let k = turboimg.ops.draw.polygon_edges(ints, mut all)
+            let e = all.view_of()[0..k]
+            provide { std.tasks.PoolTasks } { turboimg.ops.draw.polygon(mut px, c, e, turboimg.ops.draw.extent(e, c), mask) }
+        }
+        return turboimg.OK
+    }
+    let closed = op == OP_POLYGON
+    if c.h == 0 || turboimg.ops.draw.line_bytes(ints, c, s.width) < SHARE {
+        turboimg.ops.draw.polyline(mut px, c, ints, s.width, closed, mask)
+    } else {
+        provide { std.tasks.PoolTasks } { turboimg.ops.draw.polyline_shared(mut px, c, ints, s.width, closed, mask) }
+    }
+    turboimg.OK
+}
+
+/// An outline's edges, four ints each: from x, y to x, y.
+@export("ti_draw_edges") @overflow(wrap)
+pub fn ti_draw_edges(mut px: [u8], s: DrawShape, sides: [i32]) -> i32 {
+    let c = canvas(s)
+    if !fits(px, c) || sides.len() % 4 != 0 { return turboimg.BAD_ARG }
+    if sides.len() == 0 { return turboimg.OK }
+    let all: Vec<turboimg.ops.draw.Edge> = Vec.with_capacity<turboimg.ops.draw.Edge>(sides.len() / 4)
+    let i: u64 = 0
+    while i < sides.len() {
+        all.push(turboimg.ops.draw.edge(sides[i], sides[i + 1], sides[i + 2], sides[i + 3], (i / 4).to_u32()))
+        i += 4
+    }
+    let x = turboimg.ops.draw.extent(all, c)
+    provide { std.tasks.PoolTasks } { turboimg.ops.draw.polygon(mut px, c, all, x, b"") }
+    turboimg.OK
+}
+
+/// Lays an ink on an image through a mask of `mw` by `mh` pixels whose corner is at `(x, y)`.
+/// `mask_kind` is one of `turboimg.ops.draw.MASK_*`.
+@export("ti_draw_stencil") @overflow(wrap)
+pub fn ti_draw_stencil(mut dst: [u8], w: u64, h: u64, px: u64, ink: u32, alpha: u32, mask: [u8], mw: u64, mh: u64, mask_kind: u32, x: i64, y: i64) -> i32 {
+    let m_px: u64 = if mask_kind >= 2 { 4 } else { 1 }
+    let most: u64 = 0x7fffffff
+    if w > most || h > most || mw > most || mh > most || mask_kind > 3 || (px != 1 && px != 2 && px != 4) { return turboimg.BAD_ARG }
+    if dst.len() / px < w * h || mask.len() / m_px < mw * mh { return turboimg.BAD_ARG }
+    let x0 = std.num.max(x, 0)
+    let y0 = std.num.max(y, 0)
+    let x1 = std.num.min(x + mw.to_i64(), w.to_i64())
+    let y1 = std.num.min(y + mh.to_i64(), h.to_i64())
+    if x1 <= x0 || y1 <= y0 { return turboimg.OK }
+    let r = turboimg.ops.draw.Region {
+        dx: x0.to_u64(),
+        dy: y0.to_u64(),
+        sx: (x0 - x).to_u64(),
+        sy: (y0 - y).to_u64(),
+        w: (x1 - x0).to_u64(),
+        h: (y1 - y0).to_u64(),
+    }
+    let s = turboimg.ops.draw.Stencil { px: px, ink: ink, mask: mask_kind.to_u8(), alpha: alpha != 0 }
+    if r.w * r.h * px < 65_536 {
+        turboimg.ops.draw.stencil_rows(mut dst, w * px, mask, mw * m_px, m_px, r, s)
+    } else {
+        provide { std.tasks.PoolTasks } { turboimg.ops.draw.stencil(mut dst, w * px, mask, mw * m_px, m_px, r, s) }
+    }
+    turboimg.OK
+}
+
+/// Text in a bitmap font. `table` has ten ints for each of 256 characters. `dst` starts zeroed.
+@export("ti_font_text") @overflow(wrap)
+pub fn ti_font_text(src: [u8], sw: u64, sh: u64, table: [i32], text: [u8], base: i32, mut dst: [u8], w: u64, h: u64, px: u64) -> i32 {
+    let most: u64 = 0x7fffffff
+    if sw > most || sh > most || w > most || h > most || px == 0 || px > 4 || table.len() != 2560 { return turboimg.BAD_ARG }
+    if src.len() / px < sw * sh || dst.len() / px < w * h { return turboimg.BAD_ARG }
+    if !turboimg.ops.draw.glyphs_inside(table, sw.to_i64(), sh.to_i64()) { return turboimg.BAD_ARG }
+    let ok = turboimg.ops.draw.font_text(src, sw * px, table, text, base.to_i64(), mut dst, w.to_i64(), h.to_i64(), px)
+    if ok { turboimg.OK } else { turboimg.MALFORMED }
+}
+
+/// Moves the points of a path through six affine coefficients, in place.
+@export("ti_path_transform")
+pub fn ti_path_transform(mut xy: [f64], m: [f64]) -> i32 {
+    if m.len() != 6 { return turboimg.BAD_ARG }
+    turboimg.ops.draw.path_transform(mut xy, m)
+    turboimg.OK
+}
+
+/// Drops points nearer than `limit` to the one before. Writes how many are left to `kept`.
+@export("ti_path_compact")
+pub fn ti_path_compact(mut xy: [f64], limit: f64, mut kept: [u64]) -> i32 {
+    if xy.len() < 2 || kept.len() != 1 { return turboimg.BAD_ARG }
+    kept[0] = turboimg.ops.draw.path_compact(mut xy, limit)
+    turboimg.OK
+}
+
+@export("ti_path_bbox")
+pub fn ti_path_bbox(xy: [f64], mut out: [f64]) -> i32 {
+    if xy.len() < 2 || out.len() != 4 { return turboimg.BAD_ARG }
+    turboimg.ops.draw.path_bbox(xy, mut out)
+    turboimg.OK
+}
+
+/// Flattens one Bezier segment: eight floats in, 32 lines of four ints and the real end point out.
+@export("ti_outline_curve")
+pub fn ti_outline_curve(p: [f32], mut out: [i32], mut end: [f32]) -> i32 {
+    if p.len() != 8 || out.len() != 128 || end.len() != 2 { return turboimg.BAD_ARG }
+    turboimg.ops.draw.curve(p, mut out, mut end)
+    turboimg.OK
+}
