@@ -5,7 +5,7 @@ namespace turboimg.sharp
 priv struct WebpHow { vp: VpHow, lossless: bool, near: u64, alpha: i64, exact: bool }
 
 priv fn webp_how(o: Opts) -> WebpHow {
-    let vp = VpHow { quality: o.num("webpQuality", 80.0), effort: o.int("webpEffort", 4).to_u64(), shift: 50.0, smooth: 60, sharpness: 0, segments: 4, crisp: o.on("webpSmartSubsample", false), hush: !o.on("webpExact", false) }
+    let vp = VpHow { quality: o.num("webpQuality", 80.0), effort: o.int("webpEffort", 4).to_u64(), shift: 50.0, smooth: 60, sharpness: 0, segments: 4, crisp: o.on("webpSmartSubsample", false), hush: !o.on("webpExact", false), try_smooth: o.on("webpSmartDeblock", false) }
     match o.text("webpPreset", "default") {
         "picture" => { vp.shift = 80.0; vp.sharpness = 4; vp.smooth = 35 },
         "photo" => { vp.shift = 80.0; vp.sharpness = 3; vp.smooth = 30 },

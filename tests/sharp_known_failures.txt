@@ -53,6 +53,3 @@ libvips.js: yarn locator hash > known platform
 
 ## The blur it expects to run out of time finishes well within the second
 timeout.js: Will timeout after 1s when performing slow blur operation
-
-## WebP smartDeblock does nothing yet
-webp.js: can produce a different file size using smartDeblock
