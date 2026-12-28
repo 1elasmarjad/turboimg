@@ -92,7 +92,7 @@ pub struct Segments {
 pub fn segments(src: [u8], j: ScanJob, mcus: u64, mut s: Segments) -> bool {
     let n = if j.every == 0 { 1 } else { div_up(mcus, j.every.to_u64()) }
     if j.restarts + 1 != n { return false }
-    s.bytes = Vec.filled<u8>(j.end - j.from + n * 40 + 64, 0u8)
+    s.bytes = Vec.filled<u8>(j.end - j.from + n * 40 + 320, 0u8)
     let at: u64 = 0
     let p = j.from
     for i in 0..n {
