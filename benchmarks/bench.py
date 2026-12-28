@@ -143,6 +143,12 @@ def main():
         print("\n".join(f"{c[0]}/{c[1]}" for c in picked))
         return
     size = tuple(map(int, o.size.split("x")))
+    if os.environ.get("TI_FALLBACK"):  # development: time a new kernel before its neighbours exist
+        sys.path.insert(0, os.path.join(os.path.dirname(HERE), "tests"))
+        import devfallback
+
+        devfallback.install()
+        print("FALLBACK ON: unwritten core calls run in the real Pillow; don't publish these figures")
     real, ours = modules("PIL"), modules("turboimg")
     rows, failed = [], []
     print(f"{'case':46} {'Pillow ms':>10} {'turbo ms':>10} {'speedup':>9}")

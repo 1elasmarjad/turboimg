@@ -27,6 +27,7 @@ case "$cmd" in
   pillow) exec "$PY" tests/run_pillow_suite.py "$@" ;;
   fb-pillow) TI_FALLBACK=1 exec "$PY" tests/run_pillow_suite.py "$@" ;;
   fb-oracle) [ $# -gt 0 ] || set -- tests/oracle; TI_FALLBACK=1 exec "$PY" -m pytest -q -p no:cacheprovider "$@" ;;
+  fb-bench) export TI_FALLBACK=1; exec flock /tmp/turboimg-bench.lock "$PY" "$@" ;;
   bench) exec flock /tmp/turboimg-bench.lock "$PY" "$@" ;;
   blood) exec blood "$@" ;;
   sh) exec bash "$@" ;;

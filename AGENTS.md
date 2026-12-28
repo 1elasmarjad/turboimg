@@ -31,7 +31,7 @@ From Git Bash on Windows, `tools/w` runs `tools/dev.sh` inside WSL on the same c
 ```sh
 tools/w build                       # engine + ctypes table; ~1-3 s
 tools/w oracle tests/oracle/test_x.py
-tools/w fb-pillow ...               # and fb-oracle: with the development fallback, below
+tools/w fb-pillow ...               # also fb-oracle, fb-bench: with the development fallback, below
 tools/w pillow test_image_resize.py -n 4
 tools/w bench benchmarks/bench.py -k resize
 ```
