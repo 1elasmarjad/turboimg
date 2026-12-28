@@ -29,6 +29,18 @@ from functools import cached_property
 
 from . import Image
 
+_LEVELS = list(range(256))
+_SQUARES = [j * j for j in range(256)]
+
+
+# turboimg: a fast sum of products, which is exact for whole numbers. A histogram
+# given as anything else goes through Pillow's own loop.
+def _weigh(weights: list[int], counts: list[int]) -> int | None:
+    if len(counts) != 256 or not hasattr(math, "sumprod"):
+        return None
+    total = math.sumprod(weights, counts)
+    return total if type(total) is int else None
+
 
 class Stat:
     def __init__(
@@ -101,9 +113,11 @@ class Stat:
 
         v = []
         for i in range(0, len(self.h), 256):
-            layer_sum = 0
-            for j in range(256):
-                layer_sum += j * self.h[i + j]
+            layer_sum = _weigh(_LEVELS, self.h[i : i + 256])
+            if layer_sum is None:
+                layer_sum = 0
+                for j in range(256):
+                    layer_sum += j * self.h[i + j]
             v.append(layer_sum)
         return v
 
@@ -113,9 +127,11 @@ class Stat:
 
         v = []
         for i in range(0, len(self.h), 256):
-            sum2 = 0
-            for j in range(256):
-                sum2 += (j**2) * self.h[i + j]
+            sum2 = _weigh(_SQUARES, self.h[i : i + 256])
+            if sum2 is None:
+                sum2 = 0
+                for j in range(256):
+                    sum2 += (j**2) * self.h[i + j]
             v.append(sum2)
         return v
 

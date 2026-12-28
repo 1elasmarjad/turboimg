@@ -1,0 +1,204 @@
+/// `ImagingGetBBox` and `ImagingGetProjection`: where the pixels that aren't zero are.
+namespace turboimg.ops
+
+/// Rows of `row` bytes with no gaps. `mask` picks the bits that count in every 4 bytes, and `px` is
+/// the bytes per pixel.
+@derive(Copy)
+pub struct Grid {
+    row: u64
+    h: u64
+    px: u64
+    mask: u32
+}
+
+/// `x0..x1` are byte offsets on pixel boundaries. Empty when `y1 == 0`.
+@derive(Copy)
+pub struct Box {
+    x0: u64
+    y0: u64
+    x1: u64
+    y1: u64
+}
+
+@inline(always)
+priv fn mask_at(g: Grid, i: u64) -> u8 { (g.mask >> ((i & 3).to_u32() * 8)).to_u8() }
+
+/// Byte offset of the first pixel that isn't zero in `row[from..to]`, or `to`. `from` is a multiple of 4
+/// or the pixel size is.
+@inline(never)
+priv fn first_set(g: Grid, row: [u8], from: u64, to: u64) -> u64 {
+    let m = std.simd.u32x8.splat(g.mask.rotate_right((from & 3).to_u32() * 8))
+    let zero = std.simd.u32x8.splat(0)
+    let i = from
+    while i + 128 <= to {
+        let v = std.simd.u32x8.load(row, i) | std.simd.u32x8.load(row, i + 32) | std.simd.u32x8.load(row, i + 64) | std.simd.u32x8.load(row, i + 96)
+        if ((v & m) != zero).any() { break }
+        i += 128
+    }
+    while i + 32 <= to {
+        if ((std.simd.u32x8.load(row, i) & m) != zero).any() { break }
+        i += 32
+    }
+    while i < to {
+        if (row[i] & mask_at(g, i)) != 0 { return i / g.px * g.px }
+        i += 1
+    }
+    to
+}
+
+/// Byte offset just past the last pixel that isn't zero in `row[from..to]`, or `from`.
+@inline(never)
+priv fn last_set(g: Grid, row: [u8], from: u64, to: u64) -> u64 {
+    let zero = std.simd.u32x8.splat(0)
+    let i = to
+    let m = std.simd.u32x8.splat(g.mask.rotate_right((to & 3).to_u32() * 8))
+    while i >= from + 128 {
+        let v = std.simd.u32x8.load(row, i - 128) | std.simd.u32x8.load(row, i - 96) | std.simd.u32x8.load(row, i - 64) | std.simd.u32x8.load(row, i - 32)
+        if ((v & m) != zero).any() { break }
+        i -= 128
+    }
+    while i >= from + 32 {
+        if ((std.simd.u32x8.load(row, i - 32) & m) != zero).any() { break }
+        i -= 32
+    }
+    while i > from {
+        i -= 1
+        if (row[i] & mask_at(g, i)) != 0 { return (i / g.px + 1) * g.px }
+    }
+    from
+}
+
+/// The box of rows `y0..y1`. `seed` is a box already known, whose columns need no second look.
+priv fn box_rows(g: Grid, src: [u8], y0: u64, y1: u64, seed: Box) -> Box {
+    let b = Box { x0: seed.x0, y0: g.h, x1: seed.x1, y1: 0 }
+    let y = y0
+    while y < y1 {
+        let row = src[y * g.row..(y + 1) * g.row]
+        let f = first_set(g, row, 0, g.row)
+        if f < g.row {
+            b = Box { x0: std.num.min(b.x0, f), y0: y, x1: std.num.max(b.x1, last_set(g, row, 0, g.row)), y1: y + 1 }
+            break
+        }
+        y += 1
+    }
+    if b.y1 == 0 { return b }
+    let z = y1
+    while z > b.y0 + 1 {
+        z -= 1
+        let row = src[z * g.row..(z + 1) * g.row]
+        let l = last_set(g, row, 0, g.row)
+        if l > 0 {
+            b.x0 = first_set(g, row, 0, b.x0)
+            b.x1 = std.num.max(b.x1, l)
+            b.y1 = z + 1
+            break
+        }
+    }
+    let k = b.y0
+    while k < b.y1 && (b.x0 > 0 || b.x1 < g.row) {
+        let row = src[k * g.row..(k + 1) * g.row]
+        b.x0 = first_set(g, row, 0, b.x0)
+        b.x1 = last_set(g, row, b.x1, g.row)
+        k += 1
+    }
+    b
+}
+
+priv fn join_boxes(a: Box, b: Box) -> Box {
+    if a.y1 == 0 { return b }
+    if b.y1 == 0 { return a }
+    Box { x0: std.num.min(a.x0, b.x0), y0: std.num.min(a.y0, b.y0), x1: std.num.max(a.x1, b.x1), y1: std.num.max(a.y1, b.y1) }
+}
+
+/// Rows per chunk for a loop that only reads: one thread gets through about three times what it can copy.
+pub fn rows_per_scan(row: u64, h: u64, width: u64) -> u64 { turboimg.par.rows_per_chunk(row / 3 + 1, h, 1, width) }
+
+/// Looks at the first and last rows alone before sharing out the rest: for most pictures they already
+/// touch every edge.
+pub fn bbox(g: Grid, src: [u8]) -> Box needs { std.tasks.Tasks } {
+    let empty = Box { x0: g.row, y0: g.h, x1: 0, y1: 0 }
+    let edge = std.num.min(g.h, 65536 / g.row + 1)
+    let known = box_rows(g, src, 0, edge, empty)
+    if edge == g.h { return known }
+    let tail = std.num.max(edge, g.h - edge)
+    known = join_boxes(known, box_rows(g, src, tail, g.h, known))
+    if known.y0 < edge && known.y1 > tail && known.x0 == 0 && known.x1 == g.row { return known }
+    let rows = rows_per_scan(g.row, tail - edge, std.tasks.Tasks.width())
+    if tail == edge { return known }
+    let seed = if known.y1 == 0 { empty } else { known }
+    let found = Vec.filled<Box>((tail - edge + rows - 1) / rows, empty)
+    std.tasks.par_for_chunks_mut(mut found, 1) { i, mut out =>
+        let from = edge + i * rows
+        out[0] = box_rows(g, src, from, std.num.min(tail, from + rows), seed)
+    }
+    for f in found { known = join_boxes(known, f) }
+    known
+}
+
+/// ORs a row into `acc` and says whether anything in it was set.
+@inline(never)
+priv fn or_row(g: Grid, row: [u8], mut acc: [u8]) -> bool {
+    let n = std.num.min(row.len(), acc.len())
+    let m = std.simd.u32x8.splat(g.mask)
+    let any = std.simd.u32x8.splat(0)
+    let i: u64 = 0
+    while i + 32 <= n {
+        let v = std.simd.u32x8.load(row, i) & m
+        any = any | v
+        (std.simd.u32x8.load(acc, i) | v).store(mut acc, i)
+        i += 32
+    }
+    let rest: u8 = 0
+    while i < n {
+        let v = row[i] & mask_at(g, i)
+        rest |= v
+        acc[i] = acc[i] | v
+        i += 1
+    }
+    rest != 0 || (any != std.simd.u32x8.splat(0)).any()
+}
+
+/// One flag byte per pixel, 0 or 1. True when all are set.
+priv fn columns(g: Grid, acc: [u8], mut out: [u8]) -> bool {
+    let full = true
+    for x in 0..g.row / g.px {
+        let v: u8 = 0
+        for k in 0..g.px { v |= acc[x * g.px + k] }
+        let on: u8 = if v != 0 { 1 } else { 0 }
+        full = full && on == 1
+        out[x] = on
+    }
+    full
+}
+
+/// A chunk's `w` column flags followed by one flag for each of its rows. Once every column is set, a row
+/// only needs its first pixel that isn't zero.
+priv fn project_rows(g: Grid, src: [u8], y0: u64, y1: u64, mut out: [u8]) {
+    let w = g.row / g.px
+    let acc = Vec.filled<u8>(g.row, 0)
+    let full = false
+    for y in y0..y1 {
+        let row = src[y * g.row..(y + 1) * g.row]
+        let hit = if full { first_set(g, row, 0, g.row) < g.row } else { or_row(g, row, mut acc) }
+        out[w + y - y0] = if hit { 1 } else { 0 }
+        if !full && (y - y0) & 15 == 7 { full = columns(g, acc, mut out[0..w]) }
+    }
+    if !full { let _ = columns(g, acc, mut out[0..w]) }
+}
+
+pub fn projection(g: Grid, src: [u8], mut xs: [u8], mut ys: [u8]) needs { std.tasks.Tasks } {
+    let w = g.row / g.px
+    let rows = rows_per_scan(g.row, g.h, std.tasks.Tasks.width())
+    let chunks = (g.h - 1) / rows + 1
+    let part = w + rows
+    let parts = Vec.filled<u8>(chunks * part, 0)
+    std.tasks.par_for_chunks_mut(mut parts, part) { i, mut out =>
+        project_rows(g, src, i * rows, std.num.min(g.h, (i + 1) * rows), mut out)
+    }
+    for x in 0..w { xs[x] = 0 }
+    for c in 0..chunks {
+        let p = parts.view_of()[c * part..(c + 1) * part]
+        for x in 0..w { xs[x] = xs[x] | p[x] }
+        for y in c * rows..std.num.min(g.h, (c + 1) * rows) { ys[y] = p[w + y - c * rows] }
+    }
+}

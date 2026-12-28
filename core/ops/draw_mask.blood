@@ -1,0 +1,220 @@
+/// `ImagingFill2` with a mask: one ink laid on through a "1", "L", "RGBA" or "RGBa" image. This is
+/// what puts text on a picture. Glyph masks are mostly empty, so eight clear pixels cost one test.
+///
+/// Pillow treats a two byte pixel as a one byte pixel under every mask but "L". The odd result (only
+/// the low byte of half the pixels changes) is kept.
+namespace turboimg.ops.draw
+
+pub const MASK_BIT: u8 = 0
+pub const MASK_L: u8 = 1
+pub const MASK_RGBA: u8 = 2
+pub const MASK_RGBA_PRE: u8 = 3
+
+/// How the destination stores a pixel: `alpha` is set for modes whose fourth byte is opacity.
+@derive(Copy)
+pub struct Stencil {
+    pub px: u64
+    pub ink: u32
+    pub mask: u8
+    pub alpha: bool
+}
+
+@inline(always) @overflow(wrap)
+priv fn div255(v: u32) -> u32 { (((v + 128) >> 8) + v + 128) >> 8 }
+
+@inline(always) @overflow(wrap)
+priv fn mix(d: u8, ink: u32, m: u32) -> u8 { div255(d.to_u32() * (255 - m) + ink * m).to_u8() }
+
+@inline(always)
+priv fn ink_byte(ink: u32, i: u64) -> u32 { (ink >> (8 * i).to_u32()) & 255 }
+
+/// `mix` on 32 bytes at once: the even bytes have weights `me`, the odd ones `mo`.
+@inline(always) @overflow(wrap)
+priv fn mix32(p: simd<u16, 16>, me: simd<u16, 16>, mo: simd<u16, 16>, ke: simd<u16, 16>, ko: simd<u16, 16>) -> simd<u16, 16> {
+    let low = std.simd.u16x16.splat(255)
+    let eight = std.simd.u16x16.splat(8)
+    let half = std.simd.u16x16.splat(128)
+    let e = (p & low) * (low - me) + ke * me + half
+    let o = (p >> eight) * (low - mo) + ko * mo + half
+    let e2 = ((e >> eight) + e) >> eight
+    let o2 = ((o >> eight) + o) & std.simd.u16x16.splat(0xff00)
+    e2 | o2
+}
+
+/// Eight mask bytes, one in each 32-bit lane.
+@inline(always)
+priv fn spread(m: u64) -> simd<u32, 8> {
+    let lo = m.to_u32()
+    let hi = (m >> 32).to_u32()
+    (std.simd.u32x8.from_array([lo, lo, lo, lo, hi, hi, hi, hi]) >> std.simd.u32x8.from_array([0, 8, 16, 24, 0, 8, 16, 24]))
+        & std.simd.u32x8.splat(255)
+}
+
+/// Pillow lets ink into a fully clear pixel at full strength, so its color isn't mixed with
+/// whatever the clear pixel held. The opacity itself still mixes.
+@inline(always) @overflow(wrap)
+priv fn quad_l(mut d: [u8], at: u64, ink: u32, m: u32, alpha: bool) {
+    let rgb = if alpha && m != 0 && d[at + 3] == 0 { 255 } else { m }
+    d[at] = mix(d[at], ink & 255, rgb)
+    d[at + 1] = mix(d[at + 1], (ink >> 8) & 255, rgb)
+    d[at + 2] = mix(d[at + 2], (ink >> 16) & 255, rgb)
+    d[at + 3] = mix(d[at + 3], ink >> 24, m)
+}
+
+@overflow(wrap)
+priv fn row_quad_l(mut d: [u8], m: [u8], ink: u32, alpha: bool) {
+    let n = m.len()
+    let ke = as_u16(std.simd.u32x8.splat(ink & 0xff00ff))
+    let ko = as_u16(std.simd.u32x8.splat((ink >> 8) & 0xff00ff))
+    let zero = std.simd.u32x8.splat(0)
+    let full = std.simd.u32x8.splat(255)
+    let sixteen = std.simd.u32x8.splat(16)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let w = std.bytes.load_u64_le(m, i)
+        if w == 0 {
+            i += 8
+            continue
+        }
+        if w == std.u64.MAX {
+            std.simd.u32x8.splat(ink).store(mut d, 4 * i)
+            i += 8
+            continue
+        }
+        let a = spread(w)
+        let p = std.simd.u32x8.load(d, 4 * i)
+        let rgb = if alpha {
+            std.simd.u32x8.select(((p >> std.simd.u32x8.splat(24)) == zero) & (a != zero), full, a)
+        } else {
+            a
+        }
+        let me = as_u16(rgb | (rgb << sixteen))
+        let mo = as_u16(rgb | (a << sixteen))
+        mix32(as_u16(p), me, mo, ke, ko).store(mut d, 4 * i)
+        i += 8
+    }
+    while i < n {
+        if m[i] != 0 { quad_l(mut d, 4 * i, ink, m[i].to_u32(), alpha) }
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn row_byte_l(mut d: [u8], m: [u8], ink: u32) {
+    let n = m.len()
+    let k = std.simd.u16x16.splat((ink & 255).to_u16())
+    let low = std.simd.u16x16.splat(255)
+    let eight = std.simd.u16x16.splat(8)
+    let i: u64 = 0
+    while i + 32 <= n {
+        let w = std.simd.u16x16.load(m, i)
+        mix32(std.simd.u16x16.load(d, i), w & low, w >> eight, k, k).store(mut d, i)
+        i += 32
+    }
+    while i < n {
+        d[i] = mix(d[i], ink & 255, m[i].to_u32())
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn row_word_l(mut d: [u8], m: [u8], ink: u32) {
+    for i in 0..m.len() {
+        let a = m[i].to_u32()
+        d[2 * i] = mix(d[2 * i], ink & 255, a)
+        d[2 * i + 1] = mix(d[2 * i + 1], (ink >> 8) & 255, a)
+    }
+}
+
+@overflow(wrap)
+priv fn row_bit(mut d: [u8], m: [u8], px: u64, ink: u32) {
+    let n = m.len()
+    let i: u64 = 0
+    if px == 4 {
+        let v = std.simd.u32x8.splat(ink)
+        let zero = std.simd.u32x8.splat(0)
+        while i + 8 <= n {
+            let w = std.bytes.load_u64_le(m, i)
+            if w != 0 {
+                std.simd.u32x8.select(spread(w) != zero, v, std.simd.u32x8.load(d, 4 * i)).store(mut d, 4 * i)
+            }
+            i += 8
+        }
+        while i < n {
+            if m[i] != 0 { std.bytes.store_u32_le_slice(mut d, 4 * i, ink) }
+            i += 1
+        }
+        return
+    }
+    let v = std.simd.u8x32.splat(ink.to_u8())
+    let zero = std.simd.u8x32.splat(0)
+    while i + 32 <= n {
+        std.simd.u8x32.select(std.simd.u8x32.load(m, i) == zero, std.simd.u8x32.load(d, i), v).store(mut d, i)
+        i += 32
+    }
+    while i < n {
+        if m[i] != 0 { d[i] = ink.to_u8() }
+        i += 1
+    }
+}
+
+/// The mask's fourth byte is the weight. `pre` adds the ink in full, for premultiplied masks.
+@overflow(wrap)
+priv fn row_rgba(mut d: [u8], m: [u8], px: u64, ink: u32, pre: bool) {
+    for i in 0..m.len() / 4 {
+        let a = m[4 * i + 3].to_u32()
+        for j in 0..px {
+            let at = px * i + j
+            let k = ink_byte(ink, j)
+            d[at] = if pre { (div255(d[at].to_u32() * (255 - a)) + k).to_u8() } else { mix(d[at], k, a) }
+        }
+    }
+}
+
+/// One row. `d` starts at the first pixel; `m` holds exactly the row's mask pixels.
+pub fn stencil_row(mut d: [u8], m: [u8], s: Stencil) {
+    if s.mask == MASK_L {
+        if s.px == 4 {
+            row_quad_l(mut d, m, s.ink, s.alpha)
+        } else if s.px == 2 {
+            row_word_l(mut d, m, s.ink)
+        } else {
+            row_byte_l(mut d, m, s.ink)
+        }
+    } else if s.mask == MASK_BIT {
+        row_bit(mut d, m, s.px, s.ink)
+    } else {
+        row_rgba(mut d, m, if s.px == 4 { 4 } else { 1 }, s.ink, s.mask == MASK_RGBA_PRE)
+    }
+}
+
+/// The part of a mask that lands on the image: `w` by `h` pixels, from `(dx, dy)` on the image and
+/// `(sx, sy)` on the mask.
+@derive(Copy)
+pub struct Region {
+    pub dx: u64
+    pub dy: u64
+    pub sx: u64
+    pub sy: u64
+    pub w: u64
+    pub h: u64
+}
+
+/// Lays `s.ink` on `dst` through the mask, over `r`.
+pub fn stencil(mut dst: [u8], stride: u64, m: [u8], m_stride: u64, m_px: u64, r: Region, s: Stencil) needs { std.tasks.Tasks } {
+    let step = turboimg.par.rows_per_chunk(r.w * s.px, r.h, 3, std.tasks.Tasks.width())
+    let at = r.dy * stride
+    std.tasks.par_for_chunks_mut(mut dst[at..at + r.h * stride], step * stride) { i, mut band =>
+        stencil_rows(mut band, stride, m, m_stride, m_px, Region { dy: 0, sy: r.sy + i * step, h: band.len() / stride, ..r }, s)
+    }
+}
+
+pub fn stencil_rows(mut dst: [u8], stride: u64, m: [u8], m_stride: u64, m_px: u64, r: Region, s: Stencil) {
+    // Under any mask but "L" a two byte image is addressed as if it had one byte a pixel.
+    let px = if s.px == 2 && s.mask != MASK_L { 1 } else { s.px }
+    for y in 0..r.h {
+        let d = (r.dy + y) * stride + r.dx * px
+        let q = (r.sy + y) * m_stride + r.sx * m_px
+        stencil_row(mut dst[d..d + r.w * px], m[q..q + r.w * m_px], s)
+    }
+}
