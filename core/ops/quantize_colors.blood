@@ -6,7 +6,7 @@
 /// buckets never share a colour, so they are counted in parallel.
 namespace turboimg.ops
 
-pub const COLOUR_CHUNK: u64 = 16384
+pub const COLOUR_CHUNK: u64 = 32768
 /// Starts of the 512 buckets and their end, rounded up.
 const COLOUR_HEAD: u64 = 520
 /// `u32`s of scratch for one chunk of pixels.
@@ -24,6 +24,8 @@ pub struct ColourGroup {
     start: Vec<u32>,
     /// Which colour each pixel has. Only filled when the image is one chunk.
     order: Vec<u32>,
+    /// How many colours remain when every band drops 0, 1, 2 or 3 low bits.
+    left: [u64; 4],
 }
 
 @inline(always)
@@ -47,8 +49,8 @@ priv fn colour_of(k: u32) -> u32 {
 @overflow(wrap)
 priv fn colour_partition(px: [u8], mut out: [u32], places: bool) {
     let n = std.num.min(px.len() / 4, COLOUR_CHUNK)
-    let keys = [0u32; 16384]
-    let extra = [0u32; 16384]
+    let keys = [0u32; 32768]
+    let extra = [0u32; 32768]
     let fill = [0u32; 512]
     let runs: u64 = 0
     let last: u32 = 0xffff_ffff
@@ -63,11 +65,11 @@ priv fn colour_partition(px: [u8], mut out: [u32], places: bool) {
         }
         for k in 0..std.num.min(8, n - at) {
             if v[k] == last && !places {
-                extra[(runs - 1) & 16383] += 1
+                extra[(runs - 1) & (COLOUR_CHUNK - 1)] += 1
             } else {
                 last = v[k]
-                keys[runs & 16383] = last
-                extra[runs & 16383] = if places { (at + k).to_u32() } else { 1 }
+                keys[runs & (COLOUR_CHUNK - 1)] = last
+                extra[runs & (COLOUR_CHUNK - 1)] = if places { (at + k).to_u32() } else { 1 }
                 fill[(last >> 15) & 511] += 1
                 runs += 1
             }
@@ -83,19 +85,29 @@ priv fn colour_partition(px: [u8], mut out: [u32], places: bool) {
     }
     out[COLOUR_BUCKETS] = sum
     for i in 0..runs {
-        let k = keys[i & 16383]
+        let k = keys[i & (COLOUR_CHUNK - 1)]
         let b = (k >> 15) & 511
-        out[COLOUR_HEAD + (fill[b] & 16383).to_u64()] = (k & 32767) | (extra[i & 16383] << 15)
+        out[COLOUR_HEAD + fill[b].to_u64()] = (k & 32767) | (extra[i & (COLOUR_CHUNK - 1)] << 15)
         fill[b] += 1
     }
+}
+
+/// Which pairs of neighbours among 8 blue values occur, as 4 bits.
+@inline(always)
+priv fn colour_pairs(hit: u64) -> u64 {
+    let x = (hit | (hit >> 1)) & 0x55
+    x = (x | (x >> 1)) & 0x33
+    (x | (x >> 2)) & 15
 }
 
 /// Counts buckets `lo..hi` over all chunks. `room` bounds how many colours they hold.
 @overflow(wrap)
 priv fn count_buckets(parts: [u32], chunks: u64, lo: u64, hi: u64, room: u64, places: bool) -> ColourGroup {
     let dense = [0u32; 32768]
-    let rgb = std.Vec.filled<u32>(room + 8, 0)
-    let count = std.Vec.filled<u32>(room + 8, 0)
+    // Most photos have a new colour every two or three pixels, so this rarely grows.
+    let rgb = std.Vec.with_capacity<u32>(room / 2 + 512)
+    let count = std.Vec.with_capacity<u32>(room / 2 + 512)
+    let left = [0u64; 4]
     let order = std.Vec.filled<u32>(if places { COLOUR_CHUNK } else { 0 }, 0)
     let start = std.Vec.with_capacity<u32>(hi - lo + 1)
     let n: u64 = 0
@@ -110,26 +122,34 @@ priv fn count_buckets(parts: [u32], chunks: u64, lo: u64, hi: u64, room: u64, pl
                 used |= 1u64 << (k >> 9).to_u64()
             }
         }
-        let left = used
-        while left != 0 {
-            let block = left.trailing_zeros()
-            left &= left - 1
+        let todo = used
+        while todo != 0 {
+            let block = todo.trailing_zeros()
+            todo &= todo - 1
             let base = block * 512
+            let from = colour_of(((b << 15) + base).to_u32())
+            let pairs: u64 = 0
             for row in 0..64u64 {
                 let v = std.simd.u32x8.load_slice(dense, base + row * 8)
-                let hit = std.simd.boolx8.bitmask(v > cs_u32x8(0))
+                let hit = std.simd.boolx8.bitmask(v > cs_u32x8(0)).to_u64()
                 if hit == 0 { continue }
+                pairs |= colour_pairs(hit) << ((row >> 4) * 4 + ((row >> 1) & 3)) * 4
                 let a = v.to_array()
-                let from = colour_of(((b << 15) + base + row * 8).to_u32())
+                let near = from | (row >> 3).to_u32() | ((row & 7) << 8).to_u32()
                 while hit != 0 {
-                    let k = hit.trailing_zeros().to_u64() & 7
+                    let k = hit.trailing_zeros() & 7
                     hit &= hit - 1
-                    rgb[n] = from | (k << 16).to_u32()
-                    count[n] = a[k]
+                    rgb.push(near | (k << 16).to_u32())
+                    count.push(a[k])
                     if places { dense[base + row * 8 + k] = n.to_u32() }
                     n += 1
                 }
             }
+            left[1] += pairs.popcount()
+            let fours = (pairs | (pairs >> 1)) & 0x5555_5555_5555_5555
+            fours = (fours | (fours >> 4)) & 0x0505_0505_0505_0505
+            left[2] += ((fours | (fours >> 16)) & 0x0000_ffff_0000_ffff).popcount()
+            left[3] += 1
         }
         if places {
             for e in parts[COLOUR_HEAD + parts[b].to_u64()..COLOUR_HEAD + parts[b + 1].to_u64()] {
@@ -145,7 +165,8 @@ priv fn count_buckets(parts: [u32], chunks: u64, lo: u64, hi: u64, room: u64, pl
     start.push(n.to_u32())
     rgb.truncate(n)
     count.truncate(n)
-    ColourGroup { first: lo, rgb: rgb, count: count, start: start, order: order }
+    left[0] = n
+    ColourGroup { first: lo, rgb: rgb, count: count, start: start, order: order, left: left }
 }
 
 pub fn colour_chunks(pixels: u64) -> u64 { (pixels + COLOUR_CHUNK - 1) / COLOUR_CHUNK }
@@ -197,7 +218,7 @@ pub fn count_bytes(uses: [u64], colour: [u32]) -> ColourGroup {
         }
     }
     std.slice.sort_u64(mut sorted)
-    let g = ColourGroup { first: 0, rgb: [], count: [], start: [], order: std.Vec.filled<u32>(256, 0) }
+    let g = ColourGroup { first: 0, rgb: [], count: [], start: [], order: std.Vec.filled<u32>(256, 0), left: [256, 256, 256, 256] }
     let last = std.u64.MAX
     for e in sorted {
         if e >> 8 != last {

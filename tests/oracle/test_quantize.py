@@ -8,8 +8,8 @@ from parity import both
 from test_convert import attempt
 
 COLOURS = (1, 2, 3, 16, 63, 64, 65, 255, 256)
-# Around one 16384-pixel chunk, then many chunks.
-SIZES = ((1, 1), (3, 1), (7, 5), (64, 64), (128, 128), (127, 129), (129, 128), (640, 480))
+# Around one 32768-pixel chunk, then many chunks.
+SIZES = ((1, 1), (3, 1), (7, 5), (64, 64), (256, 128), (217, 151), (257, 128), (640, 480))
 
 
 def check(a, b, *args):

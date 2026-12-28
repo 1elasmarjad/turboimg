@@ -32,15 +32,14 @@ priv fn quantize_boxes_of(groups: [ColourGroup], pixels: u32, entries: u64) -> (
         }
         return (out, boxes)
     }
-    let drop: u32 = 0
-    let merged: Vec<Coarse> = []
+    let drop: u64 = 0
     while colours > MOST_COLOURS {
         drop += 1
-        let less = drop
-        merged = std.tasks.par_map_dynamic(at, 1, { i => coarser(groups[i], less) })
         colours = 0
-        for m in merged { colours += m.rgb.len() }
+        for g in groups { colours += g.left[drop] }
     }
+    let less = drop.to_u32()
+    let merged = std.tasks.par_map_dynamic(at, 1, { i => coarser(groups[i], less) })
     let from: Vec<u64> = []
     for m in merged {
         from.push(items.len())

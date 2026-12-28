@@ -40,7 +40,7 @@ def _gray_palette() -> Palette:
 
 
 _WEB = _GRAY = None
-_CHUNK, _CHUNK_WORDS = 16384, 16904  # CHUNK_PX and CHUNK_WORDS in core/ops/quantize_colors.blood
+_CHUNK, _CHUNK_WORDS = 32768, 33288  # COLOUR_CHUNK and COLOUR_CHUNK_WORDS in core/ops/quantize_colors.blood
 # Nearest-entry tables of the last few palettes. Pillow keeps the same table on the palette object.
 _cells: dict[bytes, ctypes.Array] = {}
 
