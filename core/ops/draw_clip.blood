@@ -1,0 +1,240 @@
+/// The cuts that turn an ellipse into an arc, a chord or a pie. Pillow builds a tree of half planes
+/// and merges linked lists of end points on every row. Every tree it can build is one of the few
+/// forms below, so here a row costs some arithmetic and no allocation.
+namespace turboimg.ops.draw
+
+/// Keeps the points where `a * x + b * y + c` is not negative, within Pillow's tolerance.
+@derive(Copy)
+pub struct Half {
+    pub a: f64
+    pub b: f64
+    pub c: f64
+}
+
+pub const NONE: u8 = 0
+/// `h0`
+pub const ONE: u8 = 1
+/// `h0 and h1 and h2`, using the first `n`
+pub const ALL: u8 = 2
+/// `h0 or h1 or h2`, using the first `n`
+pub const ANY: u8 = 3
+/// `(h2 and h0) or (h3 and h1)`
+pub const PAIRS: u8 = 4
+
+@derive(Copy)
+pub struct Clip {
+    pub form: u8
+    pub n: u8
+    pub h0: Half
+    pub h1: Half
+    pub h2: Half
+    pub h3: Half
+}
+
+pub const OPEN: Half = Half { a: 0.0, b: 0.0, c: 0.0 }
+pub const NO_CLIP: Clip = Clip { form: NONE, n: 0, h0: OPEN, h1: OPEN, h2: OPEN, h3: OPEN }
+
+/// A normalized angle pair with its sines and cosines. Python computes them, because Pillow's come
+/// from the system's libm and the last bit decides which pixel an edge falls on.
+@derive(Copy)
+pub struct Angles {
+    pub al: f32
+    pub ar: f32
+    pub sl: f64
+    pub cl: f64
+    pub s2l: f64
+    pub sr: f64
+    pub cr: f64
+    pub s2r: f64
+}
+
+pub fn angles_from(v: [f64]) -> Angles {
+    Angles { al: v[0].to_f32(), ar: v[1].to_f32(), sl: v[2], cl: v[3], s2l: v[4], sr: v[5], cr: v[6], s2r: v[7] }
+}
+
+/// The inclusive span `lo..=hi`; empty when `lo > hi`.
+@derive(Copy)
+pub struct Span {
+    pub lo: i32
+    pub hi: i32
+}
+
+const EMPTY: Span = Span { lo: 1, hi: 0 }
+
+/// C's `lround`: half away from zero, then cut to an int.
+@inline(always)
+priv fn lround(v: f64) -> i32 {
+    let t = v.trunc()
+    let d = v - t
+    let r = if d >= 0.5 { t + 1.0 } else if d <= -0.5 { t - 1.0 } else { t }
+    r.to_i64().to_i32()
+}
+
+@inline
+priv fn cut(h: Half, s: Span, y: f64) -> Span {
+    if s.lo > s.hi { return s }
+    let eps = 1e-9
+    if h.a < eps && h.a > -eps {
+        return if h.b * y + h.c < -eps { EMPTY } else { s }
+    }
+    let ix = -(h.b * y + h.c) / h.a
+    let lo = s.lo
+    let hi = s.hi
+    let flo = lo.to_f64()
+    let fhi = hi.to_f64()
+    if h.a * flo + h.b * y + h.c < eps { lo = lround(if ix > flo { ix } else { flo }) }
+    if h.a * fhi + h.b * y + h.c < eps { hi = lround(if ix < fhi { ix } else { fhi }) }
+    Span { lo: lo, hi: hi }
+}
+
+/// Cuts one span. Writes up to three disjoint pieces to `out` and returns how many.
+pub fn clip_span(k: Clip, s: Span, y: i32, mut out: [Span]) -> u64 {
+    let fy = y.to_f64()
+    if k.form == NONE {
+        out[0] = s
+        return 1
+    }
+    if k.form == ONE || k.form == ALL {
+        // An intersection of spans is a span, whatever the order. Pillow rounds each cut on the
+        // whole row's span, not on the one left by the cut before.
+        let r = cut(k.h0, s, fy)
+        if k.form == ALL {
+            r = meet(r, cut(k.h1, s, fy))
+            if k.n == 3 { r = meet(r, cut(k.h2, s, fy)) }
+        }
+        if r.lo > r.hi { return 0 }
+        out[0] = r
+        return 1
+    }
+    let n: u64 = 0
+    if k.form == ANY {
+        n = join(mut out, n, cut(k.h0, s, fy))
+        n = join(mut out, n, cut(k.h1, s, fy))
+        if k.n == 3 { n = join(mut out, n, cut(k.h2, s, fy)) }
+    } else {
+        n = join(mut out, n, meet(cut(k.h2, s, fy), cut(k.h0, s, fy)))
+        n = join(mut out, n, meet(cut(k.h3, s, fy), cut(k.h1, s, fy)))
+    }
+    n
+}
+
+@inline(always)
+priv fn meet(a: Span, b: Span) -> Span {
+    if a.lo > a.hi || b.lo > b.hi { return EMPTY }
+    Span { lo: if a.lo > b.lo { a.lo } else { b.lo }, hi: if a.hi < b.hi { a.hi } else { b.hi } }
+}
+
+/// Adds `s` to `n` disjoint spans, merging those that overlap or share an end.
+@overflow(wrap)
+priv fn join(mut out: [Span], n: u64, s: Span) -> u64 {
+    if s.lo > s.hi { return n }
+    let m = s
+    let kept: u64 = 0
+    for i in 0..n {
+        let o = out[i]
+        if o.lo <= m.hi && m.lo <= o.hi {
+            m = Span { lo: if o.lo < m.lo { o.lo } else { m.lo }, hi: if o.hi > m.hi { o.hi } else { m.hi } }
+        } else {
+            out[kept] = o
+            kept += 1
+        }
+    }
+    out[kept] = m
+    kept + 1
+}
+
+@inline(always)
+priv fn flip(h: Half) -> Half { Half { a: h.b, b: h.a, c: h.c } }
+
+/// An arc whose ends are square to the curve. `a` and `b` are the doubled radii. For a tall ellipse
+/// Pillow builds the wide one and mirrors it, so `t` holds the mirrored angles.
+@overflow(wrap)
+pub fn arc_clip(a: i32, b: i32, g: Angles, t: Angles) -> Clip {
+    if a < b {
+        let k = wide_arc_clip(b, a, t)
+        return Clip { form: k.form, n: k.n, h0: flip(k.h0), h1: flip(k.h1), h2: flip(k.h2), h3: flip(k.h3) }
+    }
+    wide_arc_clip(a, b, g)
+}
+
+@overflow(wrap)
+priv fn wide_arc_clip(a: i32, b: i32, g: Angles) -> Clip {
+    if g.ar == g.al + 360.0 { return NO_CLIP }
+    let fa = a.to_f64()
+    let fb = b.to_f64()
+    let l = Half { a: (-a).to_f64() * g.sl, b: fb * g.cl, c: (a * a - b * b).to_f64() * g.s2l / 2.0 }
+    let r = Half { a: fa * g.sr, b: (-b).to_f64() * g.cr, c: (b * b - a * a).to_f64() * g.s2r / 2.0 }
+    let form = if g.ar - g.al < 180.0 { ALL } else { ANY }
+    if half_turns(g.al) || half_turns(g.ar) { return Clip { form: form, n: 2, h0: l, h1: r, h2: OPEN, h3: OPEN } }
+    let kl = c_int((g.al / 180.0).to_f64())
+    let kr = c_int((g.ar / 180.0).to_f64())
+    if (kl + kr) % 2 == 1 {
+        let hl = Half { a: 0.0, b: if kl % 2 == 0 { 1.0 } else { -1.0 }, c: 0.0 }
+        let hr = Half { a: 0.0, b: if kr % 2 == 0 { 1.0 } else { -1.0 }, c: 0.0 }
+        return Clip { form: PAIRS, n: 4, h0: l, h1: r, h2: hl, h3: hr }
+    }
+    let side = Half { a: 0.0, b: if g.ar < 180.0 || g.ar > 540.0 { 1.0 } else { -1.0 }, c: 0.0 }
+    Clip { form: form, n: 3, h0: l, h1: r, h2: side, h3: OPEN }
+}
+
+/// `fmod(angle, 180) == 0`, for the 0 to 720 a normalized angle can be.
+priv fn half_turns(v: f32) -> bool {
+    let q = v / 180.0
+    q == q.trunc() && q * 180.0 == v
+}
+
+priv fn both(form: u8, l: Half, r: Half) -> Clip { Clip { form: form, n: 2, h0: l, h1: r, h2: OPEN, h3: OPEN } }
+
+priv fn chord_side(a: i32, b: i32, g: Angles) -> Half {
+    let fa = a.to_f64()
+    let fb = b.to_f64()
+    let xl = fa * g.cl
+    let yl = fb * g.sl
+    let ha = fb * g.sr - yl
+    let hb = xl - fa * g.cr
+    Half { a: ha, b: hb, c: -(ha * xl + hb * yl) }
+}
+
+pub fn chord_clip(a: i32, b: i32, g: Angles) -> Clip {
+    Clip { form: ONE, n: 1, h0: chord_side(a, b, g), h1: OPEN, h2: OPEN, h3: OPEN }
+}
+
+/// The straight side of a chord, `w` pixels thick.
+@overflow(wrap)
+pub fn chord_line_clip(a: i32, b: i32, w: i32, g: Angles) -> Clip {
+    let l = chord_side(a, b, g)
+    let c = (2 * w).to_f64() * (l.a * l.a + l.b * l.b).sqrt() - l.c
+    both(ALL, l, Half { a: -l.a, b: -l.b, c: c })
+}
+
+/// One straight side of a pie, from the center out, `w` pixels thick.
+pub fn pie_side_clip(a: i32, b: i32, w: i32, s: f64, c: f64) -> Clip {
+    let xl = a.to_f64() * c
+    let yl = b.to_f64() * s
+    let a1 = -yl
+    let c1 = w.to_f64() * (a1 * a1 + xl * xl).sqrt()
+    Clip {
+        form: ALL,
+        n: 3,
+        h0: Half { a: a1, b: xl, c: c1 },
+        h1: Half { a: -a1, b: -xl, c: c1 },
+        h2: Half { a: xl, b: -a1, c: 0.0 },
+        h3: OPEN,
+    }
+}
+
+pub fn pie_clip(a: i32, b: i32, g: Angles) -> Clip {
+    let xl = a.to_f64() * g.cl
+    let xr = a.to_f64() * g.cr
+    let yl = b.to_f64() * g.sl
+    let yr = b.to_f64() * g.sr
+    let l = Half { a: -yl, b: xl, c: 0.0 }
+    let r = Half { a: yr, b: -xr, c: 0.0 }
+    let turn = g.ar - g.al
+    if turn < 90.0 {
+        // One more cut keeps a narrow pie from growing a spike on the far side.
+        let spike = Half { a: (xl + xr) / 2.0, b: (yl + yr) / 2.0, c: 0.0 }
+        return Clip { form: ALL, n: 3, h0: l, h1: r, h2: spike, h3: OPEN }
+    }
+    both(if turn < 180.0 { ALL } else { ANY }, l, r)
+}

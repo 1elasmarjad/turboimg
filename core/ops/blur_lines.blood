@@ -1,0 +1,346 @@
+/// Moves pixels between image rows and the 32-byte vectors `box_line` works on, 32 independent byte
+/// tracks each. Along x a track is one channel of one row, so 8 rows of 4-byte pixels, or 32 rows of
+/// 1-byte pixels, make one vector per column.
+///
+/// Three-channel pixels carry a constant fourth byte that needs no blurring. Dropping it packs 32 rows
+/// into 3 vectors a column instead of 4, and rows into 3 bytes a pixel until the final write.
+namespace turboimg.ops
+
+@inline(always)
+priv fn zip32_lo(x: simd<u32, 8>, y: simd<u32, 8>) -> simd<u32, 8> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.u32x8.from_array([a[0], b[0], a[1], b[1], a[4], b[4], a[5], b[5]])
+}
+
+@inline(always)
+priv fn zip32_hi(x: simd<u32, 8>, y: simd<u32, 8>) -> simd<u32, 8> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.u32x8.from_array([a[2], b[2], a[3], b[3], a[6], b[6], a[7], b[7]])
+}
+
+@inline(always)
+priv fn zip64_lo(x: simd<u32, 8>, y: simd<u32, 8>) -> simd<u32, 8> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.u32x8.from_array([a[0], a[1], b[0], b[1], a[4], a[5], b[4], b[5]])
+}
+
+@inline(always)
+priv fn zip64_hi(x: simd<u32, 8>, y: simd<u32, 8>) -> simd<u32, 8> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.u32x8.from_array([a[2], a[3], b[2], b[3], a[6], a[7], b[6], b[7]])
+}
+
+@inline(always)
+priv fn halves_lo(x: simd<u32, 8>, y: simd<u32, 8>) -> simd<u32, 8> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.u32x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+}
+
+@inline(always)
+priv fn halves_hi(x: simd<u32, 8>, y: simd<u32, 8>) -> simd<u32, 8> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.u32x8.from_array([a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7]])
+}
+
+/// Transposes the 8x8 block of 32-bit cells whose rows start `from_step` bytes apart. It is its own
+/// inverse.
+@inline(always)
+priv fn transpose8(src: [u8], from: u64, from_step: u64, mut dst: [u8], to: u64, to_step: u64) {
+    let r0 = std.simd.u32x8.load(src, from)
+    let r1 = std.simd.u32x8.load(src, from + from_step)
+    let r2 = std.simd.u32x8.load(src, from + from_step * 2)
+    let r3 = std.simd.u32x8.load(src, from + from_step * 3)
+    let r4 = std.simd.u32x8.load(src, from + from_step * 4)
+    let r5 = std.simd.u32x8.load(src, from + from_step * 5)
+    let r6 = std.simd.u32x8.load(src, from + from_step * 6)
+    let r7 = std.simd.u32x8.load(src, from + from_step * 7)
+    let a0 = zip32_lo(r0, r1)
+    let a1 = zip32_hi(r0, r1)
+    let a2 = zip32_lo(r2, r3)
+    let a3 = zip32_hi(r2, r3)
+    let a4 = zip32_lo(r4, r5)
+    let a5 = zip32_hi(r4, r5)
+    let a6 = zip32_lo(r6, r7)
+    let a7 = zip32_hi(r6, r7)
+    let b0 = zip64_lo(a0, a2)
+    let b1 = zip64_hi(a0, a2)
+    let b2 = zip64_lo(a1, a3)
+    let b3 = zip64_hi(a1, a3)
+    let b4 = zip64_lo(a4, a6)
+    let b5 = zip64_hi(a4, a6)
+    let b6 = zip64_lo(a5, a7)
+    let b7 = zip64_hi(a5, a7)
+    halves_lo(b0, b4).store(mut dst, to)
+    halves_lo(b1, b5).store(mut dst, to + to_step)
+    halves_lo(b2, b6).store(mut dst, to + to_step * 2)
+    halves_lo(b3, b7).store(mut dst, to + to_step * 3)
+    halves_hi(b0, b4).store(mut dst, to + to_step * 4)
+    halves_hi(b1, b5).store(mut dst, to + to_step * 5)
+    halves_hi(b2, b6).store(mut dst, to + to_step * 6)
+    halves_hi(b3, b7).store(mut dst, to + to_step * 7)
+}
+
+/// Transposes 4x4 bytes inside each 16-byte half. Its own inverse.
+@inline(always)
+priv fn bytes4(v: simd<u32, 8>) -> simd<u32, 8> {
+    let b = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.u8x32.swizzle(std.simd.u8x32.load(b, 0), std.simd.u8x32.from_array([
+        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+    ])).store(mut b, 0)
+    std.simd.u32x8.load(b, 0)
+}
+
+/// 32 rows of 32 bytes to 32 lines. Track order inside a line is whatever is cheapest; `lines_to_block`
+/// undoes it.
+priv fn block_to_lines(src: [u8], from: u64, stride: u64, mut lines: [u8], to: u64) {
+    let t = [0u8; 1024]
+    for j in 0..4 { transpose8(src, from + j * 8 * stride, stride, mut t, j * 32, 128) }
+    for g in 0..8 {
+        let v0 = bytes4(std.simd.u32x8.load(t, g * 128))
+        let v1 = bytes4(std.simd.u32x8.load(t, g * 128 + 32))
+        let v2 = bytes4(std.simd.u32x8.load(t, g * 128 + 64))
+        let v3 = bytes4(std.simd.u32x8.load(t, g * 128 + 96))
+        let a0 = zip32_lo(v0, v1)
+        let a1 = zip32_hi(v0, v1)
+        let a2 = zip32_lo(v2, v3)
+        let a3 = zip32_hi(v2, v3)
+        zip64_lo(a0, a2).store(mut lines, to + g * 128)
+        zip64_hi(a0, a2).store(mut lines, to + g * 128 + 32)
+        zip64_lo(a1, a3).store(mut lines, to + g * 128 + 64)
+        zip64_hi(a1, a3).store(mut lines, to + g * 128 + 96)
+    }
+}
+
+priv fn lines_to_block(lines: [u8], from: u64, mut dst: [u8], to: u64, stride: u64) {
+    let t = [0u8; 1024]
+    for g in 0..8 {
+        let v0 = std.simd.u32x8.load(lines, from + g * 128)
+        let v1 = std.simd.u32x8.load(lines, from + g * 128 + 32)
+        let v2 = std.simd.u32x8.load(lines, from + g * 128 + 64)
+        let v3 = std.simd.u32x8.load(lines, from + g * 128 + 96)
+        let a0 = zip32_lo(v0, v1)
+        let a1 = zip32_hi(v0, v1)
+        let a2 = zip32_lo(v2, v3)
+        let a3 = zip32_hi(v2, v3)
+        bytes4(zip64_lo(a0, a2)).store(mut t, g * 128)
+        bytes4(zip64_hi(a0, a2)).store(mut t, g * 128 + 32)
+        bytes4(zip64_lo(a1, a3)).store(mut t, g * 128 + 64)
+        bytes4(zip64_hi(a1, a3)).store(mut t, g * 128 + 96)
+    }
+    for j in 0..4 { transpose8(t, j * 32, 128, mut dst, to + j * 8 * stride, stride) }
+}
+
+/// Transposes 8 rows of 8 four-byte pixels that sit in lines into `dst`, dropping every fourth byte.
+@inline(always)
+priv fn lines_to_block3(lines: [u8], from: u64, mut dst: [u8], to: u64, step: u64) {
+    let t = [0u8; 256]
+    transpose8(lines, from, 32, mut t, 0, 32)
+    for y in 0..8 {
+        let v = std.simd.u8x32.swizzle(std.simd.u8x32.load(t, y * 32), std.simd.u8x32.from_array([
+            0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 16, 16, 16,
+            0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 16, 16, 16,
+        ]))
+        let b = [0u8; 32]
+        v.store(mut b, 0)
+        let a = std.simd.u32x8.load(b, 0).to_array()
+        std.simd.u32x4.from_array([a[0], a[1], a[2], a[4]]).store(mut dst, to + y * step)
+        std.bytes.store_u64_le_slice(mut dst, to + y * step + 16, a[5].to_u64() | (a[6].to_u64() << 32))
+    }
+}
+
+/// In-lane: the three colour bytes of each pixel first, the fourth bytes last.
+@inline(always)
+priv fn colour_first(v: simd<u32, 8>) -> simd<u32, 8> {
+    let b = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.u8x32.swizzle(std.simd.u8x32.load(b, 0), std.simd.u8x32.from_array([
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 3, 7, 11, 15,
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 3, 7, 11, 15,
+    ])).store(mut b, 0)
+    std.simd.u32x8.load(b, 0)
+}
+
+/// The inverse of `colour_first`.
+@inline(always)
+priv fn colour_back(v: simd<u32, 8>) -> simd<u32, 8> {
+    let b = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.u8x32.swizzle(std.simd.u8x32.load(b, 0), std.simd.u8x32.from_array([
+        0, 1, 2, 12, 3, 4, 5, 13, 6, 7, 8, 14, 9, 10, 11, 15,
+        0, 1, 2, 12, 3, 4, 5, 13, 6, 7, 8, 14, 9, 10, 11, 15,
+    ])).store(mut b, 0)
+    std.simd.u32x8.load(b, 0)
+}
+
+/// `v` with the last cell of each half replaced by cell `k` of the same half of `w`.
+@inline(always)
+priv fn fourth_from(v: simd<u32, 8>, w: simd<u32, 8>, k: u64) -> simd<u32, 8> {
+    let a = v.to_array()
+    let b = w.to_array()
+    std.simd.u32x8.from_array([a[0], a[1], a[2], b[k], a[4], a[5], a[6], b[4 + k]])
+}
+
+/// Packs four vectors of 4-byte pixels per column into three, in place: set 3 fills the gaps of sets
+/// 0 to 2. Returns the bits in which any dropped byte differs from `fourth`.
+priv fn pack_sets(mut lines: [u8], set: u64, n: u64, fourth: u32) -> u32 {
+    if lines.len() < set * 3 + n * 32 || set < n * 32 { return 1 }
+    let want = std.simd.u32x8.splat(fourth * 0x0101_0101)
+    let diff = std.simd.u32x8.splat(0)
+    for x in 0..n {
+        let at = x * 32
+        let v0 = colour_first(std.simd.u32x8.load(lines, at))
+        let v1 = colour_first(std.simd.u32x8.load(lines, set + at))
+        let v2 = colour_first(std.simd.u32x8.load(lines, set * 2 + at))
+        let v3 = colour_first(std.simd.u32x8.load(lines, set * 3 + at))
+        diff = diff | ((v0 ^ want) | (v1 ^ want)) | ((v2 ^ want) | (v3 ^ want))
+        fourth_from(v0, v3, 0).store(mut lines, at)
+        fourth_from(v1, v3, 1).store(mut lines, set + at)
+        fourth_from(v2, v3, 2).store(mut lines, set * 2 + at)
+    }
+    let d = diff.to_array()
+    d[3] | d[7]
+}
+
+/// The inverse of `pack_sets`. The fourth bytes come back undefined.
+priv fn unpack_sets(mut lines: [u8], set: u64, n: u64) {
+    if lines.len() < set * 3 + n * 32 || set < n * 32 { return }
+    for x in 0..n {
+        let at = x * 32
+        let v0 = std.simd.u32x8.load(lines, at)
+        let v1 = std.simd.u32x8.load(lines, set + at)
+        let v2 = std.simd.u32x8.load(lines, set * 2 + at)
+        let a = v0.to_array()
+        let b = v1.to_array()
+        let c = v2.to_array()
+        colour_back(std.simd.u32x8.from_array([a[3], b[3], c[3], c[3], a[7], b[7], c[7], c[7]])).store(mut lines, set * 3 + at)
+        colour_back(v0).store(mut lines, at)
+        colour_back(v1).store(mut lines, set + at)
+        colour_back(v2).store(mut lines, set * 2 + at)
+    }
+}
+
+/// Up to `32 / px` rows of `px`-byte pixels (1 or 4) starting at `src[at]` become vectors, one per
+/// pixel column. Missing rows and columns repeat `fourth << 24`.
+priv fn rows_to_lines(src: [u8], at: u64, stride: u64, rows: u64, px: u64, fourth: u32, mut lines: [u8]) {
+    let cols = 32 / px
+    let block = cols * 32
+    let whole = if rows == cols { stride / 32 } else { 0 }
+    for b in 0..whole {
+        if px == 4 { transpose8(src, at + b * 32, stride, mut lines, b * block, 32) }
+        else { block_to_lines(src, at + b * 32, stride, mut lines, b * block) }
+    }
+    for b in whole..(stride + 31) / 32 {
+        let pad = [0u8; 1024]
+        if fourth != 0 { for i in 0..32 { std.simd.u32x8.splat(fourth << 24).store(mut pad, i * 32) } }
+        let n = std.num.min(32, stride - b * 32)
+        for y in 0..rows {
+            let from = at + y * stride + b * 32
+            let _ = std.slice.copy_bytes(mut pad[y * 32..y * 32 + n], src[from..from + n])
+        }
+        if px == 4 { transpose8(pad, 0, 32, mut lines, b * block, 32) } else { block_to_lines(pad, 0, 32, mut lines, b * block) }
+    }
+}
+
+/// Where blurred rows go: `rows` rows of `width` bytes, stored as strips `strip` bytes wide one after
+/// another, each strip contiguous. A plain image is one strip. `packed` rows hold 3 bytes a pixel.
+@derive(Copy)
+pub struct Sink {
+    rows: u64
+    width: u64
+    strip: u64
+    packed: bool
+}
+
+/// The inverse of `rows_to_lines`, writing rows `y..y + rows` of `sink`.
+priv fn lines_to_rows(lines: [u8], y: u64, rows: u64, px: u64, sink: Sink, mut out: [u8]) {
+    let cols = 32 / px
+    let block = cols * 32
+    let cell: u64 = if sink.packed { 24 } else { 32 }
+    let x: u64 = 0
+    let b: u64 = 0
+    while x < sink.width {
+        let base = x / sink.strip * sink.strip
+        let step = std.num.min(sink.strip, sink.width - base)
+        let end = base + step
+        while x < end {
+            let n = std.num.min(cell, end - x)
+            let to = base * sink.rows + y * step + (x - base)
+            if n == cell && rows == cols {
+                if sink.packed { lines_to_block3(lines, b * block, mut out, to, step) }
+                else if px == 4 { transpose8(lines, b * block, 32, mut out, to, step) }
+                else { lines_to_block(lines, b * block, mut out, to, step) }
+            } else {
+                let pad = [0u8; 1024]
+                if sink.packed { lines_to_block3(lines, b * block, mut pad, 0, 32) }
+                else if px == 4 { transpose8(lines, b * block, 32, mut pad, 0, 32) }
+                else { lines_to_block(lines, b * block, mut pad, 0, 32) }
+                for i in 0..rows {
+                    let _ = std.slice.copy_bytes(mut out[to + i * step..to + i * step + n], pad[i * 32..i * 32 + n])
+                }
+            }
+            x += n
+            b += 1
+        }
+    }
+}
+
+/// Copies `rows` rows of a strip into column-major vectors: row `i` of column `c` lands at
+/// `c * pitch + (y + i) * 32`.
+priv fn strip_to_lines(src: [u8], at: u64, step: u64, width: u64, rows: u64, y: u64, pitch: u64, mut lines: [u8]) {
+    let whole = width / 32
+    let rest = width - whole * 32
+    for i in 0..rows {
+        let row = src[at + i * step..at + i * step + width]
+        for c in 0..whole { std.simd.u32x8.load(row, c * 32).store(mut lines, c * pitch + (y + i) * 32) }
+        if rest > 0 {
+            let to = whole * pitch + (y + i) * 32
+            let _ = std.slice.copy_bytes(mut lines[to..to + rest], row[whole * 32..width])
+        }
+    }
+}
+
+/// Writes vectors `y..y + rows` of each column back as a contiguous strip.
+priv fn lines_to_strip(lines: [u8], pitch: u64, y: u64, rows: u64, width: u64, mut out: [u8]) {
+    let whole = width / 32
+    let rest = width - whole * 32
+    for i in 0..rows {
+        let to = i * width
+        for c in 0..whole { std.simd.u32x8.load(lines, c * pitch + (y + i) * 32).store(mut out, to + c * 32) }
+        if rest > 0 {
+            let from = whole * pitch + (y + i) * 32
+            let _ = std.slice.copy_bytes(mut out[to + whole * 32..to + width], lines[from..from + rest])
+        }
+    }
+}
+
+/// Spreads 3-byte pixels to 4, with `fourth` in the gap.
+@inline
+priv fn widen3(src: [u8], mut dst: [u8], fourth: u32) {
+    let n = dst.len() / 4
+    if src.len() < n * 3 { return }
+    let top = std.simd.u32x8.splat(fourth << 24)
+    // Each step reads 28 of the 32 bytes it loads.
+    let safe = if src.len() >= 32 { std.num.min((src.len() - 32) / 24 + 1, n / 8) } else { 0 }
+    for i in 0..safe {
+        let a = std.simd.u32x8.load(src, i * 24).to_array()
+        let b = [0u8; 32]
+        std.simd.u32x8.from_array([a[0], a[1], a[2], a[3], a[3], a[4], a[5], a[6]]).store(mut b, 0)
+        std.simd.u8x32.swizzle(std.simd.u8x32.load(b, 0), std.simd.u8x32.from_array([
+            0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16,
+            0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16,
+        ])).store(mut b, 0)
+        (std.simd.u32x8.load(b, 0) | top).store(mut dst, i * 32)
+    }
+    for i in safe * 8..n {
+        let v = src[i * 3].to_u32() | (src[i * 3 + 1].to_u32() << 8) | (src[i * 3 + 2].to_u32() << 16)
+        std.bytes.store_u32_le_slice(mut dst, i * 4, v | (fourth << 24))
+    }
+}

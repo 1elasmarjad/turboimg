@@ -34,6 +34,8 @@ tools/w oracle tests/oracle/test_x.py
 tools/w fb-pillow ...               # also fb-oracle, fb-bench: with the development fallback, below
 tools/w pillow test_image_resize.py -n 4
 tools/w bench benchmarks/bench.py -k resize
+tools/w py fuzz/fuzz.py --seconds 30 # damaged files against Pillow; saves what breaks to build/fuzz
+powershell -File tools/windows/build.ps1        # the native Windows build
 ```
 
 `fb-pillow` and `fb-oracle` send core calls nobody has written yet to the real Pillow and list them at the
@@ -66,6 +68,23 @@ Rows are contiguous: `stride = width * pixelsize`. `1`/`L`/`P` 1 byte (`1` store
 - Simple per-pixel ops hit memory bandwidth, not CPU: fuse passes, touch each cache line once, avoid temporaries bigger than L2.
 - Small images matter: keep the fixed cost per call near the ctypes floor (~1 µs).
 - Reuse memory: `im.like()` takes pooled buffers. Never `memset` something you overwrite.
+
+## Blood traps we hit
+
+- `priv` names still collide across `turboimg.ops`, so prefix helpers with their subject.
+- A shift count must have the operand's type. Reinterpret SIMD lanes through an array: store, then reload.
+- Float `to_i32()`/`to_u8()` breaks vectorization; add a magic number and use `to_bits`. `.trunc()` through `to_array` is fine.
+- A `simd<bool>` carried around a loop is slow; carry 0/1 vectors. `swizzle` works within each 16-byte half.
+- Fixed-size arrays with masked offsets need no bounds checks. `mut px[a..b]` is legal only as an argument.
+- `par_for_chunks_mut` gives one output slice: put planes in one buffer. `provide PoolTasks` belongs in `@export` functions only.
+- Blood's `sin`/`cos`/`pow` differ from libm in the last bit; where Pillow uses them, match libm.
+- Waking the pool costs 40 us or more and one core copies about 25 GB/s, so a copy under 3 MB stays on one thread.
+
+## The connector
+
+`bindings/python/src/connector.c` replaces ctypes' 280 ns per call with about 40. It is optional, uses only Python's
+stable ABI and holds no image logic. Test both ways: `TURBOIMG_CONNECTOR=0` goes through ctypes. Keep a name on any
+temporary whose address you pass.
 
 ## House rules
 

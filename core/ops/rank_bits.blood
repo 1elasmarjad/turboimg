@@ -1,0 +1,209 @@
+/// Any rank of windows from 7x7 to 15x15, 32 bytes at a time. The answer is found bit by bit: count the
+/// window's pixels that share the bits found so far and have a zero next; if the rank is below that
+/// count the next bit is zero, else it is one and the count comes off the rank.
+///
+/// Neighbouring windows ask about the same bits, so a count is one box sum for a whole tile. Only the
+/// bit patterns some window of the tile has reached are counted. Ranks of large windows vary slowly,
+/// which keeps those few. Channels differ, so each is handled apart from the others.
+namespace turboimg.ops
+
+/// Sides of a tile, in rows and windows. Smaller tiles have fewer patterns, larger ones waste less
+/// on their margins.
+priv const TILE_ROWS: u64 = 20
+priv const TILE_COLUMNS: u64 = 96
+/// Room for a tile's row with the widest margin, and for loads that run past it.
+priv const TILE_PITCH: u64 = 256
+
+@inline(always) @overflow(wrap)
+priv fn sub_u8(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> { a - b }
+
+@inline(always)
+priv fn as_mask(m: simd<bool, 32>) -> simd<u8, 32> { std.simd.u8x32.select(m, std.simd.u8x32.splat(255), std.simd.u8x32.splat(0)) }
+
+/// One tile: `rows + size - 1` source rows with their margins, and for each window the bits found and
+/// the rank left among the pixels that share them.
+priv struct RankTile {
+    pixels: Vec<u8>
+    found: Vec<u8>
+    left: Vec<u8>
+}
+
+/// What the windows of one pattern did.
+@derive(Copy)
+priv struct Split {
+    low: bool
+    high: bool
+}
+
+/// Settles bit `bit` of the windows whose higher bits are `pattern`. `vectors` covers the output bytes and
+/// `wide` the source bytes under them. Bytes outside `mask` don't count as anyone's.
+@inline(always)
+priv fn RankTile.split(mut t: RankTile, size: u64, rows: u64, vectors: u64, wide: u64, bit: u8, pattern: u8) -> Split {
+    let none = Split { low: false, high: false }
+    if vectors > 4 || wide > 6 || t.pixels.len() < (rows + size) * TILE_PITCH { return none }
+    if t.found.len() < rows * 128 || t.left.len() < rows * 128 { return none }
+    let keep = std.simd.u8x32.splat(0u8.wrapping_sub(bit))
+    let want = std.simd.u8x32.splat(pattern)
+    let one = std.simd.u8x32.splat(bit)
+    let zero = std.simd.u8x32.splat(0)
+    let columns = [0u8; 256]
+    let run = [0u8; 256]
+    let sum = [0u8; 256]
+    for y in 0..size - 1 {
+        for g in 0..wide {
+            let p = std.simd.u8x32.load(t.pixels, y * TILE_PITCH + g * 32)
+            sub_u8(std.simd.u8x32.load(columns, g * 32), as_mask((p & keep) == want)).store(mut columns, g * 32)
+        }
+    }
+    let went_low = zero
+    let went_high = zero
+    for y in 0..rows {
+        for g in 0..wide {
+            // The entering row is counted now, the leaving one after its last use.
+            let p = std.simd.u8x32.load(t.pixels, (y + size - 1) * TILE_PITCH + g * 32)
+            let c = sub_u8(std.simd.u8x32.load(columns, g * 32), as_mask((p & keep) == want))
+            let q = std.simd.u8x32.load(t.pixels, y * TILE_PITCH + g * 32)
+            c.store(mut run, g * 32)
+            add_u8(c, as_mask((q & keep) == want)).store(mut columns, g * 32)
+        }
+        add_across(size, wide, vectors, mut run, mut sum)
+        for g in 0..vectors {
+            let at = y * 128 + g * 32
+            let n = std.simd.u8x32.load(sum, g * 32)
+            let found = std.simd.u8x32.load(t.found, at)
+            let left = std.simd.u8x32.load(t.left, at)
+            let mine = as_mask(found == want)
+            let high = mine & as_mask(n <= left)
+            went_high = went_high | high
+            went_low = went_low | (mine ^ high)
+            sub_u8(left, n & high).store(mut t.left, at)
+            (found | (one & high)).store(mut t.found, at)
+        }
+    }
+    Split { low: (went_low != zero).any(), high: (went_high != zero).any() }
+}
+
+/// `sum[x]` becomes the total of the `size` counts from `run[x]` on. Runs double, and
+/// the binary digits of `size` say which to use.
+@inline(always)
+priv fn add_across(size: u64, wide: u64, vectors: u64, mut run: [u8; 256], mut sum: [u8; 256]) {
+    let zero = std.simd.u8x32.splat(0)
+    for g in 0..vectors { std.simd.u8x32.load(run, g * 32).store(mut sum, g * 32) }
+    let from: u64 = 1
+    for level in 1..4 {
+        let half = 1u64 << (level - 1)
+        for g in 0..wide {
+            let far = if g * 32 + half + 32 <= 256 { std.simd.u8x32.load(run, g * 32 + half) } else { zero }
+            add_u8(std.simd.u8x32.load(run, g * 32), far).store(mut run, g * 32)
+        }
+        if (size >> level) & 1 == 1 {
+            for g in 0..vectors { add_u8(std.simd.u8x32.load(sum, g * 32), std.simd.u8x32.load(run, g * 32 + from)).store(mut sum, g * 32) }
+            from += half * 2
+        }
+    }
+}
+
+/// Finds all eight bits of a tile's windows.
+@inline(always)
+priv fn RankTile.solve(mut t: RankTile, size: u64, rows: u64, vectors: u64, wide: u64) {
+    let patterns = [0u8; 256]
+    let count: u64 = 1
+    for i in 0..8 {
+        let bit = 128u8 >> i.to_u8()
+        let next = [0u8; 256]
+        let more: u64 = 0
+        for k in 0..count {
+            let p = patterns[k]
+            let s = t.split(size, rows, vectors, wide, bit, p)
+            if s.low {
+                next[more & 255] = p
+                more += 1
+            }
+            if s.high {
+                next[more & 255] = p | bit
+                more += 1
+            }
+        }
+        patterns = next
+        count = std.num.min(more, 256)
+    }
+}
+
+priv fn RankTile.solve_any(mut t: RankTile, size: u64, rows: u64, vectors: u64, wide: u64) {
+    match size {
+        7 => t.solve(7, rows, vectors, wide)
+        9 => t.solve(9, rows, vectors, wide)
+        11 => t.solve(11, rows, vectors, wide)
+        13 => t.solve(13, rows, vectors, wide)
+        _ => t.solve(15, rows, vectors, wide)
+    }
+}
+
+/// One channel of `out.len()` pixels of a source row with its border, from virtual column `x` on.
+priv fn bordered(row: [u8], v: Windows, channel: u64, x: u64, mut out: [u8]) {
+    let half = v.lead() / v.px
+    let n = out.len()
+    let a = std.num.clamp(half.saturating_sub(x), 0, n)
+    let b = std.num.clamp((half + v.w).saturating_sub(x), a, n)
+    std.slice.fill(mut out[0..a], row[channel])
+    std.slice.fill(mut out[b..n], row[(v.w - 1) * v.px + channel])
+    if b == a { return }
+    let first = x + a - half
+    if v.px == 1 {
+        let _ = std.slice.copy_bytes(mut out[a..b], row[first..first + b - a])
+    } else {
+        pick_channel(row[first * 4..(first + b - a) * 4], channel & 3, mut out[a..b])
+    }
+}
+
+@inline
+priv fn pick_channel(pixels: [u8], channel: u64, mut out: [u8]) {
+    let n = out.len()
+    if pixels.len() < n * 4 || channel > 3 { return }
+    for i in 0..n { out[i] = pixels[i * 4 + channel] }
+}
+
+@inline
+priv fn place_channel(values: [u8], channel: u64, mut pixels: [u8]) {
+    let n = pixels.len() / 4
+    if values.len() < n || channel > 3 { return }
+    for i in 0..n { pixels[i * 4 + channel] = values[i] }
+}
+
+/// Rows `y0..` of any rank for windows of 7 to 15 pixels.
+priv fn bits_band(src: [u8], v: Windows, channels: u64, rank: u64, y0: u64, mut band: [u8]) {
+    let w = v.out_width()
+    let bytes = w * v.px
+    let total = band.len() / bytes
+    let t = RankTile {
+        pixels: std.Vec.zeroed_u8((TILE_ROWS + v.size) * TILE_PITCH), found: std.Vec.zeroed_u8(TILE_ROWS * 128),
+        left: std.Vec.zeroed_u8(TILE_ROWS * 128),
+    }
+    for channel in 0..v.px {
+        let wanted = if channels == 2 { channel % 3 == 0 } else { channel < channels }
+        let y: u64 = if wanted { 0 } else { total }
+        while y < total {
+            let rows = std.num.min(TILE_ROWS, total - y)
+            let x: u64 = 0
+            while x < w {
+                let n = std.num.min(TILE_COLUMNS, w - x)
+                let reach = n + v.size - 1
+                for i in 0..rows + v.size - 1 {
+                    let from = v.row(y0 + y + i) * v.stride
+                    bordered(src[from..from + v.w * v.px], v, channel, x, mut t.pixels[i * TILE_PITCH..i * TILE_PITCH + reach])
+                }
+                std.slice.fill(mut t.found[0..], 0)
+                std.slice.fill(mut t.left[0..], rank.to_u8())
+                t.solve_any(v.size, rows, (n + 31) / 32, (reach + 31) / 32)
+                for i in 0..rows {
+                    let to = ((y + i) * w + x) * v.px
+                    let found = t.found[i * 128..i * 128 + n]
+                    if v.px == 1 { let _ = std.slice.copy_bytes(mut band[to..to + n], found) }
+                    else { place_channel(found, channel, mut band[to..to + n * 4]) }
+                }
+                x += n
+            }
+            y += rows
+        }
+    }
+}

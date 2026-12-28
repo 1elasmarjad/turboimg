@@ -1,0 +1,227 @@
+/// Two-image channel operations (`Chops.c`): one byte in, one byte out, padding bytes included.
+///
+/// Every loop here is written per byte and left to LLVM, which turns it into 32-byte vectors. The
+/// arithmetic stays in 16 bits so that a vector holds 16 lanes instead of 8.
+namespace turboimg.ops
+
+/// Which operation a call runs. `_core/stats.py` passes the same numbers.
+pub const CHOP_LIGHTER: u32 = 0
+pub const CHOP_DARKER: u32 = 1
+pub const CHOP_DIFFERENCE: u32 = 2
+pub const CHOP_MULTIPLY: u32 = 3
+pub const CHOP_SCREEN: u32 = 4
+pub const CHOP_ADD: u32 = 5
+pub const CHOP_SUBTRACT: u32 = 6
+pub const CHOP_AND: u32 = 7
+pub const CHOP_OR: u32 = 8
+pub const CHOP_XOR: u32 = 9
+pub const CHOP_ADD_MODULO: u32 = 10
+pub const CHOP_SUBTRACT_MODULO: u32 = 11
+pub const CHOP_SOFT_LIGHT: u32 = 12
+pub const CHOP_HARD_LIGHT: u32 = 13
+pub const CHOP_OVERLAY: u32 = 14
+pub const CHOP_COUNT: u32 = 15
+
+/// Two rasters with the same row size and their own strides.
+@derive(Copy)
+pub struct Pair {
+    a_stride: u64
+    b_stride: u64
+    /// Bytes to work on in each row, which is also the output's stride.
+    row: u64
+    h: u64
+}
+
+/// `scale` and `offset` only matter to add and subtract.
+@derive(Copy)
+pub struct ChopArgs {
+    op: u32
+    scale: f32
+    offset: i32
+}
+
+/// The high half of a 16x16-bit product (`vpmulhuw`).
+@inline(always) @overflow(wrap)
+priv fn mulhi(a: u16, b: u16) -> u16 { ((a.to_u32() * b.to_u32()) >> 16).to_u16() }
+
+/// Exact `x / 255` for `x <= 65025`, the largest product of two bytes. Shifts and adds, because LLVM
+/// widens a 16-bit high multiply by a constant to 32 bits.
+@inline(always) @overflow(wrap)
+priv fn chop_div255(x: u16) -> u16 { (x + 1 + (x >> 8)) >> 8 }
+
+/// Exact `x / 127` for `x <= 32640`, the largest product a light op makes.
+@inline(always) @overflow(wrap)
+priv fn div127(x: u16) -> u16 {
+    let t = x + 1
+    (t + ((t + (x >> 7)) >> 7)) >> 7
+}
+
+@inline(always) @overflow(wrap)
+priv fn multiply(a: u16, b: u16) -> u8 { chop_div255(a * b).to_u8() }
+
+@inline(always) @overflow(wrap)
+priv fn screen(a: u16, b: u16) -> u8 { (255 - chop_div255((255 - a) * (255 - b))).to_u8() }
+
+@inline(always) @overflow(wrap)
+priv fn soft(a: u16, b: u16) -> u8 {
+    (mulhi(a * b, 255 - a) + chop_div255(a * (255 - chop_div255((255 - a) * (255 - b))))).to_u8()
+}
+
+/// Hard light when `key` is the second image, overlay when it is the first.
+@inline(always) @overflow(wrap)
+priv fn light(key: u16, other: u16) -> u8 {
+    let low = key < 128
+    let x: u16 = if low { key } else { 255 - key }
+    let y: u16 = if low { other } else { 255 - other }
+    let q = div127(x * y)
+    (if low { q } else { 255 - q }).to_u8()
+}
+
+@inline(always)
+priv fn zip_bytes(mut d: [u8], a: [u8], b: [u8], f: (u8, u8) -> u8) {
+    let n = std.num.min(d.len(), std.num.min(a.len(), b.len()))
+    for i in 0..n { d[i] = f(a[i], b[i]) }
+}
+
+@inline(always)
+priv fn zip_vectors(mut d: [u8], a: [u8], b: [u8], v: (simd<u8, 32>, simd<u8, 32>) -> simd<u8, 32>, f: (u8, u8) -> u8) {
+    let n = std.num.min(d.len(), std.num.min(a.len(), b.len()))
+    let i: u64 = 0
+    while i + 32 <= n {
+        v(std.simd.u8x32.load(a, i), std.simd.u8x32.load(b, i)).store(mut d, i)
+        i += 32
+    }
+    while i < n {
+        d[i] = f(a[i], b[i])
+        i += 1
+    }
+}
+
+/// Clips `v` to 0..255 and truncates; NaN is 0. After `floor`, adding 2^23 leaves the integer in the low
+/// mantissa bits. `v.to_u8()` gives the same bytes, but its NaN and range checks run one lane at a time.
+@inline(always)
+pub fn trunc_byte(v: f32) -> u8 {
+    let c: f32 = if v > 0.0 { if v < 255.0 { v } else { 255.0 } } else { 0.0 }
+    (c.floor() + 8388608.0).to_bits().to_u8()
+}
+
+/// `(int)(x / scale + offset)` clipped to a byte. C turns anything past an int into `INT_MIN`, so a
+/// sum that large comes out as 0 rather than 255.
+@inline(always)
+priv fn scaled(x: i32, scale: f32, offset: f32) -> u8 {
+    let v = x.to_f32() / scale + offset
+    trunc_byte(if v < 2147483648.0 { v } else { 0.0 })
+}
+
+@inline(never)
+priv fn add_scaled_run(mut d: [u8], a: [u8], b: [u8], scale: f32, offset: f32) {
+    zip_bytes(mut d, a, b, { x, y => scaled(x.to_i32().wrapping_add(y.to_i32()), scale, offset) })
+}
+
+@inline(never)
+priv fn subtract_scaled_run(mut d: [u8], a: [u8], b: [u8], scale: f32, offset: f32) {
+    zip_bytes(mut d, a, b, { x, y => scaled(x.to_i32().wrapping_sub(y.to_i32()), scale, offset) })
+}
+
+/// `a + b + offset` or `a - b + offset`, clipped. `offset` is already limited to +-1024.
+@inline(never)
+priv fn add_run(mut d: [u8], a: [u8], b: [u8], offset: i16) {
+    zip_bytes(mut d, a, b, { x, y => chop_clip(x.to_i16().wrapping_add(y.to_i16()).wrapping_add(offset)) })
+}
+
+@inline(never)
+priv fn subtract_run(mut d: [u8], a: [u8], b: [u8], offset: i16) {
+    zip_bytes(mut d, a, b, { x, y => chop_clip(x.to_i16().wrapping_sub(y.to_i16()).wrapping_add(offset)) })
+}
+
+@inline(always)
+priv fn chop_clip(v: i16) -> u8 { (if v < 0 { 0 } else if v > 255 { 255 } else { v }).to_u8() }
+
+@inline(never)
+priv fn multiply_run(mut d: [u8], a: [u8], b: [u8]) {
+    zip_bytes(mut d, a, b, { x, y => multiply(x.to_u16(), y.to_u16()) })
+}
+
+@inline(never)
+priv fn screen_run(mut d: [u8], a: [u8], b: [u8]) {
+    zip_bytes(mut d, a, b, { x, y => screen(x.to_u16(), y.to_u16()) })
+}
+
+@inline(never)
+priv fn soft_run(mut d: [u8], a: [u8], b: [u8]) {
+    zip_bytes(mut d, a, b, { x, y => soft(x.to_u16(), y.to_u16()) })
+}
+
+@inline(never)
+priv fn light_run(mut d: [u8], key: [u8], other: [u8]) {
+    zip_bytes(mut d, key, other, { x, y => light(x.to_u16(), y.to_u16()) })
+}
+
+@inline(never)
+priv fn simple_run(op: u32, mut d: [u8], a: [u8], b: [u8]) {
+    let zero = std.simd.u8x32.splat(0)
+    match op {
+        CHOP_LIGHTER => zip_vectors(mut d, a, b, { x, y => x.max(y) }, { x, y => std.num.max(x, y) })
+        CHOP_DARKER => zip_vectors(mut d, a, b, { x, y => x.min(y) }, { x, y => std.num.min(x, y) })
+        CHOP_DIFFERENCE => zip_vectors(mut d, a, b, { x, y => x.sat_sub(y) | y.sat_sub(x) }, { x, y => if x > y { x - y } else { y - x } })
+        CHOP_ADD => zip_vectors(mut d, a, b, { x, y => x.sat_add(y) }, { x, y => chop_clip(x.to_i16() + y.to_i16()) })
+        CHOP_SUBTRACT => zip_vectors(mut d, a, b, { x, y => x.sat_sub(y) }, { x, y => chop_clip(x.to_i16() - y.to_i16()) })
+        CHOP_AND => zip_vectors(mut d, a, b, { x, y => ((x != zero) & (y != zero)).select_u8(255, 0) }, { x, y => if x != 0 && y != 0 { 255 } else { 0 } })
+        CHOP_OR => zip_vectors(mut d, a, b, { x, y => ((x | y) != zero).select_u8(255, 0) }, { x, y => if (x | y) != 0 { 255 } else { 0 } })
+        CHOP_XOR => zip_vectors(mut d, a, b, { x, y => ((x != zero) ^ (y != zero)).select_u8(255, 0) }, { x, y => if (x != 0) != (y != 0) { 255 } else { 0 } })
+        CHOP_ADD_MODULO => zip_vectors(mut d, a, b, { x, y => x.wrapping_add(y) }, { x, y => x.wrapping_add(y) })
+        _ => zip_vectors(mut d, a, b, { x, y => x.wrapping_sub(y) }, { x, y => x.wrapping_sub(y) })
+    }
+}
+
+/// One run of bytes: a row, or many when nothing separates them.
+priv fn chop_run(c: ChopArgs, mut d: [u8], a: [u8], b: [u8]) {
+    if c.op == CHOP_ADD || c.op == CHOP_SUBTRACT {
+        if c.scale != 1.0 || c.offset > 1024 || c.offset < -1024 {
+            // Large offsets go through f32 too: C adds them there, and they round.
+            if c.op == CHOP_ADD { add_scaled_run(mut d, a, b, c.scale, c.offset.to_f32()) } else { subtract_scaled_run(mut d, a, b, c.scale, c.offset.to_f32()) }
+            return
+        }
+        if c.offset != 0 {
+            if c.op == CHOP_ADD { add_run(mut d, a, b, c.offset.to_i16()) } else { subtract_run(mut d, a, b, c.offset.to_i16()) }
+            return
+        }
+    }
+    match c.op {
+        CHOP_MULTIPLY => multiply_run(mut d, a, b)
+        CHOP_SCREEN => screen_run(mut d, a, b)
+        CHOP_SOFT_LIGHT => soft_run(mut d, a, b)
+        CHOP_HARD_LIGHT => light_run(mut d, b, a)
+        CHOP_OVERLAY => light_run(mut d, a, b)
+        _ => simple_run(c.op, mut d, a, b)
+    }
+}
+
+/// How many copies' worth of time a byte takes, for `turboimg.par`.
+priv fn chop_cost(c: ChopArgs) -> u64 {
+    match c.op {
+        CHOP_ADD | CHOP_SUBTRACT => if c.scale == 1.0 { 2 } else { 8 }
+        CHOP_MULTIPLY | CHOP_SCREEN | CHOP_SOFT_LIGHT | CHOP_HARD_LIGHT | CHOP_OVERLAY => 4
+        _ => 1
+    }
+}
+
+/// Runs one operation over two images. The caller has checked that every row is inside its slice.
+pub fn chop(c: ChopArgs, p: Pair, a: [u8], b: [u8], mut dst: [u8]) needs { std.tasks.Tasks } {
+    if p.row == 0 || p.h == 0 { return }
+    let packed = p.a_stride == p.row && p.b_stride == p.row
+    let step = turboimg.par.chunk_bytes(p.row, p.h, chop_cost(c), std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst[0..p.row * p.h], step) { i, mut band =>
+        let from = i * step
+        if packed {
+            chop_run(c, mut band, a[from..from + band.len()], b[from..from + band.len()])
+        } else {
+            let y = from / p.row
+            for k in 0..band.len() / p.row {
+                let ao = (y + k) * p.a_stride
+                let bo = (y + k) * p.b_stride
+                chop_run(c, mut band[k * p.row..(k + 1) * p.row], a[ao..ao + p.row], b[bo..bo + p.row])
+            }
+        }
+    }
+}

@@ -1,0 +1,80 @@
+/// Sorting networks for 3x3 and 5x5 windows whose columns are already sorted, made by merging the columns.
+/// Generated, then checked on every input of zeros and ones. `v[i * size + j]` is the `i`-th value of
+/// column `j`.
+namespace turboimg.ops
+
+@inline(always)
+priv fn sorted3<T: std.Copy + Lanes>(v: [T; 9]) -> [T; 9] {
+    let n0 = lo(v[3], v[7]); let n1 = hi(v[3], v[7]); let n2 = lo(n0, v[1]); let n3 = hi(n0, v[1])
+    let n4 = lo(v[0], v[4]); let n5 = hi(v[0], v[4]); let n6 = lo(v[6], n5); let n7 = hi(v[6], n5)
+    let n8 = lo(n4, n2); let n9 = hi(n4, n2); let n10 = lo(n6, n3); let n11 = hi(n6, n3); let n12 = lo(n7, n1)
+    let n13 = hi(n7, n1); let n14 = lo(v[5], n10); let n15 = hi(v[5], n10); let n16 = lo(n14, n8)
+    let n17 = hi(n14, n8); let n18 = lo(n15, n12); let n19 = hi(n15, n12); let n20 = lo(v[2], n13)
+    let n21 = hi(v[2], n13); let n22 = lo(n20, n9); let n23 = hi(n20, n9); let n24 = lo(v[8], n11)
+    let n25 = hi(v[8], n11); let n26 = lo(n24, n23); let n27 = hi(n24, n23); let n28 = lo(n25, n21)
+    let n29 = hi(n25, n21); let n30 = lo(n22, n16); let n31 = hi(n22, n16); let n32 = lo(n26, n17)
+    let n33 = hi(n26, n17); let n34 = lo(n27, n18); let n35 = hi(n27, n18); let n36 = lo(n28, n19)
+    let n37 = hi(n28, n19)
+    [n30, n31, n32, n33, n34, n35, n36, n37, n29]
+}
+
+@inline(always)
+priv fn sorted5<T: std.Copy + Lanes>(v: [T; 25]) -> [T; 25] {
+    let n0 = lo(v[5], v[21]); let n1 = hi(v[5], v[21]); let n2 = lo(n0, v[1]); let n3 = hi(n0, v[1])
+    let n4 = lo(v[15], v[11]); let n5 = hi(v[15], v[11]); let n6 = lo(n4, n3); let n7 = hi(n4, n3)
+    let n8 = lo(n5, n1); let n9 = hi(n5, n1); let n10 = lo(v[10], v[6]); let n11 = hi(v[10], v[6])
+    let n12 = lo(v[0], v[16]); let n13 = hi(v[0], v[16]); let n14 = lo(v[20], n13); let n15 = hi(v[20], n13)
+    let n16 = lo(n12, n10); let n17 = hi(n12, n10); let n18 = lo(n14, n11); let n19 = hi(n14, n11)
+    let n20 = lo(n16, n2); let n21 = hi(n16, n2); let n22 = lo(n17, n6); let n23 = hi(n17, n6); let n24 = lo(n18, n7)
+    let n25 = hi(n18, n7); let n26 = lo(n19, n8); let n27 = hi(n19, n8); let n28 = lo(n15, n9); let n29 = hi(n15, n9)
+    let n30 = lo(v[7], v[23]); let n31 = hi(v[7], v[23]); let n32 = lo(n30, v[3]); let n33 = hi(n30, v[3])
+    let n34 = lo(v[17], v[13]); let n35 = hi(v[17], v[13]); let n36 = lo(n34, n33); let n37 = hi(n34, n33)
+    let n38 = lo(n35, n31); let n39 = hi(n35, n31); let n40 = lo(v[12], v[8]); let n41 = hi(v[12], v[8])
+    let n42 = lo(v[2], v[18]); let n43 = hi(v[2], v[18]); let n44 = lo(v[22], n43); let n45 = hi(v[22], n43)
+    let n46 = lo(n42, n40); let n47 = hi(n42, n40); let n48 = lo(n44, n41); let n49 = hi(n44, n41)
+    let n50 = lo(n46, n32); let n51 = hi(n46, n32); let n52 = lo(n47, n36); let n53 = hi(n47, n36)
+    let n54 = lo(n48, n37); let n55 = hi(n48, n37); let n56 = lo(n49, n38); let n57 = hi(n49, n38)
+    let n58 = lo(n45, n39); let n59 = hi(n45, n39); let n60 = lo(v[9], n24); let n61 = hi(v[9], n24)
+    let n62 = lo(n60, n20); let n63 = hi(n60, n20); let n64 = lo(n61, n28); let n65 = hi(n61, n28)
+    let n66 = lo(v[19], n26); let n67 = hi(v[19], n26); let n68 = lo(n66, n22); let n69 = hi(n66, n22)
+    let n70 = lo(n68, n63); let n71 = hi(n68, n63); let n72 = lo(n69, n64); let n73 = hi(n69, n64)
+    let n74 = lo(n67, n65); let n75 = hi(n67, n65); let n76 = lo(v[14], n25); let n77 = hi(v[14], n25)
+    let n78 = lo(n76, n21); let n79 = hi(n76, n21); let n80 = lo(n77, n29); let n81 = hi(n77, n29)
+    let n82 = lo(v[4], n23); let n83 = hi(v[4], n23); let n84 = lo(v[24], n27); let n85 = hi(v[24], n27)
+    let n86 = lo(n84, n83); let n87 = hi(n84, n83); let n88 = lo(n82, n78); let n89 = hi(n82, n78)
+    let n90 = lo(n86, n79); let n91 = hi(n86, n79); let n92 = lo(n87, n80); let n93 = hi(n87, n80)
+    let n94 = lo(n85, n81); let n95 = hi(n85, n81); let n96 = lo(n88, n62); let n97 = hi(n88, n62)
+    let n98 = lo(n89, n70); let n99 = hi(n89, n70); let n100 = lo(n90, n71); let n101 = hi(n90, n71)
+    let n102 = lo(n91, n72); let n103 = hi(n91, n72); let n104 = lo(n92, n73); let n105 = hi(n92, n73)
+    let n106 = lo(n93, n74); let n107 = hi(n93, n74); let n108 = lo(n94, n75); let n109 = hi(n94, n75)
+    let n110 = lo(n52, n104); let n111 = hi(n52, n104); let n112 = lo(n110, n96); let n113 = hi(n110, n96)
+    let n114 = lo(n56, n108); let n115 = hi(n56, n108); let n116 = lo(n114, n100); let n117 = hi(n114, n100)
+    let n118 = lo(n116, n113); let n119 = hi(n116, n113); let n120 = lo(n117, n111); let n121 = hi(n117, n111)
+    let n122 = lo(n54, n106); let n123 = hi(n54, n106); let n124 = lo(n122, n98); let n125 = hi(n122, n98)
+    let n126 = lo(n50, n102); let n127 = hi(n50, n102); let n128 = lo(n58, n95); let n129 = hi(n58, n95)
+    let n130 = lo(n128, n127); let n131 = hi(n128, n127); let n132 = lo(n126, n124); let n133 = hi(n126, n124)
+    let n134 = lo(n130, n125); let n135 = hi(n130, n125); let n136 = lo(n131, n123); let n137 = hi(n131, n123)
+    let n138 = lo(n132, n112); let n139 = hi(n132, n112); let n140 = lo(n133, n118); let n141 = hi(n133, n118)
+    let n142 = lo(n134, n119); let n143 = hi(n134, n119); let n144 = lo(n135, n120); let n145 = hi(n135, n120)
+    let n146 = lo(n136, n121); let n147 = hi(n136, n121); let n148 = lo(n137, n115); let n149 = hi(n137, n115)
+    let n150 = lo(n53, n105); let n151 = hi(n53, n105); let n152 = lo(n150, n97); let n153 = hi(n150, n97)
+    let n154 = lo(n57, n109); let n155 = hi(n57, n109); let n156 = lo(n154, n101); let n157 = hi(n154, n101)
+    let n158 = lo(n156, n153); let n159 = hi(n156, n153); let n160 = lo(n157, n151); let n161 = hi(n157, n151)
+    let n162 = lo(n55, n107); let n163 = hi(n55, n107); let n164 = lo(n162, n99); let n165 = hi(n162, n99)
+    let n166 = lo(n51, n103); let n167 = hi(n51, n103); let n168 = lo(n59, n167); let n169 = hi(n59, n167)
+    let n170 = lo(n166, n164); let n171 = hi(n166, n164); let n172 = lo(n168, n165); let n173 = hi(n168, n165)
+    let n174 = lo(n169, n163); let n175 = hi(n169, n163); let n176 = lo(n170, n152); let n177 = hi(n170, n152)
+    let n178 = lo(n171, n158); let n179 = hi(n171, n158); let n180 = lo(n172, n159); let n181 = hi(n172, n159)
+    let n182 = lo(n173, n160); let n183 = hi(n173, n160); let n184 = lo(n174, n161); let n185 = hi(n174, n161)
+    let n186 = lo(n175, n155); let n187 = hi(n175, n155); let n188 = lo(n176, n139); let n189 = hi(n176, n139)
+    let n190 = lo(n177, n140); let n191 = hi(n177, n140); let n192 = lo(n178, n141); let n193 = hi(n178, n141)
+    let n194 = lo(n179, n142); let n195 = hi(n179, n142); let n196 = lo(n180, n143); let n197 = hi(n180, n143)
+    let n198 = lo(n181, n144); let n199 = hi(n181, n144); let n200 = lo(n182, n145); let n201 = hi(n182, n145)
+    let n202 = lo(n183, n146); let n203 = hi(n183, n146); let n204 = lo(n184, n147); let n205 = hi(n184, n147)
+    let n206 = lo(n185, n148); let n207 = hi(n185, n148); let n208 = lo(n186, n149); let n209 = hi(n186, n149)
+    let n210 = lo(n187, n129); let n211 = hi(n187, n129)
+    [
+        n138, n188, n189, n190, n191, n192, n193, n194, n195, n196, n197, n198, n199,
+        n200, n201, n202, n203, n204, n205, n206, n207, n208, n209, n210, n211,
+    ]
+}

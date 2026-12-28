@@ -1,0 +1,140 @@
+/// Generated images: the Mandelbrot set and the two gradients (`Effects.c`, `Fill.c`), bit for bit.
+namespace turboimg.ops
+
+/// `x0 + x * dx` is the real part of column `x`; the same for rows.
+@derive(Copy)
+pub struct Plane {
+    x0: f64
+    y0: f64
+    dx: f64
+    dy: f64
+    quality: i32
+}
+
+@inline(always)
+priv fn f64s(v: f64) -> simd<f64, 4> { std.simd.f64x4.splat(v) }
+
+/// Lanes that surely never escape: the main cardioid and the disc left of it. A point inside either is
+/// drawn to an attracting cycle, so rounding can't push it out; the margin keeps clear of the edge.
+@inline(always)
+priv fn trapped(cr: simd<f64, 4>, ci: simd<f64, 4>) -> simd<bool, 4> {
+    let y2 = ci * ci
+    let p = cr - f64s(0.25)
+    let q = p * p + y2
+    let r = cr + f64s(1.0)
+    (q * (q + p) < y2 * f64s(0.25) - f64s(0.000000001)) | (r * r + y2 < f64s(0.062499999))
+}
+
+/// Four lanes mid-flight. Updates run in the order Pillow writes them, so every rounding matches.
+@derive(Copy)
+priv struct Orbit {
+    cr: simd<f64, 4>
+    x: simd<f64, 4>
+    y: simd<f64, 4>
+    x2: simd<f64, 4>
+    y2: simd<f64, 4>
+    /// Steps survived, as floats so that no lane has to change type.
+    n: simd<f64, 4>
+    /// 1 until the lane escapes, then 0. A mask would have to be packed and unpacked on every step.
+    live: simd<f64, 4>
+}
+
+@inline(always)
+priv fn escape_start(cr: simd<f64, 4>, ci: simd<f64, 4>, steps: f64) -> Orbit {
+    let zero = f64s(0.0)
+    let stuck = trapped(cr, ci)
+    Orbit { cr, x: zero, y: zero, x2: zero, y2: zero, n: std.simd.f64x4.select(stuck, f64s(steps), zero), live: std.simd.f64x4.select(stuck, zero, f64s(1.0)) }
+}
+
+@inline(always)
+priv fn escape_step(o: Orbit, ci: simd<f64, 4>) -> Orbit {
+    let y = (o.x + o.x) * o.y + ci
+    let x = o.x2 - o.y2 + o.cr
+    let x2 = x * x
+    let y2 = y * y
+    let live = std.simd.f64x4.select(x2 + y2 > f64s(100.0), f64s(0.0), o.live)
+    Orbit { cr: o.cr, x, y, x2, y2, n: o.n + live, live }
+}
+
+@inline(always)
+priv fn columns4(p: Plane, x: u64) -> simd<f64, 4> {
+    std.simd.f64x4.from_array([
+        x.to_f64() * p.dx + p.x0, (x + 1).to_f64() * p.dx + p.x0,
+        (x + 2).to_f64() * p.dx + p.x0, (x + 3).to_f64() * p.dx + p.x0,
+    ])
+}
+
+/// Sixteen pixels at once: one step waits on the last for about 16 cycles, long enough to start the
+/// other three vectors.
+@inline(never)
+priv fn escape16(p: Plane, x: u64, ci: f64, mut out: [u8; 16]) {
+    let steps = p.quality.to_f64() + 1.0
+    let im = f64s(ci)
+    let a = escape_start(columns4(p, x + 0), im, steps)
+    let b = escape_start(columns4(p, x + 4), im, steps)
+    let c = escape_start(columns4(p, x + 8), im, steps)
+    let d = escape_start(columns4(p, x + 12), im, steps)
+    let left = p.quality.to_i64() + 1
+    while left > 0 && ((a.live + b.live) + (c.live + d.live) > f64s(0.0)).any() {
+        a = escape_step(a, im)
+        b = escape_step(b, im)
+        c = escape_step(c, im)
+        d = escape_step(d, im)
+        left -= 1
+    }
+    let q = f64s(p.quality.to_f64())
+    let v = [escape_value(a.n, q), escape_value(b.n, q), escape_value(c.n, q), escape_value(d.n, q)]
+    for i in 0..16 { out[i] = v[i / 4][i % 4].to_u8() }
+}
+
+/// `k * 255 / quality` for the step `k = n + 1` that escaped, or 0. The low byte of each lane is the
+/// answer: adding 2^52 rounds to an integer in the low bits, and just under a half taken off first makes
+/// that a floor (the quotient is never closer than `1 / quality` to the next integer). Past 255 it wraps,
+/// as it does in C.
+@inline(always)
+priv fn escape_value(n: simd<f64, 4>, q: simd<f64, 4>) -> [u64; 4] {
+    let k = n + f64s(1.0)
+    let v = std.simd.f64x4.select(k > q + f64s(1.0), f64s(0.0), (k * f64s(255.0)).div(q) - f64s(0.4999999999))
+    let a = (v + f64s(4503599627370496.0)).to_array()
+    [a[0].to_bits(), a[1].to_bits(), a[2].to_bits(), a[3].to_bits()]
+}
+
+/// `quality` is at least 2. Coordinates that are NaN or infinite come out as they do in C.
+pub fn mandelbrot(p: Plane, w: u64, h: u64, mut dst: [u8]) needs { std.tasks.Tasks } {
+    let cost = std.num.min(p.quality.to_u64(), 1000) + 32
+    let step = turboimg.par.chunk_bytes(w, h, cost, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst[0..w * h], step) { i, mut band =>
+        let y0 = i * step / w
+        let px: [u8; 16] = [0; 16]
+        for k in 0..band.len() / w {
+            let ci = (y0 + k).to_f64() * p.dy + p.y0
+            let x: u64 = 0
+            while x < w {
+                escape16(p, x, ci, mut px)
+                let n = std.num.min(w - x, 16)
+                for j in 0..n { band[k * w + x + j] = px[j] }
+                x += 16
+            }
+        }
+    }
+}
+
+pub const GRADIENT_SIDE: u64 = 256
+
+/// Fills a 256x256 image: `y` on every pixel of row `y`, or the distance from the middle times
+/// `sqrt(2)`, cut at 255. `kind` is 0 for bytes, 1 for i32 and 2 for f32.
+pub fn gradient(radial: bool, kind: u32, mut dst: [u8]) {
+    let px: u64 = if kind == 0 { 1 } else { 4 }
+    for y in 0..GRADIENT_SIDE {
+        for x in 0..GRADIENT_SIDE {
+            let v = y.to_u32()
+            if radial {
+                let dx = x.to_i32() - 128
+                let dy = y.to_i32() - 128
+                v = std.num.min(((dx * dx + dy * dy).to_f64() * 2.0).sqrt().to_u32(), 255)
+            }
+            let at = (y * GRADIENT_SIDE + x) * px
+            if kind == 0 { dst[at] = v.to_u8() } else { put32(mut dst, at, if kind == 1 { v } else { v.to_f32().to_bits() }) }
+        }
+    }
+}
