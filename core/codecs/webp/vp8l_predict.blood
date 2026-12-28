@@ -1,0 +1,159 @@
+/// WebP's lossless format: adding the predicted colour back to each pixel.
+///
+/// A pixel's prediction comes from its left, top, top-left and top-right neighbours. In the last column
+/// "top-right" is the first pixel of the same row, which is simply the next one in memory.
+namespace turboimg.webp
+
+priv const VP8L_BLACK: u32 = 0xff00_0000
+
+@inline(always)
+@overflow(wrap)
+pub fn vp8l_add(a: u32, b: u32) -> u32 {
+    (((a & 0xff00_ff00) + (b & 0xff00_ff00)) & 0xff00_ff00) | (((a & 0x00ff_00ff) + (b & 0x00ff_00ff)) & 0x00ff_00ff)
+}
+
+/// The average of each byte, rounded down.
+@inline(always)
+@overflow(wrap)
+pub fn vp8l_avg(a: u32, b: u32) -> u32 { (a & b) + (((a ^ b) & 0xfefe_fefe) >> 1) }
+
+@inline(always)
+@overflow(wrap)
+priv fn vp8l_avg8(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> { (a & b) + (((a ^ b) & std.simd.u32x8.splat(0xfefe_fefe)) >> 1u32) }
+
+@inline(always)
+priv fn vp8l_add8(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> { wl_to_px(wl_from_px(a).wrapping_add(wl_from_px(b))) }
+
+/// `sum(|l - c|) - sum(|t - c|) <= 0` picks the top pixel, else the left one.
+@inline(always)
+@overflow(wrap)
+priv fn vp8l_select(l: u32, t: u32, c: u32) -> u32 {
+    let d: i32 = 0
+    for k in 0..4u32 {
+        let s = k * 8
+        let cc = ((c >> s) & 255).to_i32()
+        d += (((l >> s) & 255).to_i32() - cc).abs() - (((t >> s) & 255).to_i32() - cc).abs()
+    }
+    if d <= 0 { t } else { l }
+}
+
+/// Predictions that need no left pixel, eight pixels at a time.
+@inline(always)
+@overflow(wrap)
+priv fn vp8l_from_top(mode: u32, mut px: [u32], at: u64, n: u64, w: u64) {
+    let k: u64 = 0
+    // Eight pixels must not reach the ones they are predicted from.
+    if w > 8 {
+        while k + 8 <= n {
+            let i = at + k
+            let v = match mode {
+                2 => std.simd.u32x8.load_slice(px, i - w),
+                3 => std.simd.u32x8.load_slice(px, i - w + 1),
+                4 => std.simd.u32x8.load_slice(px, i - w - 1),
+                8 => vp8l_avg8(std.simd.u32x8.load_slice(px, i - w - 1), std.simd.u32x8.load_slice(px, i - w)),
+                9 => vp8l_avg8(std.simd.u32x8.load_slice(px, i - w), std.simd.u32x8.load_slice(px, i - w + 1)),
+                _ => std.simd.u32x8.splat(VP8L_BLACK),
+            }
+            std.simd.u32x8.store_slice(vp8l_add8(std.simd.u32x8.load_slice(px, i), v), mut px, i)
+            k += 8
+        }
+    }
+    while k < n {
+        let i = at + k
+        let v = match mode {
+            2 => px[i - w],
+            3 => px[i - w + 1],
+            4 => px[i - w - 1],
+            8 => vp8l_avg(px[i - w - 1], px[i - w]),
+            9 => vp8l_avg(px[i - w], px[i - w + 1]),
+            _ => VP8L_BLACK,
+        }
+        px[i] = vp8l_add(px[i], v)
+        k += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vp8l_from_left(mode: u32, mut px: [u32], at: u64, n: u64, w: u64) {
+    if n == 0 { return }
+    let left = px[at - 1]
+    let c = px[at - w - 1]
+    for i in at..at + n {
+        let t = px[i - w]
+        let v = match mode {
+            1 => left,
+            5 => vp8l_avg(vp8l_avg(left, px[i - w + 1]), t),
+            6 => vp8l_avg(left, c),
+            7 => vp8l_avg(left, t),
+            10 => vp8l_avg(vp8l_avg(left, c), vp8l_avg(t, px[i - w + 1])),
+            _ => vp8l_select(left, t, c),
+        }
+        left = vp8l_add(px[i], v)
+        px[i] = left
+        c = t
+    }
+}
+
+/// `left + top - corner` and `avg + (avg - corner) / 2`, clamped. At most one of the two saturating
+/// steps does anything in each byte, so together they clamp exactly.
+@inline(always)
+@overflow(wrap)
+priv fn vp8l_clamped(half: bool, mut px: [u32], at: u64, n: u64, w: u64) {
+    if n == 0 { return }
+    let left = wl_one(px[at - 1])
+    let c = wl_one(px[at - w - 1])
+    for i in at..at + n {
+        let t = wl_one(px[i - w])
+        let v = if half {
+            let a = wl_one(vp8l_avg(wl_first(left), wl_first(t)))
+            let low7 = std.simd.u8x16.splat(0x7f)
+            let up = (a.sat_sub(c) >> 1u8) & low7
+            let down = (c.sat_sub(a) >> 1u8) & low7
+            a.sat_add(up).sat_sub(down)
+        } else { left.sat_add(t.sat_sub(c)).sat_sub(c.sat_sub(t)) }
+        left = v.wrapping_add(wl_one(px[i]))
+        px[i] = wl_first(left)
+        c = t
+    }
+}
+
+@inline(never)
+priv fn vp8l_predict_run(mode: u32, mut px: [u32], at: u64, n: u64, w: u64) {
+    match mode {
+        1 => vp8l_from_left(1, mut px, at, n, w),
+        2 => vp8l_from_top(2, mut px, at, n, w),
+        3 => vp8l_from_top(3, mut px, at, n, w),
+        4 => vp8l_from_top(4, mut px, at, n, w),
+        5 => vp8l_from_left(5, mut px, at, n, w),
+        6 => vp8l_from_left(6, mut px, at, n, w),
+        7 => vp8l_from_left(7, mut px, at, n, w),
+        8 => vp8l_from_top(8, mut px, at, n, w),
+        9 => vp8l_from_top(9, mut px, at, n, w),
+        10 => vp8l_from_left(10, mut px, at, n, w),
+        11 => vp8l_from_left(11, mut px, at, n, w),
+        12 => vp8l_clamped(false, mut px, at, n, w),
+        13 => vp8l_clamped(true, mut px, at, n, w),
+        _ => vp8l_from_top(0, mut px, at, n, w),
+    }
+}
+
+/// Undoes prediction over a whole image. `modes` holds one pixel per tile, its green the predictor.
+@overflow(wrap)
+pub fn vp8l_unpredict(mut px: [u32], w: u64, h: u64, modes: [u32], bits: u64) {
+    px[0] = vp8l_add(px[0], VP8L_BLACK)
+    for x in 1..w { px[x] = vp8l_add(px[x], px[x - 1]) }
+    let tile = 1u64 << bits
+    let across = (w + tile - 1) >> bits
+    for y in 1..h {
+        let row = y * w
+        px[row] = vp8l_add(px[row], px[row - w])
+        let line = (y >> bits) * across
+        let x: u64 = 1
+        while x < w {
+            let end = std.num.min(((x >> bits) + 1) << bits, w)
+            vp8l_predict_run((modes[line + (x >> bits)] >> 8) & 15, mut px, row + x, end - x, w)
+            x = end
+        }
+    }
+}
