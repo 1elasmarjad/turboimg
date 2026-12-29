@@ -29,6 +29,23 @@ pub fn ti_resample(
     if ok { turboimg.OK } else { turboimg.BAD_ARG }
 }
 
+/// Scales by picking the nearest pixels, of 1, 2 or 4 bytes. `map` holds four doubles: how far the source
+/// moves per output pixel and where it starts, across and down.
+@export("ti_nearest")
+pub fn ti_nearest(src: [u8], w: u64, h: u64, px: u64, map: [u8], mut dst: [u8], out_w: u64, out_h: u64) -> i32 {
+    if (px != 1 && px != 2 && px != 4) || map.len() != 32 || w > MOST || h > MOST || out_w > MOST || out_h > MOST { return turboimg.BAD_ARG }
+    if src.len() < w * px * h || dst.len() < out_w * px * out_h { return turboimg.BAD_ARG }
+    if out_w == 0 || out_h == 0 { return turboimg.OK }
+    let m = [0.0f64; 4]
+    for i in 0..4 { m[i] = std.f64.from_bits(std.bytes.load_u64_le(map, i * 8)) }
+    let t = turboimg.geo.Warp {
+        method: 0, a: [m[0], 0.0, m[1], 0.0, m[2], m[3], 0.0, 0.0], w, h, px, kind: turboimg.geo.BYTES, keep: 0, gray: false,
+        fill: true, fresh: true, x0: 0, y0: 0, x1: out_w, y1: out_h, pitch: out_w * px,
+    }
+    provide { std.tasks.PoolTasks } { turboimg.geo.nearest_scale(src, t, mut dst) }
+    turboimg.OK
+}
+
 /// Shrinks a box of the image by whole factors. `kind` as in [[ti_resample]], without the 16-bit ones.
 @export("ti_reduce")
 pub fn ti_reduce(

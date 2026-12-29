@@ -12,6 +12,7 @@ from .image import FLOAT32, I16, INT32, ImagingCore
 from .native import check, lib
 
 _floats = Struct("4f")
+_map = Struct("<4d").pack
 _INT_MAX = 2**31 - 1
 _NEAREST = 0
 # filter -> how far it reaches, for Pillow's own size limit
@@ -59,6 +60,10 @@ def _items(v, n: int, position: int):
 
 def _box(box) -> tuple[float, ...]:
     """The box as C floats."""
+    try:
+        return _floats.unpack(_floats.pack(*box))
+    except Exception:  # noqa: BLE001  the slow way finds the right words, or an answer after all
+        pass
     values = array("d", list(_items(box, 4, 3)))
     try:
         return _floats.unpack(_floats.pack(*values))
@@ -67,8 +72,9 @@ def _box(box) -> tuple[float, ...]:
 
 
 def resize(self, size, resample=_NEAREST, box=None):
-    xsize, ysize = map(index, _items(size, 2, 1))
-    x0, y0, x1, y1 = (0.0, 0.0, *map(float, self.size)) if box is None else _box(box)
+    xsize, ysize = size if type(size) is tuple and len(size) == 2 else _items(size, 2, 1)
+    xsize, ysize = index(xsize), index(ysize)
+    x0, y0, x1, y1 = (0.0, 0.0, float(self.xsize), float(self.ysize)) if box is None else _box(box)
     resample = index(resample)
     if xsize < 1 or ysize < 1:
         raise ValueError("height and width must be > 0")
@@ -78,15 +84,14 @@ def resize(self, size, resample=_NEAREST, box=None):
         raise ValueError("box can't exceed original image size")
     if x1 - x0 < 0 or y1 - y0 < 0:
         raise ValueError("box can't be empty")
-    if x0 == int(x0) and y0 == int(y0) and x1 - x0 == xsize and y1 - y0 == ysize:
+    if x1 - x0 == xsize and y1 - y0 == ysize and x0 == int(x0) and y0 == int(y0):
         return _cropped(self, (int(x0), int(y0), int(x1), int(y1)))
     if resample == _NEAREST:
         out = self.like(size=(xsize, ysize))
         if self.palette is not None:
             out.palette = self.palette.copy()
-        check(lib.ti_transform(
-            self.buf.ptr, self.nbytes, self.xsize, self.ysize, self.pixelsize, _kind(self), _KEEP[self.bands], 0, _NEAREST, True, True,
-            (x1 - x0) / xsize, 0.0, x0, 0.0, (y1 - y0) / ysize, y0, 0.0, 0.0, out.buf.ptr, out.nbytes, xsize, ysize, 0, 0, xsize, ysize))
+        check(lib.ti_nearest(self.buf.ptr, self.nbytes, self.xsize, self.ysize, self.pixelsize,
+                             _map((x1 - x0) / xsize, x0, (y1 - y0) / ysize, y0), 32, out.buf.ptr, out.nbytes, xsize, ysize))
         return out
     if self.mode in ("P", "1"):
         raise ValueError("image has wrong mode")
