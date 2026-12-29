@@ -293,3 +293,18 @@ def test_entry_point_errors():
     im.putpixel((1, 1), -5)
     OurMath.binop(OurMath.mul_I, im.im, im.im, im.im)  # in place
     assert im.getpixel((1, 1)) == 25
+
+
+@pytest.mark.parametrize("mode", ["I", "F"])
+def test_one_light_operator(mode):
+    """These skip the engine's registers. Sizes end inside a block, and either operand may come first."""
+    light = [lambda v: v["a"] + v["b"], lambda v: v["a"] - v["b"], lambda v: v["b"] - v["a"], lambda v: v["a"] * v["b"],
+             lambda v: v["b"] * v["a"], lambda v: v["a"] - v["a"], lambda v: v["a"] - 3]
+    for size in ((1, 1), (7, 1), (8, 1), (9, 3), (513, 5), (1100, 901)):
+        rng = np.random.default_rng(size[0])
+        n = size[0] * size[1]
+        raw = [rng.integers(-(2**31), 2**31, n).astype("<i4") if mode == "I" else rng.normal(0, 1e3, n).astype("<f4") for _ in "ab"]
+        real, ours = ({k: I.frombytes(mode, size, r.tobytes()) for k, r in zip("ab", raw)} for I in (RealImage, OurImage))
+        for i, f in enumerate(light):
+            x, y = PIL.ImageMath.lambda_eval(f, **real), turboimg.ImageMath.lambda_eval(f, **ours)
+            assert (x.mode, x.tobytes()) == (y.mode, y.tobytes()), (size, i)
