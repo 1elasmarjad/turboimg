@@ -111,11 +111,11 @@ fn decode_fast(src: [u8], c: Coded, tcp: Tcp, k: Block, how: Tccp, planes: u32, 
             skew += s.len
         }
     }
-    t.code.clear()
+    t.bytes.code.clear()
     let q = k.first_chunk
     while q != NO_NODE {
         let u = c.chunks[q]
-        t.code.push_bytes(src[u.at..u.at + u.len.to_u64()])
+        t.bytes.code.push_bytes(src[u.at..u.at + u.len.to_u64()])
         q = u.next
     }
     let a = c.segs[k.first_seg]
@@ -125,7 +125,7 @@ fn decode_fast(src: [u8], c: Coded, tcp: Tcp, k: Block, how: Tccp, planes: u32, 
     let len1 = if passes > 0 { a.len.to_i64() } else { 0 }
     if passes < 2 { len2 = 0 }
     let s = new_ht()
-    decode_ht(t.code, len1, len2, passes, planes, k.numbps, (how.sty & STY_VSC) != 0, skew, k.w.to_u64(), k.h.to_u64(), mut s, mut t.data)
+    decode_ht(t.bytes.code, len1, len2, passes, planes, k.numbps, (how.sty & STY_VSC) != 0, skew, k.w.to_u64(), k.h.to_u64(), mut s, mut t.data)
 }
 
 /// Bit planes to read, with those a region of interest adds. OpenJPEG lets a bad header wrap this around.
@@ -139,7 +139,7 @@ fn fill_slot(src: [u8], coded: Coded, tcp: Tcp, k: Block, j: Job, mut t: T1) -> 
     let any = false
     let ok = if (how.sty & STY_HT) != 0 { decode_fast(src, coded, tcp, k, how, j.planes, mut t, mut any) }
         else { decode_block(src, coded, k, j.orient, how.sty, how.roishift, mut t, mut any) }
-    if ok && any && how.roishift != 0 { lower_region(mut t.data[0..k.w.to_u64() * k.h.to_u64()], how.roishift) }
+    if ok && any && how.roishift != 0 { lower_region(mut t.data[0..4096], how.roishift) }
     if !ok { SLOT_BAD } else if any { SLOT_FULL } else { SLOT_EMPTY }
 }
 
@@ -153,7 +153,34 @@ struct Job {
 }
 
 @overflow(wrap)
-fn store_narrow(a: [i32; 4096], mut out: [i16]) { for i in 0..std.num.min(4096, out.len()) { out[i] = a[i].to_i16() } }
+fn store_row(a: [i32], mut out: [i16]) {
+    let n = std.num.min(out.len(), (a.len() + 3) / 4)
+    for x in 0..n { out[x] = a[4 * x].to_i16() }
+}
+
+/// Copies a block out of its stripes, row by row.
+@overflow(wrap)
+fn store_narrow(a: [i32; 4096], w: u64, mut out: [i16]) {
+    let p: u64 = 0
+    while p < out.len() {
+        for r in 0..4u64 {
+            let from = p + r * w
+            if from >= out.len() { break }
+            store_row(a[p + r..std.num.min(p + 4 * w, 4096)], mut out[from..from + w])
+        }
+        p += 4 * w
+    }
+}
+
+/// The same with all 32 bits. High-throughput blocks come in rows already.
+fn store_wide(a: [i32; 4096], w: u64, rows: bool, mut out: [i32]) {
+    if rows { let _ = std.slice.copy_from(mut out, a[0..out.len()]); return }
+    for i in 0..out.len() {
+        let y = i / w
+        let x = i % w
+        out[i] = a[((y & ~3u64) * w + 4 * x + (y & 3)) & 4095]
+    }
+}
 
 /// Decodes the blocks that every component's `minres` resolutions need. False if any of them can't be.
 pub fn decode_blocks(src: [u8], coded: Coded, tcp: Tcp, comps: u64, mut t: Tile, mut out: Slots) -> bool needs { std.tasks.Tasks } {
@@ -197,7 +224,7 @@ pub fn decode_blocks(src: [u8], coded: Coded, tcp: Tcp, comps: u64, mut t: Tile,
                 let j = list[g * each + i]
                 let k = blocks[j.block]
                 let got = fill_slot(src, coded, tcp, k, j, mut t1)
-                if got == SLOT_FULL { store_narrow(t1.data, mut px[i * slot..i * slot + k.w.to_u64() * k.h.to_u64()]) }
+                if got == SLOT_FULL { store_narrow(t1.data, k.w.to_u64(), mut px[i * slot..i * slot + k.w.to_u64() * k.h.to_u64()]) }
                 px[i * slot + slot - 1] = got.to_i16()
             }
         }
@@ -212,7 +239,7 @@ pub fn decode_blocks(src: [u8], coded: Coded, tcp: Tcp, comps: u64, mut t: Tile,
             let k = blocks[j.block]
             let got = fill_slot(src, coded, tcp, k, j, mut t1)
             let n = k.w.to_u64() * k.h.to_u64()
-            if got == SLOT_FULL { let _ = std.slice.copy_from(mut px[i * slot..i * slot + n], t1.data[0..n]) }
+            if got == SLOT_FULL { store_wide(t1.data, k.w.to_u64(), (tcp.comps[j.comp.to_u64()].sty & STY_HT) != 0, mut px[i * slot..i * slot + n]) }
             px[i * slot + slot - 1] = got
         }
     }

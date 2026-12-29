@@ -5,108 +5,138 @@
 /// bits are used up. Loading stops there, so that even damaged data decodes to the same pixels.
 namespace turboimg.j2k
 
+/// `MQ_STATES` laid out for decoding. From the top: the probability (16 bits), then after 24 spare bits the
+/// state's own number and the next ones after the unlikelier and the likelier symbol, 8 bits each. A state's
+/// lowest bit is its likelier symbol.
+const MQ_STEPS: [u64; 128] = [
+    0x5601000000000302, 0x5601000000010203, 0x3401000000020c04, 0x3401000000030d05, 0x1801000000041206, 0x1801000000051307,
+    0x0ac1000000061808, 0x0ac1000000071909, 0x0521000000083a0a, 0x0521000000093b0b, 0x02210000000a424c, 0x02210000000b434d,
+    0x56010000000c0d0e, 0x56010000000d0c0f, 0x54010000000e1c10, 0x54010000000f1d11, 0x4801000000101c12, 0x4801000000111d13,
+    0x3801000000121c14, 0x3801000000131d15, 0x3001000000142216, 0x3001000000152317, 0x2401000000162418, 0x2401000000172519,
+    0x1c0100000018281a, 0x1c0100000019291b, 0x16010000001a2a3a, 0x16010000001b2b3b, 0x56010000001c1d1e, 0x56010000001d1c1f,
+    0x54010000001e1c20, 0x54010000001f1d21, 0x5101000000201e22, 0x5101000000211f23, 0x4801000000222024, 0x4801000000232125,
+    0x3801000000242226, 0x3801000000252327, 0x3401000000262428, 0x3401000000272529, 0x300100000028262a, 0x300100000029272b,
+    0x28010000002a262c, 0x28010000002b272d, 0x24010000002c282e, 0x24010000002d292f, 0x22010000002e2a30, 0x22010000002f2b31,
+    0x1c01000000302c32, 0x1c01000000312d33, 0x1801000000322e34, 0x1801000000332f35, 0x1601000000343036, 0x1601000000353137,
+    0x1401000000363238, 0x1401000000373339, 0x120100000038343a, 0x120100000039353b, 0x11010000003a363c, 0x11010000003b373d,
+    0x0ac10000003c383e, 0x0ac10000003d393f, 0x09c10000003e3a40, 0x09c10000003f3b41, 0x08a1000000403c42, 0x08a1000000413d43,
+    0x0521000000423e44, 0x0521000000433f45, 0x0441000000444046, 0x0441000000454147, 0x02a1000000464248, 0x02a1000000474349,
+    0x022100000048444a, 0x022100000049454b, 0x01410000004a464c, 0x01410000004b474d, 0x01110000004c484e, 0x01110000004d494f,
+    0x00850000004e4a50, 0x00850000004f4b51, 0x0049000000504c52, 0x0049000000514d53, 0x0025000000524e54, 0x0025000000534f55,
+    0x0015000000545056, 0x0015000000555157, 0x0009000000565258, 0x0009000000575359, 0x000500000058545a, 0x000500000059555b,
+    0x00010000005a565a, 0x00010000005b575b, 0x56010000005c5c5c, 0x56010000005d5d5d, 0x00000000005e0000, 0x00000000005f0000,
+    0x0000000000600000, 0x0000000000610000, 0x0000000000620000, 0x0000000000630000, 0x0000000000640000, 0x0000000000650000,
+    0x0000000000660000, 0x0000000000670000, 0x0000000000680000, 0x0000000000690000, 0x00000000006a0000, 0x00000000006b0000,
+    0x00000000006c0000, 0x00000000006d0000, 0x00000000006e0000, 0x00000000006f0000, 0x0000000000700000, 0x0000000000710000,
+    0x0000000000720000, 0x0000000000730000, 0x0000000000740000, 0x0000000000750000, 0x0000000000760000, 0x0000000000770000,
+    0x0000000000780000, 0x0000000000790000, 0x00000000007a0000, 0x00000000007b0000, 0x00000000007c0000, 0x00000000007d0000,
+    0x00000000007e0000, 0x00000000007f0000,
+]
+
+/// The step for state `i`, to start a context with.
+pub fn mq_state(i: u64) -> u64 { MQ_STEPS[i & 127] }
+
 @derive(Copy)
 pub struct Mq {
     c: u64,
-    a: u32,
+    /// The interval, in the same top 16 bits.
+    a: u64,
     /// Bits loaded below the active ones.
     ct: u32,
-    /// The byte loaded last.
-    pos: u64,
 }
 
-@derive(Copy)
-struct MqFill {
-    c: u64,
-    ct: u32,
+/// What only refilling needs. It stays in memory, so that the registers are free for the symbols.
+pub struct MqBytes {
+    /// The coded bytes, joined.
+    code: Vec<u8>,
+    /// The byte loaded last, and the end of the segment.
     pos: u64,
+    end: u64,
 }
 
-/// Loads bytes after `pos` below the `ct` bits that are left.
+/// Shifts by `by`, loading bytes after the last one when the `ct0` loaded bits run out.
 @inline(never)
 @overflow(wrap)
-fn mq_fill(d: [u8], c0: u64, ct0: u32, pos0: u64) -> MqFill {
+fn mq_fill(mut b: MqBytes, c0: u64, ct0: u32, by: u32) -> (u64, u32) {
     let c = c0
     let ct = ct0
-    let pos = pos0
-    while ct <= 40 {
-        if pos + 1 >= d.len() { ct += 8; c += 0xffu64 << (48 - ct); continue }
-        let next = d[pos + 1].to_u64()
-        if d[pos] == 0xff {
-            if next > 0x8f { ct += 8; c += 0xffu64 << (48 - ct); continue }
-            if next >= 0x80 && ct != 0 { break }
-            ct += 7
-        } else { ct += 8 }
-        c += next << (48 - ct)
-        pos += 1
+    let n = by
+    let pos = b.pos
+    let end = b.end
+    let d = b.code.view_of()
+    while n > ct {
+        c <<= ct
+        n -= ct
+        ct = 0
+        while ct <= 40 {
+            if pos + 1 >= end { ct += 8; c += 0xffu64 << (48 - ct); continue }
+            let next = d[pos + 1].to_u64()
+            if d[pos] == 0xff {
+                if next > 0x8f { ct += 8; c += 0xffu64 << (48 - ct); continue }
+                if next >= 0x80 && ct != 0 { break }
+                ct += 7
+            } else { ct += 8 }
+            c += next << (48 - ct)
+            pos += 1
+        }
     }
-    MqFill { c: c, ct: ct, pos: pos }
+    b.pos = pos
+    (c << n, ct - n)
 }
 
-/// Starts on the code word that begins at `at`. `d` ends with two bytes of 0xff after it.
+/// Starts on the code word at `at`, `len` bytes long. Two bytes of 0xff follow it.
 @overflow(wrap)
-pub fn mq_start(d: [u8], at: u64) -> Mq {
-    let f = mq_fill(d, d[at].to_u64() << 48, 0, at)
-    Mq { c: f.c << 7, a: 0x8000, ct: f.ct - 7, pos: f.pos }
+pub fn mq_start(mut b: MqBytes, at: u64, len: u64) -> Mq {
+    b.pos = at
+    b.end = at + len + 2
+    let (c, ct) = mq_fill(mut b, b.code[at].to_u64() << 48, 0, 7)
+    Mq { c: c, a: 0x8000_0000_0000_0000, ct: ct }
 }
+
+const MQ_TOP: u64 = 0xffff_0000_0000_0000
 
 /// Decodes a symbol, made for contexts where the likelier one usually comes.
 @inline(always)
 @overflow(wrap)
-pub fn mq_skewed(d: [u8], mut m: Mq, mut cx: [u32; 32], i: u32) -> u32 {
+pub fn mq_skewed(mut b: MqBytes, mut m: Mq, mut cx: [u64; 32], i: u32) -> u32 {
     let s = cx[i & 31]
-    let q = s >> 16
+    let q = s & MQ_TOP
     let a = m.a - q
-    let below = (m.c >> 48).to_u32() < q
-    if !below && (a & 0x8000) != 0 {
-        m.c -= q.to_u64() << 48
+    if m.c >= q && a >= 0x8000_0000_0000_0000 {
+        m.c -= q
         m.a = a
-        return s & 1
+        return (s >> 16).to_u32() & 1
     }
-    let flip = below != (a < q)
-    let next = if flip { (s >> 8) & 127 } else { (s >> 1) & 127 }
-    cx[i & 31] = MQ_STATES[next & 127]
-    if below { m.a = q } else { m.c -= q.to_u64() << 48; m.a = a }
-    let n = m.a.leading_zeros() - 16
-    m.a <<= n
-    mq_shift(d, mut m, n)
-    if flip { (s & 1) ^ 1 } else { s & 1 }
+    mq_even(mut b, mut m, mut cx, i)
 }
 
-/// Decodes a symbol without a branch on it, for contexts that are close to even.
+/// Decodes a symbol without a branch on it, for contexts that are close to even. When the interval stays
+/// large the state steps to itself.
 @inline(always)
 @overflow(wrap)
-pub fn mq_even(d: [u8], mut m: Mq, mut cx: [u32; 32], i: u32) -> u32 {
+pub fn mq_even(mut b: MqBytes, mut m: Mq, mut cx: [u64; 32], i: u32) -> u32 {
     let s = cx[i & 31]
-    let q = s >> 16
+    let q = s & MQ_TOP
     let a = m.a - q
-    let below = (m.c >> 48).to_u32() < q
+    let below = m.c < q
     let flip = below != (a < q)
-    let kept = m.c - (q.to_u64() << 48)
-    m.c = if below { m.c } else { kept }
+    m.c = if below { m.c } else { m.c - q }
     let wide = if below { q } else { a }
-    let next = if flip { (s >> 8) & 127 } else { (s >> 1) & 127 }
-    let fresh = MQ_STATES[next & 127]
-    let n = wide.leading_zeros() - 16
-    cx[i & 31] = if n == 0 { s } else { fresh }
+    let n = wide.leading_zeros()
+    let same: u64 = if n == 0 { 16 } else { 0 }
+    let pick: u64 = if flip { 8 } else { same }
+    cx[i & 31] = MQ_STEPS[(s >> pick) & 127]
     m.a = wide << n
-    mq_shift(d, mut m, n)
-    if flip && n != 0 { (s & 1) ^ 1 } else { s & 1 }
-}
-
-@inline(always)
-@overflow(wrap)
-fn mq_shift(d: [u8], mut m: Mq, by: u32) {
-    let n = by
-    while n > m.ct {
-        let f = mq_fill(d, m.c << m.ct, 0, m.pos)
-        n -= m.ct
-        m.c = f.c
-        m.ct = f.ct
-        m.pos = f.pos
+    let k = n.to_u32()
+    if k > m.ct {
+        let (c, ct) = mq_fill(mut b, m.c, m.ct, k)
+        m.c = c
+        m.ct = ct
+    } else {
+        m.c <<= n
+        m.ct -= k
     }
-    m.c <<= n
-    m.ct -= n
+    ((s >> 16).to_u32() ^ (if flip { 1u32 } else { 0 })) & 1
 }
 
 /// Bits a coder wrote as they are, with a stuffed zero after 0xff.

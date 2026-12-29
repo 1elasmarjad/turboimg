@@ -5,6 +5,41 @@
 /// removes, and that part is left out when nobody asks.
 namespace turboimg.j2k
 
+/// One bit for each of four rows, three bits apart.
+const ROWS: u32 = 0x249
+const VISITED: u32 = 0x4920_0000
+
+/// Which of the four rows have a significant neighbour (or are significant).
+@inline(always)
+fn rows_near(f: u32) -> u32 {
+    let n = f | (f >> 1) | (f >> 2)
+    n | (n >> 3) | (n >> 6)
+}
+
+/// Marks a coefficient significant for all its neighbours. `f` is the word at `at`; the caller stores it.
+@inline(always)
+@overflow(wrap)
+fn spread_flags(mut flags: [u32; 4096], mut f: u32, at: u64, stride: u64, r: u32, s: u32, vsc: bool) {
+    flags[(at - 1) & 4095] |= 0x20u32 << r
+    flags[(at + 1) & 4095] |= 8u32 << r
+    f |= ((s << 19) | 16) << r
+    if r == 0 && !vsc {
+        let n = at - stride
+        flags[n & 4095] |= (s << 31) | 0x1_0000
+        flags[(n - 1) & 4095] |= 0x2_0000
+        flags[(n + 1) & 4095] |= 0x8000
+    }
+    if r == 9 {
+        let n = at + stride
+        flags[n & 4095] |= (s << 18) | 2
+        flags[(n - 1) & 4095] |= 4
+        flags[(n + 1) & 4095] |= 1
+    }
+}
+
+@inline(always)
+fn rows_of(h: u64, y: u64) -> u32 { if h - y >= 4 { ROWS } else { ROWS & ((1u32 << (3 * (h - y)).to_u32()) - 1) } }
+
 /// Bits below the ones that are coded, kept to measure the error.
 const FRACTION: u32 = 6
 
@@ -102,7 +137,7 @@ fn gain_refine(x: u32, plane: u32) -> i32 {
 fn put_sign(mut t: T1Out, mut m: MqOut, mut f: u32, at: u64, stride: u64, r: u32, s: u32) {
     let k = SIGN_CONTEXTS[sign_index(f, t.flags[(at - 1) & 4095], t.flags[(at + 1) & 4095], r) & 255].to_u32()
     mq_put(mut m, mut t.buf, mut t.cx, k & 31, s ^ (k >> 7))
-    spread(mut t.flags, mut f, at, stride, r, s, false)
+    spread_flags(mut t.flags, mut f, at, stride, r, s, false)
 }
 
 @inline(always)
@@ -252,6 +287,13 @@ pub struct BlockIn {
     weight: f64,
 }
 
+fn start_contexts(mut cx: [u32; 32]) {
+    for i in 0..19 { cx[i & 31] = MQ_STATES[0] }
+    cx[0] = MQ_STATES[8]
+    cx[17] = MQ_STATES[6]
+    cx[18] = MQ_STATES[92]
+}
+
 /// Codes a block into `t.buf[1..]`.
 @overflow(wrap)
 pub fn encode_block(src: [i32], k: BlockIn, measure: bool, mut t: T1Out) {
@@ -276,7 +318,7 @@ pub fn encode_block(src: [i32], k: BlockIn, measure: bool, mut t: T1Out) {
     if t.numbps <= 0 { return }
     for i in 0..std.num.min((k.w + 2) * ((k.h + 3) / 4 + 2), 4096) { t.flags[i & 4095] = 0 }
     t.zc = k.orient << 9
-    reset_contexts(mut t.cx)
+    start_contexts(mut t.cx)
     t.mq = mq_out()
     t.buf[0] = 0
     let plane = t.numbps.to_u32() - 1
