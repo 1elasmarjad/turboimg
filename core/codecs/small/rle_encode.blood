@@ -1,0 +1,127 @@
+/// Run-length encoders for Targa and PCX. Rows never share a packet, so they compress in parallel.
+namespace turboimg.rle
+
+/// Most bytes a row can take: one descriptor for every 128 pixels, or for every pixel at worst.
+pub fn tga_bound(w: u64, depth: u64) -> u64 { w * (depth + 1) }
+
+@inline
+@overflow(wrap)
+priv fn same(row: [u8], x: u64, depth: u64) -> bool {
+    let a = x * depth
+    if depth == 1 { return row[a] == row[a + 1] }
+    if a + depth + 4 <= row.len() && depth >= 3 {
+        let d = std.bytes.load_u32_le(row, a) ^ std.bytes.load_u32_le(row, a + depth)
+        return (if depth == 3 { d << 8 } else { d }) == 0
+    }
+    for i in 0..depth { if row[a + i] != row[a + depth + i] { return false } }
+    true
+}
+
+/// How many neighbours in a row from pixel `x` are equal to the next, no more than `most`.
+@inline
+@overflow(wrap)
+priv fn run_len(row: [u8], x: u64, depth: u64, most: u64) -> u64 {
+    let a = x * depth
+    let n: u64 = 0
+    let want = most * depth
+    while n < want && a + n + depth + 32 <= row.len() {
+        let m = (std.simd.u8x32.load(row, a + n) == std.simd.u8x32.load(row, a + n + depth)).bitmask()
+        if m != 0xffff_ffff { return std.num.min(most, (n + (~m).trailing_zeros().to_u64()) / depth) }
+        n += 32
+    }
+    let k = std.num.min(n / depth, most)
+    while k < most && same(row, x + k, depth) { k += 1 }
+    k
+}
+
+/// One row. Returns the bytes written.
+@overflow(wrap)
+priv fn tga_row(row: [u8], w: u64, depth: u64, mut out: [u8]) -> u64 {
+    let x: u64 = 0
+    let to: u64 = 0
+    while x < w {
+        let left = w - x
+        // Pillow's packet: two pixels decide its kind, and it holds at most 128.
+        let most = std.num.min(127, left - 1)
+        if most == 0 || !same(row, x, depth) {
+            let k = if most == 0 { 0 } else { 1 }
+            while k < most && !same(row, x + k, depth) { k += 1 }
+            // Two equal pixels end the packet before the first of them.
+            if k < most { k -= 1 }
+            out[to] = k.to_u8()
+            put_copy(mut out, to + 1, row, x * depth, (k + 1) * depth)
+            to += 1 + (k + 1) * depth
+            x += k + 1
+        } else {
+            let k = run_len(row, x, depth, most)
+            out[to] = (k | 0x80).to_u8()
+            for i in 0..depth { out[to + 1 + i] = row[x * depth + i] }
+            to += 1 + depth
+            x += k + 1
+        }
+    }
+    to
+}
+
+pub fn pcx_bound(line: u64, planes: u64) -> u64 { planes * (line * 2 + 1) }
+
+/// One row of `planes` planes of `line` bytes each, padded to an even count. Returns the bytes written.
+@overflow(wrap)
+priv fn pcx_row(row: [u8], line: u64, planes: u64, mut out: [u8]) -> u64 {
+    let to: u64 = 0
+    for p in 0..planes {
+        let x = p * line
+        let end = x + line
+        while x < end {
+            let v = row[x]
+            let k: u64 = 1
+            if x + 1 < end && row[x + 1] == v { k = 1 + run_len(row[0..end], x, 1, std.num.min(62, end - x - 1)) }
+            if k == 1 && v < 0xc0 {
+                out[to] = v
+                to += 1
+            } else {
+                out[to] = 0xc0 | k.to_u8()
+                out[to + 1] = v
+                to += 2
+            }
+            x += k
+        }
+        if line % 2 == 1 {
+            out[to] = 0
+            to += 1
+        }
+    }
+    to
+}
+
+/// Rows of pixels to compress: `count` of `bytes` each, `stride` apart, from the last up when `flip`.
+@derive(Copy)
+pub struct Rows { count: u64, bytes: u64, stride: u64, flip: bool }
+
+/// `planes` of 0 means Targa with pixels of `unit` bytes; otherwise PCX with planes of `unit` bytes.
+/// Each row goes to its own `slot` of `out` first, then they close up. Returns the total.
+@overflow(wrap)
+pub fn encode_rows(src: [u8], r: Rows, unit: u64, planes: u64, slot: u64, mut out: [u8]) -> u64 needs { std.tasks.Tasks } {
+    let step = turboimg.par.chunk_bytes(slot, r.count, 2, std.tasks.Tasks.width())
+    let rows = step / slot
+    std.tasks.par_for_chunks_mut(mut out[0..slot * r.count], step) { i, mut band =>
+        // A band closes up on its own; its first eight bytes hold the length.
+        let to: u64 = 8
+        for k in 0..band.len() / slot {
+            let y = i * rows + k
+            let at = (if r.flip { r.count - 1 - y } else { y }) * r.stride
+            let line = src[at..at + r.bytes]
+            to += if planes == 0 { tga_row(line, r.bytes / unit, unit, mut band[to..]) } else { pcx_row(line, unit, planes, mut band[to..]) }
+        }
+        std.bytes.store_u64_le_slice(mut band, 0, to - 8)
+    }
+    let to: u64 = 0
+    let from: u64 = 0
+    while from < slot * r.count {
+        let n = std.bytes.load_u64_le(out, from)
+        std.slice.copy_within(mut out, to, from + 8, n)
+        to += n
+        from += step
+    }
+    to
+}

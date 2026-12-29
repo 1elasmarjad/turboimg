@@ -1,0 +1,14 @@
+# Where this package comes from
+
+The JavaScript layer in `lib/` is sharp 0.35.6 by Lovell Fuller and others, under the Apache License
+2.0 (see `LICENSE`). The API, argument checks and documentation are theirs.
+
+What we changed:
+
+- `lib/sharp.mjs` is new. It replaces the loader for sharp's C++ addon with the turboimg engine.
+- `lib/blob.mjs` is new. It packs a job's options for the engine.
+- `lib/utility.mjs` reports the versions of this package instead of those of libvips' libraries.
+- `scripts/build.mjs` is sharp's script that makes `dist/` from `lib/`.
+
+`src/addon.c` is ours. No code from libvips or from sharp's C++ addon is included, but the engine follows libvips
+(LGPL 2.1 or later) closely, with its source at hand. See `THIRD_PARTY.md` in the repository for what that leaves open.

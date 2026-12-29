@@ -48,19 +48,24 @@ def _address(x) -> int:
 
 
 if connector is not None:
-    connector.setup(type(ctypes.c_char * 1), _address)
+    connector.setup(type(ctypes.c_char * 1), type(ctypes.byref(ctypes.c_int())), _address)
 
 _WIDE = (ctypes.c_uint64, ctypes.c_size_t, ctypes.c_void_p)
+
+
+def address(name: str) -> int:
+    """Where an export starts, for code that calls it without ctypes."""
+    return ctypes.cast(getattr(_dll, name), ctypes.c_void_p).value
 
 
 def _bind(name: str, release: bool = True):
     """The export through the connector if it can take it, else through ctypes."""
     ret, args = FUNCS[name]
-    whole = not any(a in (ctypes.c_float, ctypes.c_double) for a in (ret, *args))
+    kinds = "".join({ctypes.c_float: "f", ctypes.c_double: "d"}.get(a, "i") for a in args)
+    floats = len(kinds) - kinds.count("i")
     f = getattr(_dll, name)
-    if connector is not None and whole and len(args) <= 24:
-        address = ctypes.cast(f, ctypes.c_void_p).value
-        return connector.bind(address, len(args), ret in _WIDE, release)
+    if connector is not None and len(args) <= 24 and floats <= 8 and ret not in (ctypes.c_float, ctypes.c_double):
+        return connector.bind(address(name), kinds, ret in _WIDE, release)
     if not release:
         f = getattr(ctypes.PyDLL(_PATH, handle=_dll._handle), name)
     f.restype, f.argtypes = ret, args

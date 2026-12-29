@@ -15,7 +15,7 @@ from struct import Struct, error as struct_error
 from . import font, path
 from .cargs import parse
 from .ink import getink
-from .native import as_pointer, as_size, check, quick
+from .native import address, as_pointer, as_size, check, connector, quick
 from .path import Outline, Path, failed, flatten, packed
 
 # Drawing holds the GIL, as in Pillow: two threads drawing on one image never interleave.
@@ -51,7 +51,7 @@ def _pixel_kind(im, blend) -> int:
     return 0
 
 
-class ImagingDraw:
+class ImagingDraw(object if connector is None else connector.Pen):
     __slots__ = ("im", "blend", "_buf", "_px", "_len", "_on")
 
     def __init__(self, im, blend=0):
@@ -65,6 +65,8 @@ class ImagingDraw:
         self._len = _size_t(im.nbytes)
         self._on = _target(im.xsize | im.ysize << 32, _pixel_kind(im, self.blend), 0)
         self._buf = im.buf
+        if connector is not None:
+            self.aim(im, im.buf.ptr, im.nbytes, im.xsize, im.ysize, _pixel_kind(im, self.blend))
 
     def _failed(self, status: int) -> None:
         if status == _X_ORDER:
@@ -304,6 +306,12 @@ class ImagingDraw:
             self._attach()
         check(_through(self._px, self._len, self._on, s, _pointer(mask.buf.ptr), _size_t(mask.nbytes)))
 
+
+if connector is not None:  # `Pen` has these for plain arguments, and calls ours for the rest
+    connector.pens(address("ti_draw_shape"), address("ti_draw_path"))
+    for _name in ("draw_rectangle", "draw_ellipse", "draw_lines", "draw_points", "draw_polygon"):
+        setattr(ImagingDraw, "py_" + _name, ImagingDraw.__dict__[_name])
+        delattr(ImagingDraw, _name)
 
 _WHOLE = 1 << 24
 _NUMBERS = {int, float}

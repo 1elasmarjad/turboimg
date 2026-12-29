@@ -27,6 +27,7 @@ from ._binary import i16le as i16
 from ._binary import i32le as i32
 from ._binary import o8
 from ._binary import o16le as o16
+from ._core.codec import READ_BLOCK
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -58,6 +59,7 @@ class TgaImageFile(ImageFile.ImageFile):
     format_description = "Targa"
 
     def _open(self) -> None:
+        self.decodermaxblock = READ_BLOCK
         # process header
         assert self.fp is not None
 

@@ -61,6 +61,7 @@ class WebPImageFile(ImageFile.ImageFile):
     format_description = "WebP image"
     __loaded = 0
     __logical_frame = 0
+    __canvas: Any = None
 
     def _open(self) -> None:
         assert self.fp is not None
@@ -127,9 +128,9 @@ class WebPImageFile(ImageFile.ImageFile):
         self.__loaded = -1
         self.__timestamp = 0
 
-    def _get_next(self) -> tuple[bytes, int, int]:
-        # Get next frame
-        ret = self._decoder.get_next()
+    def _get_next(self) -> tuple[Any, int, int]:
+        # Get next frame. turboimg: its canvas, not a copy of it as bytes
+        ret = self._decoder.advance()
         self.__physical_frame += 1
 
         # Check if an error occurred
@@ -167,10 +168,16 @@ class WebPImageFile(ImageFile.ImageFile):
             # Set tile
             if self.fp and self._exclusive_fp:
                 self.fp.close()
-            self.fp = BytesIO(data)
+            self.fp = BytesIO()
+            self.__canvas = data
             self.tile = [ImageFile._Tile("raw", (0, 0, *self.size), 0, self.rawmode)]
 
         return super().load()
+
+    def load_at_once(self) -> bool:
+        self._decoder.show(self.im, self.__canvas)
+        self.__canvas = None
+        return True
 
     def load_seek(self, pos: int) -> None:
         pass

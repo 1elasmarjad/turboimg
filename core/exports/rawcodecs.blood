@@ -1,0 +1,168 @@
+/// Entry points of the small codecs.
+///
+/// A decoder's `st` is five words that live as long as the codec object: 0 the position in `out`,
+/// 1 the input used by this call, 2 whether Pillow would return -1, 3 the error code without its
+/// sign, 4 spare state.
+namespace turboimg.exports
+
+priv const DECODE_WORDS: u64 = 5
+
+priv fn save(mut st: [u64], s: turboimg.rle.Step) {
+    st[0] = s.pos
+    st[1] = s.used
+    st[2] = if s.done { 1 } else { 0 }
+    if s.err != 0 { st[3] = s.err }
+}
+
+/// Run-length decoders. `kind`: 0 PackBits, 1 PCX, 2 Sun, 3 Targa, 4 hex, 5 XBM. `out` holds the packed
+/// rows of the whole image, `row` bytes each. `a` and `b` are the planes and bytes per plane of PCX;
+/// `a` is the bytes per pixel of Targa.
+@export("ti_rle_decode")
+pub fn ti_rle_decode(kind: u32, src: [u8], row: u64, a: u64, b: u64, mut st: [u64], mut out: [u8]) -> i32 {
+    let total = out.len()
+    if st.len() < DECODE_WORDS || row == 0 || total % row != 0 || st[0] > total { return turboimg.BAD_ARG }
+    if kind == 1 && (a == 0 || a > row || b > row) || kind == 3 && a > 1 << 20 { return turboimg.BAD_ARG }
+    let at = st[0]
+    if kind == 0 { save(mut st, turboimg.rle.packbits(src, row, total, at, mut out)) }
+    else if kind == 1 { save(mut st, turboimg.rle.pcx(src, row, total, at, a, b, mut out)) }
+    else if kind == 2 { save(mut st, turboimg.rle.sun(src, total, at, mut out)) }
+    else if kind == 3 { save(mut st, turboimg.rle.tga(src, row, total, at, a, mut out)) }
+    else if kind == 4 {
+        let got = turboimg.hextext.hex_decode(src, total, at, mut out)
+        save(mut st, turboimg.rle.Step { pos: got.0, used: got.1, done: got.0 == total, err: 0 })
+    } else if kind == 5 {
+        let got = turboimg.hextext.xbm_decode(src, total, at, st[4] != 0, mut out)
+        save(mut st, turboimg.rle.Step { pos: got.0, used: got.1, done: got.0 == total, err: 0 })
+        st[4] = if got.2 { 1 } else { 0 }
+    } else { return turboimg.BAD_ARG }
+    turboimg.OK
+}
+
+/// SGI RLE from a file without its header. `res[0]` gets the rows decoded, `res[1]` 1 if it is damaged.
+@export("ti_sgi_decode")
+pub fn ti_sgi_decode(src: [u8], w: u64, h: u64, bands: u64, bpc: u64, slot: u64, mut out: [u8], mut res: [u64]) -> i32 {
+    if w == 0 || h == 0 || w > 1 << 31 || h > 1 << 31 || bands == 0 || bands > 4 || bpc == 0 || bpc > 2 { return turboimg.BAD_ARG }
+    if slot < w * bands * bpc + turboimg.rle.SGI_NOTE || slot > 1 << 32 || out.len() / slot < h || res.len() < 2 { return turboimg.BAD_ARG }
+    if src.len() < bands * h * 8 { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } {
+        let got = turboimg.rle.sgi(src, w, h, bands, bpc, slot, mut out)
+        res[0] = got.0
+        res[1] = if got.1 { 1 } else { 0 }
+    }
+    turboimg.OK
+}
+
+/// Photo CD. `out` is `h` rows of `w` interleaved YCC pixels.
+@export("ti_pcd_decode")
+pub fn ti_pcd_decode(src: [u8], w: u64, h: u64, mut st: [u64], mut out: [u8]) -> i32 {
+    if w == 0 || w > 1 << 29 || h > 1 << 31 || out.len() / (w * 3) < h || st.len() < DECODE_WORDS { return turboimg.BAD_ARG }
+    let got = turboimg.fields.pcd_decode(src, w, h, st[0] / (w * 3), mut out)
+    save(mut st, turboimg.rle.Step { pos: got.0 * w * 3, used: got.1, done: got.0 >= h, err: 0 })
+    turboimg.OK
+}
+
+/// Packed bit fields to floats. `st[4..8]` hold the bit buffer, its fill, and the next pixel.
+@export("ti_bit_decode")
+pub fn ti_bit_decode(src: [u8], w: u64, h: u64, bits: u64, pad: i32, fill: u32, sign: i32, down: i32, mut st: [u64], mut im: [u8], stride: u64) -> i32 {
+    if bits < 1 || bits > 31 || st.len() < 8 || w == 0 || stride > 1 << 32 || h > 1 << 31 || w * 4 > stride { return turboimg.BAD_ARG }
+    if im.len() < stride * h || st[5] > 64 || st[6] >= w { return turboimg.BAD_ARG }
+    let s = turboimg.fields.Bits { bits, pad: pad > 0, fill, sign: sign != 0, down: down < 0, buffer: st[4], count: st[5], x: st[6], y: st[7] }
+    let got = turboimg.fields.bits_decode(src, mut s, w, h, stride, mut im)
+    st[1] = got.0
+    st[2] = if got.1 { 1 } else { 0 }
+    st[4] = s.buffer
+    st[5] = s.count
+    st[6] = std.num.min(s.x, w - 1)
+    st[7] = s.y
+    turboimg.OK
+}
+
+/// A FLI frame, drawn over `im`.
+@export("ti_fli_decode")
+pub fn ti_fli_decode(src: [u8], w: u64, h: u64, stride: u64, mut st: [u64], mut im: [u8]) -> i32 {
+    if w == 0 || w > stride || stride > 1 << 32 || h > 1 << 31 || im.len() < stride * h || st.len() < DECODE_WORDS { return turboimg.BAD_ARG }
+    let got = turboimg.fli.decode(src, turboimg.fli.Canvas { w, h, stride }, mut im)
+    st[1] = got.used
+    st[2] = if got.done { 1 } else { 0 }
+    st[3] = got.err
+    turboimg.OK
+}
+
+/// BCn blocks. `st[0]` and `st[4]` are the next block's pixel position.
+@export("ti_bcn_decode")
+pub fn ti_bcn_decode(src: [u8], n: u32, signed: i32, xoff: u64, yoff: u64, w: u64, h: u64, mut st: [u64], mut im: [u8], stride: u64) -> i32 {
+    let pixel: u64 = if n == 4 { 1 } else { 4 }
+    if n < 1 || n > 7 || st.len() < DECODE_WORDS || w == 0 || h == 0 || stride == 0 || stride > 1 << 33 { return turboimg.BAD_ARG }
+    if xoff > 1 << 31 || yoff > 1 << 31 || w > 1 << 31 || h > 1 << 31 || (xoff + w) * pixel > stride { return turboimg.BAD_ARG }
+    if im.len() < stride * (yoff + h) || st[0] > stride || st[4] > 1 << 40 { return turboimg.BAD_ARG }
+    let clip = w % 4 != 0 || h % 4 != 0
+    let t = turboimg.bcn.Tile {
+        xoff, x1: xoff + w, y1: yoff + h, stride,
+        clip_x: if clip { w } else { stride / pixel }, clip_y: if clip { h } else { im.len() / stride },
+    }
+    provide { std.tasks.PoolTasks } {
+        let got = turboimg.bcn.decode(src, n, signed != 0, st[0], st[4], t, mut im)
+        st[0] = got.0
+        st[4] = got.1
+        st[1] = got.2
+        st[2] = if got.1 >= t.y1 { 1 } else { 0 }
+    }
+    turboimg.OK
+}
+
+/// Bytes `ti_rle_encode` may need for each row.
+@export("ti_rle_slot")
+pub fn ti_rle_slot(row: u64, unit: u64, planes: u64) -> u64 {
+    if unit == 0 || row > 1 << 32 || unit > row || planes > 4 { return 0 }
+    8 + if planes == 0 { turboimg.rle.tga_bound(row / unit, unit) } else { turboimg.rle.pcx_bound(unit, planes) }
+}
+
+/// Targa (`planes` 0, `unit` bytes per pixel) and PCX (`unit` bytes per plane) compression. `out` needs
+/// `ti_rle_slot` bytes per row. `len[0]` gets the size.
+@export("ti_rle_encode")
+pub fn ti_rle_encode(src: [u8], stride: u64, row: u64, h: u64, unit: u64, planes: u64, flip: i32, mut out: [u8], mut len: [u64]) -> i32 {
+    let slot = ti_rle_slot(row, unit, planes)
+    if slot == 0 || h == 0 || h > 1 << 31 || stride > 1 << 33 || row > stride || len.len() < 1 { return turboimg.BAD_ARG }
+    if planes > 0 && unit * planes > row || src.len() < stride * (h - 1) + row || out.len() / slot < h { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } {
+        let rows = turboimg.rle.Rows { count: h, bytes: row, stride, flip: flip != 0 }
+        len[0] = turboimg.rle.encode_rows(src, rows, unit, planes, slot, mut out)
+    }
+    turboimg.OK
+}
+
+/// Characters XBM (`eps` 0) or EPS image data needs for `n` bytes.
+@export("ti_hextext_size")
+pub fn ti_hextext_size(n: u64, eps: i32) -> u64 {
+    if n > 1 << 40 { return 0 }
+    if eps != 0 { turboimg.hextext.eps_size(n) } else { turboimg.hextext.xbm_size(n) }
+}
+
+@export("ti_xbm_encode")
+pub fn ti_xbm_encode(src: [u8], mut out: [u8]) -> i32 {
+    if src.len() == 0 || src.len() > 1 << 40 || out.len() < turboimg.hextext.xbm_size(src.len()) { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.hextext.xbm_encode(src, mut out) }
+    turboimg.OK
+}
+
+/// The bytes of `h` rows as hex; `skip` leaves out every fourth.
+@export("ti_eps_encode")
+pub fn ti_eps_encode(src: [u8], stride: u64, row: u64, h: u64, skip: i32, mut out: [u8]) -> i32 {
+    if row == 0 || h == 0 || h > 1 << 31 || stride > 1 << 33 || row > stride || src.len() < stride * (h - 1) + row { return turboimg.BAD_ARG }
+    if skip != 0 && row % 4 != 0 { return turboimg.BAD_ARG }
+    let n = h * (if skip != 0 { row / 4 * 3 } else { row })
+    if out.len() < turboimg.hextext.eps_size(n) { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.hextext.eps_encode(src, stride, row, h, skip != 0, mut out) }
+    turboimg.OK
+}
+
+/// BC1, BC2, BC3 or BC5, 8 or 16 bytes per 4x4 block.
+@export("ti_bcn_encode")
+pub fn ti_bcn_encode(src: [u8], w: u64, h: u64, stride: u64, pixel: u64, alpha: i32, n: u32, mut out: [u8]) -> i32 {
+    if w == 0 || h == 0 || w > 1 << 31 || h > 1 << 31 || stride > 1 << 33 || pixel != 1 && pixel != 4 { return turboimg.BAD_ARG }
+    if w * pixel > stride || src.len() < stride * h || alpha != 0 && pixel != 4 { return turboimg.BAD_ARG }
+    if out.len() < (w + 3) / 4 * ((h + 3) / 4) * turboimg.bcn.encoded_bytes(n) { return turboimg.BAD_ARG }
+    let s = turboimg.bcn.Source { w, h, stride, pixel, alpha: alpha != 0 }
+    provide { std.tasks.PoolTasks } { turboimg.bcn.encode(src, s, n, mut out) }
+    turboimg.OK
+}

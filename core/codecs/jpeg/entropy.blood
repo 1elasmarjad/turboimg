@@ -1,11 +1,12 @@
 /// The fast entropy decoder: clean baseline data in, a compact list of coefficients out.
 ///
 /// Output is a stream of 32-bit words. Each block is one head word, `average << 16 | n`, followed by `n`
-/// coefficients, `value << 16 | position`, positions in zigzag order in the low 7 bits. That is a fifth of
-/// the memory of full 64-value blocks, and nothing needs clearing first.
+/// coefficients, `value << 16 | position`, positions in zigzag order in the low 7 bits, and padding up to a
+/// multiple of four. That is a quarter of the memory of full 64-value blocks, and nothing needs clearing first.
 namespace turboimg.jpeg
 
 /// Which component and tables each block of an MCU uses.
+@repr(C)
 @derive(Copy)
 pub struct Layout {
     n: u32,
@@ -30,6 +31,8 @@ pub struct Cursor {
 pub const RUN_DONE: u32 = 0
 pub const RUN_BAD: u32 = 1
 pub const RUN_FULL: u32 = 2
+
+const PAD: u32 = 64
 
 /// Words per MCU record: where its words start, its first bit, and the four predictors, 16 bits each.
 pub const RECORD: u64 = 4
@@ -167,6 +170,9 @@ pub fn decode_run(bytes: [u8], end_bit: u64, t: FastTables, lay: Layout, max_m: 
             }
             if status != RUN_DONE || (k > 64 && k < 128) { status = RUN_BAD; break }
             out[head] = (pred[ci].to_u32() << 16) | (n - head - 1).to_u32()
+            // Padding that names no position, so that readers can go four at a time.
+            std.simd.u32x4.splat(PAD).store_slice(mut out, n)
+            n = head + 1 + ((n - head + 2) & ~3u64)
         }
         if status != RUN_DONE { break }
         m += 1

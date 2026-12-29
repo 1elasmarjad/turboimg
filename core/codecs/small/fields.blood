@@ -1,0 +1,64 @@
+/// Packed bit fields into float pixels, and Photo CD's subsampled rows.
+namespace turboimg.fields
+
+/// Pillow's `BITSTATE`, kept between calls.
+@derive(Copy)
+pub struct Bits { bits: u64, pad: bool, fill: u32, sign: bool, down: bool, buffer: u64, count: u64, x: u64, y: u64 }
+
+/// Fields of 1 to 31 bits into the `w` by `h` corner of a float image. Returns the bytes used and
+/// whether the image is full.
+@overflow(wrap)
+pub fn bits_decode(src: [u8], mut s: Bits, w: u64, h: u64, stride: u64, mut im: [u8]) -> (u64, bool) {
+    let mask = (1u64 << s.bits) - 1
+    let top = if s.sign { 1u64 << (s.bits - 1) } else { 0 }
+    if s.y >= h { return (0, true) }
+    for at in 0..src.len() {
+        let byte = src[at].to_u64()
+        if s.fill & 1 != 0 { s.buffer = s.buffer | byte << (s.count & 63) } else { s.buffer = s.buffer << 8 | byte }
+        s.count += 8
+        while s.count >= s.bits {
+            let data: u64 = 0
+            if s.fill & 2 != 0 {
+                data = s.buffer & mask
+                // Pillow rebuilds the buffer from the last byte once it held more than 32 bits.
+                s.buffer = if s.count > 32 { byte >> ((8 - (s.count - s.bits)) & 63) } else { s.buffer >> s.bits }
+            } else {
+                data = s.buffer >> ((s.count - s.bits) & 63) & mask
+            }
+            s.count -= s.bits
+            let v = if data & top != 0 { (data | ~mask).to_i64().to_f32() } else { data.to_f32() }
+            let row = if s.down { h - 1 - s.y } else { s.y }
+            std.bytes.store_u32_le_slice(mut im, row * stride + s.x * 4, v.to_bits())
+            s.x += 1
+            if s.x >= w {
+                s.y += 1
+                if s.y >= h { return (at + 1, true) }
+                s.x = 0
+                if s.pad { s.count = 0 }
+            }
+        }
+    }
+    (src.len(), false)
+}
+
+/// Photo CD: two rows of luma, then one row each of half-width Cb and Cr. Writes interleaved rows
+/// `y..` of `w * 3` bytes. Returns the next row and the bytes used.
+@overflow(wrap)
+pub fn pcd_decode(src: [u8], w: u64, h: u64, start: u64, mut out: [u8]) -> (u64, u64) {
+    let y = start
+    let at: u64 = 0
+    while y < h && at + 3 * w <= src.len() {
+        for k in 0..2 {
+            if y >= h { break }
+            let to = y * w * 3
+            for x in 0..w {
+                out[to + x * 3] = src[at + k * w + x]
+                out[to + x * 3 + 1] = src[at + (x + 4 * w) / 2]
+                out[to + x * 3 + 2] = src[at + (x + 5 * w) / 2]
+            }
+            y += 1
+        }
+        at += 3 * w
+    }
+    (y, at)
+}

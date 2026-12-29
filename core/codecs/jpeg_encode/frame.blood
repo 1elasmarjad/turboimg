@@ -10,6 +10,8 @@ pub const IN_RGB_KEEP: i32 = 3
 pub const IN_YCC: i32 = 4
 pub const IN_CMYK: i32 = 5
 pub const IN_CMYK_INV: i32 = 6
+/// The first two of four bytes, as they are: grey and alpha inside TIFF files.
+pub const IN_PAIR: i32 = 7
 
 /// Tables a file can hold, and the largest side libjpeg accepts.
 pub const TABLES: u32 = 4
@@ -45,6 +47,7 @@ pub fn options(p: [i32]) -> Options {
     }
 }
 
+@repr(C)
 @derive(Copy)
 pub struct Plane {
     id: u32,
@@ -58,6 +61,7 @@ pub struct Plane {
     hb: u64,
 }
 
+@repr(C)
 @derive(Copy)
 pub struct Frame {
     w: u64,
@@ -105,10 +109,10 @@ pub fn frame(w: u64, h: u64, stride: u64, o: Options, tables: [u16]) -> (i32, Fr
         w, h, stride, space: o.space, smooth: o.smooth, n: 1, max_h: 1, max_v: 1, mcu_w: 0, mcu_h: 0, per: 0,
         planes: [none; 4], stated: [0x11; 4], q: [[0; 64]; 4], q_set: [false; 4],
     }
-    if o.space < IN_GREY || o.space > IN_CMYK_INV || o.sampling > 2 || o.tables < 0 || o.tables > 4 { return (turboimg.BAD_ARG, f) }
+    if o.space < IN_GREY || o.space > IN_PAIR || o.sampling > 2 || o.tables < 0 || o.tables > 4 { return (turboimg.BAD_ARG, f) }
     if o.space == IN_RGB_KEEP && o.sampling > 0 { return (turboimg.BAD_ARG, f) }
     if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE { return (turboimg.MALFORMED, f) }
-    f.n = if o.space == IN_GREY { 1 } else if o.space >= IN_CMYK { 4 } else { 3 }
+    f.n = if o.space == IN_GREY { 1 } else if o.space == IN_PAIR { 2 } else if o.space >= IN_CMYK { 4 } else { 3 }
     let ycc = o.space == IN_RGB || o.space == IN_YCC
     let ids: [u32; 4] = if o.space == IN_RGB_KEEP { [82, 71, 66, 0] } else if f.n == 4 { [67, 77, 89, 75] } else { [1, 2, 3, 0] }
     let sampling = if o.sampling >= 0 { o.sampling } else if ycc { 2 } else { 0 }

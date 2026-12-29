@@ -1,0 +1,100 @@
+/// The only place the sharp pipeline calls a pixel decoder. Swap a decoder here and nothing else
+/// has to know.
+namespace turboimg.sharp
+
+priv fn caps() -> image.Caps { image.Caps { max_pixels: image.MAX_RASTER_PIXELS, max_chunks: 1_000_000 } }
+
+priv fn said(e: image.Error, who: str) -> Fault {
+    match e {
+        .Malformed => Fault { msg: "$who: corrupt or truncated image data" },
+        .Unsupported => Fault { msg: "$who: unsupported image data" },
+        .PixelLimit { w, h } => Fault { msg: "$who: image of $w x $h pixels is too large" },
+    }
+}
+
+/// Keep the bands a picture really has out of RGBA pixels. Rows and columns past `w` by `h` go.
+pub fn from_rgba(move px: Vec<u8>, pw: u64, w: u64, h: u64, bands: u64) -> Img needs { std.tasks.Tasks } {
+    let space: Space = if bands < 3 { .Bw } else { .Srgb }
+    if bands == 4 && pw == w {
+        px.truncate(w * h * 4)
+        return Img.of_u8(w, h, 4, space, move px)
+    }
+    let out: Vec<u8> = Vec.filled(w * h * bands, 0)
+    let src = px.view_of()
+    let step = turboimg.par.chunk_bytes(w * bands, h, 2, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        let first = i * step / (w * bands)
+        for y in 0..band.len() / (w * bands) {
+            keep_bands(src[(first + y) * pw * 4..(first + y) * pw * 4 + w * 4], bands, mut band[y * w * bands..(y + 1) * w * bands])
+        }
+    }
+    Img.of_u8(w, h, bands, space, move out)
+}
+
+priv fn keep_bands(src: [u8], bands: u64, mut dst: [u8]) {
+    let n = src.len() / 4
+    if bands == 3 {
+        for x in 0..n {
+            dst[x * 3] = src[x * 4]
+            dst[x * 3 + 1] = src[x * 4 + 1]
+            dst[x * 3 + 2] = src[x * 4 + 2]
+        }
+    } else if bands == 1 {
+        for x in 0..n { dst[x] = src[x * 4] }
+    } else if bands == 2 {
+        for x in 0..n {
+            dst[x * 2] = src[x * 4]
+            dst[x * 2 + 1] = src[x * 4 + 3]
+        }
+    } else {
+        for x in 0..n * 4 { dst[x] = src[x] }
+    }
+}
+
+/// libvips keeps no colour under a clear pixel.
+priv fn clear_hidden(mut px: [u8]) {
+    for i in 0..px.len() / 4 {
+        if px[i * 4 + 3] == 0 {
+            px[i * 4] = 0
+            px[i * 4 + 1] = 0
+            px[i * 4 + 2] = 0
+        }
+    }
+}
+
+priv fn gif_pixels(d: [u8], h: Head, page: u64, pages: u64) -> Img needs { std.tasks.Tasks } fails { Fault } {
+    let r = try { image.gif_open(d, caps())? } catch { e => { fail said(e, "gifload_buffer") } }
+    let out: Vec<u8> = Vec.with_capacity<u8>(h.w * h.h * 4 * pages)
+    for i in 0..page + pages {
+        let next = try { image.gif_next(d, mut r)? } catch { e => { fail said(e, "gifload_buffer") } }
+        if next is .None { fail Fault { msg: "gifload_buffer: bad page number" } }
+        if i >= page {
+            let from = out.len()
+            out.push_bytes(r.frame().pixels.view_of())
+            clear_hidden(mut out[from..])
+        }
+    }
+    from_rgba(move out, h.w, h.w, h.h * pages, h.bands)
+}
+
+/// Decode `pages` pages from `page` on, one above the other. A JPEG or a WebP can come out 1/`shrink` the
+/// size, a JPEG only by whole numbers.
+pub fn pixels(d: [u8], h: Head, page: u64, pages: u64, shrink: f64, care: Care) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } fails { Fault } {
+    match h.kind {
+        .Jpeg => jpeg_pixels(d, shrink.to_u64(), h.bands, care)?,
+        .Png => png_pixels(d, h, care)?,
+        .Webp => webp_pixels(d, h, page, pages, shrink)?,
+        .Gif => gif_pixels(d, h, page, pages)?,
+        .Tiff => {
+            let (_, big, wide) = tiff_dirs(d)
+            let parts: Vec<Img> = []
+            for i in page..page + pages {
+                let (p, _) = tiff_page(d, h.at[i], big, wide)?
+                parts.push(tiff_pixels(d, p, care)?)
+            }
+            stack(move parts)
+        },
+        .Vips => vips_pixels(d, h),
+        .Raw => { fail Fault { msg: "raw pixels need no decoder" } },
+    }
+}

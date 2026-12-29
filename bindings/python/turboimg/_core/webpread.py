@@ -1,0 +1,102 @@
+"""WebPAnimDecoder: a WebP file's frames, each as the whole canvas."""
+from __future__ import annotations
+
+from .buffers import Buffer, Lease, copy
+from .image import ImagingCore
+from .native import OK, check, lib
+from .pointers import Pinned, raw_bytes
+from .webpfile import Broken, Demux, Frame, Short, headers
+
+_HEAD = lib.ti_webp_headroom()
+
+
+def decode_frame(b: bytes, base: int, f: Frame) -> Buffer | None:
+    """One frame's own pixels, RGBA. None when its data is damaged. `base` is the address of `b`."""
+    try:
+        info = headers(b, f.start, f.end, True)
+    except (Broken, Short):
+        return None
+    w, h, at = f.width, f.height, info.image
+    if info.lossless:
+        out = Buffer(w * h * 4)
+        ok = lib.ti_webp_lossless_decode(base + at, f.end - at, w, h, 0, out.unread(), w * h * 4)
+        return out if ok == OK else None
+    n = (h + _HEAD) * w * 4
+    room = Buffer(n)
+    a0, a1 = info.alph or (0, 0)
+    ok = lib.ti_webp_lossy_decode(base + at, f.end - at, base + a0, a1 - a0, w, h, room.unread(), n)
+    if ok != OK:
+        return None
+    out = room.part(_HEAD * w * 4, w * h * 4)
+    out.shares = 1  # nobody else sees the rest of `room`, so writing in place is fine
+    return out
+
+
+class WebPAnimDecoder:
+    def __init__(self, data):
+        if not isinstance(data, bytes):
+            raise TypeError(f"argument 1 must be bytes, not {type(data).__name__}")
+        try:
+            info = headers(data, 0, len(data), False)
+            self._file = Demux(data)
+        except (Broken, Short):
+            raise OSError("could not create decoder object") from None
+        self._b, self._pin = data, Pinned(data)
+        self._mode = "RGBA" if info.alpha else "RGBX"
+        self.reset()
+
+    def get_info(self):
+        f = self._file
+        return f.size, f.loop, f.background, len(f.frames), self._mode
+
+    def get_chunk(self, name: str):
+        return self._file.chunk(name.encode())
+
+    def reset(self) -> None:
+        self._at, self._time = 0, 0
+        self._canvas = self._last = None  # the canvas as shown, and the frame that made it
+        self._was_key = False
+
+    def advance(self) -> tuple[Buffer, int]:
+        """The next canvas and the time it stops showing."""
+        file, i = self._file, self._at
+        if i >= len(file.frames):
+            raise OSError("failed to read next frame")
+        (w, h), f, last = file.size, file.frames[i], self._last
+        full = (f.width, f.height) == (w, h)
+        key = (
+            last is None or (full and not (f.alpha and f.blend))
+            or (last.clear and ((last.width, last.height) == (w, h) or self._was_key))
+        )
+        canvas = decode_frame(self._b, self._pin.ptr, f)
+        if canvas is None:
+            raise OSError("failed to read next frame")
+        if not (key and full):
+            canvas = self._compose(canvas, f, key)
+        self._at, self._time, self._was_key = i + 1, self._time + f.duration, key
+        self._last = f
+        # The next frame is built on this one, so a change to the caller's image must not reach it.
+        self._canvas = Lease(canvas) if len(file.frames) > 1 else None
+        return canvas, self._time
+
+    def _compose(self, pixels: Buffer, f: Frame, key: bool) -> Buffer:
+        w, h = self._file.size
+        n, out = w * h * 4, Buffer(w * h * 4)
+        last, prev = self._last, None if key else self._canvas.buf
+        hole = (0, 0, 0, 0, 0) if key else (last.x, last.y, last.width, last.height, int(last.clear))
+        check(lib.ti_webp_compose(
+            prev.ptr if prev else None, n if prev else 0, *hole, pixels.ptr, f.width * f.height * 4,
+            f.x, f.y, f.width, f.height, int(f.blend and not key), w, h, out.unread(), n))
+        return out
+
+    def get_next(self):
+        canvas, time = self.advance()
+        data, ptr = raw_bytes(canvas.nbytes)
+        copy(ptr, canvas.ptr, canvas.nbytes)
+        return data, time
+
+    @staticmethod
+    def show(im: ImagingCore, canvas: Buffer) -> None:
+        """Hands a canvas from `advance` to an image, without a copy."""
+        im.adopt(canvas)
+        canvas.shares -= 1  # ours

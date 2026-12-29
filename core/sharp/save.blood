@@ -1,0 +1,204 @@
+/// Picks the output format, writes the file, and fills in what the caller is told about it.
+namespace turboimg.sharp
+
+/// What goes back to JavaScript: the file, a JSON object, and any binary fields it points to.
+pub struct Reply { pub data: Vec<u8>, pub json: Vec<u8>, pub blobs: Vec<u8> }
+
+/// The metadata a writer may store. Fields the caller did not ask to keep are empty.
+pub struct Keep {
+    pub xres: f64,
+    pub yres: f64,
+    pub unit: str,
+    pub orientation: i64,
+    pub icc: Vec<u8>,
+    pub exif: Vec<u8>,
+    pub xmp: Vec<u8>,
+    pub iptc: Vec<u8>,
+    pub pages: u64,
+    pub page_h: u64,
+    pub delay: Vec<i64>,
+    pub loops: i64,
+}
+
+/// Nothing to store.
+pub fn Keep.none() -> Keep {
+    Keep { xres: 1.0, yres: 1.0, unit: "inch", orientation: 0, icc: [], exif: [], xmp: [], iptc: [], pages: 1, page_h: 0, delay: [], loops: 0 }
+}
+
+priv const KEEP_EXIF: i64 = 1
+priv const KEEP_XMP: i64 = 2
+priv const KEEP_IPTC: i64 = 4
+priv const KEEP_ICC: i64 = 8
+
+priv fn ends(name: str, tails: Vec<str>) -> bool {
+    for t in tails {
+        if name.ends_with(t) || name.ends_with(std.text.ascii_upper_str(t)) { return true }
+    }
+    false
+}
+
+/// The format a file name asks for, or empty.
+priv fn format_of(name: str) -> str {
+    if ends(name, [".jpg", ".jpeg"]) { return "jpeg" }
+    if ends(name, [".png"]) { return "png" }
+    if ends(name, [".webp"]) { return "webp" }
+    if ends(name, [".gif"]) { return "gif" }
+    if ends(name, [".tif", ".tiff"]) { return "tiff" }
+    if ends(name, [".jp2", ".jpx", ".j2k", ".j2c"]) { return "jp2" }
+    if ends(name, [".heif", ".heic", ".avif"]) { return "heif" }
+    if ends(name, [".jxl"]) { return "jxl" }
+    if ends(name, [".dzi", ".zip", ".szi"]) { return "dz" }
+    if ends(name, [".v", ".vips"]) { return "v" }
+    ""
+}
+
+priv fn pick_format(o: Opts, from: Kind) -> str fails { Fault } {
+    let asked = o.text("formatOut", "input")
+    let file = o.text("fileOut", "")
+    if file.len() == 0 {
+        if asked == "input" { return from.nick() }
+        for ok in ["jpeg", "png", "webp", "gif", "tiff", "raw"] {
+            if asked == ok { return asked }
+        }
+        fail Fault { msg: "Unsupported output format $asked" }
+    }
+    let pick = if asked == "input" { format_of(file) } else { asked }
+    if pick == "" { pick = from.nick() }
+    if pick == "v" || pick == "vips" { return "v" }
+    for ok in ["jpeg", "png", "webp", "gif", "tiff"] {
+        if pick == ok { return pick }
+    }
+    fail Fault { msg: "Unsupported output format $file" }
+}
+
+priv fn keepsakes(o: Opts, j: Job) -> Keep {
+    let flags = o.int("keepMetadata", 0)
+    let input = o.child("input") ?? Opts { d: [] }
+    let density = o.num("withMetadataDensity", 0.0)
+    let k = Keep {
+        xres: if density > 0.0 { density / 25.4 } else { j.head.xres },
+        yres: if density > 0.0 { density / 25.4 } else { j.head.yres },
+        unit: j.head.unit.clone(),
+        orientation: if input.on("autoOrient", false) { 0 } else { j.head.orientation },
+        icc: [],
+        exif: [],
+        xmp: [],
+        iptc: [],
+        pages: j.pages,
+        page_h: j.page_h,
+        delay: [],
+        loops: o.int("loop", -1),
+    }
+    let turned = o.int("withMetadataOrientation", -1)
+    if turned != -1 { k.orientation = turned }
+    if flags & KEEP_EXIF != 0 { k.exif = fresh_exif(o, j, k) }
+    if flags & KEEP_XMP != 0 {
+        let mine = o.text("withXmp", "")
+        k.xmp = if mine.len() > 0 { std.bytes.of_str(mine) } else { j.head.xmp.clone() }
+    }
+    if flags & KEEP_IPTC != 0 { k.iptc = j.head.iptc.clone() }
+    if flags & KEEP_ICC != 0 { k.icc = profile_for(o, j) }
+    // Timing: one number stands for every frame, and a missing one keeps the input's.
+    let delay = o.nums("delay")
+    if delay.len() > 0 {
+        for i in 0..std.num.max(j.pages, 1) {
+            let v = if delay.len() == 1 { delay[0] } else if i < delay.len() { delay[i] } else { delay[delay.len() - 1] }
+            k.delay.push(v.to_i64())
+        }
+    } else {
+        k.delay = j.head.delay.clone()
+    }
+    if k.loops == -1 {
+        k.loops = if j.pages == 1 && delay.len() == 0 { 1 } else if j.head.loops >= 0 { j.head.loops } else { 0 }
+    }
+    k
+}
+
+/// The profile to embed: the caller's choice, or the input's when it is being kept.
+/// One that describes another kind of picture would only mislead.
+priv fn profile_for(o: Opts, j: Job) -> Vec<u8> {
+    let icc = if o.text("withIccProfile", "").len() > 0 { j.icc_now.clone() } else { j.head.icc.clone() }
+    if icc_bands(icc.view_of()) == j.im.space.colours() { icc } else { [] }
+}
+
+priv fn fresh_exif(o: Opts, j: Job, k: Keep) -> Vec<u8> {
+    let merge = o.on("withExifMerge", true)
+    let e = if merge && j.head.exif.len() > 0 { Exif.parse(j.head.exif.view_of()) } else { Exif.new() }
+    for one in o.children("withExif") {
+        // JavaScript sends each as its directory number, its tag name and its text.
+        e.set_text(one.int("dir", 0).to_u64(), one.text("name", ""), one.text("text", ""))
+    }
+    let cm = k.unit == "cm"
+    let scale = if cm { 10.0 } else { 25.4 }
+    e.set_ratio(0, 0x11a, k.xres * scale)
+    e.set_ratio(0, 0x11b, k.yres * scale)
+    e.set_int(0, 0x128, if cm { 3 } else { 2 })
+    e.set_int(0, 0x112, if k.orientation > 0 { k.orientation.to_u64() } else { 1 })
+    e.set_int(2, 0xa002, j.im.w)
+    e.set_int(2, 0xa003, j.im.h)
+    e.complete()
+    e.write()
+}
+
+priv fn too_big(j: Job, most: u64, name: str) fails { Fault } {
+    let h = if j.pages > 1 { j.page_h } else { j.im.h }
+    if j.im.w > most || h > most { fail Fault { msg: "Processed image is too large for the $name format" } }
+}
+
+pub fn save(move j: Job, o: Opts) -> Reply needs { std.tasks.Tasks } fails { Fault } {
+    let format = pick_format(o, j.head.kind)?
+    let keep = keepsakes(o, j)
+    let w = j.im.w
+    let h = j.im.h
+    let bands = j.im.bands
+    let alpha = j.im.has_alpha()
+    match format {
+        "jpeg" => { too_big(j, 65535, "JPEG")? },
+        "webp" => { too_big(j, 16383, "WebP")? },
+        "gif" => { too_big(j, 65535, "GIF")? },
+        "tiff" => { if o.text("tiffCompression", "jpeg") == "jpeg" { too_big(j, 65535, "JPEG")? } },
+        _ => {},
+    }
+    let info = move j.info
+    info.text("format", format)
+    info.int("width", w.to_i64())
+    info.int("height", h.to_i64())
+    info.flag("premultiplied", j.premultiplied)
+    if j.pages > 1 {
+        info.int("pageHeight", j.page_h.to_i64())
+        info.int("pages", j.pages.to_i64())
+    }
+    let data: Vec<u8> = []
+    if format == "raw" {
+        if o.on("greyscale", false) || j.im.space == .Bw {
+            if bands > 1 { j.im = take_bands(j.im, 0, 1, .Bw) }
+            bands = 1
+        }
+        let depth = Fmt.parse(o.text("rawDepth", "uchar")) ?? .U8
+        info.text("depth", depth.nick())
+        data = raw_bytes(cast(move j.im, depth))
+    } else if format == "jpeg" {
+        data = save_jpeg(move j.im, o, keep)?
+        bands = std.num.min(bands, if o.text("colourspace", "srgb") == "cmyk" { 4 } else { 3 })
+        alpha = false
+    } else if format == "png" {
+        data = save_png(move j.im, o, keep)?
+    } else if format == "webp" {
+        data = save_webp(move j.im, o, keep)?
+    } else if format == "v" {
+        data = save_vips(move j.im, keep, o.child("input") is .Some(input) && input.on("sequentialRead", false))
+    } else if format == "gif" {
+        data = save_gif(move j.im, o, keep)?
+    } else {
+        if o.text("tiffCompression", "jpeg") == "jpeg" {
+            bands = std.num.min(bands, 3)
+            alpha = false
+        }
+        data = save_tiff(move j.im, o, keep)?
+    }
+    info.int("channels", bands.to_i64())
+    info.flag("hasAlpha", alpha)
+    info.int("size", data.len().to_i64())
+    let (json, blobs) = info.finish()
+    Reply { data: move data, json: std.bytes.of_str(json), blobs: move blobs }
+}

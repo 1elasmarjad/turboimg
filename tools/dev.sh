@@ -6,6 +6,10 @@
 #   dev.sh oracle [pytest args]     our kernels against real Pillow
 #   dev.sh pillow [pytest args]     upstream Pillow tests against turboimg
 #   dev.sh bench ARGS...    benchmarks, one at a time machine-wide
+#   dev.sh node-build       the Node package in bindings/node (engine, connector, dist)
+#   dev.sh sharp [files]    sharp's own unit tests against the Node package
+#   dev.sh node-bench ARGS  benchmarks/sharp_bench.mjs, one at a time machine-wide
+#   dev.sh node ARGS...     node with the paths above set
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -31,6 +35,22 @@ case "$cmd" in
   fb-pillow) TI_FALLBACK=1 exec "$PY" tests/run_pillow_suite.py "$@" ;;
   fb-oracle) [ $# -gt 0 ] || set -- tests/oracle; TI_FALLBACK=1 exec "$PY" -m pytest -q -p no:cacheprovider "$@" ;;
   fb-bench) export TI_FALLBACK=1; exec flock /tmp/turboimg-bench.lock "$PY" "$@" ;;
+  node-build)
+    "$0" build "$@"
+    mkdir -p bindings/node/build
+    cc -O2 -Wall -Wextra -shared -fPIC -I"$(dirname "$(readlink -f "$(command -v node)")")/../include/node" \
+      -DNAPI_VERSION=8 bindings/node/src/addon.c -o bindings/node/build/turboimg.node -ldl
+    cp build/libturboimg.so bindings/node/build/libturboimg.so.new
+    mv bindings/node/build/libturboimg.so.new bindings/node/build/libturboimg.so
+    [ -d bindings/node/node_modules ] || (cd bindings/node && npm install --omit=dev --ignore-scripts --no-package-lock --no-audit --no-fund)
+    node bindings/node/scripts/build.mjs ;;
+  sharp)
+    export SHARP_TEST_MODULES="${SHARP_TEST_MODULES:-$PWD/build/sharp-tests/node_modules}"
+    [ -d "$SHARP_TEST_MODULES" ] || npm install --prefix build/sharp-tests --ignore-scripts --no-audit --no-fund \
+      @img/colour@1 detect-libc@2 exif-reader@2 icc@4 semver@7 yauzl@3
+    exec node tests/run_sharp_suite.mjs "$@" ;;
+  node-bench) exec flock /tmp/turboimg-bench.lock node benchmarks/sharp_bench.mjs "$@" ;;
+  node) exec node "$@" ;;
   bench) exec flock /tmp/turboimg-bench.lock "$PY" "$@" ;;
   blood) exec blood "$@" ;;
   sh) exec bash "$@" ;;

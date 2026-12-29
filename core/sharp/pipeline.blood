@@ -1,0 +1,340 @@
+/// The heart of sharp: every operation the caller asked for, in the one order sharp runs them.
+///
+/// Each step checks whether it has anything to do, so a plain resize touches the pixels once.
+namespace turboimg.sharp
+
+/// The picture on its way through, with what the result must report.
+pub struct Job {
+    pub im: Img,
+    pub head: Head,
+    pub pages: u64,
+    pub page_h: u64,
+    pub premultiplied: bool,
+    pub info: Info,
+    /// The profile the picture is in now, if it has one.
+    pub icc_now: Vec<u8>,
+    /// Whether the pipeline works in 16-bit RGB, and so in P3 rather than sRGB.
+    pub deep: bool,
+    pub in_p3: bool,
+    /// Whether the picture is in the space profiles meet in, not yet a real device's.
+    pub in_pcs: bool,
+    /// When the job began, in nanoseconds, for the caller's time limit.
+    pub began: u64,
+    /// The size the caller ends up with; sharp reports it even where it differs from the picture.
+    pub w: i64,
+    pub h: i64,
+}
+
+/// Give up once the caller's time limit has passed. The steps in between run to their end.
+pub fn on_time(o: Opts, began: u64, done: u64) fails { Fault } {
+    let limit = o.num("timeoutSeconds", 0.0)
+    if limit > 0.0 && (std.perf.now_ns() - began).to_f64() > limit * 1e9 { fail Fault { msg: "timeout: $done% complete" } }
+}
+
+pub fn one_page(pages: u64, what: str) fails { Fault } {
+    if pages > 1 { fail Fault { msg: "$what is not supported for multi-page images" } }
+}
+
+/// A background colour as samples of this picture's kind, adding an alpha band when the colour is
+/// see-through.
+pub fn with_ink(move im: Img, colour: [f64], premultiply_it: bool) -> (Img, Vec<f32>) needs { std.tasks.Tasks } {
+    let c = [0.0f64, 0.0, 0.0, 255.0]
+    for i in 0..std.num.min(4, colour.len()) { c[i] = colour[i] }
+    let k: f64 = if im.space.is16() { 256.0 } else { 1.0 }
+    let clear = c[3] < 255.0
+    let ink: Vec<f32> = []
+    if im.bands > 2 {
+        for i in 0..3 { ink.push((c[i] * k).to_f32()) }
+    } else {
+        ink.push((k * (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2])).to_f32())
+    }
+    if clear || im.has_alpha() {
+        let extra = if im.bands > 4 { im.bands - 3 } else { 1 }
+        for _ in 0..extra { ink.push((c[3] * k).to_f32()) }
+    }
+    if ink.len() >= 3 {
+        let space = im.space
+        if space != .Srgb && space != .Rgb && !space.is16() && space != .Multi {
+            let one = convert(Img.of_f32(1, 1, ink.len(), .F32, .Srgb, move ink), space)
+            ink = floats(move one)
+        }
+        if premultiply_it && ink.len() > 3 {
+            let a = ink[ink.len() - 1] / space.max_alpha()
+            for i in 0..ink.len() - 1 { ink[i] = ink[i] * a }
+        }
+    }
+    if clear && !im.has_alpha() {
+        let a = flat_band(im.w, im.h, im.fmt, (255.0 * k).to_f32())
+        let space = im.space
+        return (join_bands(move im, move a, space), move ink)
+    }
+    (move im, move ink)
+}
+
+pub fn rotate_free(move im: Img, degrees: f64, colour: [f64], premultiplied: bool) -> Img needs { std.tasks.Tasks } fails { Fault } {
+    let (next, ink) = with_ink(move im, colour, premultiplied)
+    let r = degrees * 0.017453292519943295
+    let m = Affine { a: r.cos(), b: -r.sin(), c: r.sin(), d: r.cos(), idx: 0.0, idy: 0.0, odx: 0.0, ody: 0.0, interp: .Bilinear, extend: .Background }
+    affine(move next, m, ink.view_of(), premultiplied)?
+}
+
+/// Colours for `resizeBackground` and friends, which default to opaque black.
+pub fn ink_of(o: Opts, key: str) -> Vec<f64> {
+    let v = o.nums(key)
+    if v.len() == 0 { [0.0, 0.0, 0.0, 255.0] } else { v }
+}
+
+pub fn to_space(move im: Img, o: Opts) -> Img needs { std.tasks.Tasks } {
+    let .Some(s) = Space.parse(o.text("colourspacePipeline", "last")) else { return im }
+    convert(move im, s)
+}
+
+pub fn extra_input(o: Opts, main: [u8], aux: [u8], table: [u64]) -> (Img, Head) needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } fails { Fault } {
+    let l = look(o, main, aux, table)?
+    let im = load(o, l, 1.0, main, aux, table)?
+    (move im, move l.head)
+}
+
+/// Everything up to the output colour space.
+pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } fails { Fault } {
+    let began = std.perf.now_ns()
+    let input = o.child("input") ?? Opts { d: [] }
+    let joined = o.children("join")
+    let l = if joined.len() > 0 { Look { head: Head.new(.Png), page: 0, pages: 1, made: true } } else { look(input, main, aux, table)? }
+    let info = Info.new()
+    let ready: Option<Img> = .None
+    if joined.len() > 0 {
+        let (im, pages) = join_inputs(joined, input, o, main, aux, table)?
+        l.head.w = im.w
+        l.head.h = im.h / pages
+        l.pages = pages
+        ready = .Some(move im)
+    }
+    let pages = l.pages
+    let (turn_by, mirror): (i64, bool) = if input.on("autoOrient", false) { upright(l.head.orientation) } else { (0, false) }
+    let quarter_by = quarter(o.int("angle", 0))
+    let free = o.num("rotationAngle", 0.0)
+    let do_flip = o.on("flip", false)
+    let do_flop = o.on("flop", false)
+    let before = o.on("rotateBefore", false) && (quarter_by != 0 || do_flip || do_flop || free != 0.0)
+    let orient_first = (before || o.on("orientBefore", false)) && (turn_by != 0 || mirror)
+    let trim_at = o.num("trimThreshold", -1.0)
+    let cut_first = o.int("topOffsetPre", -1) != -1
+    let gamma_in = o.num("gamma", 0.0)
+    let tw = o.int("width", -1)
+    let th = o.int("height", -1)
+    let fit = Fit.parse(o.text("canvas", "crop"))
+    let no_grow = o.on("withoutEnlargement", false)
+    let no_shrink = o.on("withoutReduction", false)
+    let sideways = !orient_first && (turn_by == 90 || turn_by == 270)
+    let (rw, rh) = if sideways { (th, tw) } else { (tw, th) }
+    let cmyk_pipe = o.text("colourspacePipeline", "last")
+
+    // A JPEG or WebP can be decoded at a fraction of its size when nothing needs its full detail.
+    let shrink: f64 = 1.0
+    let early = (tw > 0 || th > 0) && gamma_in == 0.0 && !cut_first && trim_at < 0.0 && cmyk_pipe == "last" && !orient_first && !before
+    if early && (l.head.kind == .Jpeg || l.head.kind == .Webp) {
+        let (hs, vs) = fit_shrink(l.head.w, l.head.h, rw, rh, fit, no_grow, no_shrink)
+        let s = std.num.min(hs, vs)
+        let k = if o.on("fastShrinkOnLoad", true) { 1.0 } else { 2.0 }
+        if l.head.kind == .Jpeg {
+            shrink = if s >= 8.0 * k { 8.0 } else if s >= 4.0 * k { 4.0 } else if s >= 2.0 * k { 2.0 } else { 1.0 }
+            if shrink > 1.0 && s.trunc() == shrink { shrink /= 2.0 }
+        } else if k == 1.0 && s > 1.0 {
+            shrink = s
+        }
+    }
+    let im = match move ready {
+        .Some(done) => move done,
+        .None => load(input, l, shrink, main, aux, table)?,
+    }
+    on_time(o, began, 25)?
+    if im.cut_short { info.warn(if l.head.kind == .Png { "vipspng: libpng read error: not enough data" } else { "VipsJpeg: premature end of JPEG image" }) }
+    if l.head.odd_tag > 0 { info.warn(odd_tag_note(l.head.odd_tag)) }
+    let icc = l.head.icc.clone()
+    let pipe = Space.parse(cmyk_pipe) ?? .Srgb
+    // A profile leads straight to these spaces, so the conversion waits for it.
+    let wait = icc.len() > 0 && (pipe == .Lab || pipe == .Labs || pipe == .Lch || pipe == .ScRgb || pipe == .Xyz || pipe == .Yxy)
+    let keeps = o.int("keepMetadata", 0) & 8 != 0 && o.text("withIccProfile", "").len() == 0
+    let j = Job {
+        im: if wait { move im } else { to_space(move im, o) },
+        pages,
+        page_h: 0,
+        head: move l.head,
+        premultiplied: false,
+        info: move info,
+        icc_now: icc,
+        deep: false,
+        in_p3: false,
+        in_pcs: false,
+        began,
+        w: tw,
+        h: th,
+    }
+    j.page_h = j.im.h / pages
+
+    if orient_first {
+        if turn_by != 0 {
+            if turn_by != 180 { one_page(pages, "Rotate")? }
+            j.im = turn(move j.im, turn_by)
+        }
+        if mirror { j.im = flop(j.im) }
+        turn_by = 0
+        mirror = false
+    }
+    if before {
+        if do_flip { j.im = flip(j.im) }
+        if do_flop { j.im = flop(j.im) }
+        if quarter_by != 0 {
+            if quarter_by != 180 { one_page(pages, "Rotate")? }
+            j.im = turn(move j.im, quarter_by)
+        }
+        if free != 0.0 {
+            one_page(pages, "Rotate")?
+            j.im = rotate_free(move j.im, free, ink_of(o, "rotationBackground").view_of(), false)?
+        }
+        do_flip = false
+        do_flop = false
+        quarter_by = 0
+        free = 0.0
+    }
+    if trim_at >= 0.0 {
+        one_page(pages, "Trim")?
+        let (out, x, y) = trim(move j.im, o.nums("trimBackground").view_of(), trim_at, o.on("trimLineArt", false), o.int("trimMargin", 0).to_u64())?
+        j.im = move out
+        j.info.int("trimOffsetLeft", x)
+        j.info.int("trimOffsetTop", y)
+    }
+    if cut_first { j = cut(move j, o.int("leftOffsetPre", 0), o.int("topOffsetPre", 0), o.int("widthPre", 0), o.int("heightPre", 0))? }
+    if pages == 1 { j.page_h = j.im.h }
+
+    let (hs, vs) = fit_shrink(j.im.w, j.page_h, rw, rh, fit, no_grow, no_shrink)
+    let page_to = round_even(j.page_h.to_f64() / vs).to_u64()
+    let all_to = page_to
+    if j.im.h > j.page_h {
+        // Pages must land on whole pixels or neighbours would bleed into each other.
+        all_to = page_to * pages
+        vs = j.im.h.to_f64() / all_to.to_f64()
+    }
+    j.deep = j.im.space == .Rgb16
+    if j.icc_now.len() > 0 && !keeps && !input.on("ignoreIcc", false) && cmyk_pipe != "cmyk" && j.im.space != .Labs && j.im.space != .Grey16 {
+        j = enter(move j, pipe)
+    }
+    if j.im.space == .Cmyk && cmyk_pipe != "cmyk" { j.im = convert(move j.im, .Srgb) }
+    if wait { j.im = to_space(move j.im, o) }
+    if o.on("flatten", false) && j.im.has_alpha() {
+        let k: f64 = if j.im.space.is16() { 256.0 } else { 1.0 }
+        let ink: Vec<f32> = []
+        for v in o.nums("flattenBackground") { ink.push((v * k).to_f32()) }
+        if ink.len() == 0 { ink.push(0.0) }
+        j.im = flatten(move j.im, ink.view_of())
+    }
+    if gamma_in >= 1.0 && gamma_in <= 3.0 { j.im = gamma(move j.im, 1.0 / gamma_in) }
+    if o.on("greyscale", false) { j.im = convert(move j.im, .Bw) }
+
+    let resizing = hs != 1.0 || vs != 1.0
+    let soft = o.num("blurSigma", 0.0)
+    let kernel = o.child("convKernel")
+    let sharp = o.num("sharpenSigma", 0.0)
+    let layers = o.children("composite")
+    // Layers need an alpha band. One that would be solid can wait until they are laid.
+    let joins = o.children("joinChannelIn")
+    let late = layers.len() > 0 && !j.im.has_alpha() && j.im.is8() && joins.len() == 0
+    if layers.len() > 0 && !late { j.im = ensure_alpha(move j.im, 1.0) }
+    let was = j.im.fmt
+    j.premultiplied = (late || j.im.has_alpha()) && (resizing || soft != 0.0 || kernel.is_some() || sharp != 0.0)
+    if j.premultiplied && !late { j.im = if j.im.is8() { premultiply_bytes(move j.im) } else { cast(premultiply(move j.im), was) } }
+    if resizing { j.im = resize(move j.im, 1.0 / hs, 1.0 / vs, Kernel.parse(o.text("kernel", "lanczos3")))? }
+    if turn_by != 0 {
+        if turn_by != 180 { one_page(pages, "Rotate")? }
+        j.im = turn(move j.im, turn_by)
+    }
+    if do_flip { j.im = flip(j.im) }
+    if do_flop != mirror { j.im = flop(j.im) }
+    if quarter_by != 0 {
+        if quarter_by != 180 { one_page(pages, "Rotate")? }
+        j.im = turn(move j.im, quarter_by)
+    }
+    for extra in joins {
+        let (more, _) = extra_input(extra, main, aux, table)?
+        let space = Space.parse(o.text("colourspace", "srgb")) ?? .Srgb
+        let b = to_space(move more, o)
+        if b.w != j.im.w || b.h != j.im.h {
+            if b.bands == 0 { fail Fault { msg: "bandjoin: no pixels" } }
+            b = embed(b, 0, 0, std.num.max(b.w, j.im.w), std.num.max(b.h, j.im.h), .Black, [])
+            j.im = embed(j.im, 0, 0, b.w, b.h, .Black, [])
+        }
+        j.im = join_bands(move j.im, move b, space)
+    }
+    let high = if pages > 1 { page_to } else { j.im.h }
+    j = fit_canvas(move j, o, fit, high, shrink)?
+    if free != 0.0 {
+        one_page(pages, "Rotate")?
+        j.im = rotate_free(move j.im, free, ink_of(o, "rotationBackground").view_of(), j.premultiplied)?
+    }
+    if o.int("topOffsetPost", -1) != -1 {
+        j = cut(move j, o.int("leftOffsetPost", 0), o.int("topOffsetPost", 0), o.int("widthPost", 0), o.int("heightPost", 0))?
+    }
+    j = filters(move j, o, soft, kernel, sharp)?
+    // Turning or padding with a clear colour may have brought an alpha band after all.
+    if j.premultiplied && j.im.has_alpha() { j.im = if j.im.is8() { unpremultiply_bytes(move j.im) } else { cast(unpremultiply(move j.im), was) } }
+    if late { j.im = ensure_alpha(move j.im, 1.0) }
+    on_time(o, began, 75)?
+    if layers.len() > 0 { j.im = lay(move j.im, layers, o, main, aux, table)? }
+    finish(move j, o, main, aux, table)?
+}
+
+pub fn cut(move j: Job, x: i64, y: i64, w: i64, h: i64) -> Job needs { std.tasks.Tasks } fails { Fault } {
+    let page = if j.pages > 1 { j.page_h } else { j.im.h }
+    if x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > j.im.w.to_i64() || y + h > page.to_i64() {
+        fail Fault { msg: "extract_area: bad extract area" }
+    }
+    let (out, page_h) = crop_pages(move j.im, x.to_u64(), y.to_u64(), w.to_u64(), h.to_u64(), j.pages, page)
+    j.im = move out
+    j.page_h = page_h
+    j
+}
+
+/// Crop or pad to the size asked for, now that the picture is at its final scale.
+pub fn fit_canvas(move j: Job, o: Opts, fit: Fit, page_h: u64, shrink: f64) -> Job needs { std.tasks.Tasks } fails { Fault } {
+    j.page_h = page_h
+    let w = j.im.w.to_i64()
+    let h = page_h.to_i64()
+    let tw = if j.w <= 0 { w } else { j.w }
+    let th = if j.h <= 0 { h } else { j.h }
+    let place = o.int("position", 0)
+    if w == tw && h == th { return j }
+    if fit == .Embed {
+        let (im, ink) = with_ink(move j.im, ink_of(o, "resizeBackground").view_of(), j.premultiplied)
+        let (x, y) = embed_corner(w, h, tw, th, place)
+        let nw = std.num.max(w, tw).to_u64()
+        let nh = std.num.max(h, th).to_u64()
+        j.im = embed_pages(im, x, y, nw, nh, .Background, ink.view_of(), j.pages, page_h)
+        j.page_h = nh
+    } else if fit == .Crop {
+        let cw = std.num.min(tw, w)
+        let ch = std.num.min(th, h)
+        if place < 9 {
+            let (x, y) = crop_corner(w, h, cw, ch, place)
+            return cut(move j, x, y, cw, ch)?
+        }
+        one_page(j.pages, "Resize strategy")?
+        if place == 16 {
+            let (x, y) = busiest(j.im, cw.to_u64(), ch.to_u64())
+            j.info.int("cropOffsetLeft", -x.to_i64())
+            j.info.int("cropOffsetTop", -y.to_i64())
+            j.info.int("attentionX", 0)
+            j.info.int("attentionY", 0)
+            j.im = extract(move j.im, x, y, cw.to_u64(), ch.to_u64())
+        } else {
+            let (x, y, ax, ay) = attention(j.im, cw.to_u64(), ch.to_u64(), j.premultiplied)?
+            j.info.int("cropOffsetLeft", -x.to_i64())
+            j.info.int("cropOffsetTop", -y.to_i64())
+            j.info.int("attentionX", (ax.to_f64() * shrink).to_i64())
+            j.info.int("attentionY", (ay.to_f64() * shrink).to_i64())
+            j.im = extract(move j.im, x, y, cw.to_u64(), ch.to_u64())
+        }
+        j.page_h = j.im.h
+    }
+    j
+}

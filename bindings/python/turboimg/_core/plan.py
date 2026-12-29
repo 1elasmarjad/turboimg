@@ -5,7 +5,9 @@ another image's bytes. A look-up of a look-up is one look-up; so is a blend with
 blend of two look-ups over the same pixels. `invert`, a tone curve and two enhancements in a row then
 cost one pass over memory, which is what such simple steps spend their time on.
 
-Reading `im.buf` runs the plan (`ImagingCore.__getattr__`), so other code never sees the difference.
+Crops, flips and quarter turns wait too; `view.py` has those.
+
+Reading `im.buf` runs the plan (`run` below), so other code never sees the difference.
 Combined tables come from the kernels that would have done the work, run once over every byte value.
 The plan holds a share of its source, and a buffer with shares is copied before it is written, so
 later changes to the source don't show. `TURBOIMG_PLAN=0` turns all of this off.
@@ -54,7 +56,7 @@ def solid(word: int) -> Plan:
 def _look(im):
     """What `im` is made of: (source or None, tables), or None if its bytes can change under us."""
     plan = im.plan
-    if plan is not None:
+    if plan is not None and plan.tables is not None:
         return plan.source, plan.tables
     return (im.buf, _IDENTITY) if im.buf.stable else None
 
@@ -105,7 +107,7 @@ def recolour(im, step):
     if plan is None or plan.source is not None:
         return None
     one = type(im)(im.mode, (1, 1), zero=False)
-    _fill(one, _word(plan.tables))
+    _fill(one, one.buf.ptr, _word(plan.tables))
     done = step(one)
     word = int.from_bytes(bytes(done.view()), "little")
     if done.pixelsize == 1:
@@ -121,10 +123,10 @@ def _word(tables: bytes) -> int:
     return tables[0] | tables[256] << 8 | tables[512] << 16 | tables[768] << 24
 
 
-def _fill(im, word: int) -> None:
+def _fill(im, ptr: int, word: int) -> None:
     if im.pixelsize == 1:
         word = (word & 255) * 0x01010101
-    check(lib.ti_fill(0, im.pixelsize, word, None, 0, 0, im.buf.ptr, im.nbytes, im.linesize, im.xsize, im.ysize))
+    check(lib.ti_fill(0, im.pixelsize, word, None, 0, 0, ptr, im.nbytes, im.linesize, im.xsize, im.ysize))
 
 
 def run(im) -> Buffer:
@@ -133,21 +135,19 @@ def run(im) -> Buffer:
         plan = im.plan
         if plan is None:  # another thread was first
             return im.buf
+        if plan.tables is None:
+            return plan.run(im)
         n = im.nbytes
         buf = Buffer(n)
         source, tables = plan.source, plan.tables
-        im.buf = buf
-        try:
-            if source is None:
-                _fill(im, _word(tables))
-            elif tables == _IDENTITY:
-                copy(buf.ptr, source.ptr, n)
-            else:
-                wide = im.pixelsize == 4
-                check(lib.ti_lut(5 if wide else 0, source.ptr, n, im.xsize * im.ysize, buf.ptr, n, tables, 1024 if wide else 256))
-        except BaseException:
-            del im.buf
-            raise
+        if source is None:
+            _fill(im, buf.ptr, _word(tables))
+        elif tables == _IDENTITY:
+            copy(buf.ptr, source.ptr, n)
+        else:
+            wide = im.pixelsize == 4
+            check(lib.ti_lut(5 if wide else 0, source.ptr, n, im.xsize * im.ysize, buf.ptr, n, tables, 1024 if wide else 256))
+        im.buf = buf  # only now, since other threads take a buffer they find as done
         im.plan = None
         plan.drop()
         return buf

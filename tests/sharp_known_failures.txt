@@ -1,0 +1,55 @@
+# Tests of sharp's own suite that we know fail, under the reason. tests/run_sharp_suite.mjs still
+# counts them as failures, but only a failure that is not listed here makes it exit with 1.
+
+## AVIF and HEIF are not supported
+avif.js: can convert AVIF to JPEG
+avif.js: can convert JPEG to AVIF
+avif.js: can convert PNG to lossless AVIF
+avif.js: can passthrough AVIF
+avif.js: can convert animated GIF to non-animated AVIF
+avif.js: should cast to uchar
+avif.js: Invalid width - too large
+avif.js: Invalid height - too large
+avif.js: Different tune options result in different file sizes
+avif.js: Auto tune defaults to iq for lossy
+avif.js: Auto tune defaults to ssim for lossless
+avif.js: AVIF with non-zero primary item uses it as default page
+metadata.js: AVIF
+rotate.js: Shrink-on-load with autoOrient
+
+## Only matrix ICC profiles are supported, not CMYK or table ones
+colourspace.js: CMYK profile to CMYK profile conversion using perceptual intent
+metadata.js: Apply CMYK output ICC profile
+metadata.js: Apply custom output ICC profile
+tint.js: tints cmyk image red
+
+## SVG is not supported
+composite.js: cutout via dest-in
+svg.js: Convert SVG to PNG at default 72DPI
+svg.js: Convert SVG to PNG at 1200DPI
+svg.js: Convert SVG to PNG at DPI larger than 2400
+svg.js: Convert SVG to PNG utilizing scale-on-load
+svg.js: Convert SVG to PNG at 14.4DPI
+svg.js: Convert SVG with embedded images to PNG, respecting dimensions
+svg.js: Converts SVG with truncated embedded PNG
+svg.js: Can apply custom CSS
+svg.js: Fails to render SVG larger than 32767x32767
+svg.js: Fails to render scaled SVG larger than 32767x32767
+
+## UltraHDR gain maps are not supported
+gain-map.js: Metadata contains gainMap
+gain-map.js: Can be regenerated
+gain-map.js: Buffer can be detached and reattached
+gain-map.js: File can be detached and reattached
+gain-map.js: Can be detached, resized and reattached
+gain-map.js: Can be detached, extracted and reattached
+gain-map.js: Can be detached, rotated and reattached
+gain-map.js: keep existing gain map and rotate when not cached
+gain-map.js: Cannot keep existing gain map with certain operations
+gain-map.js: other metadata can be retained when keeping gain map
+
+## Looks for sharp's own prebuilt packages, which we don't ship
+libvips.js: yarn locator hash > known platform
+
+## The blur it expects to run out of time finishes well within the second
+timeout.js: Will timeout after 1s when performing slow blur operation

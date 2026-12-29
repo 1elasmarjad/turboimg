@@ -1,0 +1,119 @@
+/// PackBits the way libtiff writes it: a run of two between literals joins them when it can.
+namespace turboimg.tiff
+
+pub fn packbits_bound(n: u64, rows: u64) -> u64 { n + n / 32 + rows * 4 + 64 }
+
+/// `n` bytes of `src` from `x` on that equal `src[x]`.
+@inline
+@overflow(wrap)
+priv fn same_run(src: [u8], x: u64) -> u64 {
+    let v = src[x]
+    let n: u64 = 1
+    let left = src.len() - x
+    if left > 40 && src[x + 1] == v {
+        let want = std.simd.u8x32.splat(v)
+        while n + 32 <= left {
+            let miss = ~(std.simd.u8x32.load(src, x + n) == want).bitmask()
+            if miss != 0 { return n + miss.to_u64().trailing_zeros() }
+            n += 32
+        }
+    }
+    while n < left && src[x + n] == v { n += 1 }
+    n
+}
+
+/// Compresses one row to `out[at..]`. Returns where the next row goes.
+@overflow(wrap)
+pub fn packbits_row(src: [u8], mut out: [u8], start: u64) -> u64 {
+    let at = start
+    let x: u64 = 0
+    // 0 at the start of anything, 1 inside a literal, 2 after a run that follows a literal.
+    let state: u32 = 0
+    let head: u64 = 0
+    let end = src.len()
+    while x < end {
+        let b = src[x]
+        let n = same_run(src, x)
+        x += n
+        if state == 2 {
+            let joins = n == 1 && out[at - 2] == 0xff && out[head] < 126
+            state = 0
+            if joins {
+                out[head] += 2
+                if out[head] != 127 { state = 1 }
+                out[at - 2] = out[at - 1]
+            }
+        }
+        if n == 1 {
+            if state == 1 {
+                out[head] += 1
+                if out[head] == 127 { state = 0 }
+                out[at] = b
+                at += 1
+            } else {
+                head = at
+                out[at] = 0
+                out[at + 1] = b
+                at += 2
+                state = 1
+            }
+            continue
+        }
+        // Only a whole run right after a literal can join it later.
+        state = if state == 1 && n <= 128 { 2 } else { 0 }
+        while n > 128 {
+            out[at] = 129
+            out[at + 1] = b
+            at += 2
+            n -= 128
+        }
+        if n == 1 {
+            head = at
+            out[at] = 0
+            out[at + 1] = b
+            at += 2
+            state = 1
+        } else {
+            out[at] = (257 - n).to_u8()
+            out[at + 1] = b
+            at += 2
+        }
+    }
+    at
+}
+
+/// Decodes `total` bytes. False when there are not enough.
+@overflow(wrap)
+pub fn packbits_decode(src: [u8], mut out: [u8], total: u64) -> bool {
+    let i: u64 = 0
+    let to: u64 = 0
+    let end = src.len()
+    while i < end && to < total {
+        let c = src[i].to_u64()
+        i += 1
+        if c < 128 {
+            let n = std.num.min(c + 1, total - to)
+            if end - i < n { return false }
+            if n <= 32 && end - i >= 32 && out.len() - to >= 32 {
+                std.simd.u8x32.store(std.simd.u8x32.load(src, i), mut out, to)
+            } else { let _ = std.slice.copy_bytes(mut out[to..to + n], src[i..i + n]) }
+            i += n
+            to += n
+        } else if c != 128 {
+            if i == end { return false }
+            let n = std.num.min(257 - c, total - to)
+            let v = src[i]
+            i += 1
+            if out.len() - to >= 128 {
+                let wide = std.simd.u8x32.splat(v)
+                let k: u64 = 0
+                while k < n {
+                    std.simd.u8x32.store(wide, mut out, to + k)
+                    k += 32
+                }
+            } else { for k in 0..n { out[to + k] = v } }
+            to += n
+        }
+    }
+    to == total
+}

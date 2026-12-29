@@ -13,7 +13,7 @@ import pytest
 import turboimg.Image as OurImage
 import turboimg.ImageFile as OurImageFile
 
-PILLOW, SHARP = os.environ["PILLOW_SRC"], os.environ["SHARP_SRC"]
+PILLOW, SHARP = os.environ["PILLOW_SRC"], os.environ.get("SHARP_SRC", os.path.expanduser("~/ti/sharp-src"))
 FILES = sorted(
     f for root in (PILLOW + "/Tests/images", SHARP + "/test/fixtures")
     for ext in ("jpg", "jpeg", "JPG", "mpo") for f in glob.glob(f"{root}/**/*.{ext}", recursive=True))
@@ -140,6 +140,21 @@ def test_damaged(kw, truncated):
     data = encoded(picture(200, 150), quality=80, **kw)
     for seed in range(60):
         check(_damage(data, seed), f"seed {seed}", truncated=truncated)
+
+
+@pytest.mark.parametrize("truncated", (False, True))
+def test_damaged_in_bands(truncated):
+    """Large enough for many threads, which then paint rows before they get to the damage."""
+    data = encoded(picture(700, 500), quality=85)
+    for seed in range(20):
+        check(_damage(data, seed), f"seed {seed}", truncated=truncated)
+
+
+def test_scan_header_ending_in_ff():
+    """The byte before the scan's data is not part of a stuffed pair."""
+    data = encoded(picture(300, 200, "L"), quality=80)
+    at = data.index(b"\xff\xda") + 9
+    check(data[:at] + b"\xff" + data[at + 1:])
 
 
 def _lossless(w, h, sampling, **kw):

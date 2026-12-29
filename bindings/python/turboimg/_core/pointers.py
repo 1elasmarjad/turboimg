@@ -4,6 +4,8 @@ from __future__ import annotations
 import ctypes
 from ctypes import c_char_p, c_int, c_ssize_t, c_void_p, py_object
 
+from .native import connector
+
 
 class PyBufferStruct(ctypes.Structure):
     _fields_ = [
@@ -30,6 +32,14 @@ class Pinned:
     __slots__ = ("ptr", "nbytes", "readonly", "_view")
 
     def __init__(self, obj):
+        if connector is not None:
+            try:
+                self._view = view = memoryview(obj)
+                self.ptr, self.nbytes = connector.look(view)
+                self.readonly = view.readonly
+                return
+            except (BufferError, TypeError, ValueError):
+                pass  # ask again below, for the error callers expect
         self._view = None
         view = PyBufferStruct()
         _get(obj, ctypes.addressof(view), 0)  # raises when `obj` has no contiguous buffer
@@ -37,7 +47,7 @@ class Pinned:
         self.ptr, self.nbytes, self.readonly = view.buf or 0, view.len, bool(view.readonly)
 
     def __del__(self):
-        if self._view is not None:
+        if self._view.__class__ is PyBufferStruct:
             _release(ctypes.addressof(self._view))
 
 

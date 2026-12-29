@@ -1,0 +1,173 @@
+/// The resampling filters, evaluated the way `Resample.c` does, to the last bit.
+namespace turboimg.geo
+
+/// The C library Pillow itself calls, so Lanczos and Hamming weights agree to the last bit.
+pub shareable extern service Libm {
+    fn sin(x: f64) -> f64 = "sin"
+    fn cos(x: f64) -> f64 = "cos"
+}
+
+pub const NEAREST: u32 = 0
+pub const LANCZOS: u32 = 1
+pub const BILINEAR: u32 = 2
+pub const BICUBIC: u32 = 3
+pub const BOX: u32 = 4
+pub const HAMMING: u32 = 5
+pub const MKS2013: u32 = 6
+pub const MKS2021: u32 = 7
+
+priv const PI: f64 = 3.14159265358979323846
+
+/// How far the filter reaches. Zero means there is no such filter.
+pub fn reach(filter: u32) -> f64 {
+    if filter == BOX { 0.5 }
+    else if filter == BILINEAR || filter == HAMMING { 1.0 }
+    else if filter == BICUBIC { 2.0 }
+    else if filter == LANCZOS { 3.0 }
+    else if filter == MKS2013 { 2.5 }
+    else if filter == MKS2021 { 4.5 }
+    else { 0.0 }
+}
+
+priv fn sinc(x: f64) -> f64 needs { Libm } {
+    if x == 0.0 { return 1.0 }
+    let a = x * PI
+    Libm.sin(a) / a
+}
+
+priv fn hamming(v: f64) -> f64 needs { Libm } {
+    let x = if v < 0.0 { -v } else { v }
+    if x == 0.0 { return 1.0 }
+    if x >= 1.0 { return 0.0 }
+    let a = x * PI
+    // The C constants are floats, widened.
+    Libm.sin(a) / a * (0.54f32.to_f64() + 0.46f32.to_f64() * Libm.cos(a))
+}
+
+/// Lanczos and Hamming, whose sines have to come from the C library.
+priv fn wave(filter: u32, v: f64) -> f64 needs { Libm } {
+    if filter == HAMMING { return hamming(v) }
+    if v >= -3.0 && v < 3.0 { sinc(v) * sinc(v / 3.0) } else { 0.0 }
+}
+
+@inline(always)
+priv fn each4(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+
+@inline(always)
+priv fn pick4(m: simd<bool, 4>, a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { std.simd.f64x4.select(m, a, b) }
+
+/// The nearest whole number: past 2^52 there is no room for a fraction.
+@inline(always)
+priv fn whole4(x: simd<f64, 4>) -> simd<f64, 4> { x + each4(6755399441055744.0) - each4(6755399441055744.0) }
+
+/// The sine of half turns, to about eleven digits, for `x` between -4 and 4.
+@inline(always)
+priv fn sine4(x: simd<f64, 4>) -> simd<f64, 4> {
+    let k = whole4(x)
+    let r = x - k
+    let odd = k - each4(2.0) * whole4(k * each4(0.5))
+    let q = r * r
+    // The Taylor series of sin(pi r); the first term left out is below 1e-11.
+    let p = ((((((each4(-0.0000219153534478302) * q + each4(0.000466302805767613)) * q - each4(0.00737043094571435)) * q
+        + each4(0.0821458866111282)) * q - each4(0.599264529320792)) * q + each4(2.55016403987735)) * q
+        - each4(5.16771278004997)) * q + each4(PI)
+    r * p * (each4(1.0) - each4(2.0) * (odd * odd))
+}
+
+/// `sin(pi x) / (pi x)`, to about eleven digits.
+@inline(always)
+priv fn sinc4(x: simd<f64, 4>) -> simd<f64, 4> { pick4(x == each4(0.0), each4(1.0), sine4(x) / (x * each4(PI))) }
+
+/// The other filters, four taps at a time: polynomials of the distance, a different one for each stretch.
+/// Lanczos and Hamming come out close, not exact: see [[weigh_near]].
+@inline(always)
+priv fn curve(filter: u32, v: simd<f64, 4>) -> simd<f64, 4> {
+    let none = each4(0.0)
+    if filter == LANCZOS {
+        return pick4((v >= each4(-3.0)) & (v < each4(3.0)), sinc4(v) * sinc4(v / each4(3.0)), none)
+    }
+    let x = std.simd.f64x4.abs(v)
+    if filter == HAMMING {
+        let lobe = each4(0.54f32.to_f64()) + each4(0.46f32.to_f64()) * sine4(each4(0.5) - x)
+        return pick4(x < each4(1.0), sinc4(x) * lobe, none)
+    }
+    if filter == BILINEAR { return pick4(x < each4(1.0), each4(1.0) - x, none) }
+    if filter == BICUBIC {
+        let near = (each4(-0.5 + 2.0) * x - each4(-0.5 + 3.0)) * x * x + each4(1.0)
+        let far = (((x - each4(5.0)) * x + each4(8.0)) * x - each4(4.0)) * each4(-0.5)
+        return pick4(x < each4(1.0), near, pick4(x < each4(2.0), far, none))
+    }
+    if filter == MKS2013 {
+        let d = x - each4(5.0 / 2.0)
+        return pick4(x < each4(0.5), each4(17.0 / 16.0) - each4(7.0 / 4.0) * (x * x),
+            pick4(x < each4(1.5), (each4(1.0) - x) * (each4(7.0 / 4.0) - x),
+            pick4(x < each4(2.5), each4(-1.0 / 8.0) * (d * d), none)))
+    }
+    let d = x - each4(9.0 / 2.0)
+    pick4(x < each4(0.5), each4(577.0 / 576.0) - each4(239.0 / 144.0) * (x * x),
+        pick4(x < each4(1.5), each4(35.0 / 36.0) * (x - each4(1.0)) * (x - each4(239.0 / 140.0)),
+        pick4(x < each4(2.5), each4(1.0 / 6.0) * (x - each4(2.0)) * (each4(65.0 / 24.0) - x),
+        pick4(x < each4(3.5), each4(1.0 / 36.0) * (x - each4(3.0)) * (x - each4(15.0 / 4.0)),
+        pick4(x < each4(4.5), each4(-1.0 / 288.0) * (d * d), none)))))
+}
+
+@inline(always)
+priv fn curves(filter: u32, first: f64, center: f64, inverse: f64, mut row: [f64]) {
+    let at = std.simd.f64x4.from_array([first, first + 1.0, first + 2.0, first + 3.0])
+    for q in 0..row.len() / 4 {
+        curve(filter, (at - each4(center) + each4(0.5)) * each4(inverse)).store_slice(mut row, q * 4)
+        at = at + each4(4.0)
+    }
+}
+
+/// The box filter has too few taps for vectors to help: each is in or out, and those inside share evenly.
+/// Returns how many come before the first one inside, and how many are inside.
+@inline(always)
+pub fn box_inside(first: u64, n: u64, center: f64, inverse: f64) -> (u64, u64) {
+    let before: u64 = 0
+    let inside: u64 = 0
+    for x in 0..n {
+        let v = ((x + first).to_f64() - center + 0.5) * inverse
+        before += if v <= -0.5 { 1 } else { 0 }
+        inside += if v > -0.5 && v <= 0.5 { 1 } else { 0 }
+    }
+    (before, inside)
+}
+
+/// Weights of the source positions `first..first + n`, adding up to one. Whole groups of four entries of
+/// `row` are written, the ones past `n` with zeros.
+pub fn weigh(filter: u32, first: u64, n: u64, center: f64, inverse: f64, mut row: [f64]) needs { Libm } {
+    let whole = (n + 3) / 4 * 4
+    let f = first.to_f64()
+    if filter == LANCZOS || filter == HAMMING {
+        for x in 0..n { row[x] = wave(filter, ((x + first).to_f64() - center + 0.5) * inverse) }
+    } else if filter == BOX {
+        let (before, inside) = box_inside(first, n, center, inverse)
+        for x in 0..whole { row[x] = if x >= before && x < before + inside { 1.0 / inside.to_f64() } else { 0.0 } }
+        return
+    } else if filter == BILINEAR { curves(BILINEAR, f, center, inverse, mut row[0..whole]) }
+    else if filter == BICUBIC { curves(BICUBIC, f, center, inverse, mut row[0..whole]) }
+    else if filter == MKS2013 { curves(MKS2013, f, center, inverse, mut row[0..whole]) }
+    else { curves(MKS2021, f, center, inverse, mut row[0..whole]) }
+    share_out(n, mut row)
+}
+
+/// Lanczos or Hamming weights without the C library's sines, which take ten times as long. They are off
+/// by less than 1e-10, so rounded weights are right unless one was that close to a rounding edge.
+pub fn weigh_near(filter: u32, first: u64, n: u64, center: f64, inverse: f64, mut row: [f64]) {
+    let whole = (n + 3) / 4 * 4
+    if filter == LANCZOS { curves(LANCZOS, first.to_f64(), center, inverse, mut row[0..whole]) }
+    else { curves(HAMMING, first.to_f64(), center, inverse, mut row[0..whole]) }
+    share_out(n, mut row)
+}
+
+/// Scales `n` weights to add up to one, and clears the rest of their last group of four.
+@inline(always)
+priv fn share_out(n: u64, mut row: [f64]) {
+    let whole = (n + 3) / 4 * 4
+    for x in n..whole { row[x] = 0.0 }
+    // Added in Pillow's order: any other rounds differently.
+    let total: f64 = 0.0
+    for w in row[0..n] { total += w }
+    if total != 0.0 { for q in 0..whole / 4 { (std.simd.f64x4.load_slice(row, q * 4) / each4(total)).store_slice(mut row, q * 4) } }
+}

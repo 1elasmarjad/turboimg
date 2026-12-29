@@ -1,0 +1,238 @@
+/// The later pipeline steps: affine and extend, the filters, compositing, and the final colour work.
+namespace turboimg.sharp
+
+/// From the affine transform to sharpening. The picture may be premultiplied throughout.
+pub fn filters(move j: Job, o: Opts, soft: f64, kernel: Option<Opts>, sharp: f64) -> Job needs { std.tasks.Tasks } fails { Fault } {
+    let m = o.nums("affineMatrix")
+    if m.len() == 4 {
+        one_page(j.pages, "Affine")?
+        let (im, ink) = with_ink(move j.im, ink_of(o, "affineBackground").view_of(), j.premultiplied)
+        let how = Affine {
+            a: m[0],
+            b: m[1],
+            c: m[2],
+            d: m[3],
+            idx: o.num("affineIdx", 0.0),
+            idy: o.num("affineIdy", 0.0),
+            odx: o.num("affineOdx", 0.0),
+            ody: o.num("affineOdy", 0.0),
+            interp: Interp.parse(o.text("affineInterpolator", "bilinear")),
+            extend: .Background,
+        }
+        j.im = affine(move im, how, ink.view_of(), j.premultiplied)?
+    }
+    let up = o.int("extendTop", 0)
+    let down = o.int("extendBottom", 0)
+    let left = o.int("extendLeft", 0)
+    let right = o.int("extendRight", 0)
+    if up > 0 || down > 0 || left > 0 || right > 0 {
+        let how = Extend.parse(o.text("extendWith", "background"))
+        let page = if j.pages > 1 { j.page_h } else { j.im.h }
+        let w = j.im.w + (left + right).to_u64()
+        let h = page + (up + down).to_u64()
+        let ink: Vec<f32> = []
+        if how == .Background {
+            let (im, bg) = with_ink(move j.im, ink_of(o, "extendBackground").view_of(), j.premultiplied)
+            j.im = move im
+            ink = move bg
+        }
+        j.im = embed_pages(j.im, left, up, w, h, how, ink.view_of(), j.pages, page)
+        j.page_h = h
+    }
+    let size = o.int("medianSize", 0)
+    if size > 0 { j.im = median(move j.im, size.to_u64())? }
+    let level = o.num("threshold", 0.0)
+    if level != 0.0 { j.im = threshold(move j.im, level, o.on("thresholdGrayscale", true)) }
+    let grow = o.int("dilateWidth", 0)
+    if grow > 0 { j.im = morph(move j.im, grow.to_u64(), false) }
+    let shrink = o.int("erodeWidth", 0)
+    if shrink > 0 { j.im = morph(move j.im, shrink.to_u64(), true) }
+    if soft != 0.0 { j.im = blur(move j.im, soft, o.text("precision", "integer"), o.num("minAmpl", 0.2)) }
+    if o.on("unflatten", false) { j.im = unflatten(move j.im) }
+    if kernel is .Some(k) {
+        let v = k.nums("kernel")
+        let mw = k.int("width", 3).to_u64()
+        let mh = k.int("height", 3).to_u64()
+        if v.len() != mw * mh || mw == 0 { fail Fault { msg: "VipsImage: memory area too small" } }
+        j.im = convolve(cast(move j.im, .F32), Mask { w: mw, h: mh, v: move v, scale: k.num("scale", 1.0), offset: k.num("offset", 0.0) })
+    }
+    let mix = o.nums("recombMatrix")
+    if mix.len() > 0 { j.im = recomb(move j.im, mix.view_of()) }
+    let bright = o.num("brightness", 1.0)
+    let vivid = o.num("saturation", 1.0)
+    let spin = o.num("hue", 0.0)
+    let light = o.num("lightness", 0.0)
+    if bright != 1.0 || vivid != 1.0 || spin != 0.0 || light != 0.0 { j.im = modulate(move j.im, bright, vivid, spin, light) }
+    if sharp != 0.0 {
+        j.im = sharpen(move j.im, SharpenArgs {
+            sigma: sharp,
+            m1: o.num("sharpenM1", 1.0),
+            m2: o.num("sharpenM2", 2.0),
+            x1: o.num("sharpenX1", 2.0),
+            y2: o.num("sharpenY2", 10.0),
+            y3: o.num("sharpenY3", 20.0),
+        })
+    }
+    j
+}
+
+/// Convert only when the space changes: fractions and values out of range must reach the blend.
+priv fn settle_in(move im: Img, space: Space) -> Img needs { std.tasks.Tasks } {
+    if im.space == space { return im }
+    convert(move im, space)
+}
+
+/// Composite the overlays on to the picture.
+pub fn lay(move im: Img, layers: Vec<Opts>, o: Opts, main: [u8], aux: [u8], table: [u64]) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } fails { Fault } {
+    let space = Space.parse(o.text("colourspacePipeline", "last")) ?? .Srgb
+    let list: Vec<Layer> = []
+    let w = im.w.to_i64()
+    let h = im.h.to_i64()
+    for c in layers {
+        let input = c.child("input") ?? Opts { d: [] }
+        let (top, about) = extra_input(input, main, aux, table)?
+        if input.on("autoOrient", false) {
+            let (by, mirror) = upright(about.orientation)
+            if by != 0 { top = turn(move top, by) }
+            if mirror { top = flop(top) }
+        }
+        if top.w.to_i64() > w || top.h.to_i64() > h { fail Fault { msg: "Image to composite must have same dimensions or smaller" } }
+        let gravity = c.int("gravity", 0)
+        let placed = c.on("hasOffset", false)
+        let x = c.int("left", -1)
+        let y = c.int("top", -1)
+        if c.on("tile", false) {
+            let across = (w + top.w.to_i64() - 1) / top.w.to_i64()
+            let down = (h + top.h.to_i64() - 1) / top.h.to_i64()
+            if gravity == 0 || gravity == 1 || gravity == 3 { across = across | 1 }
+            if gravity == 0 || gravity == 2 || gravity == 4 { down = down | 1 }
+            let tw = top.w.to_i64()
+            let th = top.h.to_i64()
+            let (ox, oy) = if placed { crop_at(tw * across, th * down, w, h, x, y) } else { crop_corner(tw * across, th * down, w, h, gravity) }
+            let xs: Vec<i64> = []
+            for i in 0..w { xs.push((ox + i) % tw) }
+            let ys: Vec<i64> = []
+            for i in 0..h { ys.push((oy + i) % th) }
+            top = remap(top, xs.view_of(), ys.view_of(), [])
+            gravity = 0
+        }
+        top = ensure_alpha(move top, 1.0)
+        if c.on("premultiplied", false) { top = unpremultiply(move top) }
+        let tw = top.w.to_i64()
+        let th = top.h.to_i64()
+        let (px, py) = if placed {
+            if c.on("tile", false) { crop_at(w, h, tw, th, x, y) } else { (x, y) }
+        } else {
+            crop_corner(w, h, tw, th, gravity)
+        }
+        list.push(Layer { im: settle_in(move top, space), x: px, y: py, mode: Blend.parse(c.text("blend", "over")) })
+    }
+    composite(settle_in(move im, space), move list)?
+}
+
+/// Tone and band work after compositing, and the move to the output colour space.
+pub fn finish(move j: Job, o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } fails { Fault } {
+    let lift = o.num("gammaOut", 0.0)
+    if lift >= 1.0 && lift <= 3.0 { j.im = gamma(move j.im, lift) }
+    let a = o.nums("linearA")
+    if a.len() > 0 { j.im = linear_step(move j.im, a.view_of(), o.nums("linearB").view_of())? }
+    if o.on("normalise", false) { j.im = normalise(move j.im, o.int("normaliseLower", 1), o.int("normaliseUpper", 99)) }
+    let cw = o.int("claheWidth", 0)
+    let ch = o.int("claheHeight", 0)
+    if cw != 0 && ch != 0 { j.im = clahe(move j.im, cw.to_u64(), ch.to_u64(), o.int("claheMaxSlope", 3).to_u64())? }
+    if o.child("boolean") is .Some(input) {
+        let (b, _) = extra_input(input, main, aux, table)?
+        j.im = boolean(move j.im, to_space(move b, o), BoolOp.parse(o.text("booleanOp", "and")))?
+    }
+    if o.has("bandBoolOp") { j.im = bandbool(move j.im, BoolOp.parse(o.text("bandBoolOp", "and"))) }
+    let ink = o.nums("tint")
+    if ink.len() >= 3 && ink[0] >= 0.0 { j.im = tint(move j.im, ink.view_of()) }
+    if o.on("removeAlpha", false) { j.im = drop_alpha(move j.im) }
+    let alpha = o.num("ensureAlpha", -1.0)
+    if alpha != -1.0 { j.im = ensure_alpha(move j.im, alpha.to_f32()) }
+    let space = Space.parse(o.text("colourspace", "srgb")) ?? .Srgb
+    let want = chosen(o, main, aux, table)
+    j = leave_pcs(move j, want.view_of(), space.is16())
+    if j.im.space.is16() { j.im = cast(move j.im, .U16) }
+    if j.in_p3 && !space.is16() && o.text("withIccProfile", "").len() == 0 { j = from_p3(move j) }
+    if j.im.space != space { j.im = convert(move j.im, space) }
+    let pick = o.int("extractChannel", -1)
+    if pick > -1 {
+        let n = j.im.bands.to_i64()
+        if pick >= n {
+            if pick == 3 && j.im.has_alpha() {
+                pick = n - 1
+            } else {
+                fail Fault { msg: "Cannot extract channel $pick from image with channels 0-${n - 1}" }
+            }
+        }
+        let grey: Space = if j.im.space.is16() { .Grey16 } else { .Bw }
+        j.im = take_bands(j.im, pick.to_u64(), 1, grey)
+    }
+    j = to_profile(move j, o, move want)
+    if o.on("negate", false) { j.im = negate(move j.im, o.on("negateAlpha", true)) }
+    j
+}
+
+/// How far into a cell a smaller picture starts.
+priv fn slack(room: u64, side: str) -> u64 {
+    if side == "high" { room } else if side == "centre" { room / 2 } else { 0 }
+}
+
+/// Lay several inputs out in a grid. Returns the sheet and how many pages it holds.
+pub fn join_inputs(list: Vec<Opts>, how: Opts, o: Opts, main: [u8], aux: [u8], table: [u64]) -> (Img, u64) needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } fails { Fault } {
+    let parts: Vec<Img> = []
+    let clear = false
+    for one in list {
+        let (im, _) = extra_input(one, main, aux, table)?
+        let im2 = to_space(move im, o)
+        if im2.has_alpha() { clear = true }
+        parts.push(move im2)
+    }
+    let bands: u64 = 1
+    let cw: u64 = 0
+    let ch: u64 = 0
+    let fmt: Fmt = .U8
+    let space = parts[0].space
+    for i in 0..parts.len() {
+        if clear { parts[i] = ensure_alpha(parts[i].clone(), 1.0) }
+        bands = std.num.max(bands, parts[i].bands)
+        cw = std.num.max(cw, parts[i].w)
+        ch = std.num.max(ch, parts[i].h)
+        fmt = wider(fmt, parts[i].fmt)
+        if parts[i].bands >= 3 { space = parts[i].space }
+    }
+    let n = parts.len()
+    let across = std.num.min(std.num.max(how.int("joinAcross", 1), 1).to_u64(), n)
+    let down = (n + across - 1) / across
+    let shim = how.int("joinShim", 0).to_u64()
+    let halign = how.text("joinHalign", "low")
+    let valign = how.text("joinValign", "low")
+    let ink: Vec<f32> = []
+    for v in how.nums("joinBackground") { ink.push(v.to_f32()) }
+    if ink.len() == 0 { ink.push(0.0) }
+    if ink.len() == 4 && !clear { ink.truncate(3) }
+    let w = cw * across + shim * (across - 1)
+    let h = ch * down + shim * (down - 1)
+    let sheet: Vec<f32> = Vec.with_capacity<f32>(w * h * bands)
+    for _ in 0..w * h {
+        for k in 0..bands { sheet.push(ink[std.num.min(k, ink.len() - 1)]) }
+    }
+    let out = from_floats(w, h, bands, fmt, space, move sheet)
+    for i in 0..n {
+        let p = parts[i].clone()
+        let x = (i % across) * (cw + shim) + slack(cw - p.w, halign)
+        let y = (i / across) * (ch + shim) + slack(ch - p.h, valign)
+        for r in 0..p.h {
+            for c in 0..p.w {
+                for k in 0..bands {
+                    let v = p.at(c, r, std.num.min(k, p.bands - 1))
+                    let at = ((y + r) * w + x + c) * bands + k
+                    if out.is8() { out.b[at] = trunc_u8(v) } else { out.f[at] = v }
+                }
+            }
+        }
+    }
+    let pages = if how.on("joinAnimated", false) { n } else { 1 }
+    (move out, pages)
+}

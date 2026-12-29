@@ -1,0 +1,171 @@
+/// Wide 8-bit blurs in time that does not grow with their width.
+///
+/// Squeezed to eight bits, a wide Gaussian has only a few different weights, each in a long run. So
+/// the sum for the next pixel is the last one plus a term for each place where the weight changes.
+/// It is all whole numbers, so the result is the same to the bit.
+namespace turboimg.sharp
+
+/// Where the weights change going one pixel along, and by how much.
+pub struct Bends { pub at: Vec<u64>, pub by: Vec<i16>, pub dense: Vec<i32> }
+
+/// The bends of a mask `n` wide, or none when summing it in full costs about as much.
+pub fn bends_of(at: [u64], w: [i16], n: u64) -> Option<Bends> {
+    let dense: Vec<i32> = Vec.filled(n, 0)
+    for i in 0..at.len() { dense[at[i]] = w[i].to_i32() }
+    let b = Bends { at: [], by: [], dense: move dense }
+    for k in 0..n + 1 {
+        let left: i32 = if k > 0 { b.dense[k - 1] } else { 0 }
+        let here: i32 = if k < n { b.dense[k] } else { 0 }
+        if left != here {
+            b.at.push(k)
+            b.by.push((left - here).to_i16())
+        }
+    }
+    if b.at.len() + 8 > at.len() { return .None }
+    .Some(b)
+}
+
+/// `out[x] += sum of by[i] * src[offs[i] + x]`.
+@overflow(wrap)
+priv fn add_bends(src: [u8], offs: [u64], by: [i16], mut out: [i32]) {
+    let n = std.num.min(offs.len(), by.len())
+    let len = out.len()
+    let x: u64 = 0
+    while x + 16 <= len {
+        let s0 = std.simd.i32x8.load_slice(out, x)
+        let s1 = std.simd.i32x8.load_slice(out, x + 8)
+        let i: u64 = 0
+        while i + 2 <= n {
+            let k = pair_weight(by[i], by[i + 1])
+            let (lo, hi) = weave(std.simd.u8x16.load(src, offs[i] + x), std.simd.u8x16.load(src, offs[i + 1] + x))
+            s0 = plus(s0, lo.madd(k))
+            s1 = plus(s1, hi.madd(k))
+            i += 2
+        }
+        if i < n {
+            let k = pair_weight(by[i], 0)
+            let (lo, hi) = weave(std.simd.u8x16.load(src, offs[i] + x), std.simd.u8x16.splat(0))
+            s0 = plus(s0, lo.madd(k))
+            s1 = plus(s1, hi.madd(k))
+        }
+        std.simd.i32x8.store_slice(s0, mut out, x)
+        std.simd.i32x8.store_slice(s1, mut out, x + 8)
+        x += 16
+    }
+    while x < len {
+        let s = out[x]
+        for i in 0..n { s += by[i].to_i32() * src[offs[i] + x].to_i32() }
+        out[x] = s
+        x += 1
+    }
+}
+
+@overflow(wrap)
+priv fn shift_down(acc: [i32], bits: u32, mut out: [u8]) {
+    let half = (1u32 << (bits - 1)).to_i32()
+    let n = std.num.min(acc.len(), out.len())
+    let h8 = std.simd.i32x8.splat(half)
+    let sh = std.simd.i32x8.splat(bits.to_i32())
+    let x: u64 = 0
+    while x + 16 <= n {
+        store16(plus(std.simd.i32x8.load_slice(acc, x), h8) >> sh, plus(std.simd.i32x8.load_slice(acc, x + 8), h8) >> sh, mut out, x)
+        x += 16
+    }
+    while x < n {
+        out[x] = std.num.clamp((acc[x] + half) >> bits.to_i32(), 0, 255).to_u8()
+        x += 1
+    }
+}
+
+/// Turn each pixel's change into its sum, `start` holding the first pixel's.
+@overflow(wrap)
+priv fn run_up(mut d: [i32], start: [i32; 8], bands: u64) {
+    if bands == 3 {
+        let a = start[0]
+        let b = start[1]
+        let c = start[2]
+        let x: u64 = 0
+        while x + 3 <= d.len() {
+            let da = d[x]
+            let db = d[x + 1]
+            let dc = d[x + 2]
+            d[x] = a
+            d[x + 1] = b
+            d[x + 2] = c
+            a += da
+            b += db
+            c += dc
+            x += 3
+        }
+        return
+    }
+    for k in 0..bands {
+        let s = start[k & 7]
+        let x = k
+        while x < d.len() {
+            let v = d[x]
+            d[x] = s
+            s += v
+            x += bands
+        }
+    }
+}
+
+/// Both passes of a square blur `n` wide.
+pub fn blur_wide(im: Img, b: Bends, bits: u32) -> Img needs { std.tasks.Tasks } {
+    let w = im.w
+    let h = im.h
+    let bands = im.bands
+    let row = w * bands
+    let n = b.dense.len()
+    let half = n / 2
+    let src = im.b.view_of()
+    let by = b.by.view_of()
+    let at = b.at.view_of()
+    let dense = b.dense.view_of()
+    let across: Vec<u64> = []
+    for k in b.at { across.push(k * bands) }
+    let xs = across.view_of()
+    let mid: Vec<u8> = Vec.filled(row * h, 0)
+    let step = turboimg.par.chunk_bytes(row, h, at.len() + 8, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut mid[..], step) { i, mut band =>
+        let first = i * step / row
+        let acc: Vec<i32> = Vec.filled(row, 0)
+        for y in 0..band.len() / row {
+            // One more pixel on the right, which the change at the last pixel reads.
+            let pad = padded_rows(src[(first + y) * row..(first + y + 1) * row], w, 1, bands, 0, 1, half, half + 1, 0u8)
+            let start = [0i32; 8]
+            for k in 0..std.num.min(bands, 8) {
+                for j in 0..n { start[k] = start[k] + dense[j] * pad[j * bands + k].to_i32() }
+            }
+            std.slice.fill(mut acc[..], 0i32)
+            add_bends(pad.view_of(), xs, by, mut acc[..])
+            run_up(mut acc[..], start, bands)
+            shift_down(acc.view_of(), bits, mut band[y * row..(y + 1) * row])
+        }
+    }
+    let from = mid.view_of()
+    let last = h.to_i64() - 1
+    let out: Vec<u8> = Vec.filled(row * h, 0)
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        let first = (i * step / row).to_i64() - half.to_i64()
+        let acc: Vec<i32> = Vec.filled(row, 0)
+        let offs: Vec<u64> = []
+        let ws: Vec<i16> = []
+        for j in 0..n {
+            if dense[j] == 0 { continue }
+            offs.push(std.num.clamp(first + j.to_i64(), 0, last).to_u64() * row)
+            ws.push(dense[j].to_i16())
+        }
+        add_bends(from, offs.view_of(), ws.view_of(), mut acc[..])
+        let steps: Vec<u64> = Vec.filled(at.len(), 0)
+        for y in 0..band.len() / row {
+            if y > 0 {
+                for k in 0..at.len() { steps[k] = std.num.clamp(first + (y - 1 + at[k]).to_i64(), 0, last).to_u64() * row }
+                add_bends(from, steps.view_of(), by, mut acc[..])
+            }
+            shift_down(acc.view_of(), bits, mut band[y * row..(y + 1) * row])
+        }
+    }
+    Img.of_u8(w, h, bands, im.space, move out)
+}

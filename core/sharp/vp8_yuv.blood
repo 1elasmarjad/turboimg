@@ -1,0 +1,241 @@
+/// Turns RGB into the three planes VP8 codes, as libwebp does: chroma is averaged in linear light, so
+/// thin coloured lines keep their brightness.
+namespace turboimg.sharp
+
+/// Planes padded to whole macroblocks by repeating the last row and column.
+pub struct VPlanes { pub mw: u64, pub mh: u64, pub y: Vec<u8>, pub uv: Vec<u8> }
+
+priv fn to_linear() -> [i32; 256] {
+    let t = [0i32; 256]
+    for v in 0..256u64 { t[v] = ((v.to_f64() / 255.0).pow(0.8) * 4095.0 + 0.5).to_i32() }
+    t
+}
+
+priv fn from_linear() -> [i32; 33] {
+    let t = [0i32; 33]
+    for v in 0..33u64 { t[v] = (255.0 * (v.to_f64() * 128.0 / 4095.0).pow(1.25) + 0.5).to_i32() }
+    t
+}
+
+/// The gamma value times four of the sum of four linear ones.
+@inline(always)
+@overflow(wrap)
+priv fn gamma4(t: [i32; 33], sum: i32) -> i32 {
+    let i = (sum >> 9).to_u64()
+    if i >= 32 { return (t[32] * 512 + 64) >> 7 }
+    let x = sum & 511
+    (t[i + 1] * x + t[i] * (512 - x) + 64) >> 7
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn luma601(r: i32, g: i32, b: i32) -> u8 { ((16839 * r + 33059 * g + 6420 * b + (1 << 15) + (16 << 16)) >> 16).to_u8() }
+
+@inline(always)
+priv fn chroma601(v: i32) -> u8 { std.num.min(std.num.max((v + (1 << 17) + (128 << 18)) >> 18, 0), 255).to_u8() }
+
+@inline
+@overflow(wrap)
+priv fn luma_row(px: [u8], n: u64, mut out: [u8]) {
+    let w = px.len() / n
+    for x in 0..w { out[x] = luma601(px[x * n].to_i32(), px[x * n + 1].to_i32(), px[x * n + 2].to_i32()) }
+    let last = out[w - 1]
+    for x in w..out.len() { out[x] = last }
+}
+
+/// One chroma row, U then V, from two rows of pixels. Clear pixels do not count towards the colour.
+@overflow(wrap)
+priv fn chroma_row(a: [u8], b: [u8], n: u64, lin: [i32; 256], back: [i32; 33], mut out: [u8]) {
+    let w = a.len() / n
+    let half = (w + 1) / 2
+    let wide = out.len() / 2
+    for x in 0..half {
+        let p = x * 2 * n
+        let q = if x * 2 + 1 < w { p + n } else { p }
+        let alpha = if n == 4 { a[p + 3].to_u32() + a[q + 3].to_u32() + b[p + 3].to_u32() + b[q + 3].to_u32() } else { 1020u32 }
+        let c = [0i32; 3]
+        if alpha == 0 || alpha == 1020 {
+            for k in 0..3 {
+                c[k] = gamma4(back, lin[a[p + k].to_u64()] + lin[a[q + k].to_u64()] + lin[b[p + k].to_u64()] + lin[b[q + k].to_u64()])
+            }
+        } else {
+            for k in 0..3 {
+                let sum = lin[a[p + k].to_u64()].to_u32() * a[p + 3].to_u32() + lin[a[q + k].to_u64()].to_u32() * a[q + 3].to_u32() + lin[b[p + k].to_u64()].to_u32() * b[p + 3].to_u32() + lin[b[q + k].to_u64()].to_u32() * b[q + 3].to_u32()
+                c[k] = gamma4(back, (sum * 4 / alpha).to_i32())
+            }
+        }
+        out[x] = chroma601(-9719 * c[0] - 19081 * c[1] + 28800 * c[2])
+        out[wide + x] = chroma601(28800 * c[0] - 24116 * c[1] - 4684 * c[2])
+    }
+    for x in half..wide {
+        out[x] = out[half - 1]
+        out[wide + x] = out[wide + half - 1]
+    }
+}
+
+pub fn vp8_planes(px: [u8], w: u64, h: u64, n: u64) -> VPlanes needs { std.tasks.Tasks } {
+    let mw = (w + 15) / 16
+    let mh = (h + 15) / 16
+    let stride = mw * 16
+    let y: Vec<u8> = Vec.filled(stride * mh * 16, 0)
+    let uv: Vec<u8> = Vec.filled(stride * mh * 8, 0)
+    let row = w * n
+    let step = turboimg.par.chunk_bytes(stride, mh * 16, 3, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut y[..], step) { i, mut band =>
+        for k in 0..band.len() / stride {
+            let r = std.num.min(i * step / stride + k, h - 1)
+            luma_row(px[r * row..(r + 1) * row], n, mut band[k * stride..(k + 1) * stride])
+        }
+    }
+    let lin = to_linear()
+    let back = from_linear()
+    let part = turboimg.par.chunk_bytes(stride, mh * 8, 16, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut uv[..], part) { i, mut band =>
+        for k in 0..band.len() / stride {
+            let r = std.num.min((i * part / stride + k) * 2, (h - 1) / 2 * 2)
+            let s = std.num.min(r + 1, h - 1)
+            chroma_row(px[r * row..(r + 1) * row], px[s * row..(s + 1) * row], n, lin, back, mut band[k * stride..(k + 1) * stride])
+        }
+    }
+    VPlanes { mw, mh, y: move y, uv: move uv }
+}
+
+/// How hard a macroblock is to predict, 0 to 255 (easy), and the same measure for its chroma alone.
+@overflow(wrap)
+priv fn ease(p: VPlanes, mx: u64, my: u64) -> (i32, i32) {
+    let stride = p.mw * 16
+    let y = [0u8; 256]
+    let uv = [0u8; 128]
+    let near = source_near(p, mx, my, mut y, mut uv)
+    let s0 = blocks_of(y, 16, 0)
+    let s1 = blocks_of(y, 16, 8)
+    let su = blocks_of(uv, 8, 0)
+    let luma: i32 = -1
+    let chroma: i32 = -1
+    let _ = stride
+    for mode in 0..2u64 {
+        let px = [0u8; 256]
+        predict_square(mode, 16, near.ty, near.ly, my > 0, mx > 0, mut px)
+        let n = [0u32; 32]
+        spread_of(grid_dct(s0, blocks_of(px, 16, 0)), mut n)
+        spread_of(grid_dct(s1, blocks_of(px, 16, 8)), mut n)
+        luma = std.num.max(luma, flatness(n))
+        let c = [0u8; 128]
+        predict_square(mode, 8, near.tu, near.lu, my > 0, mx > 0, mut c[0..64])
+        predict_square(mode, 8, near.tv, near.lv, my > 0, mx > 0, mut c[64..128])
+        let m = [0u32; 32]
+        spread_of(grid_dct(su, blocks_of(c, 8, 0)), mut m)
+        chroma = std.num.max(chroma, flatness(m))
+    }
+    let mixed = (3 * luma + chroma + 2) >> 2
+    (std.num.min(std.num.max(255 - mixed, 0), 255), chroma)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn spread_of(g: Grid, mut n: [u32; 32]) {
+    for i in 0..16 {
+        let v = std.simd.i32x8.max(g.v[i], all8(0) - g.v[i]) >> all8(3)
+        let a = std.simd.i32x8.to_array(std.simd.i32x8.min(v, all8(31)))
+        for k in 0..8 { n[a[k].to_u64() & 31] += 1 }
+    }
+}
+
+priv fn flatness(n: [u32; 32]) -> i32 {
+    let most: u32 = 0
+    let last: u32 = 1
+    for i in 0..32u64 {
+        if n[i] > 0 {
+            most = std.num.max(most, n[i])
+            last = i.to_u32()
+        }
+    }
+    if most > 1 { (510 * last / most).to_i32() } else { 0 }
+}
+
+/// Copy macroblock (`mx`, `my`) out of the planes.
+pub fn cut_block(p: VPlanes, mx: u64, my: u64, mut y: [u8; 256], mut uv: [u8; 128]) {
+    let stride = p.mw * 16
+    for r in 0..16 {
+        let _ = std.slice.copy_bytes(mut y[r * 16..r * 16 + 16], p.y[(my * 16 + r) * stride + mx * 16..(my * 16 + r) * stride + mx * 16 + 16])
+    }
+    for r in 0..8 {
+        let at = (my * 8 + r) * stride + mx * 8
+        let _ = std.slice.copy_bytes(mut uv[r * 8..r * 8 + 8], p.uv[at..at + 8])
+        let _ = std.slice.copy_bytes(mut uv[64 + r * 8..72 + r * 8], p.uv[at + stride / 2..at + stride / 2 + 8])
+    }
+}
+
+pub fn VNear.edge(has_top: bool, has_left: bool) -> VNear {
+    let c: u8 = if has_top { 129 } else { 127 }
+    let _ = has_left
+    let n = VNear {
+        ty: [127u8; 21],
+        tu: [127u8; 9],
+        tv: [127u8; 9],
+        ly: [129u8; 16],
+        lu: [129u8; 8],
+        lv: [129u8; 8],
+        nz_top: 0,
+        nz_left: 0,
+        modes_top: [0u8; 4],
+        modes_left: [0u8; 4],
+        err_top: [0i32; 4],
+        err_left: [0i32; 4],
+    }
+    n.ty[0] = c
+    n.tu[0] = c
+    n.tv[0] = c
+    n
+}
+
+/// The macroblock and its surroundings, taken from the picture itself rather than from what a decoder
+/// will have. Good enough to judge how busy an area is.
+priv fn source_near(p: VPlanes, mx: u64, my: u64, mut y: [u8; 256], mut uv: [u8; 128]) -> VNear {
+    cut_block(p, mx, my, mut y, mut uv)
+    let n = VNear.edge(my > 0, mx > 0)
+    let stride = p.mw * 16
+    let half = stride / 2
+    if my > 0 {
+        let at = (my * 16 - 1) * stride + mx * 16
+        let ac = (my * 8 - 1) * stride + mx * 8
+        for i in 0..16 { n.ty[1 + i] = p.y[at + i] }
+        for i in 0..8 {
+            n.tu[1 + i] = p.uv[ac + i]
+            n.tv[1 + i] = p.uv[ac + half + i]
+        }
+        if mx > 0 {
+            n.ty[0] = p.y[at - 1]
+            n.tu[0] = p.uv[ac - 1]
+            n.tv[0] = p.uv[ac + half - 1]
+        }
+    }
+    if mx > 0 {
+        for i in 0..16 { n.ly[i] = p.y[(my * 16 + i) * stride + mx * 16 - 1] }
+        for i in 0..8 {
+            n.lu[i] = p.uv[(my * 8 + i) * stride + mx * 8 - 1]
+            n.lv[i] = p.uv[(my * 8 + i) * stride + half + mx * 8 - 1]
+        }
+    }
+    n
+}
+
+/// The ease of every macroblock, and the average for chroma.
+pub fn survey(p: VPlanes) -> (Vec<u8>, i32) needs { std.tasks.Tasks } {
+    let n = p.mw * p.mh
+    let both: Vec<[i32; 2]> = Vec.filled(n, [0i32; 2])
+    std.tasks.par_for_chunks_mut(mut both[..], std.num.max(p.mw, 16)) { i, mut band =>
+        for k in 0..band.len() {
+            let at = i * std.num.max(p.mw, 16) + k
+            let (a, c) = ease(p, at % p.mw, at / p.mw)
+            band[k] = [a, c]
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let sum: i64 = 0
+    for i in 0..n {
+        out.push(both[i][0].to_u8())
+        sum += both[i][1].to_i64()
+    }
+    (move out, (sum / n.to_i64()).to_i32())
+}

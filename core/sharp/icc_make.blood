@@ -1,0 +1,158 @@
+/// The two profiles that come with the engine, and moving pictures between profiles as sharp does.
+namespace turboimg.sharp
+
+priv const SRGB_D50: [f64; 9] = [0.43603515625, 0.385101318359375, 0.14306640625, 0.222442626953125, 0.7169342041015625, 0.0606231689453125, 0.0139007568359375, 0.097076416015625, 0.71392822265625]
+priv const P3_D50: [f64; 9] = [0.5151214599609375, 0.2919769287109375, 0.1571044921875, 0.2411956787109375, 0.6922454833984375, 0.066558837890625, 0.0, 0.0418243408203125, 0.7830810546875]
+priv const SRGB_CHAD: [f64; 9] = [1.0478363037109375, 0.0229034423828125, -0.050201416015625, 0.029541015625, 0.990509033203125, -0.0170745849609375, -0.009246826171875, 0.01507568359375, 0.7517242431640625]
+priv const P3_CHAD: [f64; 9] = [1.047882080078125, 0.022918701171875, -0.0502166748046875, 0.0295867919921875, 0.990478515625, -0.0170745849609375, -0.006622314453125, 0.014068603515625, 0.75030517578125]
+priv const SRGB_TONE: [f64; 5] = [2.4000396728515625, 0.9478607177734375, 0.0521392822265625, 0.077392578125, 0.0404510498046875]
+
+priv fn fixed(mut out: Vec<u8>, v: f64) {
+    let n = (v * 65536.0).round().to_i64()
+    wr32(mut out, (if n < 0 { n + 4294967296 } else { n }).to_u64(), true)
+}
+
+/// Unicode text the way version 4 profiles hold it.
+priv fn words(text: str) -> Vec<u8> {
+    let out: Vec<u8> = copy_bytes(b"mluc\0\0\0\0\0\0\0\x01\0\0\0\x0cenUS")
+    wr32(mut out, text.len() * 2, true)
+    wr32(mut out, 28, true)
+    for b in std.bytes.of_str(text) { out.push(0); out.push(b) }
+    while out.len() % 4 != 0 { out.push(0) }
+    out
+}
+
+priv fn numbers(kind: [u8], v: Vec<f64>) -> Vec<u8> {
+    let out: Vec<u8> = copy_bytes(kind)
+    for one in v { fixed(mut out, one) }
+    out
+}
+
+/// A display profile with sRGB's tone curve and the given primaries.
+priv fn profile_of(name: str, m: [f64; 9], chad: [f64; 9]) -> Vec<u8> {
+    let turn: Vec<f64> = []
+    for v in chad { turn.push(v) }
+    let tone: Vec<f64> = []
+    for v in SRGB_TONE { tone.push(v) }
+    let parts: Vec<Vec<u8>> = [
+        words(name), words("CC0"), numbers(b"XYZ \0\0\0\0", [0.964202880859375, 1.0, 0.8249053955078125]), numbers(b"sf32\0\0\0\0", turn),
+        numbers(b"XYZ \0\0\0\0", [m[0], m[3], m[6]]), numbers(b"XYZ \0\0\0\0", [m[1], m[4], m[7]]), numbers(b"XYZ \0\0\0\0", [m[2], m[5], m[8]]),
+        numbers(b"para\0\0\0\0\0\x03\0\0", tone),
+    ]
+    let tags: [(str, u64); 10] = [
+        ("desc", 0u64), ("cprt", 1u64), ("wtpt", 2u64), ("chad", 3u64), ("rXYZ", 4u64), ("gXYZ", 5u64), ("bXYZ", 6u64), ("rTRC", 7u64), ("gTRC", 7u64), ("bTRC", 7u64),
+    ]
+    let table: Vec<u8> = []
+    wr32(mut table, 10, true)
+    let start: u64 = 132 + 10 * 12
+    let at: Vec<u64> = []
+    let body: Vec<u8> = []
+    for p in parts {
+        at.push(start + body.len())
+        body.push_bytes(p.view_of())
+    }
+    for (tag, i) in tags {
+        table.push_bytes(std.bytes.of_str(tag).view_of())
+        wr32(mut table, at[i], true)
+        wr32(mut table, parts[i].len(), true)
+    }
+    let out: Vec<u8> = []
+    wr32(mut out, start + body.len(), true)
+    out.push_bytes(b"\0\0\0\0\x04\x20\0\0mntrRGB XYZ \x07\xe6\0\x01\0\x01\0\0\0\0\0\0acsp")
+    while out.len() < 68 { out.push(0) }
+    fixed(mut out, 0.9642)
+    fixed(mut out, 1.0)
+    fixed(mut out, 0.8249)
+    while out.len() < 128 { out.push(0) }
+    out.push_bytes(table.view_of())
+    out.push_bytes(body.view_of())
+    out
+}
+
+pub fn icc_srgb() -> Vec<u8> { profile_of("sRGB", SRGB_D50, SRGB_CHAD) }
+pub fn icc_p3() -> Vec<u8> { profile_of("sP3C", P3_D50, P3_CHAD) }
+
+priv fn empty_profile() -> Profile { Profile { m: [0.0; 9], curves: [], grey: false } }
+
+/// True when a profile describes pictures with these colour bands.
+priv fn fits(p: Profile, im: Img) -> bool { im.space.colours() == (if p.grey { 1 } else { 3 }) && im.bands >= im.space.colours() }
+
+/// Leave the embedded profile behind before any other work. Colour ends up in sRGB, in P3 for 16-bit
+/// pictures, or in the space profiles meet in when the pipeline works there.
+pub fn enter(move j: Job, pipe: Space) -> Job needs { std.tasks.Tasks } {
+    let deep = j.im.space == .Rgb16
+    let lab = pipe == .Lab || pipe == .Labs || pipe == .Lch
+    let xyz = pipe == .ScRgb || pipe == .Xyz || pipe == .Yxy
+    let mine = icc_read(j.icc_now.view_of())
+    let .Some(p) = mine else {
+        if icc_bands(j.icc_now.view_of()) == 0 { j.info.warn("Invalid embedded profile") }
+        return j
+    }
+    if !fits(p, j.im) || (j.im.fmt != .U8 && j.im.fmt != .U16) { return j }
+    if lab || xyz {
+        j.im = icc_map(move j.im, move p, if lab { .Lab } else { .Xyz }, empty_profile(), true)
+        j.in_pcs = true
+        return j
+    }
+    j.icc_now = if deep { icc_p3() } else { icc_srgb() }
+    let .Some(q) = icc_read(j.icc_now.view_of()) else { return j }
+    j.im = icc_map(move j.im, move p, .Device, move q, deep)
+    j.in_p3 = deep
+    j
+}
+
+/// The profile `withIccProfile` names, or empty.
+pub fn chosen(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Vec<u8> {
+    match o.text("withIccProfile", "") {
+        "" => [],
+        "srgb" => icc_srgb(),
+        "p3" => icc_p3(),
+        "cmyk" => [],
+        _ => copy_bytes(input_bytes(o.int("iccSlot", 0).to_u64(), main, aux, table)),
+    }
+}
+
+/// Back from the meeting space to a real device, before the output colour space can clip.
+pub fn leave_pcs(move j: Job, want: [u8], deep: bool) -> Job needs { std.tasks.Tasks } {
+    if !j.in_pcs { return j }
+    j.icc_now = if want.len() > 0 { copy_bytes(want) } else if deep && j.deep { icc_p3() } else { icc_srgb() }
+    let .Some(p) = icc_read(j.icc_now.view_of()) else {
+        j.info.warn("Invalid profile")
+        return j
+    }
+    if p.grey { return j }
+    j.im = icc_leave(convert(move j.im, .Xyz), move p, false)
+    j
+}
+
+/// 16-bit work happens in P3, but 8-bit answers are sRGB.
+pub fn from_p3(move j: Job) -> Job needs { std.tasks.Tasks } {
+    let .Some(p) = icc_read(icc_p3().view_of()) else { return j }
+    let .Some(q) = icc_read(icc_srgb().view_of()) else { return j }
+    if !fits(p, j.im) { return j }
+    j.im = icc_map(move j.im, move p, .Device, move q, true)
+    j
+}
+
+/// Convert to the profile the caller asked for, at the very end.
+pub fn to_profile(move j: Job, o: Opts, move want: Vec<u8>) -> Job needs { std.tasks.Tasks } {
+    let name = o.text("withIccProfile", "")
+    if name.len() == 0 { return j }
+    if name == "cmyk" {
+        j.im = convert(move j.im, .Cmyk)
+        return j
+    }
+    let deep = j.im.space.is16()
+    // A picture with no profile of its own is taken to be in the one the pipeline works in.
+    let from = icc_read(j.icc_now.view_of())
+    if from is .None { from = icc_read((if j.deep { icc_p3() } else { icc_srgb() }).view_of()) }
+    let .Some(p) = move from else { return j }
+    let .Some(q) = icc_read(want.view_of()) else {
+        j.info.warn("Invalid profile")
+        return j
+    }
+    if !fits(p, j.im) || q.grey || (j.im.fmt != .U8 && j.im.fmt != .U16) { return j }
+    j.im = icc_map(move j.im, move p, .Device, move q, deep)
+    j.icc_now = move want
+    j
+}

@@ -75,35 +75,69 @@ fn pad(mut j: Joints, count: u64) {
 @overflow(wrap)
 pub fn finish_part(bits: [u64], joints: [u64], mut out: [u8], at: u64) -> u64 {
     let o = at + 8
-    for i in 0..bits[0] {
-        let how = if i < joints.len() { joints[i] } else { 0 }
-        let start = bits[2 + i * 2] & ~AFTER_RESTART
-        let marker = how >> 24
-        if marker != 0 && o + 2 <= out.len() { out[o] = 0xff; out[o + 1] = marker.to_u8(); o += 2 }
-        let n = (how >> 8) & 255
-        let ones = (how >> 16) & 255
-        // `before` holds what the next output word starts with, at its top.
-        let before = if n == 0 { 0 } else { (how & 255) << (64 - n) }
-        let len = bits[3 + i * 2]
-        let total = n + len
-        let words = total / 64
-        let end = start + div_up(len, 64)
-        if end > bits.len() { return o }
-        let data = bits[start..end]
-        for k in 0..words {
-            let w = if k < data.len() { data[k] } else { 0u64 }
-            let v = before | (w >> n)
-            before = (w << ((63 - n) & 63)) << 1
-            o = stuff(mut out, o, v, 8)
-        }
-        let v = before
-        if words < data.len() { v |= data[words] >> n }
-        let left = total & 63
-        if ones > 0 { v = (v & ~((1u64 << (64 - left)) - 1)) | (((1u64 << ones) - 1) << (64 - left - ones)) }
-        o = stuff(mut out, o, v, (left + ones) / 8)
-    }
+    for i in 0..bits[0] { o = finish_piece(bits, i, if i < joints.len() { joints[i] } else { 0 }, mut out, o) }
     std.bytes.store_u64_le_slice(mut out, at, o - at - 8)
     o
+}
+
+/// One piece, joined on as `how` says.
+@overflow(wrap)
+fn finish_piece(bits: [u64], i: u64, how: u64, mut out: [u8], at: u64) -> u64 {
+    let o = at
+    let start = bits[2 + i * 2] & ~AFTER_RESTART
+    let marker = how >> 24
+    if marker != 0 && o + 2 <= out.len() { out[o] = 0xff; out[o + 1] = marker.to_u8(); o += 2 }
+    let n = (how >> 8) & 255
+    let ones = (how >> 16) & 255
+    // `before` holds what the next output word starts with, at its top.
+    let before = if n == 0 { 0 } else { (how & 255) << (64 - n) }
+    let len = bits[3 + i * 2]
+    let total = n + len
+    let words = total / 64
+    let end = start + div_up(len, 64)
+    if end > bits.len() { return o }
+    let data = bits[start..end]
+    for k in 0..words {
+        let w = if k < data.len() { data[k] } else { 0u64 }
+        let v = before | (w >> n)
+        before = (w << ((63 - n) & 63)) << 1
+        o = stuff(mut out, o, v, 8)
+    }
+    let v = before
+    if words < data.len() { v |= data[words] >> n }
+    let left = total & 63
+    if ones > 0 { v = (v & ~((1u64 << (64 - left)) - 1)) | (((1u64 << ones) - 1) << (64 - left - ones)) }
+    stuff(mut out, o, v, (left + ones) / 8)
+}
+
+/// Appends a strip's pieces to a file. `end` is where the file stands: the bits that don't fill a byte yet,
+/// how many, restart markers so far, and its length. `padded` fills the last byte with ones. False if `out`
+/// might be too small.
+@overflow(wrap)
+pub fn append_strip(bits: [u64], padded: bool, mut end: [u64], mut out: [u8]) -> bool {
+    let pieces = bits[0]
+    for i in 0..pieces {
+        let start = bits[2 + i * 2]
+        let size = bits[3 + i * 2]
+        // Every byte could need a zero after it.
+        if end[3] + size / 4 + 32 > out.len() { return false }
+        let marker: u64 = 0
+        if start >= AFTER_RESTART {
+            marker = 0xd0 + (end[2] & 7)
+            end[2] += 1
+            end[0] = 0
+            end[1] = 0
+        }
+        let how = joint(end[0], end[1], marker)
+        let n = (end[1] + size) & 7
+        let from = start & ~AFTER_RESTART
+        let value = if size >= n { last_bits(bits, from, size, n) } else { ((end[0] << size) | last_bits(bits, from, size, size)) & ((1u64 << n) - 1) }
+        if n > 0 && (if i + 1 < pieces { bits[4 + i * 2] >= AFTER_RESTART } else { padded }) { how |= (8 - n) << 16 }
+        end[3] = finish_piece(bits, i, how, mut out, end[3])
+        end[0] = value
+        end[1] = n
+    }
+    true
 }
 
 @inline(always)
@@ -130,8 +164,8 @@ fn stuff(mut out: [u8], o: u64, v: u64, n: u64) -> u64 {
     at
 }
 
-/// Bytes of file each task of the last step copies.
-const COPY: u64 = 131_072
+/// Bytes of file each task of the last step copies: what one core copies while others would wake up.
+const COPY: u64 = 2_097_152
 
 /// Copies the parts of the file into place. `parts` holds their number, then where each starts in `bytes`
 /// and its length.

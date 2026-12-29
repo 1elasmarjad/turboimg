@@ -1,0 +1,232 @@
+/// Filters that look at a square window: median, dilate, erode, local histogram equalisation.
+namespace turboimg.sharp
+
+/// The middle value of an `n` by `n` window. Edges are repeated.
+pub fn median(move im: Img, n: u64) -> Img needs { std.tasks.Tasks } fails { Fault } {
+    if n > im.w || n > im.h { fail Fault { msg: "rank: window too large" } }
+    let w = im.w
+    let h = im.h
+    let bands = im.bands
+    let row = w * bands
+    let half = n / 2
+    let rank = n * n / 2
+    let wide = (w + n) * bands
+    if im.is8() {
+        let src = im.b.view_of()
+        let out: Vec<u8> = Vec.filled(row * h, 0)
+        let step = turboimg.par.chunk_bytes(row, h, if n == 3 { 8 } else { 64 }, std.tasks.Tasks.width())
+        std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+            let first = (i * step / row).to_i64() - half.to_i64()
+            let rows = band.len() / row
+            let pad = padded_rows(src, w, h, bands, first, first + (rows + n).to_i64(), half, n - half, 0u8)
+            for y in 0..rows {
+                let view_rows = pad[y * wide..(y + n) * wide]
+                if n == 3 { median3_row(view_rows, wide, bands, mut band[y * row..(y + 1) * row]) }
+                else { median_row(view_rows, wide, bands, n, rank, mut band[y * row..(y + 1) * row]) }
+            }
+        }
+        return Img.of_u8(w, h, bands, im.space, move out)
+    }
+    let src = im.f.view_of()
+    let out: Vec<f32> = Vec.filled(row * h, 0.0)
+    let step = turboimg.par.chunk_bytes(row, h, n * n * 4, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        let first = (i * step / row).to_i64() - half.to_i64()
+        let rows = band.len() / row
+        let pad = padded_rows(src, w, h, bands, first, first + (rows + n).to_i64(), half, n - half, 0.0f32)
+        let box: Vec<f32> = Vec.filled(n * n, 0.0)
+        for y in 0..rows {
+            for x in 0..row {
+                let c: u64 = 0
+                for j in 0..n {
+                    for k in 0..n {
+                        // Insertion sort as values arrive; windows are small.
+                        let v = pad[(y + j) * wide + x + k * bands]
+                        let p = c
+                        while p > 0 && box[p - 1] > v {
+                            box[p] = box[p - 1]
+                            p -= 1
+                        }
+                        box[p] = v
+                        c += 1
+                    }
+                }
+                band[y * row + x] = box[rank]
+            }
+        }
+    }
+    Img.of_f32(w, h, bands, im.fmt, im.space, move out)
+}
+
+@inline(always)
+priv fn lo8(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> { std.simd.u8x32.min(a, b) }
+@inline(always)
+priv fn hi8(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> { std.simd.u8x32.max(a, b) }
+
+/// Median of nine with a fixed sorting network, 32 samples at a time.
+priv fn median3_row(p: [u8], wide: u64, bands: u64, mut out: [u8]) {
+    let len = out.len()
+    let x: u64 = 0
+    while x + 32 <= len && wide * 2 + x + bands * 2 + 32 <= p.len() {
+        let a = [std.simd.u8x32.splat(0); 9]
+        for j in 0..3u64 {
+            for k in 0..3u64 { a[j * 3 + k] = std.simd.u8x32.load(p, j * wide + x + k * bands) }
+        }
+        // Sort each row, then combine: the median is the middle of (max of mins, mid of mids, min of maxes).
+        let mins = std.simd.u8x32.splat(0)
+        let maxs = std.simd.u8x32.splat(255)
+        let mid = [std.simd.u8x32.splat(0); 3]
+        for j in 0..3u64 {
+            let u = lo8(a[j * 3], a[j * 3 + 1])
+            let v = hi8(a[j * 3], a[j * 3 + 1])
+            let c = a[j * 3 + 2]
+            mins = hi8(mins, lo8(u, c))
+            maxs = lo8(maxs, hi8(v, c))
+            mid[j] = hi8(u, lo8(v, c))
+        }
+        let m = hi8(lo8(mid[0], mid[1]), lo8(hi8(mid[0], mid[1]), mid[2]))
+        let r = hi8(lo8(mins, m), lo8(hi8(mins, m), maxs))
+        r.store(mut out, x)
+        x += 32
+    }
+    let box = [0u8; 9]
+    while x < len {
+        for j in 0..3u64 {
+            for k in 0..3u64 {
+                let v = p[j * wide + x + k * bands]
+                let q = j * 3 + k
+                while q > 0 && box[q - 1] > v {
+                    box[q] = box[q - 1]
+                    q -= 1
+                }
+                box[q] = v
+            }
+        }
+        out[x] = box[4]
+        x += 1
+    }
+}
+
+/// Slide a histogram along the row and walk it to the wanted rank.
+priv fn median_row(p: [u8], wide: u64, bands: u64, n: u64, rank: u64, mut out: [u8]) {
+    let w = out.len() / bands
+    for k in 0..bands {
+        let hist = [0u32; 256]
+        for j in 0..n {
+            for x in 0..n { hist[p[j * wide + x * bands + k].to_u64()] += 1 }
+        }
+        for x in 0..w {
+            let left = rank.to_u32() + 1
+            let v: u64 = 0
+            while v < 255 && hist[v] < left {
+                left -= hist[v]
+                v += 1
+            }
+            out[x * bands + k] = v.to_u8()
+            if x + 1 == w { break }
+            for j in 0..n {
+                let at = j * wide + x * bands + k
+                hist[p[at].to_u64()] -= 1
+                hist[p[at + n * bands].to_u64()] += 1
+            }
+        }
+    }
+}
+
+/// sharp's dilate and erode run libvips' bitwise operators on a (2n+1) square: the AND or the OR of
+/// every byte in reach.
+pub fn morph(move im: Img, reach: u64, join: bool) -> Img needs { std.tasks.Tasks } {
+    let src_im = cast(move im, .U8)
+    let w = src_im.w
+    let h = src_im.h
+    let bands = src_im.bands
+    let row = w * bands
+    let n = reach * 2 + 1
+    let src = src_im.b.view_of()
+    let mid: Vec<u8> = Vec.filled(row * h, 0)
+    let step = turboimg.par.chunk_bytes(row, h, n, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut mid[..], step) { i, mut band =>
+        for y in 0..band.len() / row {
+            let at = i * step + y * row
+            let pad = padded_rows(src[at..at + row], w, 1, bands, 0, 1, reach, reach, 0u8)
+            for k in 0..n { fold_row(pad[k * bands..k * bands + row], k == 0, join, mut band[y * row..(y + 1) * row]) }
+        }
+    }
+    let across = mid.view_of()
+    let out: Vec<u8> = Vec.filled(row * h, 0)
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        for y in 0..band.len() / row {
+            let oy = (i * step / row + y).to_i64() - reach.to_i64()
+            for k in 0..n {
+                let line = std.num.clamp(oy + k.to_i64(), 0, h.to_i64() - 1).to_u64() * row
+                fold_row(across[line..line + row], k == 0, join, mut band[y * row..(y + 1) * row])
+            }
+        }
+    }
+    Img.of_u8(w, h, bands, src_im.space, move out)
+}
+
+@inline
+priv fn fold_row(s: [u8], start: bool, join: bool, mut d: [u8]) {
+    let n = std.num.min(s.len(), d.len())
+    if start {
+        for i in 0..n { d[i] = s[i] }
+    } else if join {
+        for i in 0..n { d[i] = d[i] | s[i] }
+    } else {
+        for i in 0..n { d[i] = d[i] & s[i] }
+    }
+}
+
+/// Equalise each pixel against the histogram of the window around it. `slope` caps how far one bin
+/// may stretch the contrast; 0 is no cap.
+pub fn clahe(move im: Img, ww: u64, wh: u64, slope: u64) -> Img needs { std.tasks.Tasks } fails { Fault } {
+    if !im.is8() { fail Fault { msg: "hist_local: image must be uchar" } }
+    if ww > im.w || wh > im.h { fail Fault { msg: "hist_local: window too large" } }
+    let w = im.w
+    let h = im.h
+    let bands = im.bands
+    let row = w * bands
+    let src = im.b.view_of()
+    let xs_v = embed_map(w, (ww / 2).to_i64(), w + ww, .Mirror)
+    let ys_v = embed_map(h, (wh / 2).to_i64(), h + wh, .Mirror)
+    let xs = xs_v.view_of()
+    let ys = ys_v.view_of()
+    let area = (ww * wh).to_i64()
+    let cap = slope.to_i64()
+    let out: Vec<u8> = Vec.filled(row * h, 0)
+    let step = turboimg.par.chunk_bytes(row, h, 256, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        for y in 0..band.len() / row {
+            let oy = i * step / row + y
+            for k in 0..bands {
+                let hist: [i64; 256] = [0; 256]
+                for j in 0..wh {
+                    let line = ys[oy + j].to_u64() * row
+                    for x in 0..ww { hist[src[line + xs[x].to_u64() * bands + k].to_u64()] += 1 }
+                }
+                let centre = ys[oy + wh / 2].to_u64() * row
+                for x in 0..w {
+                    let v = src[centre + xs[x + ww / 2].to_u64() * bands + k].to_u64()
+                    let sum: i64 = 0
+                    let over: i64 = 0
+                    if cap > 0 {
+                        for q in 0..v + 1 { sum += std.num.min(hist[q], cap) }
+                        for q in 0..256u64 { over += std.num.max(hist[q] - cap, 0) }
+                        sum += (v.to_i64() + 1) * over / 256
+                    } else {
+                        for q in 0..v + 1 { sum += hist[q] }
+                    }
+                    // Kept to the low byte, as the C store does.
+                    band[y * row + x * bands + k] = (255 * sum / area).to_u8()
+                    for j in 0..wh {
+                        let line = ys[oy + j].to_u64() * row
+                        hist[src[line + xs[x].to_u64() * bands + k].to_u64()] -= 1
+                        hist[src[line + xs[x + ww].to_u64() * bands + k].to_u64()] += 1
+                    }
+                }
+            }
+        }
+    }
+    Img.of_u8(w, h, bands, im.space, move out)
+}

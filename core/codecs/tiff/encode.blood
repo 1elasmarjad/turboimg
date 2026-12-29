@@ -1,0 +1,86 @@
+/// Compressing the strips of a TIFF, in parallel.
+namespace turboimg.tiff
+
+/// Rows to compress: `row` bytes each, `stride` apart, `per` to a strip.
+@derive(Copy)
+pub struct Strips {
+    pub row: u64
+    pub stride: u64
+    pub h: u64
+    pub per: u64
+    pub width: u64
+    pub compression: u32
+    pub level: i32
+    pub samples: Samples
+    /// Store each byte's first pixel at the bottom.
+    pub reversed: bool
+    pub fax_options: u32
+    /// Rows Group 3 may code against each other: 2, or 4 for fine scans.
+    pub k: u64
+}
+
+/// Room for one compressed strip. Its first 8 bytes hold the size.
+@overflow(wrap)
+pub fn strip_slot(s: Strips) -> u64 {
+    let n = s.row * s.per
+    8 + if s.compression == C_LZW { lzw_bound(n) }
+        else if s.compression == C_PACKBITS { packbits_bound(n, s.per) }
+        else if s.compression == C_DEFLATE { turboimg.deflate.whole_bound(n) }
+        else if s.compression == C_NONE { n }
+        else { fax_bound(s.row, s.per) }
+}
+
+@overflow(wrap)
+priv fn encode_strip(src: [u8], s: Strips, rows: u64, mut out: [u8]) -> u64 needs { std.tasks.Tasks } {
+    if s.compression == C_PACKBITS {
+        let at: u64 = 0
+        for y in 0..rows { at = packbits_row(src[y * s.stride..y * s.stride + s.row], mut out, at) }
+        return at
+    }
+    let predict = s.samples.predictor != 1
+    if s.stride == s.row && !predict && src.len() >= rows * s.row + 8 { return press(src, s, rows, s.stride, mut out) }
+    let tight: Vec<u8> = Vec.filled(rows * s.row + 8, 0)
+    for y in 0..rows {
+        let line = src[y * s.stride..y * s.stride + s.row]
+        if predict { do_row(line, s.samples, mut tight[y * s.row..(y + 1) * s.row]) }
+        else { let _ = std.slice.copy_bytes(mut tight[y * s.row..(y + 1) * s.row], line) }
+    }
+    press(tight, s, rows, s.row, mut out)
+}
+
+/// `src` holds the rows close together, with 8 bytes to spare.
+@overflow(wrap)
+priv fn press(src: [u8], s: Strips, rows: u64, stride: u64, mut out: [u8]) -> u64 needs { std.tasks.Tasks } {
+    let total = rows * stride
+    if s.compression == C_LZW { return lzw_encode(src[0..total], mut out) }
+    if s.compression == C_DEFLATE { return turboimg.deflate.write_zlib(src[0..total], 0, s.level, 0, stride, [], mut out) }
+    if s.compression == C_NONE { return std.slice.copy_bytes(mut out[0..total], src[0..total]) }
+    let two_d = s.fax_options & 1 != 0
+    let f = FaxOut {
+        group: if s.compression == C_G4 { 4 } else if s.compression == C_G3 { 3 } else { 2 },
+        k: if s.compression == C_G3 && two_d { s.k } else { 0 }, fill: s.fax_options & 4 != 0,
+        align: if s.compression == C_RLE { 8 } else if s.compression == C_RLEW { 16 } else { 0 },
+    }
+    fax_encode(src, stride, rows, s.width, f, mut out)
+}
+
+/// Compresses every strip into `out`, closed up one after the other, and notes their sizes.
+@overflow(wrap)
+pub fn encode(src: [u8], s: Strips, mut sizes: [u64], mut out: [u8]) needs { std.tasks.Tasks } {
+    let slot = strip_slot(s)
+    let count = (s.h + s.per - 1) / s.per
+    std.tasks.par_for_chunks_mut(mut out[0..slot * count], slot) { i, mut band =>
+        let from = i * s.per
+        let rows = std.num.min(s.per, s.h - from)
+        let n = encode_strip(src[from * s.stride..], s, rows, mut band[8..])
+        if s.reversed { for k in 8..8 + n { band[k] = turboimg.ops.flip_bits(band[k]) } }
+        std.bytes.store_u64_le_slice(mut band, 0, n)
+    }
+    let to: u64 = 0
+    for i in 0..count {
+        let n = std.bytes.load_u64_le(out, i * slot)
+        std.slice.copy_within(mut out, to, i * slot + 8, n)
+        sizes[i] = n
+        to += n
+    }
+}

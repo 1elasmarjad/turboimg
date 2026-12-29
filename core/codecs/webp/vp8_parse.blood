@@ -1,0 +1,349 @@
+/// Reads a VP8 frame's modes and coefficients.
+///
+/// Both have to be read in order, so each gets one thread while others already rebuild the rows that
+/// are ready. What they share is a table of atomic words: plain moves on this CPU, and no locks.
+namespace turboimg.webp
+
+/// Words per macroblock: its 4x4 modes, its other choices, which blocks have what, where they are.
+pub const VP8_MB: u64 = 4
+
+pub struct Vp8Shared {
+    mbs: Vec<std.sync.Atomic<u64>>
+    /// Blocks of 16 coefficients, four words each.
+    blocks: Vec<std.sync.Atomic<u64>>
+    /// Rows whose modes, and whose coefficients, are ready; `VP8_FAILED` when the data is bad.
+    modes: Vec<std.sync.Atomic<u64>>
+    rows: Vec<std.sync.Atomic<u64>>
+}
+
+pub const VP8_FAILED: u64 = 1 << 40
+
+pub fn vp8_shared(h: Vp8Head) -> Vp8Shared {
+    let n = h.across * h.down
+    Vp8Shared {
+        mbs: std.Vec.zeroed_atomic_u64(n * VP8_MB),
+        blocks: std.Vec.zeroed_atomic_u64(n * 25 * 4),
+        modes: std.Vec.zeroed_atomic_u64(1),
+        rows: std.Vec.zeroed_atomic_u64(1),
+    }
+}
+
+/// Waits for a counter to pass `need`. False when the frame turned out to be damaged.
+@inline(always)
+pub fn vp8_wait(ready: std.sync.Atomic<u64>, need: u64) -> bool {
+    let v = ready.load(std.sync.Ordering.Acquire)
+    if v < need { v = vp8_wait_long(ready, need) }
+    v < VP8_FAILED
+}
+
+/// Spins for a few microseconds, then naps between looks: a core that spins slows the reader that
+/// everybody waits for, and takes one from the other pictures being decoded.
+priv fn vp8_wait_long(ready: std.sync.Atomic<u64>, need: u64) -> u64 {
+    let turns: u32 = 0
+    while true {
+        let v = ready.load(std.sync.Ordering.Acquire)
+        if v >= need { return v }
+        for _ in 0..8u64 { let _ = std.u64.black_box(0) }
+        turns += 1
+        if turns > 1000 {
+            let never = std.sync.WaitFlag.new()
+            let _ = never.wait_timeout(20_000)
+        }
+    }
+    0
+}
+
+/// One 4x4 mode. Modes are numbered DC, TM, VE, HE, RD, VR, LD, VL, HD, HU.
+@inline
+@overflow(wrap)
+priv fn vp8_mode4(data: [u8], mut b: Vp8Bool, above: u64, left: u64) -> u64 {
+    let p = VP8_MODE_PROBS[above * 90 + left * 9..above * 90 + left * 9 + 9]
+    if !vp8_bit(data, mut b, p[0].to_u64()) { return 0 }
+    if !vp8_bit(data, mut b, p[1].to_u64()) { return 1 }
+    if !vp8_bit(data, mut b, p[2].to_u64()) { return 2 }
+    if !vp8_bit(data, mut b, p[3].to_u64()) {
+        if !vp8_bit(data, mut b, p[4].to_u64()) { return 3 }
+        return if vp8_bit(data, mut b, p[5].to_u64()) { 5 } else { 4 }
+    }
+    if !vp8_bit(data, mut b, p[6].to_u64()) { return 6 }
+    if !vp8_bit(data, mut b, p[7].to_u64()) { return 7 }
+    if vp8_bit(data, mut b, p[8].to_u64()) { 9 } else { 8 }
+}
+
+pub const VP8_IS4: u64 = 16
+pub const VP8_SKIP: u64 = 32
+
+/// Reads all modes: word 0 gets 4 bits per luma block (or the one 16x16 mode), word 1 the chroma mode,
+/// `VP8_IS4`, `VP8_SKIP` and the segment from bit 8.
+@overflow(wrap)
+pub fn vp8_read_modes(data: [u8], start: Vp8Bool, h: Vp8Head, out: Vp8Shared) {
+    let b = start
+    let above: Vec<u64> = Vec.filled<u64>(h.across, 0)
+    for y in 0..h.down {
+        let left: u64 = 0
+        for x in 0..h.across {
+            let info: u64 = 0
+            if h.segmented {
+                let high = vp8_bit(data, mut b, h.segment_probs[0].to_u64())
+                let low = vp8_bit(data, mut b, h.segment_probs[if high { 2 } else { 1 }].to_u64())
+                info = ((if high { 2u64 } else { 0 }) + (if low { 1u64 } else { 0 })) << 8
+            }
+            if h.skip_prob is .Some(p) && vp8_bit(data, mut b, p.to_u64()) { info |= VP8_SKIP }
+            let modes: u64 = 0
+            if vp8_bit(data, mut b, 145) {
+                modes = if vp8_bit(data, mut b, 156) { if vp8_flag(data, mut b) { 1 } else { 3 } } else if vp8_bit(data, mut b, 163) { 2 } else { 0 }
+                left = modes * 0x1111
+                above[x] = left
+            } else {
+                info |= VP8_IS4
+                // Four bits a mode, so a row of modes is 16 bits and the row above is the last 16.
+                let row = above[x]
+                let next: u64 = 0
+                for i in 0..4u64 {
+                    let last = (left >> (i * 4)) & 15
+                    let line: u64 = 0
+                    for j in 0..4u64 {
+                        last = vp8_mode4(data, mut b, (row >> (j * 4)) & 15, last)
+                        line |= last << (j * 4)
+                    }
+                    modes |= line << (i * 16)
+                    next |= last << (i * 4)
+                    row = line
+                }
+                left = next
+                above[x] = row
+            }
+            let uv: u64 = if !vp8_bit(data, mut b, 142) { 0 } else if !vp8_bit(data, mut b, 114) { 2 } else if vp8_bit(data, mut b, 183) { 1 } else { 3 }
+            let at = (y * h.across + x) * VP8_MB
+            out.mbs[at].store(modes, std.sync.Ordering.Relaxed)
+            out.mbs[at + 1].store(info | uv, std.sync.Ordering.Relaxed)
+        }
+        if b.eof {
+            out.modes[0].store(VP8_FAILED, std.sync.Ordering.Release)
+            return
+        }
+        out.modes[0].store(y + 1, std.sync.Ordering.Release)
+    }
+}
+
+/// The value of a coefficient known to be at least 2.
+@inline(always)
+@overflow(wrap)
+priv fn vp8_large(data: [u8], mut b: Vp8Bool, probs: [u8; 2048], p: u64) -> i32 {
+    if !vp8_bit(data, mut b, probs[(p + 3) & 2047].to_u64()) {
+        if !vp8_bit(data, mut b, probs[(p + 4) & 2047].to_u64()) { return 2 }
+        return if vp8_bit(data, mut b, probs[(p + 5) & 2047].to_u64()) { 4 } else { 3 }
+    }
+    if !vp8_bit(data, mut b, probs[(p + 6) & 2047].to_u64()) {
+        if !vp8_bit(data, mut b, probs[(p + 7) & 2047].to_u64()) { return if vp8_bit(data, mut b, 159) { 6 } else { 5 } }
+        let v: i32 = if vp8_bit(data, mut b, 165) { 9 } else { 7 }
+        return if vp8_bit(data, mut b, 145) { v + 1 } else { v }
+    }
+    let high: u64 = if vp8_bit(data, mut b, probs[(p + 8) & 2047].to_u64()) { 1 } else { 0 }
+    let low: u64 = if vp8_bit(data, mut b, probs[(p + 9 + high) & 2047].to_u64()) { 1 } else { 0 }
+    let cat = 2 * high + low
+    let v: i32 = 0
+    for i in 0..12u64 {
+        let q = VP8_CATS[cat * 12 + i]
+        if q == 0 { break }
+        v = v * 2 + (if vp8_bit(data, mut b, q.to_u64()) { 1 } else { 0 })
+    }
+    v + 3 + (8u64 << cat).to_i32()
+}
+
+/// Extra-bit probabilities of the four classes of large values, 12 a class.
+priv const VP8_CATS: [u8; 48] = [
+    173, 148, 140, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    176, 155, 140, 135, 0, 0, 0, 0, 0, 0, 0, 0,
+    180, 157, 141, 134, 130, 0, 0, 0, 0, 0, 0, 0,
+    254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129, 0,
+]
+
+/// Reads one block from coefficient `first` on into `out`, which starts as zeros. Returns one more than
+/// the position of the last one read, or `first` for none.
+@inline(never)
+@overflow(wrap)
+priv fn vp8_block(data: [u8], mut state: Vp8Bool, probs: [u8; 2048], kind: u64, ctx: u64, first: u64, steps: [i32; 2], mut out: [i16; 16]) -> u64 {
+    let b = state
+    let n = first
+    let table = kind * 264
+    let p = table + VP8_BAND[n] * 33 + ctx * 11
+    let end: u64 = 16
+    while n < 16 {
+        vp8_need(data, mut b)
+        let more = vp8_split(b, probs[p & 2047].to_u64())
+        if !vp8_is_one(b, more) {
+            vp8_take_zero(mut b, more)
+            end = n
+            break
+        }
+        vp8_take_one(mut b, more)
+        // Zeros don't get asked whether they are the last.
+        loop {
+            vp8_need(data, mut b)
+            let split = vp8_split(b, probs[(p + 1) & 2047].to_u64())
+            if vp8_is_one(b, split) {
+                vp8_take_one(mut b, split)
+                break
+            }
+            vp8_take_zero(mut b, split)
+            n += 1
+            if n >= 16 { break }
+            p = table + VP8_BAND[n & 15] * 33
+        }
+        if n >= 16 { break }
+        let next = table + VP8_BAND[(n & 15) + 1] * 33
+        let v: i32 = 1
+        vp8_need(data, mut b)
+        let split = vp8_split(b, probs[(p + 2) & 2047].to_u64())
+        if vp8_is_one(b, split) {
+            vp8_take_one(mut b, split)
+            v = vp8_large(data, mut b, probs, p)
+            p = next + 22
+        } else {
+            vp8_take_zero(mut b, split)
+            p = next + 11
+        }
+        // Signs are a coin toss, so here a guess would only cost time.
+        vp8_need(data, mut b)
+        let half = b.range >> 1
+        let at = b.bits.to_u64() & 63
+        let sign = if (b.value >> at) > half { -1 } else { 0 }
+        b.value -= (half + 1) * ((-sign).to_u64()) << at
+        b.range = (b.range + sign.to_u64()) | 1
+        b.bits -= 1
+        out[VP8_ZIGZAG[n & 15] & 15] = (((v ^ sign) - sign) * steps[if n > 0 { 1 } else { 0 }]).to_i16()
+        n += 1
+    }
+    state = b
+    end
+}
+
+/// Turns the 16 luma DCs' own block back into DCs.
+@overflow(wrap)
+priv fn vp8_dcs(c: [i16; 16]) -> [i16; 16] {
+    let t = [0i32; 16]
+    for i in 0..4u64 {
+        let a0 = c[i].to_i32() + c[12 + i].to_i32()
+        let a1 = c[4 + i].to_i32() + c[8 + i].to_i32()
+        let a2 = c[4 + i].to_i32() - c[8 + i].to_i32()
+        let a3 = c[i].to_i32() - c[12 + i].to_i32()
+        t[i] = a0 + a1
+        t[8 + i] = a0 - a1
+        t[4 + i] = a3 + a2
+        t[12 + i] = a3 - a2
+    }
+    let out = [0i16; 16]
+    for i in 0..4u64 {
+        let k = i * 4
+        let dc = t[k] + 3
+        let a0 = dc + t[k + 3]
+        let a1 = t[k + 1] + t[k + 2]
+        let a2 = t[k + 1] - t[k + 2]
+        let a3 = dc - t[k + 3]
+        out[k] = ((a0 + a1) >> 3).to_i16()
+        out[k + 1] = ((a3 + a2) >> 3).to_i16()
+        out[k + 2] = ((a0 - a1) >> 3).to_i16()
+        out[k + 3] = ((a3 - a2) >> 3).to_i16()
+    }
+    out
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8_put_block(blocks: [std.sync.Atomic<u64>], mut at: u64, c: [i16; 16]) {
+    let bytes = [0u8; 32]
+    std.simd.i16x16.store(std.simd.i16x16.from_array(c), mut bytes, 0)
+    for k in 0..4u64 { blocks[at + k].store(std.bytes.load_u64_le(bytes, k * 8), std.sync.Ordering.Relaxed) }
+    at += 4
+}
+
+/// How much of a block there is: 3 or 2 for a full transform, 1 for its DC alone, 0 for nothing.
+@inline
+priv fn vp8_kind(end: u64, dc: i16) -> u64 { if end > 3 { 3 } else if end > 1 { 2 } else if dc != 0 { 1 } else { 0 } }
+
+/// Reads all coefficients. Word 2 of a macroblock gets two bits a block (luma, then U and V from bit
+/// 32), word 3 the place of its blocks, with the top bit set when its inner edges need filtering.
+///
+/// Only blocks with a transform are stored, and any 4x4 or chroma block with a DC. A 16x16
+/// macroblock's DCs come first, as a block of their own.
+@overflow(wrap)
+pub fn vp8_read_blocks(data: [u8], h: Vp8Head, out: Vp8Shared) {
+    let parts = h.parts.len() / 2
+    let readers: Vec<Vp8Bool> = Vec.new()
+    for i in 0..parts { readers.push(vp8_open(data, h.parts[2 * i], h.parts[2 * i + 1])) }
+    // Bits 0-3 say which columns above end in a coded luma block, 4-5 U, 6-7 V, 8 the DC block.
+    let above: Vec<u64> = Vec.filled<u64>(h.across, 0)
+    let at: u64 = 0
+    for y in 0..h.down {
+        if !vp8_wait(out.modes[0], y + 1) {
+            out.rows[0].store(VP8_FAILED, std.sync.Ordering.Release)
+            return
+        }
+        let b = readers[y & (parts - 1)]
+        let left: u64 = 0
+        for x in 0..h.across {
+            let mb = (y * h.across + x) * VP8_MB
+            let info = out.mbs[mb + 1].load(std.sync.Ordering.Relaxed)
+            let is4 = info & VP8_IS4 != 0
+            let kinds: u64 = 0
+            let start = at
+            if info & VP8_SKIP != 0 {
+                let keep: u64 = if is4 { 256 } else { 0 }
+                left &= keep
+                above[x] &= keep
+            } else {
+                let up = above[x]
+                let steps = h.steps[(info >> 8) & 3]
+                let dcs = [0i16; 16]
+                if !is4 {
+                    let c = [0i16; 16]
+                    let end = vp8_block(data, mut b, h.probs, 1, ((up >> 8) & 1) + (left >> 8), 0, steps.y2, mut c)
+                    let coded: u64 = if end > 0 { 256 } else { 0 }
+                    left = (left & 255) | coded
+                    up = (up & 255) | coded
+                    if end > 1 { dcs = vp8_dcs(c) } else { dcs = [((c[0].to_i32() + 3) >> 3).to_i16(); 16] }
+                    vp8_put_block(out.blocks, mut at, dcs)
+                }
+                let first: u64 = if is4 { 0 } else { 1 }
+                let table: u64 = if is4 { 3 } else { 0 }
+                for i in 0..16u64 {
+                    let col = i & 3
+                    let row = i >> 2
+                    let c = [0i16; 16]
+                    let end = vp8_block(data, mut b, h.probs, table, ((up >> col) & 1) + ((left >> row) & 1), first, steps.y1, mut c)
+                    let coded: u64 = if end > first { 1 } else { 0 }
+                    up = (up & ~(1u64 << col)) | (coded << col)
+                    left = (left & ~(1u64 << row)) | (coded << row)
+                    if !is4 { c[0] = dcs[i] }
+                    let k = vp8_kind(end, c[0])
+                    kinds |= k << (2 * i)
+                    if k > first { vp8_put_block(out.blocks, mut at, c) }
+                }
+                for i in 0..8u64 {
+                    let base = 4 + (i >> 2) * 2
+                    let col = base + (i & 1)
+                    let row = base + ((i >> 1) & 1)
+                    let c = [0i16; 16]
+                    let end = vp8_block(data, mut b, h.probs, 2, ((up >> col) & 1) + ((left >> row) & 1), 0, steps.uv, mut c)
+                    let coded: u64 = if end > 0 { 1 } else { 0 }
+                    up = (up & ~(1u64 << col)) | (coded << col)
+                    left = (left & ~(1u64 << row)) | (coded << row)
+                    let k = vp8_kind(end, c[0])
+                    kinds |= k << (32 + 2 * i)
+                    if k > 0 { vp8_put_block(out.blocks, mut at, c) }
+                }
+                above[x] = up
+            }
+            let inner: u64 = if is4 || kinds != 0 { 1u64 << 63 } else { 0 }
+            out.mbs[mb + 2].store(kinds, std.sync.Ordering.Relaxed)
+            out.mbs[mb + 3].store(start | inner, std.sync.Ordering.Relaxed)
+            if b.eof {
+                out.rows[0].store(VP8_FAILED, std.sync.Ordering.Release)
+                return
+            }
+        }
+        readers[y & (parts - 1)] = b
+        out.rows[0].store(y + 1, std.sync.Ordering.Release)
+    }
+}

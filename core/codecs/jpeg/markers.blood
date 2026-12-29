@@ -149,7 +149,7 @@ fn read_dqt(src: [u8], mut h: Header) -> i32 {
     turboimg.OK
 }
 
-/// Conditioning for arithmetic coding. Nothing here uses it, but a bad one still ends the file.
+/// Conditioning for arithmetic coding. A bad one ends the file even if it isn't used.
 fn read_dac(src: [u8], mut h: Header) -> i32 {
     let left = table_length(src, h)
     if left == -1000 { return turboimg.TRUNCATED }
@@ -159,6 +159,7 @@ fn read_dac(src: [u8], mut h: Header) -> i32 {
         let index = src[p]
         let v = src[p + 1]
         if index >= 32 || (index < 16 && (v & 15) > (v >> 4)) { return turboimg.MALFORMED }
+        if index < 16 { h.dac_dc[index.to_u64()] = v } else { h.dac_ac[(index & 15).to_u64()] = v }
         p += 2
         left -= 2
     }
@@ -201,6 +202,8 @@ pub fn read_markers(src: [u8], mut h: Header) -> i32 {
         if m == 0xd8 {
             if h.soi { return turboimg.MALFORMED }
             h.soi = true
+            h.dac_dc = [0x10; 16]
+            h.dac_ac = [5; 16]
         } else if m == 0xda {
             st = read_sos(src, mut h)
             if st == turboimg.OK { h.marker = 0; return AT_SCAN }
@@ -223,7 +226,8 @@ pub fn read_markers(src: [u8], mut h: Header) -> i32 {
             if h.sof { return turboimg.MALFORMED }
             h.progressive = m == 0xc2 || m == 0xca
             h.lossless = m == 0xc3
-            h.unsupported = m > 0xc3
+            h.arith = m > 0xc3
+            h.unsupported = m == 0xcb
             st = read_sof(src, mut h)
         } else if m == 0xe0 || m == 0xee {
             st = read_app(src, mut h)
