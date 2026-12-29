@@ -31,13 +31,15 @@ unreasonable work or memory fails with "SVG is too complex to render".
 ## Results
 
 Pixels are those of sharp, most of them exactly. JPEG files are the same byte for byte, with the
-`mozjpeg` options too. A result never depends on the
-number of threads or on the system. `tests/sharp_oracle.mjs`, `sharp_jpegs.mjs`, `sharp_tiles.mjs` and `sharp_gains.mjs` compare
-the two. What differs:
+`mozjpeg` options too. A result never depends on the number of threads or on the system, apart from the fonts it has.
+`tests/sharp_oracle.mjs`, `sharp_jpegs.mjs`, `sharp_tiles.mjs`, `sharp_gains.mjs` and `sharp_svgs.mjs` compare the two;
+`fuzz/fuzz_svg.mjs` feeds it damaged and hostile drawings. What differs:
 
 - **Off by one.** `normalise`, `modulate`, CLAHE and 16-bit pipelines round some samples the other way, at most a few in a thousand.
 - **PNG, WebP, GIF and TIFF files** hold the same pixels where the format is lossless, but other bytes. Palettes come from another
-  algorithm than libimagequant and lose about 2 dB more. Lossless WebP files are 8% to 90% larger, lossy ones the same size.
+  algorithm than libimagequant and lose about 2 dB more. Over ten test pictures WebP
+  files are 7% smaller to 4% larger, over twelve PNG files come to the same total, but photographs with large flat areas can
+  take a quarter more.
 - **CMYK without a profile**, taken through `pipelineColourspace` of `lab`, `xyz` or `scrgb`, is converted; sharp hands on the ink
   values as if they were light.
 - **`resize` with `kernel: "nearest"`** followed by a filter can differ in one column, where a sample lies between two pixels.
@@ -61,12 +63,19 @@ against sharp 0.35.6 on an i7-13700K (`tools/dev.sh node-bench --rounds 3`), oth
 
 | Job | sharp | turboimg | | Eight at once |
 |---|---|---|---|---|
-| JPEG to JPEG, 2725 to 720 wide | 15.0 | 2.1 | 7.3x | 3.8x |
-| Small JPEG to JPEG, 600 to 200 wide | 3.2 | 0.6 | 5.3x | 10.1x |
-| JPEG to JPEG, full size | 34.5 | 4.7 | 7.4x | 4.4x |
-| JPEG to WebP, 720 wide | 43.3 | 8.0 | 5.4x | 3.3x |
-| JPEG to PNG, 720 wide | 20.4 | 4.5 | 4.6x | 2.2x |
-| PNG to PNG, 2048 to 720 wide | 30.1 | 9.7 | 3.1x | 1.5x |
-| WebP to JPEG, 1024 to 320 wide | 11.5 | 7.5 | 1.5x | 1.6x |
-| Blur, JPEG out | 36.6 | 7.6 | 4.8x | 2.5x |
-| Composite, JPEG out | 79.8 | 10.1 | 7.9x | 4.1x |
+| JPEG to JPEG, 2725 to 720 wide | 14.0 | 1.8 | 7.7x | 3.7x |
+| The same with `mozjpeg` | 35.9 | 4.7 | 7.7x | 4.4x |
+| Small JPEG to JPEG, 600 to 200 wide | 3.0 | 0.53 | 5.6x | 8.2x |
+| JPEG to JPEG, full size | 30.4 | 3.6 | 8.5x | 3.8x |
+| JPEG to WebP, 720 wide | 39.8 | 7.7 | 5.2x | 3.2x |
+| JPEG to PNG, 720 wide | 18.7 | 3.9 | 4.9x | 2.1x |
+| PNG to PNG, 2048 to 720 wide | 26.0 | 7.9 | 3.3x | 1.9x |
+| PNG to WebP, 2048 to 720 wide | 81.3 | 27.0 | 3.0x | 1.7x |
+| WebP to JPEG, 1024 to 320 wide | 10.7 | 7.2 | 1.5x | 1.5x |
+| Blur, JPEG out | 34.1 | 6.0 | 5.7x | 2.8x |
+| Sharpen, JPEG out | 45.9 | 5.3 | 8.6x | 4.2x |
+| Composite, JPEG out | 70.7 | 8.0 | 8.8x | 4.6x |
+| SVG text over a JPEG, 720 wide | 25.4 | 3.3 | 7.7x | 4.7x |
+| SVG to PNG | 2.4 | 1.2 | 2.1x | 2.0x |
+
+WebP input gains least: more than half of that job is reading coefficients, each of which depends on the one before.
