@@ -73,29 +73,35 @@ pub fn magnitude(v: i32) -> (u32, u32) {
     (bits, (v + sign).to_u32() & ((1u32 << (bits & 31)) - 1))
 }
 
-/// Which blocks one MCU has: component and place on the bench relative to the MCU's number.
-@derive(Copy)
-pub struct Order {
-    n: u32,
-    comp: [u32; 10],
-    /// First block on the bench, and how many blocks of its row an MCU covers.
-    at: [u64; 10],
-    step: [u64; 10],
-}
+/// Numbers that describe a run of MCUs to `pack`: the pen's three, how many MCUs, and where the block numbers
+/// end; then from 8 on, four for each block of an MCU; and from `LAST_AVERAGES` on, one per component.
+///
+/// | block | |
+/// |---|---|
+/// | 0 | its place on the bench; moves on with every MCU |
+/// | 1 | how far |
+/// | 2 | its table for averages as symbols are numbered, and in the upper half the one for detail |
+/// | 3 | where in these numbers its component's last average is |
+const LAST_AVERAGES: u64 = 48
+const PACK_LEN: u64 = 52
 
-pub fn mcu_order(f: Frame) -> Order {
-    let o = Order { n: 0, comp: [0; 10], at: [0; 10], step: [0; 10] }
+fn pack_order(f: Frame) -> [u64; 52] {
+    let o = [0u64; 52]
+    let n: u64 = 0
     for c in 0..f.n {
         let p = f.planes[c]
+        let th = (p.th & 1).to_u64()
         for y in 0..p.v { for x in 0..p.h {
-            if o.n < 10 {
-                o.comp[o.n] = c
-                o.at[o.n] = block_at(c, y.to_u64()) + x.to_u64()
-                o.step[o.n] = p.h.to_u64()
-                o.n += 1
+            if n < 10 {
+                o[8 + n * 4] = block_at(c, y.to_u64()) + x.to_u64()
+                o[9 + n * 4] = p.h.to_u64()
+                o[10 + n * 4] = (th << 8) | ((2 + th) << 40)
+                o[11 + n * 4] = LAST_AVERAGES + c.to_u64()
+                n += 1
             }
         } }
     }
+    o[4] = 8 + n * 4
     o
 }
 
@@ -138,11 +144,54 @@ fn put_block(blk: [i16], mask: u64, table: u32, t: Codes, mut p: BitPen, mut out
     }
 }
 
+/// Codes the MCUs that `run` describes. Twin of the kernel.
+@overflow(wrap)
+fn pack_twin(coefs: [i16], masks: [u64], mut run: [u64; 52], t: Codes, mut out: [u64]) {
+    let p = BitPen { acc: run[0], n: run[1], o: run[2], start: 0, piece: 0 }
+    while run[3] != 0 {
+        let s: u64 = 8
+        while s < run[4] {
+            let at = run[s]
+            run[s] = at + run[s + 1]
+            let last = run[s + 3]
+            let dc = coefs[at * 64].to_i32()
+            let (bits, low) = magnitude(dc - (run[last] & 0xffff_ffff).to_u32().to_i32())
+            run[last] = dc.to_u32().to_u64()
+            let e = t.joined[((run[s + 2] & 0xffff).to_u32() | bits) & 1023]
+            put(mut p, mut out, ((e >> 5) | low).to_u64(), (e & 31).to_u64())
+            put_block(coefs[at * 64..at * 64 + 64], masks[at], (run[s + 2] >> 32).to_u32(), t, mut p, mut out)
+            s += 4
+        }
+        run[3] -= 1
+    }
+    run[0] = p.acc
+    run[1] = p.n
+    run[2] = p.o
+}
+
+/// Codes `count` MCUs, the first at `i` on the bench, and moves the pen. `out` has room for the longest codes.
+fn pack(b: Bench, order: [u64; 52], i: u64, count: u64, t: Codes, mut last: [i32; 4], mut p: BitPen, mut out: [u64]) needs { turboimg.asm.Kernels } {
+    if count == 0 || i + count > RUN { return }
+    let run = order
+    let s: u64 = 8
+    while s < run[4] { run[s] += i * run[s + 1]; s += 4 }
+    for c in 0..4u64 { run[LAST_AVERAGES + c] = last[c].to_u32().to_u64() }
+    run[0] = p.acc
+    run[1] = p.n
+    run[2] = p.o
+    run[3] = count
+    if turboimg.asm.Kernels.pack(b.coefs, b.masks, mut run, t.joined, mut out) == 0 { pack_twin(b.coefs, b.masks, mut run, t, mut out) }
+    p.acc = run[0]
+    p.n = run[1]
+    p.o = run[2]
+    for c in 0..4u64 { last[c] = (run[LAST_AVERAGES + c] & 0xffff_ffff).to_u32().to_i32() }
+}
+
 /// Codes MCU rows `r0..r1` with fixed tables. `out[1]` ends up nonzero if it was too small.
 @overflow(wrap)
 pub fn write_strip(src: [u8], f: Frame, r0: u64, r1: u64, every: u64, t: Codes, pieces: u64, mut b: Bench, mut out: [u64]) needs { turboimg.asm.Kernels } {
     for i in 0..bits_at(pieces) { out[i] = 0 }
-    let order = mcu_order(f)
+    let order = pack_order(f)
     let m = r0 * f.mcu_w
     let pred = [0i32; 4]
     if every > 0 && m % every == 0 {
@@ -159,25 +208,17 @@ pub fn write_strip(src: [u8], f: Frame, r0: u64, r1: u64, every: u64, t: Codes, 
             blocks_run(src, f, r, m0, count, mut b)
             // A block takes at most 27 words, and a restart marker wastes one.
             if p.o + (27 * f.per + 1) * count + 4 > out.len() { out[1] = 1; return }
-            for i in 0..count {
+            let i: u64 = 0
+            while i < count {
                 if to_go == 0 {
                     end_piece(mut p, mut out, true)
                     pred = [0; 4]
                     to_go = every
                 }
-                to_go -= 1
-                for j in 0..order.n {
-                    let c = order.comp[j]
-                    let at = order.at[j] + i * order.step[j]
-                    if at >= 330 { continue }
-                    let dc = b.coefs[at * 64].to_i32()
-                    let (bits, low) = magnitude(dc - pred[c])
-                    pred[c] = dc
-                    let table = f.planes[c].th & 1
-                    let e = t.joined[((table << 8) | bits) & 1023]
-                    put(mut p, mut out, ((e >> 5) | low).to_u64(), (e & 31).to_u64())
-                    put_block(b.coefs[at * 64..at * 64 + 64], b.masks[at], (2 + table) << 8, t, mut p, mut out)
-                }
+                let some = std.num.min(to_go, count - i)
+                pack(b, order, i, some, t, mut pred, mut p, mut out)
+                to_go -= some
+                i += some
             }
             m0 += count
         }

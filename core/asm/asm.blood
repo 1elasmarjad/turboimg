@@ -18,5 +18,6 @@ pub shareable extern service Kernels {
     fn fdct_row(@ptr src: [u8], stride: u64, pairs: u64, @ptr q: [u16], @ptr mut coefs: [i16], @ptr mut masks: [u64]) -> u64 = "ti_x86_fdct_row";
     fn refine(@ptr bytes: [u8], @ptr codes: [u32], @ptr given: [u64], @ptr mut sets: [u64], blocks: u64, @ptr mut status: [u64]) -> u64 = "ti_x86_refine";
     fn fill(@ptr words: [u32], @ptr mut run: [u64], @ptr tabs: [i32], @ptr mut blks: [i16], @ptr mut queues: [u64], @ptr mut planes: [u8]) -> u64 = "ti_x86_fill";
+    fn pack(@ptr coefs: [i16], @ptr masks: [u64], @ptr mut run: [u64], @ptr joined: [u32], @ptr mut out: [u64]) -> u64 = "ti_x86_pack";
     fn rest(rounds: u64) -> u64 = "ti_x86_rest";
 }
