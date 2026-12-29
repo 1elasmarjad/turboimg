@@ -14,7 +14,7 @@ from ctypes import byref, c_double, c_float, c_int32, c_uint8, c_uint32, c_uint6
 
 from . import plan as planner
 from .buffers import Buffer
-from .image import FLOAT32, I16, INT32, UINT8, ImagingCore
+from .image import FLOAT32, I16, INT32, UINT8, ImagingCore, by_connector
 from .native import check, lib
 
 
@@ -365,5 +365,6 @@ def install(cls, module) -> None:
         setattr(cls, "chop_" + name, _binary_chop(name, op, bilevel=True))
     for f in (histogram, entropy, getbbox, getprojection, getextrema, band_extrema, getcolors, effect_spread):
         setattr(cls, f.__name__, f)
+    by_connector("getbbox", "getcolors")
     for f in (blend, alpha_composite, effect_mandelbrot, effect_noise, linear_gradient, radial_gradient):
         setattr(module, f.__name__, f)

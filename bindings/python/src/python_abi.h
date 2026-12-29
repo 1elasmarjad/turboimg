@@ -31,7 +31,7 @@ typedef struct {
 typedef struct { int slot; void *fn; } PyType_Slot;
 typedef struct { const char *name; int size, itemsize; unsigned flags; PyType_Slot *slots; } PyType_Spec;
 
-API extern PyObject PyTuple_Type, PyLong_Type, PyBytes_Type, PyByteArray_Type, PyFloat_Type, PyList_Type, _Py_NoneStruct;
+API extern PyObject PyTuple_Type, PyLong_Type, PyBytes_Type, PyByteArray_Type, PyFloat_Type, PyList_Type, _Py_NoneStruct, _Py_TrueStruct, _Py_FalseStruct;
 API extern PyObject *PyExc_TypeError, *PyExc_ValueError, *PyExc_MemoryError, *PyExc_AttributeError;
 API PyObject *PyModule_Create2(PyModuleDef *, int);
 API int PyModule_AddObjectRef(PyObject *, const char *, PyObject *);
@@ -54,6 +54,8 @@ API PyObject *PyTuple_New(Py_ssize_t);
 API int PyTuple_SetItem(PyObject *, Py_ssize_t, PyObject *);
 API PyObject *PyTuple_GetItem(PyObject *, Py_ssize_t);
 API Py_ssize_t PyTuple_Size(PyObject *);
+API PyObject *PyList_New(Py_ssize_t);
+API int PyList_SetItem(PyObject *, Py_ssize_t, PyObject *);
 API PyObject *PyList_GetItem(PyObject *, Py_ssize_t);
 API Py_ssize_t PyList_Size(PyObject *);
 API PyObject *PyObject_GetAttr(PyObject *, PyObject *);
@@ -93,11 +95,11 @@ API void Py_DecRef(PyObject *);
 
 /* Slot numbers and member kinds, from typeslots.h and structmember.h. */
 enum {
-    MP_ASS_SUBSCRIPT = 3, MP_SUBSCRIPT = 5, TP_CLEAR = 51, TP_DEALLOC = 52, TP_INIT = 60, TP_ITER = 62, TP_ITERNEXT = 63, TP_METHODS = 64, TP_NEW = 65,
+    MP_ASS_SUBSCRIPT = 3, MP_SUBSCRIPT = 5, SQ_LENGTH = 45, TP_CLEAR = 51, TP_DEALLOC = 52, TP_INIT = 60, TP_ITER = 62, TP_ITERNEXT = 63, TP_METHODS = 64, TP_NEW = 65,
     TP_TRAVERSE = 71, TP_MEMBERS = 72, TP_GETSET = 73, TP_FREE = 74,
 };
 enum { M_INT = 1, M_OBJECT = 6, M_BOOL = 14, M_LONGLONG = 17, M_SIZE = 19, READ_ONLY = 1 };
-enum { SUBCLASSES = 1 << 10, COLLECTED = 1 << 14 };
+enum { CLOSED = 1 << 7 /* no making one from Python */, SUBCLASSES = 1 << 10, COLLECTED = 1 << 14 };
 
 #define NONE (&_Py_NoneStruct)
 static inline PyObject *keep(PyObject *o) { return Py_IncRef(o), o; }
