@@ -30,18 +30,6 @@ svg.js: Can apply custom CSS
 svg.js: Fails to render SVG larger than 32767x32767
 svg.js: Fails to render scaled SVG larger than 32767x32767
 
-## UltraHDR gain maps are not supported
-gain-map.js: Metadata contains gainMap
-gain-map.js: Can be regenerated
-gain-map.js: Buffer can be detached and reattached
-gain-map.js: File can be detached and reattached
-gain-map.js: Can be detached, resized and reattached
-gain-map.js: Can be detached, extracted and reattached
-gain-map.js: Can be detached, rotated and reattached
-gain-map.js: keep existing gain map and rotate when not cached
-gain-map.js: Cannot keep existing gain map with certain operations
-gain-map.js: other metadata can be retained when keeping gain map
-
 ## Looks for sharp's own prebuilt packages, which we don't ship
 libvips.js: yarn locator hash > known platform
 

@@ -139,7 +139,7 @@ priv fn pack_block(move b: Vec<u8>, how: TiffHow, im: Img, bw: u64, bh: u64, siz
         50000 => std.compress.zstd.compress(b.view_of()),
         7 => {
             let part = Img.of_u8(bw, bh, im.bands, im.space, move b)
-            let j = JpegHow { quality: how.quality, progressive: false, half_chroma: how.quality < 90, optimise: true, table: 0 }
+            let j = JpegHow { quality: how.quality, progressive: false, half_chroma: how.quality < 90, optimise: true, table: 0, size: (0, 0) }
             write_jpeg(part, j, Keep.none())
         },
         _ => move b,

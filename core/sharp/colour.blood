@@ -23,12 +23,15 @@ pub struct Gamma {
     pub cmc: Vec<f32>,
 }
 
+/// A 32-bit power rounded right, as C libraries do it and the 32-bit `pow` here does not always.
+pub fn near_pow(x: f32, y: f32) -> f32 { x.to_f64().pow(y.to_f64()).to_f32() }
+
 priv fn encode_gamma(f: f32) -> f32 {
-    if f <= 0.0031308 { 12.92 * f } else { 1.055 * f.pow(1.0 / 2.4) - 0.055 }
+    if f <= 0.0031308 { 12.92 * f } else { 1.055 * near_pow(f, 1.0 / 2.4) - 0.055 }
 }
 
-priv fn decode_gamma(f: f32) -> f32 {
-    if f <= 0.04045 { f / 12.92 } else { ((f + 0.055) / 1.055).pow(2.4) }
+pub fn decode_gamma(f: f32) -> f32 {
+    if f <= 0.04045 { f / 12.92 } else { near_pow((f + 0.055) / 1.055, 2.4) }
 }
 
 priv fn curve(n: u64, encode: bool) -> Vec<f32> {
@@ -84,7 +87,9 @@ pub fn convert(move im: Img, to: Space) -> Img needs { std.tasks.Tasks, turboimg
 
 /// The same, for a picture that may be in ink with a profile of its own.
 pub fn convert_from(move im: Img, to: Space, own: [u8]) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } {
-    let from: Space = if im.space == .Rgb { .Srgb } else { im.space }
+    // Whole numbers can't be linear light, whatever the label says: libvips takes them for sRGB too.
+    let whole = im.space == .ScRgb && im.fmt != .F32
+    let from: Space = if im.space == .Rgb || whole { .Srgb } else { im.space }
     let fmt = to.natural_fmt()
     if from == to {
         im.space = to
@@ -350,10 +355,14 @@ priv fn xyz_to_linear(xx: f32, yy: f32, zz: f32) -> (f32, f32, f32) {
     (3.240625 * x - 1.537208 * y - 0.498629 * z, -0.968931 * x + 1.875756 * y + 0.041518 * z, 0.055710 * x - 0.204021 * y + 1.056996 * z)
 }
 
+/// The cube root behind Lab. libvips reads it from a table of 100,000 steps and carries on in a straight
+/// line past the last one, so light brighter than white climbs far faster than a cube root would.
 @inline
 priv fn lab_curve(t: f32) -> f32 {
-    let v = std.num.max(t, 0.0)
-    if v < 0.008856 { 7.787 * v + 16.0 / 116.0 } else { v.cbrt() }
+    if t < 0.008856 { return 7.787 * t + 16.0 / 116.0 }
+    if t < 0.99999 { return t.cbrt() }
+    let step: f32 = 1.0 / 16777216.0
+    1.0 - 112.0 * step + (100000.0 * t - 99998.0) * (56.0 * step)
 }
 
 pub fn xyz_to_lab(x: f32, y: f32, z: f32) -> (f32, f32, f32) {

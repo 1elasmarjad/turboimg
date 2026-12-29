@@ -18,6 +18,7 @@ const at = (name) => path.join(process.env.SHARP_SRC || path.join(homedir(), 'ti
 const JPG = at('2569067123_aca715a2ee_o.jpg');
 const OVER = at('alpha-premultiply-1024x768-paper.png');
 const GIF = at('rotating-squares.gif');
+const HDR = at('gain-map.jpg');
 
 const jobs = {
   png: () => sharp(JPG).png(),
@@ -29,6 +30,8 @@ const jobs = {
   'tiles in a zip': () => sharp(JPG).tile(),
   'jpeg mozjpeg': () => sharp(JPG).resize(1500).jpeg({ mozjpeg: true }),
   'jpeg progressive': () => sharp(JPG).jpeg({ progressive: true, chromaSubsampling: '4:4:4' }),
+  'jpeg with a new gain map': () => sharp(HDR).withGainMap(),
+  'jpeg keeping its gain map': () => sharp(HDR).keepGainMap().resize(1500),
   webp: () => sharp(JPG).webp(),
   'webp best': () => sharp(JPG).resize(900).webp({ effort: 6, smartSubsample: true, smartDeblock: true }),
   'webp alpha': () => sharp(OVER).webp(),

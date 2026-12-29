@@ -61,6 +61,7 @@ pub fn about(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Info fails { Fault
         if text.len() > 0 { i.text("xmpAsString", text) }
         i.blob("xmp", h.xmp.view_of())
     }
+    if h.gain_len > 0 { i.blob("gainMap", input_bytes(input.int("slot", 0).to_u64(), main, aux, table)[h.gain_at..h.gain_at + h.gain_len]) }
     if h.photoshop.len() > 0 { i.blob("tifftagPhotoshop", h.photoshop.view_of()) }
     if h.comments.len() > 0 {
         let s: str = "["

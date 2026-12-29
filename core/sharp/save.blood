@@ -129,15 +129,26 @@ priv fn fresh_exif(o: Opts, j: Job, k: Keep) -> Vec<u8> {
         // JavaScript sends each as its directory number, its tag name and its text.
         e.set_text(one.int("dir", 0).to_u64(), one.text("name", ""), one.text("text", ""))
     }
+    exif_basics(mut e, k, if k.orientation > 0 { k.orientation.to_u64() } else { 1 }, j.im.w, j.im.h)
+    e.write()
+}
+
+priv fn exif_basics(mut e: Exif, k: Keep, turned: u64, w: u64, h: u64) {
     let cm = k.unit == "cm"
     let scale = if cm { 10.0 } else { 25.4 }
     e.set_ratio(0, 0x11a, k.xres * scale)
     e.set_ratio(0, 0x11b, k.yres * scale)
     e.set_int(0, 0x128, if cm { 3 } else { 2 })
-    e.set_int(0, 0x112, if k.orientation > 0 { k.orientation.to_u64() } else { 1 })
-    e.set_int(2, 0xa002, j.im.w)
-    e.set_int(2, 0xa003, j.im.h)
+    e.set_int(0, 0x112, turned)
+    e.set_int(2, 0xa002, w)
+    e.set_int(2, 0xa003, h)
     e.complete()
+}
+
+/// EXIF that says nothing beyond the size and density.
+priv fn bare_exif(k: Keep, w: u64, h: u64) -> Vec<u8> {
+    let e = Exif.new()
+    exif_basics(mut e, k, 1, w, h)
     e.write()
 }
 
@@ -199,6 +210,12 @@ pub fn save(move j: Job, o: Opts) -> Reply needs { std.tasks.Tasks, turboimg.sha
         let depth = Fmt.parse(o.text("rawDepth", "uchar")) ?? .U8
         info.text("depth", depth.nick())
         data = raw_bytes(cast(move j.im, depth))
+    } else if format == "jpeg" && (j.gain.on || j.im.space == .ScRgb) {
+        // Both kinds always carry EXIF, and a profile, even when the caller wants to keep none.
+        if keep.exif.len() == 0 { keep.exif = bare_exif(keep, w, h) }
+        data = if j.gain.on { save_kept_gain(move j.im, move j.gain, o, keep)? } else { save_new_gain(move j.im, o, keep)? }
+        bands = 3
+        alpha = false
     } else if format == "jpeg" {
         data = save_jpeg(move j.im, o, keep)?
         bands = std.num.min(bands, if o.text("colourspace", "srgb") == "cmyk" { 4 } else { 3 })

@@ -18,9 +18,11 @@ pub struct JpegHow {
     pub half_chroma: bool,
     pub optimise: bool,
     pub table: u64,
+    /// Zeros, or the true size of a picture that comes filled out to whole blocks and as YCbCr.
+    pub size: (u64, u64),
 }
 
-priv fn segment(mut out: Vec<u8>, code: u8, lead: [u8], body: [u8]) {
+pub fn segment(mut out: Vec<u8>, code: u8, lead: [u8], body: [u8]) {
     let n = lead.len() + body.len() + 2
     out.push(255)
     out.push(code)
@@ -55,7 +57,7 @@ priv fn scan_segment(mut out: Vec<u8>, c: JCoefs, p: JStep) {
     segment(mut out, 0xda, [], body.view_of())
 }
 
-priv fn stored(mut out: Vec<u8>, keep: Keep) {
+pub fn stored(mut out: Vec<u8>, keep: Keep) {
     if keep.exif.len() > 0 && keep.exif.len() < 65534 { segment(mut out, 0xe1, [], keep.exif.view_of()) }
     if keep.xmp.len() > 0 && keep.xmp.len() <= 60000 { segment(mut out, 0xe1, b"http://ns.adobe.com/xap/1.0/\0", keep.xmp.view_of()) }
     if keep.iptc.len() > 0 && keep.iptc.len() < 65534 { segment(mut out, 0xed, [], keep.iptc.view_of()) }
@@ -69,11 +71,11 @@ priv fn stored(mut out: Vec<u8>, keep: Keep) {
     }
 }
 
-/// Encode an 8-bit picture of 1, 3 or 4 bands (four mean CMYK).
+/// Encode an 8-bit picture of 1, 3 or 4 bands (four mean CMYK, three RGB).
 pub fn write_jpeg(im: Img, how: JpegHow, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks } {
     let (base_y, base_c) = if how.table == 0 { (LUMA, CHROMA) } else { extra_table(how.table) }
     let cmyk = im.bands == 4
-    let c = jpeg_coefs(im, quant_table(base_y, how.quality), quant_table(base_c, how.quality), how.half_chroma, cmyk)
+    let c = jpeg_coefs(im, quant_table(base_y, how.quality), quant_table(base_c, how.quality), how.half_chroma, cmyk, how.size.0 > 0)
     let out: Vec<u8> = [255, 0xd8]
     if cmyk { segment(mut out, 0xee, [], b"Adobe\0\x64\0\0\0\0\0") }
     stored(mut out, keep)
@@ -82,7 +84,8 @@ pub fn write_jpeg(im: Img, how: JpegHow, keep: Keep) -> Vec<u8> needs { std.task
         for i in 0..64 { body.push(c.q[t][ZIGZAG[i].to_u64()].to_u8()) }
         segment(mut out, 0xdb, [], body.view_of())
     }
-    let frame: Vec<u8> = [8, (im.h >> 8).to_u8(), (im.h & 255).to_u8(), (im.w >> 8).to_u8(), (im.w & 255).to_u8(), im.bands.to_u8()]
+    let (w, h) = if how.size.0 > 0 { how.size } else { (im.w, im.h) }
+    let frame: Vec<u8> = [8, (h >> 8).to_u8(), (h & 255).to_u8(), (w >> 8).to_u8(), (w & 255).to_u8(), im.bands.to_u8()]
     for i in 0..im.bands {
         let k = c.comps[i]
         frame.push((i + 1).to_u8())
@@ -114,7 +117,7 @@ pub fn write_jpeg(im: Img, how: JpegHow, keep: Keep) -> Vec<u8> needs { std.task
 }
 
 /// Bring a picture to what JPEG can hold: 8 bits, one or three bands, or CMYK.
-priv fn for_jpeg(move im: Img) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } {
+pub fn for_jpeg(move im: Img) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } {
     if im.space == .Cmyk {
         if im.bands > 4 { im = take_bands(im, 0, 4, .Cmyk) }
         return shift_to_8(move im)
@@ -156,6 +159,7 @@ pub fn save_jpeg(move im: Img, o: Opts, keep: Keep) -> Vec<u8> needs { std.tasks
         half_chroma: o.text("jpegChromaSubsampling", "4:2:0") != "4:4:4",
         optimise: o.on("jpegOptimiseCoding", true) || o.on("jpegTrellisQuantisation", false),
         table: o.int("jpegQuantisationTable", 0).to_u64(),
+        size: (0, 0),
     }
     write_jpeg(for_jpeg(move im), how, keep)
 }

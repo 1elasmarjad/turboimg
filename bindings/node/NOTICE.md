@@ -16,4 +16,7 @@ libvips assumes for CMYK pictures without one.
 The colour conversions follow the arithmetic of Little CMS by Marti Maria (MIT licence), so that the
 numbers come out the same.
 
+UltraHDR files follow the arithmetic and layout of Google's libultrahdr (Apache 2.0 or MIT licence), for
+the same reason.
+
 `src/addon.c` is ours. No code from libvips or from sharp's C++ addon is included.

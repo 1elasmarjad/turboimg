@@ -1,0 +1,315 @@
+/// UltraHDR JPEGs: an ordinary picture for every screen, and after it in the same file a second, small
+/// JPEG that says how much brighter each spot is on a screen that can show it.
+///
+/// This part finds that gain map, reads the facts it needs to be applied, and writes the two pictures
+/// back as one file. The order and wording of the file's blocks follow Google's libultrahdr.
+namespace turboimg.sharp
+
+/// How to get from the map's 0..1 back to a gain in brightness, for red, green and blue.
+@derive(Copy)
+pub struct GainFacts {
+    pub top: [f32; 3],
+    pub low: [f32; 3],
+    pub gamma: [f32; 3],
+    /// Added to the ordinary picture before the gain, and taken off again after it.
+    pub sdr: [f32; 3],
+    pub hdr: [f32; 3],
+    /// How bright a screen must be, against plain white, for the map to start and to apply in full.
+    pub from: f32,
+    pub full: f32,
+    /// Whether gains apply in the colours of the ordinary picture.
+    pub own_space: bool,
+}
+
+/// A decoded gain map on its way through the pipeline beside its picture.
+pub struct Gain {
+    pub on: bool,
+    pub im: Img,
+    /// How many pixels of the picture one of the map covers.
+    pub by: u64,
+    pub facts: GainFacts,
+}
+
+pub fn GainFacts.plain() -> GainFacts {
+    GainFacts { top: [1.0; 3], low: [1.0; 3], gamma: [1.0; 3], sdr: [0.0; 3], hdr: [0.0; 3], from: 1.0, full: 1.0, own_space: true }
+}
+
+pub fn Gain.none() -> Gain { Gain { on: false, im: Img.of_u8(0, 0, 1, .Bw, []), by: 1, facts: GainFacts.plain() } }
+
+/// The 32-bit functions of the same names here are sometimes off in the last bit.
+pub fn near_exp2(v: f32) -> f32 { v.to_f64().exp2().to_f32() }
+pub fn near_log2(v: f32) -> f32 { v.to_f64().log2().to_f32() }
+
+priv const ISO: [u8] = b"urn:iso:std:iso:ts:21496:-1\0"
+
+/// One block of a JPEG's header: its code, where it starts, and where what it holds starts and ends.
+priv struct GainMark { code: u8, at: u64, from: u64, to: u64 }
+
+/// The blocks up to and with the start of the pixels.
+priv fn gain_marks(d: [u8]) -> Vec<GainMark> {
+    let out: Vec<GainMark> = []
+    let at: u64 = 2
+    while at + 4 <= d.len() && d[at] == 0xff {
+        let code = d[at + 1]
+        if code == 0xff {
+            at += 1
+            continue
+        }
+        let n = be16(d, at + 2)
+        if n < 2 || at + 2 + n > d.len() { break }
+        out.push(GainMark { code, at, from: at + 4, to: at + 2 + n })
+        if code == 0xda { break }
+        at += 2 + n
+    }
+    out
+}
+
+priv fn gain_word32(d: [u8], at: u64, big: bool) -> u64 { if big { be32(d, at) } else { le32(d, at) } }
+priv fn gain_word16(d: [u8], at: u64, big: bool) -> u64 { if big { be16(d, at) } else { le16(d, at) } }
+
+/// Where the second JPEG lies, going by the index of pictures in the block at `d[tiff..end]`.
+priv fn gain_place(d: [u8], tiff: u64, end: u64) -> Option<(u64, u64)> {
+    let big = holds(d, tiff, "MM")
+    if !big && !holds(d, tiff, "II") { return .None }
+    let s = d[tiff..end]
+    let dir = gain_word32(s, 4, big)
+    let n = gain_word16(s, dir, big)
+    if n > 64 { return .None }
+    let count: u64 = 0
+    let list: u64 = 0
+    for i in 0..n {
+        let at = dir + 2 + i * 12
+        if gain_word16(s, at, big) == 0xb001 { count = gain_word32(s, at + 8, big) }
+        if gain_word16(s, at, big) == 0xb002 && gain_word32(s, at + 4, big) == 32 { list = gain_word32(s, at + 8, big) }
+    }
+    if count != 2 || list == 0 || list + 32 > s.len() { return .None }
+    if gain_word32(s, list, big) & 0x0fffffff != 0x030000 || gain_word32(s, list + 8, big) != 0 { return .None }
+    if gain_word32(s, list + 16, big) & 0x0fffffff != 0 { return .None }
+    let size = gain_word32(s, list + 20, big)
+    let at = tiff + gain_word32(s, list + 24, big)
+    if size < 4 || at + size > d.len() || at < end || !(d[at] == 0xff && d[at + 1] == 0xd8) { return .None }
+    .Some((at, size))
+}
+
+/// The gain map inside a JPEG as its place and length, if it has one this reader can apply.
+pub fn find_gain(d: [u8], tiff: u64, end: u64) -> Option<(u64, u64)> {
+    let .Some((at, size)) = gain_place(d, tiff, end) else { return .None }
+    if gain_facts(d[at..at + size]) is .None { return .None }
+    .Some((at, size))
+}
+
+/// What the gain map says about itself, in the ISO block or else as XMP.
+pub fn gain_facts(map: [u8]) -> Option<GainFacts> {
+    let marks = gain_marks(map)
+    for m in marks {
+        if m.code == 0xe2 && m.to - m.from > ISO.len() && map[m.from..m.from + ISO.len()] == ISO {
+            return gain_checked(iso_facts(map[m.from + ISO.len()..m.to])?)
+        }
+    }
+    for m in marks {
+        if m.code == 0xe1 && holds(map, m.from, "http://ns.adobe.com/xap/1.0/") { return gain_checked(xmp_facts(map[m.from..m.to])?) }
+    }
+    .None
+}
+
+priv fn gain_checked(f: GainFacts) -> Option<GainFacts> {
+    for i in 0..3 {
+        if !(f.low[i] > 0.0 && f.top[i] >= f.low[i] && f.top[i] < 1e30 && f.gamma[i] > 0.0 && f.gamma[i] < 1e30) { return .None }
+        if !(f.sdr[i] >= 0.0 && f.hdr[i] >= 0.0 && f.sdr[i] < 1e30 && f.hdr[i] < 1e30) { return .None }
+    }
+    if f.from >= 1.0 && f.full > f.from && f.full < 1e30 { .Some(f) } else { .None }
+}
+
+priv fn iso_facts(d: [u8]) -> Option<GainFacts> {
+    if d.len() < 5 || be16(d, 0) != 0 { return .None }
+    let flags = d[4]
+    let colours: u64 = if flags & 0x80 != 0 { 3 } else { 1 }
+    let shared = flags & 8 != 0
+    // A map from a bright picture to a plain one would need more than 8 bits, which a JPEG lacks.
+    if flags & 4 != 0 { return .None }
+    let step: u64 = if shared { 4 } else { 8 }
+    let start: u64 = if shared { 9 } else { 5 }
+    if d.len() < start + step * (2 + 5 * colours) { return .None }
+    let v = [0.0f32; 17]
+    for i in 0..2 + 5 * colours {
+        let at = start + i * step
+        let under = be32(d, if shared { 5 } else { at + 4 })
+        if under == 0 { return .None }
+        let over = be32(d, at)
+        let signed = i > 1 && (i - 2) % 5 != 2
+        let n = if signed { over.to_u32().to_i32().to_f32() } else { over.to_f32() }
+        v[i] = n / under.to_f32()
+    }
+    let f = GainFacts.plain()
+    f.from = near_exp2(v[0])
+    f.full = near_exp2(v[1])
+    f.own_space = flags & 0x40 != 0
+    for i in 0..3 {
+        let k = 2 + (if colours == 3 { i * 5 } else { 0 })
+        f.low[i] = near_exp2(v[k])
+        f.top[i] = near_exp2(v[k + 1])
+        f.gamma[i] = v[k + 2]
+        f.sdr[i] = v[k + 3]
+        f.hdr[i] = v[k + 4]
+    }
+    .Some(f)
+}
+
+/// The text of the attribute `hdrgm:` + `name`.
+priv fn gain_word(d: [u8], name: str) -> Option<str> {
+    let key: str = "hdrgm:"
+    key.push(name)
+    let n = key.len()
+    let at: u64 = 0
+    while at + n < d.len() {
+        if d[at] == 'h' && holds(d, at, key) {
+            let p = at + n
+            while p < d.len() && (d[p] == ' ' || d[p] == '\n' || d[p] == '\r' || d[p] == '\t') { p += 1 }
+            if p + 1 < d.len() && d[p] == '=' {
+                p += 1
+                while p < d.len() && (d[p] == ' ' || d[p] == '\n' || d[p] == '\r' || d[p] == '\t') { p += 1 }
+                if p < d.len() && (d[p] == '"' || d[p] == '\'') {
+                    let to = p + 1
+                    while to < d.len() && d[to] != d[p] { to += 1 }
+                    return .Some(std.text.from_utf8_slice(d[p + 1..to]) ?? "")
+                }
+            }
+        }
+        at += 1
+    }
+    .None
+}
+
+/// A number from the XMP, `fallback` when it is not there, and nothing when it is not a number.
+priv fn gain_number(d: [u8], name: str, fallback: f64) -> Option<f32> {
+    let .Some(text) = gain_word(d, name) else { return .Some(fallback.to_f32()) }
+    let v = std.num.parse_f64(text) ?? (0.0 / 0.0)
+    if v == v { .Some(v.to_f32()) } else { .None }
+}
+
+priv fn xmp_facts(d: [u8]) -> Option<GainFacts> {
+    if gain_word(d, "Version") is .None || gain_word(d, "GainMapMax") is .None || gain_word(d, "HDRCapacityMax") is .None { return .None }
+    if gain_word(d, "BaseRenditionIsHDR") is .Some(word) && word != "False" { return .None }
+    let f = GainFacts.plain()
+    f.top = [near_exp2(gain_number(d, "GainMapMax", 0.0)?); 3]
+    f.low = [near_exp2(gain_number(d, "GainMapMin", 0.0)?); 3]
+    f.gamma = [gain_number(d, "Gamma", 1.0)?; 3]
+    f.sdr = [gain_number(d, "OffsetSDR", 0.015625)?; 3]
+    f.hdr = [gain_number(d, "OffsetHDR", 0.015625)?; 3]
+    f.from = near_exp2(gain_number(d, "HDRCapacityMin", 0.0)?)
+    f.full = near_exp2(gain_number(d, "HDRCapacityMax", 0.0)?)
+    .Some(f)
+}
+
+/// Decode the gain map that `head` found in `d`.
+pub fn open_gain(d: [u8], head: Head) -> Gain needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
+    let map = d[head.gain_at..head.gain_at + head.gain_len]
+    let h = head_jpeg(map, false)?
+    let by = (head.w.to_f32() / h.w.to_f32()).round_ties_even().to_u64()
+    Gain {
+        on: true,
+        im: jpeg_pixels(map, 1, h.bands, Care { strict: false })?,
+        by: std.num.max(by, 1),
+        facts: gain_facts(map) ?? GainFacts.plain(),
+    }
+}
+
+/// Cut out of the map what `x`, `y`, `w` and `h` cut out of the picture.
+pub fn Gain.cut(move g: Gain, x: i64, y: i64, w: i64, h: i64) -> Gain needs { std.tasks.Tasks } fails { Fault } {
+    let k = g.by.to_i64()
+    let (gx, gy, gw, gh) = (x / k, y / k, w / k, h / k)
+    if gw <= 0 && gh <= 0 { fail Fault { msg: "extract_area: parameter width not set\nextract_area: parameter height not set" } }
+    if gw <= 0 || gh <= 0 { fail Fault { msg: "extract_area: parameter ${if gw <= 0 { "width" } else { "height" }} not set" } }
+    if gx + gw > g.im.w.to_i64() || gy + gh > g.im.h.to_i64() { fail Fault { msg: "extract_area: bad extract area" } }
+    g.im = extract(move g.im, gx.to_u64(), gy.to_u64(), gw.to_u64(), gh.to_u64())
+    g
+}
+
+/// Grow the map the way its picture grows. New ground gets no gain.
+pub fn Gain.grow(move g: Gain, x: i64, y: i64, w: u64, h: u64, how: Extend) -> Gain needs { std.tasks.Tasks } fails { Fault } {
+    let k = g.by
+    if w / k == 0 || h / k == 0 { fail Fault { msg: "embed: parameter width not set" } }
+    let ink: Vec<f32> = []
+    for _ in 0..g.im.bands { ink.push(0.0) }
+    g.im = embed(g.im, x / k.to_i64(), y / k.to_i64(), w / k, h / k, how, ink.view_of())
+    g
+}
+
+/// Some steps would need to do the same to the gain map, and sharp does not know how.
+pub fn no_gain(on: bool, what: str) fails { Fault } {
+    if on { fail Fault { msg: "$what is not supported when keeping gain maps" } }
+}
+
+/// The simplest fraction that gives `v` back, by continued fractions, with a numerator up to `most`.
+priv fn gain_fraction(v: f32, most: u64) -> (u64, u64) {
+    let x = v.to_f64()
+    let widest = if v <= 1.0 { 4294967295u64 } else { (most.to_f64() / x).floor().to_u64() }
+    let under: u64 = 1
+    let last: u64 = 0
+    let rest = x - x.floor()
+    let over: u64 = 0
+    for _ in 0..39 {
+        let n = under.to_f64() * x
+        over = n.round().to_u64()
+        if n == over.to_f64() { return (over, under) }
+        rest = 1.0 / rest
+        let next = last.to_f64() + rest.floor() * under.to_f64()
+        if next > widest.to_f64() { return (over, under) }
+        last = under
+        under = next.to_u64()
+        rest = rest - rest.floor()
+    }
+    ((under.to_f64() * x).round().to_u64(), under)
+}
+
+priv fn put_fraction(mut out: Vec<u8>, v: f32, signed: bool) {
+    let (over, under) = gain_fraction(v.abs(), if signed { 2147483647 } else { 4294967295 })
+    wr32(mut out, if v < 0.0 { (4294967296 - over) & 4294967295 } else { over }, true)
+    wr32(mut out, under, true)
+}
+
+/// The ISO 21496-1 block: the facts as fractions.
+pub fn iso_block(f: GainFacts) -> Vec<u8> {
+    let same = true
+    for i in 1..3 {
+        if f.top[i] != f.top[0] || f.low[i] != f.low[0] || f.gamma[i] != f.gamma[0] || f.sdr[i] != f.sdr[0] || f.hdr[i] != f.hdr[0] { same = false }
+    }
+    let out: Vec<u8> = [0, 0, 0, 0, (if f.own_space { 0x40u8 } else { 0 }) | (if same { 0 } else { 0x80 })]
+    put_fraction(mut out, near_log2(f.from), false)
+    put_fraction(mut out, near_log2(f.full), false)
+    for i in 0..(if same { 1u64 } else { 3 }) {
+        put_fraction(mut out, near_log2(f.low[i]), true)
+        put_fraction(mut out, near_log2(f.top[i]), true)
+        put_fraction(mut out, f.gamma[i], false)
+        put_fraction(mut out, f.sdr[i], true)
+        put_fraction(mut out, f.hdr[i], true)
+    }
+    out
+}
+
+/// Put a picture and its gain map, both finished JPEGs, into one file. `lead` goes in front of all other
+/// blocks. Of the picture's own application blocks only the ones in `keep` get in.
+pub fn two_pictures(base: [u8], map: [u8], facts: GainFacts, lead: [u8], keep: Keep) -> Vec<u8> {
+    let second: Vec<u8> = [255, 0xd8]
+    segment(mut second, 0xe2, ISO, iso_block(facts).view_of())
+    second.push_bytes(map[2..])
+    let out: Vec<u8> = Vec.with_capacity<u8>(base.len() + second.len() + 4096)
+    out.push(255)
+    out.push(0xd8)
+    out.push_bytes(lead)
+    stored(mut out, keep)
+    segment(mut out, 0xe2, ISO, [0, 0, 0, 0])
+    let pixels = base.len()
+    for m in gain_marks(base) {
+        if m.code == 0xda { pixels = m.at } else if m.code < 0xe0 || m.code > 0xef { out.push_bytes(base[m.at..m.to]) }
+    }
+    // The index of pictures: version, count, and the size and place of each.
+    let first = out.len() + 90 + base.len() - pixels
+    let index: Vec<u8> = copy_bytes(b"MPF\0MM\0*\0\0\0\x08\0\x03\xb0\0\0\x07\0\0\0\x040100\xb0\x01\0\x04\0\0\0\x01\0\0\0\x02\xb0\x02\0\x07\0\0\0\x20\0\0\0\x32\0\0\0\0")
+    let list: [u64; 8] = [0x030000, first, 0, 0, 0, second.len(), first - out.len() - 8, 0]
+    for v in list { wr32(mut index, v, true) }
+    segment(mut out, 0xe2, [], index.view_of())
+    out.push_bytes(base[pixels..])
+    out.push_bytes(second.view_of())
+    out
+}

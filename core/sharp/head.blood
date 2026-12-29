@@ -56,6 +56,9 @@ pub struct Head {
     pub warning: str,
     /// Format-specific: the JPEG has four components that are stored as CMYK or YCCK.
     pub cmyk: bool,
+    /// Where a JPEG's gain map lies in the file; its length is 0 without one.
+    pub gain_at: u64,
+    pub gain_len: u64,
 }
 
 pub fn Head.new(kind: Kind) -> Head {
@@ -89,6 +92,8 @@ pub fn Head.new(kind: Kind) -> Head {
         at: [],
         warning: "",
         cmyk: false,
+        gain_at: 0,
+        gain_len: 0,
     }
 }
 
@@ -117,9 +122,12 @@ pub fn sniff(d: [u8]) -> Option<Kind> {
     .None
 }
 
-pub fn head(d: [u8], kind: Kind) -> Head fails { Fault } {
+pub fn head(d: [u8], kind: Kind) -> Head fails { Fault } { head_with(d, kind, true)? }
+
+/// `gains` says whether to look for a gain map in a JPEG.
+pub fn head_with(d: [u8], kind: Kind, gains: bool) -> Head fails { Fault } {
     let h = match kind {
-        .Jpeg => head_jpeg(d)?,
+        .Jpeg => head_jpeg(d, gains)?,
         .Png => head_png(d)?,
         .Webp => head_webp(d)?,
         .Gif => head_gif(d)?,

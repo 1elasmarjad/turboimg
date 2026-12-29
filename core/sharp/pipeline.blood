@@ -23,6 +23,8 @@ pub struct Job {
     /// The size the caller ends up with; sharp reports it even where it differs from the picture.
     pub w: i64,
     pub h: i64,
+    /// The gain map that goes along, if the caller asked for that.
+    pub gain: Gain,
 }
 
 /// Give up once the caller's time limit has passed. The steps in between run to their end.
@@ -132,7 +134,7 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.task
 
     // A JPEG or WebP can be decoded at a fraction of its size when nothing needs its full detail.
     let shrink: f64 = 1.0
-    let early = (tw > 0 || th > 0) && gamma_in == 0.0 && !cut_first && trim_at < 0.0 && cmyk_pipe == "last" && !orient_first && !before
+    let early = (tw > 0 || th > 0) && gamma_in == 0.0 && !cut_first && trim_at < 0.0 && cmyk_pipe == "last" && !orient_first && !before && !o.on("keepGainMap", false) && !o.on("withGainMap", false)
     if early && (l.head.kind == .Jpeg || l.head.kind == .Webp) {
         let (hs, vs) = fit_shrink(l.head.w, l.head.h, rw, rh, fit, no_grow, no_shrink)
         let s = std.num.min(hs, vs)
@@ -149,6 +151,10 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.task
         .None => load(input, l, shrink, main, aux, table)?,
     }
     on_time(o, began, 25)?
+    if shrink > 1.0 && l.head.gain_len > 0 {
+        // libvips decodes such a file at a smaller size as if it had no gain map, and then finds more in it.
+        l.head = head_with(input_bytes(input.int("slot", 0).to_u64(), main, aux, table), .Jpeg, false)?
+    }
     if im.cut_short { info.warn(if l.head.kind == .Png { "vipspng: libpng read error: not enough data" } else { "VipsJpeg: premature end of JPEG image" }) }
     if l.head.odd_tag > 0 { info.warn(odd_tag_note(l.head.odd_tag)) }
     let icc = l.head.icc.clone()
@@ -172,27 +178,45 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.task
         began,
         w: tw,
         h: th,
+        gain: Gain.none(),
     }
     j.page_h = j.im.h / pages
+    if j.head.gain_len > 0 && (o.on("keepGainMap", false) || o.on("withGainMap", false)) {
+        j.gain = open_gain(input_bytes(input.int("slot", 0).to_u64(), main, aux, table), j.head)?
+        if o.on("withGainMap", false) { j = spend_gain(move j)? }
+    }
+    let kept = j.gain.on
 
     if orient_first {
         if turn_by != 0 {
             if turn_by != 180 { one_page(pages, "Rotate")? }
             j.im = turn(move j.im, turn_by)
+            j.gain.im = turn(move j.gain.im, turn_by)
         }
-        if mirror { j.im = flop(j.im) }
+        if mirror {
+            j.im = flop(j.im)
+            j.gain.im = flop(j.gain.im)
+        }
         turn_by = 0
         mirror = false
     }
     if before {
-        if do_flip { j.im = flip(j.im) }
-        if do_flop { j.im = flop(j.im) }
+        if do_flip {
+            j.im = flip(j.im)
+            j.gain.im = flip(j.gain.im)
+        }
+        if do_flop {
+            j.im = flop(j.im)
+            j.gain.im = flop(j.gain.im)
+        }
         if quarter_by != 0 {
             if quarter_by != 180 { one_page(pages, "Rotate")? }
             j.im = turn(move j.im, quarter_by)
+            j.gain.im = turn(move j.gain.im, quarter_by)
         }
         if free != 0.0 {
             one_page(pages, "Rotate")?
+            no_gain(kept, "Rotate")?
             j.im = rotate_free(move j.im, free, ink_of(o, "rotationBackground").view_of(), false)?
         }
         do_flip = false
@@ -202,6 +226,7 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.task
     }
     if trim_at >= 0.0 {
         one_page(pages, "Trim")?
+        no_gain(kept, "Trim")?
         let (out, x, y) = trim(move j.im, o.nums("trimBackground").view_of(), trim_at, o.on("trimLineArt", false), o.int("trimMargin", 0).to_u64())?
         j.im = move out
         j.info.int("trimOffsetLeft", x)
@@ -219,7 +244,7 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.task
         vs = j.im.h.to_f64() / all_to.to_f64()
     }
     j.deep = j.im.space == .Rgb16
-    if j.icc_now.len() > 0 && !keeps && !input.on("ignoreIcc", false) && cmyk_pipe != "cmyk" && j.im.space != .Labs && j.im.space != .Grey16 {
+    if j.icc_now.len() > 0 && !keeps && !input.on("ignoreIcc", false) && cmyk_pipe != "cmyk" && j.im.space != .Labs && j.im.space != .Grey16 && !o.on("withGainMap", false) {
         j = enter(move j, pipe)
     }
     if j.im.space == .Cmyk && cmyk_pipe != "cmyk" { j = from_ink(move j) }
@@ -246,16 +271,27 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.task
     let was = j.im.fmt
     j.premultiplied = (late || j.im.has_alpha()) && (resizing || soft != 0.0 || kernel.is_some() || sharp != 0.0)
     if j.premultiplied && !late { j.im = if j.im.is8() { premultiply_bytes(move j.im) } else { cast(premultiply(move j.im), was) } }
-    if resizing { j.im = resize(move j.im, 1.0 / hs, 1.0 / vs, Kernel.parse(o.text("kernel", "lanczos3")))? }
+    if resizing {
+        j.im = resize(move j.im, 1.0 / hs, 1.0 / vs, Kernel.parse(o.text("kernel", "lanczos3")))?
+        if kept { j.gain.im = resize(move j.gain.im, 1.0 / hs, 1.0 / vs, Kernel.parse(o.text("kernel", "lanczos3")))? }
+    }
     if turn_by != 0 {
         if turn_by != 180 { one_page(pages, "Rotate")? }
         j.im = turn(move j.im, turn_by)
+        j.gain.im = turn(move j.gain.im, turn_by)
     }
-    if do_flip { j.im = flip(j.im) }
-    if do_flop != mirror { j.im = flop(j.im) }
+    if do_flip {
+        j.im = flip(j.im)
+        j.gain.im = flip(j.gain.im)
+    }
+    if do_flop != mirror {
+        j.im = flop(j.im)
+        j.gain.im = flop(j.gain.im)
+    }
     if quarter_by != 0 {
         if quarter_by != 180 { one_page(pages, "Rotate")? }
         j.im = turn(move j.im, quarter_by)
+        j.gain.im = turn(move j.gain.im, quarter_by)
     }
     for extra in joins {
         let (more, _) = extra_input(extra, main, aux, table)?
@@ -272,6 +308,7 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.task
     j = fit_canvas(move j, o, fit, high, shrink)?
     if free != 0.0 {
         one_page(pages, "Rotate")?
+        no_gain(kept, "Rotate")?
         j.im = rotate_free(move j.im, free, ink_of(o, "rotationBackground").view_of(), j.premultiplied)?
     }
     if o.int("topOffsetPost", -1) != -1 {
@@ -282,6 +319,7 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.task
     if j.premultiplied && j.im.has_alpha() { j.im = if j.im.is8() { unpremultiply_bytes(move j.im) } else { cast(unpremultiply(move j.im), was) } }
     if late { j.im = ensure_alpha(move j.im, 1.0) }
     on_time(o, began, 75)?
+    if layers.len() > 0 { no_gain(kept, "Composite")? }
     if layers.len() > 0 { j.im = lay(move j.im, layers, o, main, aux, table)? }
     finish(move j, o, main, aux, table)?
 }
@@ -294,6 +332,7 @@ pub fn cut(move j: Job, x: i64, y: i64, w: i64, h: i64) -> Job needs { std.tasks
     let (out, page_h) = crop_pages(move j.im, x.to_u64(), y.to_u64(), w.to_u64(), h.to_u64(), j.pages, page)
     j.im = move out
     j.page_h = page_h
+    if j.gain.on { j.gain = (move j.gain).cut(x, y, w, h)? }
     j
 }
 
@@ -312,6 +351,7 @@ pub fn fit_canvas(move j: Job, o: Opts, fit: Fit, page_h: u64, shrink: f64) -> J
         let nw = std.num.max(w, tw).to_u64()
         let nh = std.num.max(h, th).to_u64()
         j.im = embed_pages(im, x, y, nw, nh, .Background, ink.view_of(), j.pages, page_h)
+        if j.gain.on { j.gain = (move j.gain).grow(x, y, nw, nh, .Background)? }
         j.page_h = nh
     } else if fit == .Crop {
         let cw = std.num.min(tw, w)
@@ -321,6 +361,7 @@ pub fn fit_canvas(move j: Job, o: Opts, fit: Fit, page_h: u64, shrink: f64) -> J
             return cut(move j, x, y, cw, ch)?
         }
         one_page(j.pages, "Resize strategy")?
+        no_gain(j.gain.on, "Resize strategy")?
         if place == 16 {
             let (x, y) = busiest(j.im, cw.to_u64(), ch.to_u64())
             j.info.int("cropOffsetLeft", -x.to_i64())

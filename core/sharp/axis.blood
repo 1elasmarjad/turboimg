@@ -35,7 +35,7 @@ pub struct Axis {
     pub start: Vec<i32>,
     pub phase: Vec<u32>,
     pub fixed: Vec<i16>,
-    pub real: Vec<f32>,
+    pub real: Vec<f64>,
 }
 
 priv fn cubic(x: f64, b: f64, c: f64) -> f64 {
@@ -140,7 +140,7 @@ pub fn Axis.plan(from: u64, factor: f64, kernel: Kernel) -> Axis {
         }
         for i in 0..n {
             let c = row[i] / sum
-            ax.real.push(c.to_f32())
+            ax.real.push(c)
             ax.fixed.push((c * 4096.0).trunc().to_i32().to_i16())
         }
     }

@@ -31,6 +31,7 @@ const parse = (json, blobs) => {
       }
     }
   }
+  if (info.gainMap) info.gainMap = { image: info.gainMap };
   return info;
 };
 

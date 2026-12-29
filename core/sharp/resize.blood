@@ -35,9 +35,9 @@ pub fn shrink(move im: Img, ax: Axis, ay: Axis) -> Img needs { std.tasks.Tasks }
     Img.of_f32(ax.to, ay.to, bands, im.fmt, im.space, move out)
 }
 
-priv fn eased(w: [i16]) -> Vec<f32> {
-    let out: Vec<f32> = Vec.with_capacity<f32>(w.len())
-    for v in w { out.push(v.to_f32() / 4096.0) }
+priv fn eased(w: [i16]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(w.len())
+    for v in w { out.push(v.to_f64() / 4096.0) }
     out
 }
 
@@ -325,62 +325,102 @@ priv fn sum_cols(row: [u8], bands: u64, ax: Axis, mut out: [u8]) {
 
 // ---- every other format ----
 
-priv fn strip_f32(src: [f32], bands: u64, ax: Axis, ay: Axis, rx: [f32], ry: [f32], first: u64, whole: bool, limits: (f32, f32), mut out: [f32]) {
+/// Sums run in 64 bits, as in libvips, and each pass hands on 32-bit samples.
+priv fn strip_f32(src: [f32], bands: u64, ax: Axis, ay: Axis, rx: [f64], ry: [f64], first: u64, whole: bool, limits: (f32, f32), mut out: [f32]) {
     let row_in = ax.from * bands
     let row_out = ax.to * bands
     let rows = out.len() / row_out
+    let sums: Vec<f64> = Vec.filled(row_in, 0.0)
+    let (lo, hi) = ay.span(first, first + rows)
+    let boxed: Vec<f32> = []
+    if ay.box > 1 {
+        boxed = Vec.filled((hi - lo) * row_in, 0.0)
+        for y in lo..hi {
+            for i in 0..row_in { sums[i] = 0.0 }
+            for j in 0..ay.box {
+                let r = std.num.min(y * ay.box + j, ay.from - 1) * row_in
+                add_scaled(src[r..r + row_in], 1.0, mut sums[..])
+            }
+            let to = (y - lo) * row_in
+            divide(sums.view_of(), ay.box.to_f64(), mut boxed[to..to + row_in])
+            if whole { to_whole(mut boxed[to..to + row_in], limits) }
+        }
+    }
+    let base = if ay.box > 1 { boxed.view_of() } else { src }
+    let base_row = if ay.box > 1 { lo } else { 0 }
+    let pad = ax.points * bands
+    // Room for the taps that hang off each end, so that the sums need not look where they are.
+    let slim: Vec<f32> = Vec.filled(pad * 2 + ax.mid * bands, 0.0)
     let tall: Vec<f32> = Vec.filled(row_in, 0.0)
-    let slim: Vec<f32> = Vec.filled(ax.mid * bands, 0.0)
     for y in 0..rows {
         let oy = first + y
-        for i in 0..row_in { tall[i] = 0.0 }
-        let taps_y = std.num.max(ay.points, 1)
-        for k in 0..taps_y {
-            let line = if ay.points == 0 { oy }
-                else { std.num.clamp(ay.start[oy].to_i64() + k.to_i64(), 0, (ay.mid - 1).to_i64()).to_u64() }
-            let w = if ay.points == 0 { 1.0f32 } else { ry[ay.phase[oy].to_u64() * ay.points + k] }
-            for j in 0..ay.box {
-                let r = std.num.min(line * ay.box + j, ay.from - 1) * row_in
-                add_scaled(src[r..r + row_in], w / ay.box.to_f32(), mut tall[..])
+        if ay.points == 0 {
+            std.slice.copy_from(mut tall[..], base[(oy - base_row) * row_in..(oy - base_row + 1) * row_in])
+        } else {
+            for i in 0..row_in { sums[i] = 0.0 }
+            for k in 0..ay.points {
+                let line = std.num.clamp(ay.start[oy].to_i64() + k.to_i64(), 0, (ay.mid - 1).to_i64()).to_u64() - base_row
+                add_scaled(base[line * row_in..(line + 1) * row_in], ry[ay.phase[oy].to_u64() * ay.points + k], mut sums[..])
             }
+            divide(sums.view_of(), 1.0, mut tall[..])
+            if whole { to_whole(mut tall[..], limits) }
         }
-        if whole { to_whole(mut tall[..], limits) }
         if ax.box > 1 {
             for x in 0..ax.mid {
                 for k in 0..bands {
-                    let s: f32 = 0.0
-                    for i in 0..ax.box { s += tall[std.num.min(x * ax.box + i, ax.from - 1) * bands + k] }
-                    slim[x * bands + k] = s / ax.box.to_f32()
+                    let s: f64 = 0.0
+                    for i in 0..ax.box { s += tall[std.num.min(x * ax.box + i, ax.from - 1) * bands + k].to_f64() }
+                    slim[pad + x * bands + k] = (s / ax.box.to_f64()).to_f32()
                 }
             }
+            if whole { to_whole(mut slim[pad..pad + ax.mid * bands], limits) }
         } else {
-            for i in 0..row_in { slim[i] = tall[i] }
+            std.slice.copy_from(mut slim[pad..pad + row_in], tall.view_of())
         }
-        if whole && ax.box > 1 { to_whole(mut slim[..], limits) }
         let o = y * row_out
         if ax.points == 0 {
-            for i in 0..row_out { out[o + i] = slim[i] }
+            std.slice.copy_from(mut out[o..o + row_out], slim[pad..pad + row_out])
             continue
         }
-        for x in 0..ax.to {
-            let p = ax.phase[x].to_u64() * ax.points
+        for i in 0..ax.points {
             for k in 0..bands {
-                let s: f32 = 0.0
-                for i in 0..ax.points {
-                    let c = std.num.clamp(ax.start[x].to_i64() + i.to_i64(), 0, (ax.mid - 1).to_i64()).to_u64()
-                    s += rx[p + i] * slim[c * bands + k]
-                }
-                out[o + x * bands + k] = s
+                slim[i * bands + k] = slim[pad + k]
+                slim[pad + (ax.mid + i) * bands + k] = slim[pad + (ax.mid - 1) * bands + k]
             }
         }
+        if bands == 3 { cols_f32(slim.view_of(), 3, ax, rx, mut out[o..o + row_out]) }
+        else if bands == 4 { cols_f32(slim.view_of(), 4, ax, rx, mut out[o..o + row_out]) }
+        else { cols_f32(slim.view_of(), bands, ax, rx, mut out[o..o + row_out]) }
         if whole { to_whole(mut out[o..o + row_out], limits) }
     }
 }
 
+@inline(always)
+priv fn cols_f32(row: [f32], bands: u64, ax: Axis, rx: [f64], mut out: [f32]) {
+    let n = ax.points
+    for x in 0..ax.to {
+        let w = rx[ax.phase[x].to_u64() * n..][0..n]
+        let at = (ax.start[x].to_i64() + n.to_i64()).to_u64() * bands
+        let run = row[at..at + n * bands]
+        let dst = x * bands
+        for k in 0..bands {
+            let s: f64 = 0.0
+            for i in 0..n { s += w[i] * run[i * bands + k].to_f64() }
+            out[dst + k] = s.to_f32()
+        }
+    }
+}
+
 @inline
-priv fn add_scaled(s: [f32], w: f32, mut d: [f32]) {
+priv fn add_scaled(s: [f32], w: f64, mut d: [f64]) {
     let n = std.num.min(s.len(), d.len())
-    for i in 0..n { d[i] = d[i] + s[i] * w }
+    for i in 0..n { d[i] = d[i] + s[i].to_f64() * w }
+}
+
+@inline
+priv fn divide(s: [f64], by: f64, mut d: [f32]) {
+    let n = std.num.min(s.len(), d.len())
+    for i in 0..n { d[i] = (s[i] / by).to_f32() }
 }
 
 /// Keep every `nx`-th column and `ny`-th row.
