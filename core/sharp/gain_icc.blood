@@ -1,0 +1,84 @@
+/// The colour profiles libultrahdr puts into the files it writes.
+namespace turboimg.sharp
+
+/// Which of libultrahdr's profiles: sRGB or P3 colours with sRGB's curve, or sRGB colours in linear light.
+@derive(Copy, Eq)
+pub enum GainIcc { Srgb, P3, Linear }
+
+priv fn gain_text(text: str, close: bool) -> Vec<u8> {
+    let out: Vec<u8> = copy_bytes(b"mluc\0\0\0\0\0\0\0\x01\0\0\0\x0cenUS")
+    wr32(mut out, text.len() * 2, true)
+    wr32(mut out, 28, true)
+    for b in std.bytes.of_str(text) {
+        out.push(0)
+        out.push(b)
+    }
+    if close { wr16(mut out, 0, true) }
+    while out.len() % 4 != 0 { out.push(0) }
+    out
+}
+
+priv fn gain_words(kind: [u8], v: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = copy_bytes(kind)
+    for one in v { wr32(mut out, one, true) }
+    out
+}
+
+pub fn gain_icc(which: GainIcc) -> Vec<u8> {
+    let name = match which {
+        .Srgb => "sRGB Gamut with sRGB Transfer",
+        .P3 => "Display P3 Gamut with sRGB Transfer",
+        .Linear => "sRGB Gamut with Linear Transfer",
+    }
+    let m: [u64; 9] = if which == .P3 {
+        [0x83de, 0x3dbe, 0xffffffbb, 0x4abe, 0xb136, 0x0ab9, 0x283b, 0x110c, 0xc8cd]
+    } else {
+        [0x6fa2, 0x38f5, 0x0390, 0x6299, 0xb785, 0x18da, 0x24a0, 0x0f84, 0xb6cf]
+    }
+    let curve = if which == .Linear {
+        gain_words(b"para\0\0\0\0\0\0\0\0", [0x10000])
+    } else {
+        gain_words(b"para\0\0\0\0\0\x04\0\0", [0x26666, 0xf2a7, 0x0d59, 0x13d0, 0x0a5b, 0, 0])
+    }
+    let names = ["desc", "rXYZ", "gXYZ", "bXYZ", "wtpt", "rTRC", "gTRC", "bTRC"]
+    let parts: Vec<Vec<u8>> = [
+        gain_text(name, true),
+        gain_words(b"XYZ \0\0\0\0", m[0..3]),
+        gain_words(b"XYZ \0\0\0\0", m[3..6]),
+        gain_words(b"XYZ \0\0\0\0", m[6..9]),
+        gain_words(b"XYZ \0\0\0\0", [0xf6d6, 0x10000, 0xd32d]),
+        curve.clone(),
+        curve.clone(),
+        curve,
+    ]
+    let marks: Vec<str> = []
+    for n in names { marks.push(n.clone()) }
+    if which == .Linear {
+        // Says in three numbers what the rest says at length: BT.709 primaries, linear light, RGB.
+        marks.push("cicp")
+        parts.push(gain_words(b"cicp\0\0\0\0", [0x01080001]))
+    }
+    marks.push("cprt")
+    parts.push(gain_text("Google Inc. 2022", false))
+    let size = 132 + parts.len() * 12
+    let at = size
+    for p in parts { size += p.len() }
+    let out: Vec<u8> = []
+    wr32(mut out, size, true)
+    out.push_bytes(b"\0\0\0\0\x04\x30\0\0mntrRGB XYZ ")
+    if which == .Linear { out[9] = 0x40 }
+    while out.len() < 36 { out.push(0) }
+    out.push_bytes(b"acsp")
+    while out.len() < 64 { out.push(0) }
+    for v in [1u64, 0xf6d6, 0x10000, 0xd32d] { wr32(mut out, v, true) }
+    while out.len() < 128 { out.push(0) }
+    wr32(mut out, parts.len(), true)
+    for i in 0..parts.len() {
+        out.push_bytes(std.bytes.of_str(marks[i]).view_of())
+        wr32(mut out, at, true)
+        wr32(mut out, parts[i].len(), true)
+        at += parts[i].len()
+    }
+    for p in parts { out.push_bytes(p.view_of()) }
+    out
+}

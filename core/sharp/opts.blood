@@ -1,4 +1,4 @@
-/// Reads the options blob the JavaScript layer writes (`bindings/node/lib/blob.js`).
+/// Reads the options blob the JavaScript layer writes (`bindings/node/lib/blob.mjs`).
 ///
 /// A blob is a run of entries: a name, a type byte and a value. JavaScript leaves out every option
 /// that still has its default, so there are only a few entries and a plain scan finds them fastest.
@@ -60,6 +60,20 @@ priv fn Opts.find(o: Opts, key: str) -> Option<(u8, u64)> {
         at = t_at + 1 + value_len(d, t, t_at + 1)
     }
     .None
+}
+
+/// The name of every option that was sent.
+pub fn Opts.keys(o: Opts) -> Vec<str> {
+    let d = o.d.view_of()
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let t_at = at + 1 + d[at].to_u64()
+        if t_at >= d.len() { return out }
+        out.push(std.text.from_utf8_slice(d[at + 1..t_at]) ?? "")
+        at = t_at + 1 + value_len(d, d[t_at], t_at + 1)
+    }
+    out
 }
 
 pub fn Opts.has(o: Opts, key: str) -> bool { o.find(key).is_some() }

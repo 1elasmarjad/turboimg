@@ -2,7 +2,8 @@
 namespace turboimg.sharp
 
 /// What goes back to JavaScript: the file, a JSON object, and any binary fields it points to.
-pub struct Reply { pub data: Vec<u8>, pub json: Vec<u8>, pub blobs: Vec<u8> }
+/// With `tree` the data is a list of files, see `pack_list`.
+pub struct Reply { pub data: Vec<u8>, pub json: Vec<u8>, pub blobs: Vec<u8>, pub tree: bool }
 
 /// The metadata a writer may store. Fields the caller did not ask to keep are empty.
 pub struct Keep {
@@ -57,7 +58,7 @@ priv fn pick_format(o: Opts, from: Kind) -> str fails { Fault } {
     let file = o.text("fileOut", "")
     if file.len() == 0 {
         if asked == "input" { return from.nick() }
-        for ok in ["jpeg", "png", "webp", "gif", "tiff", "raw"] {
+        for ok in ["jpeg", "png", "webp", "gif", "tiff", "raw", "dz"] {
             if asked == ok { return asked }
         }
         fail Fault { msg: "Unsupported output format $asked" }
@@ -65,7 +66,7 @@ priv fn pick_format(o: Opts, from: Kind) -> str fails { Fault } {
     let pick = if asked == "input" { format_of(file) } else { asked }
     if pick == "" { pick = from.nick() }
     if pick == "v" || pick == "vips" { return "v" }
-    for ok in ["jpeg", "png", "webp", "gif", "tiff"] {
+    for ok in ["jpeg", "png", "webp", "gif", "tiff", "dz"] {
         if pick == ok { return pick }
     }
     fail Fault { msg: "Unsupported output format $file" }
@@ -128,16 +129,36 @@ priv fn fresh_exif(o: Opts, j: Job, k: Keep) -> Vec<u8> {
         // JavaScript sends each as its directory number, its tag name and its text.
         e.set_text(one.int("dir", 0).to_u64(), one.text("name", ""), one.text("text", ""))
     }
+    exif_basics(mut e, k, if k.orientation > 0 { k.orientation.to_u64() } else { 1 }, j.im.w, j.im.h)
+    e.write()
+}
+
+priv fn exif_basics(mut e: Exif, k: Keep, turned: u64, w: u64, h: u64) {
     let cm = k.unit == "cm"
     let scale = if cm { 10.0 } else { 25.4 }
     e.set_ratio(0, 0x11a, k.xres * scale)
     e.set_ratio(0, 0x11b, k.yres * scale)
     e.set_int(0, 0x128, if cm { 3 } else { 2 })
-    e.set_int(0, 0x112, if k.orientation > 0 { k.orientation.to_u64() } else { 1 })
-    e.set_int(2, 0xa002, j.im.w)
-    e.set_int(2, 0xa003, j.im.h)
+    e.set_int(0, 0x112, turned)
+    e.set_int(2, 0xa002, w)
+    e.set_int(2, 0xa003, h)
     e.complete()
+}
+
+/// EXIF that says nothing beyond the size and density.
+priv fn bare_exif(k: Keep, w: u64, h: u64) -> Vec<u8> {
+    let e = Exif.new()
+    exif_basics(mut e, k, 1, w, h)
     e.write()
+}
+
+/// The name a pyramid's files are called after: the caller's, or the output file's without `.zip`.
+priv fn pyramid_name(o: Opts) -> str {
+    let name = o.text("tileBasename", "")
+    if name.len() == 0 { name = o.text("tileName", "untitled") }
+    let cut: u64 = if ends(name, [".zip", ".szi"]) { 4 } else if ends(name, [".dz"]) { 3 } else { 0 }
+    if cut == 0 { return name }
+    std.text.from_utf8_slice(std.bytes.of_str(name)[0..name.len() - cut]) ?? "untitled"
 }
 
 priv fn too_big(j: Job, most: u64, name: str) fails { Fault } {
@@ -145,7 +166,7 @@ priv fn too_big(j: Job, most: u64, name: str) fails { Fault } {
     if j.im.w > most || h > most { fail Fault { msg: "Processed image is too large for the $name format" } }
 }
 
-pub fn save(move j: Job, o: Opts) -> Reply needs { std.tasks.Tasks } fails { Fault } {
+pub fn save(move j: Job, o: Opts, mut room: Room) -> Reply needs { std.tasks.Tasks, turboimg.sharp.Inks, turboimg.asm.Kernels, turboimg.jpeg_encode.Inner } fails { Fault } {
     let format = pick_format(o, j.head.kind)?
     let keep = keepsakes(o, j)
     let w = j.im.w
@@ -156,9 +177,10 @@ pub fn save(move j: Job, o: Opts) -> Reply needs { std.tasks.Tasks } fails { Fau
         "jpeg" => { too_big(j, 65535, "JPEG")? },
         "webp" => { too_big(j, 16383, "WebP")? },
         "gif" => { too_big(j, 65535, "GIF")? },
-        "tiff" => { if o.text("tiffCompression", "jpeg") == "jpeg" { too_big(j, 65535, "JPEG")? } },
+        "tiff" => { if o.text("tiffCompression", "jpeg") == "jpeg" { too_big(j, 65500, "JPEG")? } },
         _ => {},
     }
+    if format != "jpeg" { j.im = tight(move j.im, mut room) }
     let info = move j.info
     info.text("format", format)
     info.int("width", w.to_i64())
@@ -169,7 +191,19 @@ pub fn save(move j: Job, o: Opts) -> Reply needs { std.tasks.Tasks } fails { Fau
         info.int("pages", j.pages.to_i64())
     }
     let data: Vec<u8> = []
-    if format == "raw" {
+    let tree = false
+    let sized = true
+    if format == "dz" {
+        let file = o.text("fileOut", "")
+        let zip = file.len() == 0 || ends(file, [".zip", ".szi"])
+        sized = zip
+        keep.pages = 1
+        keep.page_h = 0
+        let files = deep_zoom(move j.im, o, keep, pyramid_name(o))?
+        tree = !zip && o.text("tileContainer", "fs") != "zip"
+        data = if tree { pack_list(files) } else { pack_zip(files)? }
+        if o.text("tileFormat", "last") == "jpeg" { alpha = false }
+    } else if format == "raw" {
         if o.on("greyscale", false) || j.im.space == .Bw {
             if bands > 1 { j.im = take_bands(j.im, 0, 1, .Bw) }
             bands = 1
@@ -177,8 +211,14 @@ pub fn save(move j: Job, o: Opts) -> Reply needs { std.tasks.Tasks } fails { Fau
         let depth = Fmt.parse(o.text("rawDepth", "uchar")) ?? .U8
         info.text("depth", depth.nick())
         data = raw_bytes(cast(move j.im, depth))
+    } else if format == "jpeg" && (j.gain.on || j.im.space == .ScRgb) {
+        // Both kinds always carry EXIF, and a profile, even when the caller wants to keep none.
+        if keep.exif.len() == 0 { keep.exif = bare_exif(keep, w, h) }
+        data = if j.gain.on { save_kept_gain(move j.im, move j.gain, o, keep, mut room)? } else { save_new_gain(move j.im, o, keep, mut room)? }
+        bands = 3
+        alpha = false
     } else if format == "jpeg" {
-        data = save_jpeg(move j.im, o, keep)?
+        data = save_jpeg(move j.im, o, keep, mut room)?
         bands = std.num.min(bands, if o.text("colourspace", "srgb") == "cmyk" { 4 } else { 3 })
         alpha = false
     } else if format == "png" {
@@ -198,7 +238,7 @@ pub fn save(move j: Job, o: Opts) -> Reply needs { std.tasks.Tasks } fails { Fau
     }
     info.int("channels", bands.to_i64())
     info.flag("hasAlpha", alpha)
-    info.int("size", data.len().to_i64())
+    if sized { info.int("size", data.len().to_i64()) }
     let (json, blobs) = info.finish()
-    Reply { data: move data, json: std.bytes.of_str(json), blobs: move blobs }
+    Reply { data: move data, json: std.bytes.of_str(json), blobs: move blobs, tree }
 }

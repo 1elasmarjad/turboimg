@@ -1,0 +1,79 @@
+/// Memory that outlives a job.
+///
+/// The first touch of fresh memory costs more than most of the work done on it, so the caller hands the big
+/// buffers of one job to the next. What is in them then is left over and means nothing.
+namespace turboimg.sharp
+
+pub struct Room {
+    /// The picture as decoded, and how many bytes there are behind it: it is as long as the last picture was.
+    picture: Vec<u8>,
+    behind: u64,
+    /// Pixels on their way into or out of a codec.
+    pub wide: Vec<u8>,
+    /// The JPEG decoder's notes.
+    pub notes: Vec<u32>,
+    /// The JPEG encoder's coefficients, tokens, bits and bytes.
+    pub store: Vec<u32>,
+    pub tokens: Vec<u32>,
+    pub bits: Vec<u64>,
+    pub bytes: Vec<u8>,
+}
+
+pub fn Room.new() -> Room { Room { picture: [], behind: 0, wide: [], notes: [], store: [], tokens: [], bits: [], bytes: [] } }
+
+/// Bytes each buffer takes up. All but pixels are made for the worst case, and a photograph never touches some
+/// nine tenths of them, which costs address space but no memory. They count for a quarter.
+priv fn Room.sizes(r: Room) -> [u64; 7] {
+    [r.behind, r.wide.len(), r.notes.len(), r.store.len(), r.tokens.len(), r.bits.len() * 2, r.bytes.len() / 4]
+}
+
+pub fn Room.size(r: Room) -> u64 {
+    let sum: u64 = 0
+    for n in r.sizes() { sum += n }
+    sum
+}
+
+/// Let go of the biggest buffers until what is left holds no more than `most` bytes, and say how much that is.
+/// Small jobs then still find theirs warm after a big one.
+pub fn Room.trim(mut r: Room, most: u64) -> u64 {
+    while r.size() > most {
+        let big = r.sizes()
+        let at: u64 = 0
+        for i in 1..big.len() { if big[i] > big[at] { at = i } }
+        match at {
+            0 => {
+                r.picture = []
+                r.behind = 0
+            },
+            1 => { r.wide = [] },
+            2 => { r.notes = [] },
+            3 => { r.store = [] },
+            4 => { r.tokens = [] },
+            5 => { r.bits = [] },
+            _ => { r.bytes = [] },
+        }
+    }
+    r.size()
+}
+
+/// A buffer of just `n` bytes for a picture. Hand it back with `back` once the picture is no longer needed.
+pub fn Room.lend(mut r: Room, n: u64) -> Vec<u8> {
+    if r.behind < n || r.picture.len() == 0 { return Vec.filled(n, 0) }
+    let v = std.mem.replace(mut r.picture, [])
+    if v.len() > n { v.truncate(n) } else { v.resize_u8(n, 0) }
+    v
+}
+
+pub fn Room.back(mut r: Room, move v: Vec<u8>) {
+    // A shorter one than was there may still be the same one.
+    if r.picture.len() > 0 && v.len() < r.behind { return }
+    r.behind = std.num.max(r.behind, v.len())
+    r.picture = move v
+}
+
+/// Make `v` at least `n` long. Whatever it held may be lost.
+pub fn at_least<T: std.Copy + std.Storable>(mut v: Vec<T>, n: u64, move zero: T) {
+    if v.len() >= n { return }
+    v = []
+    v = Vec.filled(n, move zero)
+}

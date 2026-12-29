@@ -35,7 +35,7 @@ pub struct Axis {
     pub start: Vec<i32>,
     pub phase: Vec<u32>,
     pub fixed: Vec<i16>,
-    pub real: Vec<f32>,
+    pub real: Vec<f64>,
 }
 
 priv fn cubic(x: f64, b: f64, c: f64) -> f64 {
@@ -104,7 +104,11 @@ pub fn round_even(x: f64) -> f64 {
 }
 
 /// Plan shrinking `from` pixels by `factor` (1 or more).
-pub fn Axis.plan(from: u64, factor: f64, kernel: Kernel) -> Axis {
+///
+/// Positions are added up a step at a time, starting afresh every `strip` samples, since that is what
+/// libvips does (it hands rows on ten at a time, whole, as measured). Where a sample lies exactly
+/// between two sets of weights, the last bit of its position picks one.
+pub fn Axis.plan(from: u64, factor: f64, kernel: Kernel, strip: u64) -> Axis {
     let to = std.num.max(1, (from.to_f64() / factor + 0.5).floor().to_u64())
     let extra = to.to_f64() * factor - from.to_f64()
     let left = factor
@@ -124,8 +128,9 @@ pub fn Axis.plan(from: u64, factor: f64, kernel: Kernel) -> Axis {
     ax.points = n
     let offset = (1.0 + extra) / 2.0 - 1.0
     let pad = ((n + 1) / 2).to_i64() - 1
+    let x = 0.0
     for i in 0..to {
-        let x = (i.to_f64() + 0.5) * left - 0.5 - offset
+        x = if i % strip == 0 { (i.to_f64() + 0.5) * left - 0.5 - offset } else { x + left }
         let at = x.trunc()
         ax.start.push((at.to_i64() - pad).to_i32())
         ax.phase.push(phase_of(x))
@@ -140,7 +145,7 @@ pub fn Axis.plan(from: u64, factor: f64, kernel: Kernel) -> Axis {
         }
         for i in 0..n {
             let c = row[i] / sum
-            ax.real.push(c.to_f32())
+            ax.real.push(c)
             ax.fixed.push((c * 4096.0).trunc().to_i32().to_i16())
         }
     }

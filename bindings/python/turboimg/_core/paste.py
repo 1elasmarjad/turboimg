@@ -399,5 +399,5 @@ def install(cls, module) -> None:
     by_connector("crop", "paste", "split")
     module.fill, module.merge = fill, merge
     if connector is not None:
-        connector.small(cls, fill, *map(address, ("ti_bbox", "ti_getcolors", "ti_split", "ti_nearest")))
-        module.fill = connector.fill
+        connector.small(cls, fill, merge, *map(address, ("ti_bbox", "ti_getcolors", "ti_split", "ti_nearest", "ti_merge")))
+        module.fill, module.merge = connector.fill, connector.merge

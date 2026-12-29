@@ -191,7 +191,7 @@ pub fn write_png(move im: Img, how: PngHow, keep: Keep) -> Vec<u8> needs { std.t
     out
 }
 
-pub fn save_png(move im: Img, o: Opts, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks } fails { Fault } {
+pub fn save_png(move im: Img, o: Opts, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks, turboimg.sharp.Inks } fails { Fault } {
     let bits = if im.space.is16() { 16 } else { o.int("pngBitdepth", 8).to_u64() }
     let how = PngHow {
         level: o.int("pngCompressionLevel", 6).to_i32(),
@@ -207,7 +207,7 @@ pub fn save_png(move im: Img, o: Opts, keep: Keep) -> Vec<u8> needs { std.tasks.
 }
 
 /// Bring a picture to plain grey or RGB, 16-bit or 8-bit, with at most `most` bands.
-pub fn settle_for(move im: Img, wide: bool, most: u64) -> Img needs { std.tasks.Tasks } {
+pub fn settle_for(move im: Img, wide: bool, most: u64) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } {
     let grey = im.bands < 3
     let goal: Space = if wide { if grey { .Grey16 } else { .Rgb16 } } else { if grey { .Bw } else { .Srgb } }
     if im.space != goal && im.space != .Multi && !(im.space == .Rgb && !wide) { im = convert(move im, goal) }

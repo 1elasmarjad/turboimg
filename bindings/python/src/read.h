@@ -1,4 +1,4 @@
-/* `getbbox`, `getcolors`, `split` and nearest `resize` for small images: the engine works, this saves the way there.
+/* `getbbox`, `getcolors`, `split`, `merge` and nearest `resize` for small images: the engine works, this saves the way there.
  * Big images, waiting plans and errors are for the Python methods of the same names. */
 
 static int32_t (*box_of)(const uint8_t *, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t *, uint64_t);
@@ -15,6 +15,10 @@ static inline int as_double(PyObject *o, double *out) {
 
 static int32_t (*nearest_to)(const uint8_t *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, const uint8_t *, uint64_t, uint8_t *,
                              uint64_t, uint64_t, uint64_t);
+
+static int32_t (*merge_into)(const uint8_t *, uint64_t, const uint8_t *, uint64_t, const uint8_t *, uint64_t, const uint8_t *, uint64_t,
+                             uint64_t, uint64_t, uint8_t *, uint64_t);
+static PyObject *slow_merge;
 
 static int is_small(Core *c) { return c->buf && c->xsize > 0 && c->ysize > 0 && c->linesize * c->ysize < SMALL; }
 
@@ -135,16 +139,46 @@ slow:
     return by_python(self, PY_RESIZE, args, n);
 }
 
-/* small(the class of images, Python's `fill`, addresses of ti_bbox, ti_getcolors, ti_split and ti_nearest) */
-static PyObject *small(PyObject *self, PyObject *args) {
-    unsigned long long a, b, c, d;
+/* merge(mode, *bands) */
+static PyObject *merge_images(PyObject *self, PyObject *const *args, Py_ssize_t n) {
+    const Mode *m = n >= 3 && n <= 5 ? find_mode(args[0]) : NULL;
+    const uint8_t *px[4] = {NULL, NULL, NULL, NULL};
+    uint64_t size[4] = {0, 0, 0, 0};
+    PyObject *new = NULL;
     (void)self;
-    if (!PyArg_ParseTuple(args, "OOKKKK", &image_type, &slow_fill, &a, &b, &c, &d)) return NULL;
+    if (!m || m->type || m->bands != n - 1 || m->palette) goto slow;
+    Core *first = (Core *)args[1];
+    for (int i = 0; i < n - 1; i++) {
+        Core *c = (Core *)args[i + 1];
+        if (((PyObject *)c)->type != image_type || !is_small(c) || c->pixelsize != 1 || c->palette != NONE || c->xsize != first->xsize ||
+            c->ysize != first->ysize || c->linesize * c->ysize >= SMALL / 4)
+            goto slow;
+        px[i] = block_ptr(c->buf);
+        size[i] = (uint64_t)(c->linesize * c->ysize);
+    }
+    new = PyType_GenericAlloc(image_type, 0);
+    if (new && !core_fill((Core *)new, m->name, first->size, 0, NULL, NULL)) drop(&new);
+    if (!new) return NULL;
+    if (merge_into(px[0], size[0], px[1], size[1], px[2], size[2], px[3], size[3], (uint64_t)(n - 1), size[0], ((Core *)new)->buf->ptr,
+                   size[0] * 4) == 1)
+        return new;
+    drop(&new);
+slow:
+    return call_all(slow_merge, args, n);
+}
+
+/* small(the class of images, Python's `fill` and `merge`, addresses of ti_bbox, ti_getcolors, ti_split, ti_nearest and ti_merge) */
+static PyObject *small(PyObject *self, PyObject *args) {
+    unsigned long long a, b, c, d, e;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "OOOKKKKK", &image_type, &slow_fill, &slow_merge, &a, &b, &c, &d, &e)) return NULL;
     Py_IncRef(image_type);
     Py_IncRef(slow_fill);
+    Py_IncRef(slow_merge);
     *(void **)&box_of = (void *)(uintptr_t)a;
     *(void **)&colors_of = (void *)(uintptr_t)b;
     *(void **)&split_into = (void *)(uintptr_t)c;
     *(void **)&nearest_to = (void *)(uintptr_t)d;
+    *(void **)&merge_into = (void *)(uintptr_t)e;
     return keep(NONE);
 }

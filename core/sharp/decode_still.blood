@@ -7,7 +7,7 @@ namespace turboimg.sharp
 pub struct Care { pub strict: bool }
 
 /// Four bytes a pixel to three, dropping the last. Rows of `pw` pixels are cut to `w`.
-priv fn pack_rgb(src: [u8], pw: u64, w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+pub fn pack_rgb(src: [u8], pw: u64, w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } {
     let out: Vec<u8> = Vec.filled(w * h * 3, 0)
     let step = turboimg.par.chunk_bytes(w * 3, h, 1, std.tasks.Tasks.width())
     std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
@@ -18,7 +18,7 @@ priv fn pack_rgb(src: [u8], pw: u64, w: u64, h: u64) -> Vec<u8> needs { std.task
 }
 
 @overflow(wrap)
-priv fn pack_rgb_row(src: [u8], mut dst: [u8]) {
+pub fn pack_rgb_row(src: [u8], mut dst: [u8]) {
     let w = dst.len() / 3
     let pick = std.simd.u8x16.from_array([0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 255, 255, 255, 255])
     let x: u64 = 0
@@ -37,7 +37,7 @@ priv fn pack_rgb_row(src: [u8], mut dst: [u8]) {
 /// Decode at 1/`shrink` size. libjpeg rounds a shrunk size up and fills the part-pixel edge with
 /// guesses, so the last row and column are dropped as libvips does. `bands` is 1, 3, or 4 for CMYK, whose
 /// inks files store upside down whether or not they say so.
-pub fn jpeg_pixels(d: [u8], shrink: u64, bands: u64, care: Care) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } fails { Fault } {
+pub fn jpeg_pixels(d: [u8], shrink: u64, bands: u64, care: Care, mut room: Room) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } fails { Fault } {
     let h = turboimg.jpeg.new_header()
     if turboimg.jpeg.open_image(d, mut h) != turboimg.OK {
         fail Fault { msg: if h.sof && h.w > 0 { "VipsJpeg: premature end of JPEG image" } else { "VipsJpeg: Unsupported or damaged JPEG file" } }
@@ -48,27 +48,30 @@ pub fn jpeg_pixels(d: [u8], shrink: u64, bands: u64, care: Care) -> Img needs { 
     let rows = std.num.max(1, h.h / shrink)
     let out: u32 = if bands == 1 { turboimg.jpeg.OUT_L } else if bands == 4 { turboimg.jpeg.OUT_CMYK_INV } else { turboimg.jpeg.OUT_RGBX }
     let px: u64 = if bands == 1 { 1 } else { 4 }
-    let dst: Vec<u8> = Vec.filled(pw * px * ph, 0)
+    // Colour comes at four bytes a pixel, for `tight` to pack.
+    let dst = room.lend(pw * px * ph)
     // Files in several scans need scratch of a second kind; lossless ones go straight to the careful reader.
     let (n, deep): (u64, u64) = if h.lossless { (0, 0) } else if h.many { turboimg.jpeg.layers_need(d, mut h) } else { (turboimg.jpeg.scratch_words(h, d.len() - h.pos, std.tasks.Tasks.width()), 0) }
-    let words: Vec<u32> = Vec.filled(n, 0)
+    let words = std.mem.replace(mut room.notes, [])
+    at_least(mut words, n, 0u32)
     let layers: Vec<u64> = Vec.filled(deep, 0)
     let coefs: Vec<i16> = []
-    let (st, done) = turboimg.jpeg.decode_image(d, 0, out, shrink.to_u32(), true, pw, ph, pw * px, mut words[..], mut layers[..], mut coefs[..], mut dst[..])
+    let (st, done) = turboimg.jpeg.decode_image(d, 0, out, shrink.to_u32(), true, pw, ph, pw * px, mut words[..n], mut layers[..], mut coefs[..], mut dst[..pw * px * ph])
     if st == turboimg.TOO_SMALL {
-        words = []
         layers = []
         coefs = Vec.filled(if h.lossless { h.blocks } else { h.blocks * 64 }, 0)
-        let again = turboimg.jpeg.decode_image(d, 0, out, shrink.to_u32(), true, pw, ph, pw * px, mut words[..], mut layers[..], mut coefs[..], mut dst[..])
+        let again = turboimg.jpeg.decode_image(d, 0, out, shrink.to_u32(), true, pw, ph, pw * px, mut words[0..0], mut layers[..], mut coefs[..], mut dst[..pw * px * ph])
         st = again.0
         done = again.1
     }
+    room.notes = move words
     if st != turboimg.OK && care.strict { fail Fault { msg: "VipsJpeg: premature end of JPEG image" } }
     // What never arrived is mid-grey, as libjpeg leaves it.
     if done < ph { std.slice.fill(mut dst[done * pw * px..ph * pw * px], 128u8) }
     let cut = st != turboimg.OK
     if bands == 3 {
-        let im = Img.of_u8(w, rows, 3, .Srgb, pack_rgb(dst.view_of(), pw, w, rows))
+        let im = Img.of_u8(w, rows, 3, .Srgb, move dst)
+        im.loose = pw * 4
         im.cut_short = cut
         return im
     }
@@ -105,7 +108,7 @@ priv fn png_extras(d: [u8]) -> PngExtras {
 
 /// The samples of a PNG, 8 or 16 bits each, exactly as wide as the file's own colour type, and
 /// whether some never arrived.
-priv fn png_samples(d: [u8], h: Head, first: u64, stored: u64, care: Care) -> (Vec<u8>, bool) needs { std.tasks.Tasks } fails { Fault } {
+priv fn png_samples(d: [u8], h: Head, first: u64, stored: u64, care: Care, mut room: Room) -> (Vec<u8>, bool) needs { std.tasks.Tasks } fails { Fault } {
     let bits = stored * h.bits
     let f = turboimg.png.Format {
         kind: if h.bits < 8 { turboimg.png.TO_BYTES } else { turboimg.png.TO_FLAT },
@@ -125,27 +128,39 @@ priv fn png_samples(d: [u8], h: Head, first: u64, stored: u64, care: Care) -> (V
     }
     let real = packed.len()
     for _ in 0..40 { packed.push(0) }
-    let raw: Vec<u8> = Vec.filled(size + 64, 0)
+    let raw = std.mem.replace(mut room.wide, [])
+    at_least(mut raw, size + 64, 0u8)
     let have = size
-    let scratch: Vec<u8> = Vec.filled(turboimg.deflate.parallel_scratch(real, size), 0)
-    if !turboimg.deflate.inflate_parallel(packed.view_of(), real, mut scratch[..], mut raw[..], size) {
+    let scratch = std.mem.replace(mut room.bytes, [])
+    let need = turboimg.deflate.parallel_scratch(real, size)
+    at_least(mut scratch, need, 0u8)
+    if !turboimg.deflate.inflate_parallel(packed.view_of(), real, mut scratch[..need], mut raw[..size + 64], size) {
         let r = turboimg.deflate.Resume.new()
         let t = turboimg.deflate.Tables.new()
         let used: u64 = 0
-        let _ = turboimg.deflate.inflate_run(packed[0..real], mut r, mut t, mut raw[..], size, mut used)
+        let _ = turboimg.deflate.inflate_run(packed[0..real], mut r, mut t, mut raw[..size + 64], size, mut used)
         have = r.pos
+        // What the last job left there must not show.
+        std.slice.fill(mut raw[have..size], 0u8)
         if have < size && care.strict { fail Fault { msg: "vipspng: libpng read error" } }
     }
-    let out: Vec<u8> = Vec.filled(h.w * h.h * f.px, 0)
-    let whole = turboimg.png.decode_image(raw.view_of(), have, f, h.w, h.h, h.interlaced, mut out[..]) && have >= size
+    let out = room.lend(h.w * h.h * f.px)
+    let whole = turboimg.png.decode_image(raw[..size + 64], have, f, h.w, h.h, h.interlaced, mut out[..]) && have >= size
+    if !whole {
+        // Rows that never arrived are black, not what the last job left there.
+        std.slice.fill(mut out[..], 0u8)
+        let _ = turboimg.png.decode_image(raw[..size + 64], have, f, h.w, h.h, h.interlaced, mut out[..])
+    }
+    room.wide = move raw
+    room.bytes = move scratch
     if !whole && care.strict { fail Fault { msg: "vipspng: libpng read error" } }
     (move out, !whole)
 }
 
-pub fn png_pixels(d: [u8], h: Head, care: Care) -> Img needs { std.tasks.Tasks } fails { Fault } {
+pub fn png_pixels(d: [u8], h: Head, care: Care, mut room: Room) -> Img needs { std.tasks.Tasks } fails { Fault } {
     let e = png_extras(d)
     let stored: u64 = match d[25] { 2 => 3, 4 => 2, 6 => 4, _ => 1 }
-    let (raw, cut) = png_samples(d, h, e.first, stored, care)?
+    let (raw, cut) = png_samples(d, h, e.first, stored, care, mut room)?
     let im = png_shaped(move raw, e, stored, d[25] == 3, h)
     im.cut_short = cut
     im

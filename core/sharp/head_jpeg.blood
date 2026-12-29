@@ -1,12 +1,14 @@
 /// Reads JPEG headers: the frame, density, and the APP segments that carry EXIF, ICC, XMP and IPTC.
 namespace turboimg.sharp
 
-pub fn head_jpeg(d: [u8]) -> Head fails { Fault } {
+/// `gains` says whether a gain map counts; without it the file is any other JPEG.
+pub fn head_jpeg(d: [u8], gains: bool) -> Head fails { Fault } {
     let h = Head.new(.Jpeg)
     h.xres = 72.0 / 25.4
     h.yres = 72.0 / 25.4
     let parts: Vec<(u64, u64, u64)> = []
     let seen = false
+    let index: (u64, u64) = (0, 0)
     let at: u64 = 2
     while at + 4 <= d.len() {
         if d[at] != 0xff {
@@ -48,6 +50,8 @@ pub fn head_jpeg(d: [u8]) -> Head fails { Fault } {
             if from < end && d[from] == 0 { h.xmp = copy_bytes(d[from + 1..end]) }
         } else if m == 0xe2 && holds(d, p, "ICC_PROFILE") && n > 14 {
             parts.push((d[p + 12].to_u64(), p + 14, end))
+        } else if m == 0xe2 && holds(d, p, "MPF\0") {
+            index = (p + 4, end)
         } else if m == 0xed && holds(d, p, "Photo") && h.iptc.len() == 0 {
             h.iptc = copy_bytes(d[p..end])
         }
@@ -77,6 +81,17 @@ pub fn head_jpeg(d: [u8]) -> Head fails { Fault } {
     if h.bands == 4 {
         h.space = .Cmyk
         h.cmyk = true
+    }
+    if gains && index.0 > 0 && h.bands == 3 && find_gain(d, index.0, index.1) is .Some((from, n)) {
+        h.gain_at = from
+        h.gain_len = n
+        // libvips reads such files another way, one that passes on less.
+        h.xres = 1.0
+        h.yres = 1.0
+        h.unit = ""
+        h.chroma = ""
+        h.interlaced = false
+        h.xmp = []
     }
     h
 }

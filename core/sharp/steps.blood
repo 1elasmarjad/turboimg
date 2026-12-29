@@ -2,10 +2,11 @@
 namespace turboimg.sharp
 
 /// From the affine transform to sharpening. The picture may be premultiplied throughout.
-pub fn filters(move j: Job, o: Opts, soft: f64, kernel: Option<Opts>, sharp: f64) -> Job needs { std.tasks.Tasks } fails { Fault } {
+pub fn filters(move j: Job, o: Opts, soft: f64, kernel: Option<Opts>, sharp: f64) -> Job needs { std.tasks.Tasks, turboimg.sharp.Inks } fails { Fault } {
     let m = o.nums("affineMatrix")
     if m.len() == 4 {
         one_page(j.pages, "Affine")?
+        no_gain(j.gain.on, "Affine")?
         let (im, ink) = with_ink(move j.im, ink_of(o, "affineBackground").view_of(), j.premultiplied)
         let how = Affine {
             a: m[0],
@@ -37,6 +38,7 @@ pub fn filters(move j: Job, o: Opts, soft: f64, kernel: Option<Opts>, sharp: f64
             ink = move bg
         }
         j.im = embed_pages(j.im, left, up, w, h, how, ink.view_of(), j.pages, page)
+        if j.gain.on { j.gain = (move j.gain).grow(left, up, w, h, how)? }
         j.page_h = h
     }
     let size = o.int("medianSize", 0)
@@ -47,9 +49,13 @@ pub fn filters(move j: Job, o: Opts, soft: f64, kernel: Option<Opts>, sharp: f64
     if grow > 0 { j.im = morph(move j.im, grow.to_u64(), false) }
     let shrink = o.int("erodeWidth", 0)
     if shrink > 0 { j.im = morph(move j.im, shrink.to_u64(), true) }
-    if soft != 0.0 { j.im = blur(move j.im, soft, o.text("precision", "integer"), o.num("minAmpl", 0.2)) }
+    if soft != 0.0 {
+        j.im = blur(move j.im, soft, o.text("precision", "integer"), o.num("minAmpl", 0.2))
+        if j.gain.on { j.gain.im = blur(move j.gain.im, soft, o.text("precision", "integer"), o.num("minAmpl", 0.2)) }
+    }
     if o.on("unflatten", false) { j.im = unflatten(move j.im) }
     if kernel is .Some(k) {
+        no_gain(j.gain.on, "Convolve")?
         let v = k.nums("kernel")
         let mw = k.int("width", 3).to_u64()
         let mh = k.int("height", 3).to_u64()
@@ -57,12 +63,16 @@ pub fn filters(move j: Job, o: Opts, soft: f64, kernel: Option<Opts>, sharp: f64
         j.im = convolve(cast(move j.im, .F32), Mask { w: mw, h: mh, v: move v, scale: k.num("scale", 1.0), offset: k.num("offset", 0.0) })
     }
     let mix = o.nums("recombMatrix")
+    if mix.len() > 0 { no_gain(j.gain.on, "Recomb")? }
     if mix.len() > 0 { j.im = recomb(move j.im, mix.view_of()) }
     let bright = o.num("brightness", 1.0)
     let vivid = o.num("saturation", 1.0)
     let spin = o.num("hue", 0.0)
     let light = o.num("lightness", 0.0)
-    if bright != 1.0 || vivid != 1.0 || spin != 0.0 || light != 0.0 { j.im = modulate(move j.im, bright, vivid, spin, light) }
+    if bright != 1.0 || vivid != 1.0 || spin != 0.0 || light != 0.0 {
+        no_gain(j.gain.on, "Modulate")?
+        j.im = modulate(move j.im, bright, vivid, spin, light)
+    }
     if sharp != 0.0 {
         j.im = sharpen(move j.im, SharpenArgs {
             sigma: sharp,
@@ -77,13 +87,13 @@ pub fn filters(move j: Job, o: Opts, soft: f64, kernel: Option<Opts>, sharp: f64
 }
 
 /// Convert only when the space changes: fractions and values out of range must reach the blend.
-priv fn settle_in(move im: Img, space: Space) -> Img needs { std.tasks.Tasks } {
+priv fn settle_in(move im: Img, space: Space) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } {
     if im.space == space { return im }
     convert(move im, space)
 }
 
 /// Composite the overlays on to the picture.
-pub fn lay(move im: Img, layers: Vec<Opts>, o: Opts, main: [u8], aux: [u8], table: [u64]) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } fails { Fault } {
+pub fn lay(move im: Img, layers: Vec<Opts>, o: Opts, main: [u8], aux: [u8], table: [u64]) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks, turboimg.jpeg.Inner } fails { Fault } {
     let space = Space.parse(o.text("colourspacePipeline", "last")) ?? .Srgb
     let list: Vec<Layer> = []
     let w = im.w.to_i64()
@@ -131,16 +141,19 @@ pub fn lay(move im: Img, layers: Vec<Opts>, o: Opts, main: [u8], aux: [u8], tabl
 }
 
 /// Tone and band work after compositing, and the move to the output colour space.
-pub fn finish(move j: Job, o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } fails { Fault } {
+pub fn finish(move j: Job, o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks, turboimg.jpeg.Inner } fails { Fault } {
     let lift = o.num("gammaOut", 0.0)
     if lift >= 1.0 && lift <= 3.0 { j.im = gamma(move j.im, lift) }
     let a = o.nums("linearA")
     if a.len() > 0 { j.im = linear_step(move j.im, a.view_of(), o.nums("linearB").view_of())? }
+    if o.on("normalise", false) { no_gain(j.gain.on, "Normalise")? }
     if o.on("normalise", false) { j.im = normalise(move j.im, o.int("normaliseLower", 1), o.int("normaliseUpper", 99)) }
     let cw = o.int("claheWidth", 0)
     let ch = o.int("claheHeight", 0)
+    if cw != 0 && ch != 0 { no_gain(j.gain.on, "Clahe")? }
     if cw != 0 && ch != 0 { j.im = clahe(move j.im, cw.to_u64(), ch.to_u64(), o.int("claheMaxSlope", 3).to_u64())? }
     if o.child("boolean") is .Some(input) {
+        no_gain(j.gain.on, "Boolean")?
         let (b, _) = extra_input(input, main, aux, table)?
         j.im = boolean(move j.im, to_space(move b, o), BoolOp.parse(o.text("booleanOp", "and")))?
     }
@@ -155,9 +168,10 @@ pub fn finish(move j: Job, o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job 
     j = leave_pcs(move j, want.view_of(), space.is16())
     if j.im.space.is16() { j.im = cast(move j.im, .U16) }
     if j.in_p3 && !space.is16() && o.text("withIccProfile", "").len() == 0 { j = from_p3(move j) }
-    if j.im.space != space { j.im = convert(move j.im, space) }
+    if j.im.space != space { j.im = convert_from(move j.im, space, j.icc_now.view_of()) }
     let pick = o.int("extractChannel", -1)
     if pick > -1 {
+        no_gain(j.gain.on, "Extract channel")?
         let n = j.im.bands.to_i64()
         if pick >= n {
             if pick == 3 && j.im.has_alpha() {
@@ -169,8 +183,11 @@ pub fn finish(move j: Job, o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job 
         let grey: Space = if j.im.space.is16() { .Grey16 } else { .Bw }
         j.im = take_bands(j.im, pick.to_u64(), 1, grey)
     }
-    j = to_profile(move j, o, move want)
-    if o.on("negate", false) { j.im = negate(move j.im, o.on("negateAlpha", true)) }
+    if !j.in_pcs { j = to_profile(move j, o, move want) }
+    if o.on("negate", false) {
+        j.im = negate(move j.im, o.on("negateAlpha", true))
+        if j.gain.on { j.gain.im = negate(move j.gain.im, false) }
+    }
     j
 }
 
@@ -180,7 +197,7 @@ priv fn slack(room: u64, side: str) -> u64 {
 }
 
 /// Lay several inputs out in a grid. Returns the sheet and how many pages it holds.
-pub fn join_inputs(list: Vec<Opts>, how: Opts, o: Opts, main: [u8], aux: [u8], table: [u64]) -> (Img, u64) needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } fails { Fault } {
+pub fn join_inputs(list: Vec<Opts>, how: Opts, o: Opts, main: [u8], aux: [u8], table: [u64]) -> (Img, u64) needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks, turboimg.jpeg.Inner } fails { Fault } {
     let parts: Vec<Img> = []
     let clear = false
     for one in list {

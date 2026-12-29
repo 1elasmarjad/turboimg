@@ -42,6 +42,14 @@ static int four_ints(PyObject *t, int64_t *v) {
     return 1;
 }
 
+static PyObject *call_all(PyObject *f, PyObject *const *args, Py_ssize_t n) {
+    PyObject *all = PyTuple_New(n), *r = NULL;
+    for (Py_ssize_t i = 0; all && i < n; i++) PyTuple_SetItem(all, i, keep(args[i]));
+    if (all) r = PyObject_CallObject(f, all);
+    drop(&all);
+    return r;
+}
+
 /* fill(mode, size, color) */
 static PyObject *fill_image(PyObject *self, PyObject *const *args, Py_ssize_t n) {
     long long w, h;
@@ -55,11 +63,7 @@ static PyObject *fill_image(PyObject *self, PyObject *const *args, Py_ssize_t n)
         if (new) set_rows(((Core *)new)->buf->ptr, ((Core *)new)->linesize, w, h, m->pixelsize, ink);
         return new;
     }
-    PyObject *all = PyTuple_New(n), *r = NULL;
-    for (Py_ssize_t i = 0; all && i < n; i++) PyTuple_SetItem(all, i, keep(args[i]));
-    if (all) r = PyObject_CallObject(slow_fill, all);
-    drop(&all);
-    return r;
+    return call_all(slow_fill, args, n);
 }
 
 static PyObject *core_crop(PyObject *self, PyObject *const *args, Py_ssize_t n) {

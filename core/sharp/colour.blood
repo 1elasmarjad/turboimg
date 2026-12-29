@@ -23,12 +23,15 @@ pub struct Gamma {
     pub cmc: Vec<f32>,
 }
 
+/// A 32-bit power rounded right, as C libraries do it and the 32-bit `pow` here does not always.
+pub fn near_pow(x: f32, y: f32) -> f32 { x.to_f64().pow(y.to_f64()).to_f32() }
+
 priv fn encode_gamma(f: f32) -> f32 {
-    if f <= 0.0031308 { 12.92 * f } else { 1.055 * f.pow(1.0 / 2.4) - 0.055 }
+    if f <= 0.0031308 { 12.92 * f } else { 1.055 * near_pow(f, 1.0 / 2.4) - 0.055 }
 }
 
-priv fn decode_gamma(f: f32) -> f32 {
-    if f <= 0.04045 { f / 12.92 } else { ((f + 0.055) / 1.055).pow(2.4) }
+pub fn decode_gamma(f: f32) -> f32 {
+    if f <= 0.04045 { f / 12.92 } else { near_pow((f + 0.055) / 1.055, 2.4) }
 }
 
 priv fn curve(n: u64, encode: bool) -> Vec<f32> {
@@ -80,8 +83,13 @@ pub fn Space.natural_fmt(s: Space) -> Fmt {
 }
 
 /// Convert to `to`. Bands past the colour ones follow along.
-pub fn convert(move im: Img, to: Space) -> Img needs { std.tasks.Tasks } {
-    let from: Space = if im.space == .Rgb { .Srgb } else { im.space }
+pub fn convert(move im: Img, to: Space) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } { convert_from(move im, to, []) }
+
+/// The same, for a picture that may be in ink with a profile of its own.
+pub fn convert_from(move im: Img, to: Space, own: [u8]) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } {
+    // Whole numbers can't be linear light, whatever the label says: libvips takes them for sRGB too.
+    let whole = im.space == .ScRgb && im.fmt != .F32
+    let from: Space = if im.space == .Rgb || whole { .Srgb } else { im.space }
     let fmt = to.natural_fmt()
     if from == to {
         im.space = to
@@ -91,6 +99,9 @@ pub fn convert(move im: Img, to: Space) -> Img needs { std.tasks.Tasks } {
     if im.bands < nc || from == .Multi || to == .Multi {
         im.space = to
         return im
+    }
+    if from == .Cmyk || to == .Cmyk {
+        if through_ink(im, to, own) is .Some(out) { return move out }
     }
     let extra = im.bands - nc
     let mc = to.colours()
@@ -144,40 +155,30 @@ priv fn convert_row(mut src: [f32], n: u64, from: Space, to: Space, g: Gamma, sc
     let nc = from.colours()
     let mc = to.colours()
     let w = src.len() / n
-    // 8 and 16 bit RGB differ by a shift, not by light.
-    let shift_up = (from == .Srgb || from == .Bw) && to == .Rgb16
-    let shift_down = (from == .Rgb16 || from == .Grey16) && to == .Srgb
-    let spread = (from == .Bw && to == .Srgb) || (from == .Grey16 && to == .Rgb16)
+    // RGB of 8 and of 16 bits and HSV turn into each other by shifts, not by way of light. A shift takes
+    // the alpha along; everywhere else that is scaled.
+    let plain = (from == .Srgb || from == .Bw || from == .Hsv || from == .Rgb16 || from == .Grey16)
+        && (to == .Srgb || to == .Rgb16 || to == .Hsv)
+    let up = plain && to == .Rgb16 && !from.is16()
+    let down = plain && to != .Rgb16 && from.is16()
     for x in 0..w {
         let s = x * n
         let d = x * m
-        for k in nc..n { dst[d + mc + k - nc] = src[s + k] * scale }
+        for k in nc..n {
+            let v = src[s + k]
+            dst[d + mc + k - nc] = if up { up16(v) } else if down { (v / 256.0).trunc() } else { v * scale }
+        }
         let p0 = src[s]
         let p1 = if nc > 1 { src[s + 1] } else { p0 }
         let p2 = if nc > 1 { src[s + 2] } else { p0 }
-        if spread {
-            dst[d] = p0
-            dst[d + 1] = p1
-            dst[d + 2] = p2
-            continue
-        }
-        if shift_up {
-            dst[d] = up16(p0)
-            dst[d + 1] = up16(p1)
-            dst[d + 2] = up16(p2)
-            continue
-        }
-        if shift_down {
-            dst[d] = (p0 / 256.0).trunc()
-            dst[d + 1] = (p1 / 256.0).trunc()
-            dst[d + 2] = (p2 / 256.0).trunc()
-            continue
-        }
-        if from == .Srgb && to == .Hsv {
-            let (a, b, c) = rgb_to_hsv(p0, p1, p2)
-            dst[d] = a
-            dst[d + 1] = b
-            dst[d + 2] = c
+        if plain {
+            let v = if from == .Hsv { hsv_to_rgb(p0, p1, p2) } else { (p0, p1, p2) }
+            if up { v = (up16(v.0), up16(v.1), up16(v.2)) }
+            if down { v = ((v.0 / 256.0).trunc(), (v.1 / 256.0).trunc(), (v.2 / 256.0).trunc()) }
+            if to == .Hsv { v = rgb_to_hsv(v.0, v.1, v.2) }
+            dst[d] = v.0
+            dst[d + 1] = v.1
+            dst[d + 2] = v.2
             continue
         }
         let p3 = if nc > 3 { src[s + 3] } else { 0.0 }
@@ -209,7 +210,7 @@ priv fn to_hub(from: Space, g: Gamma, p0: f32, p1: f32, p2: f32, p3: f32) -> (Hu
         },
         .ScRgb => (.Linear, p0, p1, p2),
         .Cmyk => {
-            // No ICC engine here, so ink is treated as a plain mask over white paper.
+            // No profile to go by, so ink is treated as a plain mask over white paper.
             let k = 1.0 - p3 / 255.0
             (.Linear, linear8(g, (255.0 - p0) * k), linear8(g, (255.0 - p1) * k), linear8(g, (255.0 - p2) * k))
         },
@@ -344,10 +345,14 @@ priv fn xyz_to_linear(xx: f32, yy: f32, zz: f32) -> (f32, f32, f32) {
     (3.240625 * x - 1.537208 * y - 0.498629 * z, -0.968931 * x + 1.875756 * y + 0.041518 * z, 0.055710 * x - 0.204021 * y + 1.056996 * z)
 }
 
+/// The cube root behind Lab. libvips reads it from a table of 100,000 steps and carries on in a straight
+/// line past the last one, so light brighter than white climbs far faster than a cube root would.
 @inline
 priv fn lab_curve(t: f32) -> f32 {
-    let v = std.num.max(t, 0.0)
-    if v < 0.008856 { 7.787 * v + 16.0 / 116.0 } else { v.cbrt() }
+    if t < 0.008856 { return 7.787 * t + 16.0 / 116.0 }
+    if t < 0.99999 { return t.cbrt() }
+    let step: f32 = 1.0 / 16777216.0
+    1.0 - 112.0 * step + (100000.0 * t - 99998.0) * (56.0 * step)
 }
 
 pub fn xyz_to_lab(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
@@ -391,8 +396,8 @@ priv fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
         if g < r { (g - b, 0.0f32) } else { (b - r, 85.0f32) }
     }
     let delta = top - low
-    let h = if delta == 0.0 { 0.0 } else { (42.5 * (diff / delta) + base).trunc() }
-    (h, (delta * 255.0 / top).trunc(), top)
+    let h = if delta == 0.0 { 0.0f64 } else { (42.5 * (diff / delta).to_f64() + base.to_f64()).trunc() }
+    (h.to_f32(), (delta.to_f64() * 255.0 / top.to_f64()).trunc().to_f32(), top)
 }
 
 priv fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
