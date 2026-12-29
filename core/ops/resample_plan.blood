@@ -1,73 +1,5 @@
-/// Filter weights for one axis, computed the way `precompute_coeffs` in Pillow's `Resample.c` does.
+/// Windows and weights for one axis, computed the way `precompute_coeffs` in Pillow's `Resample.c` does.
 namespace turboimg.geo
-
-/// The C library Pillow itself calls, so Lanczos and Hamming weights agree to the last bit.
-pub shareable extern service Libm {
-    fn sin(x: f64) -> f64 = "sin"
-    fn cos(x: f64) -> f64 = "cos"
-}
-
-pub const NEAREST: u32 = 0
-pub const LANCZOS: u32 = 1
-pub const BILINEAR: u32 = 2
-pub const BICUBIC: u32 = 3
-pub const BOX: u32 = 4
-pub const HAMMING: u32 = 5
-pub const MKS2013: u32 = 6
-pub const MKS2021: u32 = 7
-
-priv const PI: f64 = 3.14159265358979323846
-
-/// How far the filter reaches. Zero means there is no such filter.
-pub fn reach(filter: u32) -> f64 {
-    if filter == BOX { 0.5 }
-    else if filter == BILINEAR || filter == HAMMING { 1.0 }
-    else if filter == BICUBIC { 2.0 }
-    else if filter == LANCZOS { 3.0 }
-    else if filter == MKS2013 { 2.5 }
-    else if filter == MKS2021 { 4.5 }
-    else { 0.0 }
-}
-
-priv fn sinc(x: f64) -> f64 needs { Libm } {
-    if x == 0.0 { return 1.0 }
-    let a = x * PI
-    Libm.sin(a) / a
-}
-
-priv fn hamming(v: f64) -> f64 needs { Libm } {
-    let x = if v < 0.0 { -v } else { v }
-    if x == 0.0 { return 1.0 }
-    if x >= 1.0 { return 0.0 }
-    let a = x * PI
-    // The C constants are floats, widened.
-    Libm.sin(a) / a * (0.54f32.to_f64() + 0.46f32.to_f64() * Libm.cos(a))
-}
-
-priv fn weight(filter: u32, v: f64) -> f64 needs { Libm } {
-    if filter == BOX { return if v > -0.5 && v <= 0.5 { 1.0 } else { 0.0 } }
-    if filter == LANCZOS { return if v >= -3.0 && v < 3.0 { sinc(v) * sinc(v / 3.0) } else { 0.0 } }
-    if filter == HAMMING { return hamming(v) }
-    let x = if v < 0.0 { -v } else { v }
-    if filter == BILINEAR { return if x < 1.0 { 1.0 - x } else { 0.0 } }
-    if filter == BICUBIC {
-        if x < 1.0 { return ((-0.5 + 2.0) * x - (-0.5 + 3.0)) * x * x + 1.0 }
-        if x < 2.0 { return (((x - 5.0) * x + 8.0) * x - 4.0) * -0.5 }
-        return 0.0
-    }
-    if filter == MKS2013 {
-        if x < 0.5 { return 17.0 / 16.0 - 7.0 / 4.0 * (x * x) }
-        if x < 1.5 { return (1.0 - x) * (7.0 / 4.0 - x) }
-        if x < 2.5 { let d = x - 5.0 / 2.0; return -1.0 / 8.0 * (d * d) }
-        return 0.0
-    }
-    if x < 0.5 { return 577.0 / 576.0 - 239.0 / 144.0 * (x * x) }
-    if x < 1.5 { return 35.0 / 36.0 * (x - 1.0) * (x - 239.0 / 140.0) }
-    if x < 2.5 { return 1.0 / 6.0 * (x - 2.0) * (65.0 / 24.0 - x) }
-    if x < 3.5 { return 1.0 / 36.0 * (x - 3.0) * (x - 15.0 / 4.0) }
-    if x < 4.5 { let d = x - 9.0 / 2.0; return -1.0 / 288.0 * (d * d) }
-    0.0
-}
 
 /// The source window of every output position, and where its weights are. Positions with the same
 /// sub-pixel phase share weights.
@@ -126,25 +58,32 @@ priv fn gcd(a: u64, b: u64) -> u64 {
     x
 }
 
-/// Appends `row` in 1/2^22 units without the zeros at either end. Returns how many leading zeros it
-/// dropped, and whether every weight was clear of a rounding edge.
-priv fn push_fixed(mut out: Vec<i32>, row: [f64]) -> (u64, bool) {
-    let at = out.len()
-    let lead: u64 = 0
-    let last = at
-    let safe = true
-    for w in row {
-        let q = w * QUANTUM
-        let r = if q < 0.0 { q - 0.5 } else { q + 0.5 }
-        let k = r.to_i32()
-        let f = (r - k.to_f64()).abs()
-        if f < EDGE_MARGIN || f > 1.0 - EDGE_MARGIN { safe = false }
-        if k == 0 && out.len() == at { lead += 1; continue }
-        out.push(k)
-        if k != 0 { last = out.len() }
+/// Writes `row` to `out` in 1/2^22 units. `row` holds `n` weights and is padded with zeros to whole groups
+/// of four, so `out` needs room for those. Returns how many zeros it starts with, how many weights are
+/// left when those at both ends are dropped, and whether every weight was clear of a rounding edge.
+priv fn round_row(row: [f64], n: u64, mut out: [i32]) -> (u64, u64, bool) {
+    let groups = (n + 3) / 4
+    let close = std.simd.f64x4.splat(0.0)
+    for g in 0..groups {
+        let q = std.simd.f64x4.load_slice(row, g * 4) * std.simd.f64x4.splat(QUANTUM)
+        let r = q + std.simd.f64x4.select(q < std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(-0.5), std.simd.f64x4.splat(0.5))
+        let v = r.to_array()
+        let k = std.simd.f64x4.from_array([v[0].trunc(), v[1].trunc(), v[2].trunc(), v[3].trunc()])
+        // Halfway between two whole numbers is 0.5 away from an edge, right on one is 0.
+        close = std.simd.f64x4.max(close, std.simd.f64x4.abs(std.simd.f64x4.abs(r - k) - std.simd.f64x4.splat(0.5)))
+        // Adding 1.5 * 2^52 leaves the whole number in the low half of each lane.
+        let bytes = [0u8; 32]
+        (k + std.simd.f64x4.splat(6755399441055744.0)).store(mut bytes, 0)
+        let b = std.simd.i32x8.load(bytes, 0).to_array()
+        std.simd.i32x4.from_array([b[0], b[2], b[4], b[6]]).store_slice(mut out, g * 4)
     }
-    out.truncate(last)
-    (lead, safe)
+    let c = close.to_array()
+    let safe = std.f64.max(std.f64.max(c[0], c[1]), std.f64.max(c[2], c[3])) <= 0.5 - EDGE_MARGIN
+    let lead: u64 = 0
+    while lead < n && out[lead] == 0 { lead += 1 }
+    let end = n
+    while end > lead && out[end - 1] == 0 { end -= 1 }
+    (lead, end - lead, safe)
 }
 
 /// `fixed` picks byte weights. Otherwise the exact ones are kept, and only identical phases shared.
@@ -166,7 +105,8 @@ pub fn plan(in_len: u64, lo: f32, hi: f32, out_len: u64, filter: u32, fixed: boo
         real: Vec.with_capacity(if fixed { 0 } else { guess }), fixed: Vec.with_capacity(if fixed { guess } else { 0 }),
         widest: 0, head: 0, tail: out_len,
     }
-    let row: Vec<f64> = Vec.with_capacity(taps)
+    let row: Vec<f64> = Vec.filled(taps + 4, 0.0)
+    let scratch: Vec<i32> = Vec.filled(taps + 4, 0)
     let slot: u64 = 0
     for i in 0..out_len {
         let center = base + (i.to_f64() + 0.5) * scale
@@ -190,28 +130,35 @@ pub fn plan(in_len: u64, lo: f32, hi: f32, out_len: u64, filter: u32, fixed: boo
                 continue
             }
         }
-        row.clear()
-        let total: f64 = 0.0
-        for x in 0..n {
-            let w = weight(filter, ((x + first).to_f64() - center + 0.5) * inverse)
-            row.push(w)
-            total += w
-        }
-        if total != 0.0 {
-            for x in 0..n { row[x] = row[x] / total }
-        }
         let at = if fixed { a.fixed.len() } else { a.real.len() }
         let lead: u64 = 0
         let count = n
         let safe = false
-        if fixed {
-            let (l, s) = push_fixed(mut a.fixed, row.view_of())
-            count = a.fixed.len() - at
+        if fixed && filter == BOX {
+            // One weight for every tap. This filter jumps, so noise could flip a whole tap: never `safe`.
+            let (l, c) = box_inside(first, n, center, inverse)
+            let each = if c == 0 { 0 } else { (0.5 + QUANTUM / c.to_f64()).to_i32() }
+            for k in 0..c { a.fixed.push(each) }
+            count = if each == 0 { 0 } else { c }
             lead = if count == 0 { 0 } else { l }
-            // The box filter jumps, so noise could flip a whole tap.
-            safe = s && filter != BOX
+        } else if fixed {
+            let waves = filter == LANCZOS || filter == HAMMING
+            if waves { weigh_near(filter, first, n, center, inverse, mut row.view_of_mut()) }
+            else { weigh(filter, first, n, center, inverse, mut row.view_of_mut()) }
+            let (l, c, s) = round_row(row.view_of(), n, mut scratch.view_of_mut())
+            if waves && !s {
+                weigh(filter, first, n, center, inverse, mut row.view_of_mut())
+                let (l2, c2, _) = round_row(row.view_of(), n, mut scratch.view_of_mut())
+                l = l2
+                c = c2
+            }
+            for k in scratch.view_of()[l..l + c] { a.fixed.push(k) }
+            count = c
+            lead = if c == 0 { 0 } else { l }
+            safe = s
         } else {
-            for w in row { a.real.push(w) }
+            weigh(filter, first, n, center, inverse, mut row.view_of_mut())
+            for w in row.view_of()[0..n] { a.real.push(w) }
         }
         if share && !clipped {
             phases[slot] = Phase { used: true, tolerant: safe, delta: d, frac, taps: n, lead, count: count.to_u32(), at: at.to_u32() }

@@ -3,7 +3,9 @@ files written with every compression and the tags people set."""
 import glob
 import io
 import os
+import random
 import struct
+import sys
 
 import PIL.Image as RI
 import PIL.TiffImagePlugin as RT
@@ -161,3 +163,31 @@ def test_encode(mode, compression, monkeypatch):
             if want != got and compression == "tiff_adobe_deflate":  # the engine's deflate is its own
                 want, got = (outcome(RI, f, 0) for f in files)
             assert want == got, (size, options)
+
+
+def test_zstd_without_pythons_own(monkeypatch):
+    """What Pythons before 3.14 do: write with the engine, and have the real libtiff read it. Pillow's libtiff for
+    Windows has no Zstandard, so there only our own reader looks at the files."""
+    from turboimg._core import zstd
+
+    monkeypatch.setattr(zstd, "_own", None)
+    for size, mode in (((1, 1), "L"), ((200, 150), "RGB"), ((900, 700), "RGB"), ((301, 200), "I;16")):
+        rng = random.Random(size[0])
+        n = size[0] * size[1] * {"L": 1, "RGB": 3, "I;16": 2}[mode]
+        data = bytes(rng.randrange(256) if i % 97 < 20 else i // 50 % 256 for i in range(n))
+        out = io.BytesIO()
+        OI.frombytes(mode, size, data).save(out, "TIFF", compression="zstd")
+        assert OI.open(io.BytesIO(out.getvalue())).tobytes() == data
+        if sys.platform == "win32":
+            continue
+        assert RI.open(io.BytesIO(out.getvalue())).tobytes() == data
+        theirs = io.BytesIO()
+        RI.frombytes(mode, size, data).save(theirs, "TIFF", compression="zstd")
+        assert OI.open(io.BytesIO(theirs.getvalue())).tobytes() == data
+    damaged = bytearray(out.getvalue())
+    for i in range(8, len(damaged), 997):
+        damaged[i] ^= 0x55
+    try:
+        OI.open(io.BytesIO(bytes(damaged))).load()
+    except (OSError, SyntaxError):
+        pass

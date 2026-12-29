@@ -154,10 +154,7 @@ def undo_foreign(d, view, offsets, counts, row, planes):
         def undo(raw, want):
             return lzma.LZMADecompressor().decompress(raw, want)
     elif d.compression == 50000:
-        from compression import zstd
-
-        def undo(raw, want):
-            return zstd.ZstdDecompressor().decompress(raw, want)
+        from .zstd import decompress as undo
     else:
         if d.compression == 50001:  # Pillow's libtiff has no WebP either, and says so here
             os.write(2, b"tempfile.tif: WEBP compression support is not configured.\n")

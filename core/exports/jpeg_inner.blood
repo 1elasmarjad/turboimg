@@ -1,0 +1,59 @@
+/// Entry points the JPEG codec calls itself, see `flow.blood` in `core/codecs/jpeg` and `jpeg_encode`. Nothing
+/// else should.
+///
+/// Its threads write to separate stretches of buffers that others are reading elsewhere. Each stretch
+/// arrives here as a slice of its own, so inside these functions the usual rules hold.
+namespace turboimg
+
+/// The address of a buffer.
+@export("ti_jpeg_inner_spot")
+pub fn ti_jpeg_inner_spot(at: u64) -> u64 { at }
+
+@export("ti_jpeg_inner_copy")
+pub fn ti_jpeg_inner_copy(src: [u8], mut dst: [u8]) -> i32 {
+    if src.len() != dst.len() { return turboimg.BAD_ARG }
+    std.slice.copy_bytes(mut dst, src)
+    turboimg.OK
+}
+
+@export("ti_jpeg_inner_part")
+pub fn ti_jpeg_inner_part(src: [u8], a: u64, b: u64, end: u64, t: turboimg.jpeg.FastTables, lay: turboimg.jpeg.Layout, bit: u64, pred: [i32], known: u32,
+    r: turboimg.jpeg.Regions, mut out: [u32]) -> i32 {
+    if pred.len() < 4 || a > b || b > end || end > src.len() { return turboimg.BAD_ARG }
+    turboimg.jpeg.decode_part(src, a, b, end, t, lay, bit, [pred[0], pred[1], pred[2], pred[3]], known != 0, r, mut out)
+    turboimg.OK
+}
+
+@export("ti_jpeg_inner_segments")
+pub fn ti_jpeg_inner_segments(src: [u8], from: u64, end: u64, marks: [u32], s0: u64, s1: u64, t: turboimg.jpeg.FastTables, lay: turboimg.jpeg.Layout,
+    every: u64, mcus: u64, r: turboimg.jpeg.Regions, mut out: [u32]) -> i32 {
+    turboimg.jpeg.decode_segments(src, from, end, marks, s0, s1, t, lay, every, mcus, r, mut out)
+    turboimg.OK
+}
+
+@export("ti_jpeg_inner_join")
+pub fn ti_jpeg_inner_join(src: [u8], cut: u64, end: u64, t: turboimg.jpeg.FastTables, lay: turboimg.jpeg.Layout, r: turboimg.jpeg.Regions,
+    mut mine: [u32], next: [u32]) -> i32 {
+    turboimg.jpeg.join_parts(src, cut, end, t, lay, r, mut mine, next)
+    turboimg.OK
+}
+
+@export("ti_jpeg_inner_emit")
+pub fn ti_jpeg_inner_emit(p: turboimg.jpeg.Plan, mut planes: [u8], mut rows: [u8], row: u64, mut sums: [i16], solid: [u8], from: u64, to: u64, stride: u64,
+    mut dst: [u8]) -> i32 {
+    provide { turboimg.asm.Kernels } { turboimg.jpeg.emit_rows(p, mut planes, mut rows, row, mut sums, solid, from, to, from, stride, mut dst) }
+    turboimg.OK
+}
+
+@export("ti_jpeg_inner_strip")
+pub fn ti_jpeg_inner_strip(src: [u8], f: turboimg.jpeg_encode.Frame, r0: u64, r1: u64, every: u64, t: turboimg.jpeg_encode.Codes, pieces: u64,
+    mut b: turboimg.jpeg_encode.Bench, mut out: [u64]) -> i32 {
+    provide { turboimg.asm.Kernels } { turboimg.jpeg_encode.write_strip(src, f, r0, r1, every, t, pieces, mut b, mut out) }
+    if out[1] == 0 { turboimg.OK } else { turboimg.TOO_SMALL }
+}
+
+@export("ti_jpeg_inner_append")
+pub fn ti_jpeg_inner_append(bits: [u64], padded: u32, mut end: [u64], mut out: [u8]) -> i32 {
+    if end.len() < 4 { return turboimg.BAD_ARG }
+    if turboimg.jpeg_encode.append_strip(bits, padded != 0, mut end, mut out) { turboimg.OK } else { turboimg.TOO_SMALL }
+}

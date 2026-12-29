@@ -1,6 +1,6 @@
 /// Sorting networks for 3x3 and 5x5 windows whose columns are already sorted, made by merging the columns.
-/// Generated, then checked on every input of zeros and ones. `v[i * size + j]` is the `i`-th value of
-/// column `j`.
+/// Made by `tools/nets/sort_nets.py`, which checks them on every input of zeros and ones. `v[i * size + j]` is the
+/// `i`-th value of column `j`.
 namespace turboimg.ops
 
 @inline(always)

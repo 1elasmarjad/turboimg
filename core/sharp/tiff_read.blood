@@ -402,7 +402,7 @@ priv fn half_to_f32(v: u64) -> f32 {
 }
 
 /// The pixels of one page.
-pub fn tiff_pixels(d: [u8], p: TiffPage, care: Care) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
+pub fn tiff_pixels(d: [u8], p: TiffPage, care: Care) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } fails { Fault } {
     let (fmt, bands, space) = p.shape()
     if p.w * p.h * bands > 1_500_000_000 { fail Fault { msg: "tiff2vips: image too large" } }
     if p.coding == 7 { return tiff_jpeg(d, p, care)? }
@@ -493,7 +493,7 @@ priv fn tiff_palette(p: TiffPage, raw: [f32], bands: u64, space: Space) -> Img {
 }
 
 /// Strips or tiles that are each a small JPEG sharing one set of tables.
-priv fn tiff_jpeg(d: [u8], p: TiffPage, care: Care) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
+priv fn tiff_jpeg(d: [u8], p: TiffPage, care: Care) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } fails { Fault } {
     let across = (p.w + p.bw - 1) / p.bw
     let down = (p.h + p.bh - 1) / p.bh
     let bands: u64 = if p.samples == 1 || p.samples == 4 { p.samples } else { 3 }

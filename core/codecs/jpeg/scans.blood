@@ -48,7 +48,7 @@ fn data_end(src: [u8], from: u64, mut restarts: u64) -> u64 {
 /// finished to the last bit, or strays from the order of scans that every encoder uses: the careful decoder
 /// knows what libjpeg makes of those.
 pub fn list_scans(src: [u8], mut h: Header, mut jobs: Vec<ScanJob>) -> bool {
-    if !h.progressive || h.n > 4 { return false }
+    if !h.progressive || h.arith || h.n > 4 { return false }
     loop {
         let known = [[0i32; 64]; 4]
         for i in 0..h.n { known[i] = h.comps[i].bits }

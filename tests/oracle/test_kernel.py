@@ -73,6 +73,24 @@ def test_strange_weights(bad):
             check(mode, (40, 9), "filter", (3, 3), 1, bad, [1.0] * 9, seed=1)
 
 
+@pytest.mark.parametrize("n", (3, 5))
+@pytest.mark.parametrize("divisor", (2, 3, 6, 7, 9, 10, 12, 25, 35, 49, 98, 100, 255, 1000, 4095, 4096))
+def test_whole_ratios(n, divisor):
+    """Whole weights over a whole divisor. Even divisors give ties, which `f32` errors decide in Pillow."""
+    rng = random.Random(divisor * n)
+    room = 32767 // 255
+    for i in range(24):
+        k = [0] * (n * n)
+        for _ in range(rng.choice((4, room // 2, room))):
+            k[rng.randrange(n * n)] += rng.choice((1, 1, 1, -1))
+        if i % 3 == 0:  # equal rows that are mirror images, as in a blur
+            k = [k[min(j, n - 1 - j)] // n for j in range(n)] * n
+        offset = rng.choice((0, 0, 1, -1, 3, 32767 // divisor // 2))
+        size = rng.choice((n + 7, 31, 32, 33, 35, 36, 40, 67, 130, 513, 530)), rng.randint(n, 20)
+        for mode in ("L", "RGB", "LA", "CMYK"):
+            check(mode, size, "filter", (n, n), divisor, offset, k, seed=i)
+
+
 def test_threaded_sizes():
     for mode in ("L", "RGB", "RGBA", "I;16", "I"):
         for name in ("SHARPEN", "SMOOTH_MORE", "BLUR", "DETAIL"):
