@@ -53,9 +53,9 @@ pub fn calm_after(o: Opts, input: Opts) -> bool {
 }
 
 /// Shrink a loose picture into another one. `None` if this resize is of another kind.
-pub fn shrink_loose(im: Img, hs: f64, vs: f64, kernel: Kernel) -> Option<Img> needs { std.tasks.Tasks } {
+pub fn shrink_loose(im: Img, hs: f64, vs: f64, kernel: Kernel) -> Option<Img> needs { std.tasks.Tasks, turboimg.geo.Vnni } {
     if kernel == .Nearest || hs < 1.0 || vs < 1.0 { return .None }
     let ax = Axis.plan(im.w, std.num.min(hs, im.w.to_f64()), kernel, im.w)
     let ay = Axis.plan(im.h, std.num.min(vs, im.h.to_f64()), kernel, VIPS_ROWS)
-    .Some(shrink(im, ax, ay))
+    .Some(shrink(im, move ax, move ay))
 }

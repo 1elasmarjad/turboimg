@@ -99,7 +99,7 @@ pub fn extra_input(o: Opts, main: [u8], aux: [u8], table: [u64]) -> (Img, Head) 
 }
 
 /// Everything up to the output colour space.
-pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Job needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks } fails { Fault } {
+pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Job needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks, turboimg.geo.Vnni } fails { Fault } {
     let began = std.perf.now_ns()
     let input = o.child("input") ?? Opts { d: [] }
     let joined = o.children("join")
@@ -351,7 +351,7 @@ pub fn cut(move j: Job, x: i64, y: i64, w: i64, h: i64) -> Job needs { std.tasks
 }
 
 /// Crop or pad to the size asked for, now that the picture is at its final scale.
-pub fn fit_canvas(move j: Job, o: Opts, fit: Fit, page_h: u64, shrink: f64) -> Job needs { std.tasks.Tasks, turboimg.sharp.Inks } fails { Fault } {
+pub fn fit_canvas(move j: Job, o: Opts, fit: Fit, page_h: u64, shrink: f64) -> Job needs { std.tasks.Tasks, turboimg.sharp.Inks, turboimg.geo.Vnni } fails { Fault } {
     j.page_h = page_h
     let w = j.im.w.to_i64()
     let h = page_h.to_i64()

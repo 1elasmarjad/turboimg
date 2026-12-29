@@ -298,7 +298,7 @@ priv fn map_row_f32(src: [f32], sw: u64, bands: u64, b: Back, how: Interp, off: 
 
 /// Resize as `vips_resize` does, shrinking with `kernel` and enlarging with the matching interpolator.
 /// Alpha must already be multiplied in.
-pub fn resize(move im: Img, hscale: f64, vscale: f64, kernel: Kernel) -> Img needs { std.tasks.Tasks } fails { Fault } {
+pub fn resize(move im: Img, hscale: f64, vscale: f64, kernel: Kernel) -> Img needs { std.tasks.Tasks, turboimg.geo.Vnni } fails { Fault } {
     let hs = hscale
     let vs = vscale
     if kernel == .Nearest {
@@ -315,7 +315,7 @@ pub fn resize(move im: Img, hscale: f64, vscale: f64, kernel: Kernel) -> Img nee
     if hs < 1.0 || vs < 1.0 {
         let ax = Axis.plan(im.w, std.num.max(1.0, 1.0 / hs), kernel, im.w)
         let ay = Axis.plan(im.h, std.num.max(1.0, 1.0 / vs), kernel, VIPS_ROWS)
-        im = shrink(im, ax, ay)
+        im = shrink(im, move ax, move ay)
     }
     if hs <= 1.0 && vs <= 1.0 { return im }
     let sx = std.num.max(hs, 1.0)

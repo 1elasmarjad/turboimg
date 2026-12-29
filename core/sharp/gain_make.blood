@@ -24,7 +24,7 @@ pub fn save_kept_gain(move im: Img, move g: Gain, o: Opts, keep: Keep, mut room:
 
 /// Give each pixel the brightness its gain map promises: linear light in which 1 is plain white and more
 /// is brighter. The map is used up.
-pub fn spend_gain(move j: Job) -> Job needs { std.tasks.Tasks } fails { Fault } {
+pub fn spend_gain(move j: Job) -> Job needs { std.tasks.Tasks, turboimg.geo.Vnni } fails { Fault } {
     let w = j.im.w
     let h = j.im.h
     let across = w.to_f64() / j.gain.im.w.to_f64()

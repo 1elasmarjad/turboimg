@@ -18,7 +18,7 @@ pub fn pack_rgb(src: [u8], pw: u64, w: u64, h: u64) -> Vec<u8> needs { std.tasks
 }
 
 @overflow(wrap)
-priv fn pack_rgb_row(src: [u8], mut dst: [u8]) {
+pub fn pack_rgb_row(src: [u8], mut dst: [u8]) {
     let w = dst.len() / 3
     let pick = std.simd.u8x16.from_array([0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 255, 255, 255, 255])
     let x: u64 = 0

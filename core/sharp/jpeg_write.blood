@@ -66,18 +66,23 @@ pub fn write_jpeg(im: Img, how: JpegHow, keep: Keep, mut room: Room) -> Vec<u8> 
 priv fn widen_rgb(src: [u8], mut out: [u8], w: u64, h: u64) needs { std.tasks.Tasks } {
     let step = turboimg.par.chunk_bytes(w * 4, h, 1, std.tasks.Tasks.width())
     std.tasks.par_for_chunks_mut(mut out, step) { i, mut band =>
-        let n = band.len() / 4
-        let s = src[i * step / 4 * 3..][0..n * 3]
-        let pick = std.simd.u8x16.from_array([0, 1, 2, 255, 3, 4, 5, 255, 6, 7, 8, 255, 9, 10, 11, 255])
-        let x: u64 = 0
-        while x + 6 <= n {
-            std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(s, x * 3), pick), mut band, x * 4)
-            x += 4
-        }
-        while x < n {
-            for k in 0..3 { band[x * 4 + k] = s[x * 3 + k] }
-            x += 1
-        }
+        widen_rgb_row(src[i * step / 4 * 3..][0..band.len() / 4 * 3], mut band)
+    }
+}
+
+/// The fourth byte comes out as zero.
+@overflow(wrap)
+pub fn widen_rgb_row(s: [u8], mut out: [u8]) {
+    let n = std.num.min(s.len() / 3, out.len() / 4)
+    let pick = std.simd.u8x16.from_array([0, 1, 2, 255, 3, 4, 5, 255, 6, 7, 8, 255, 9, 10, 11, 255])
+    let x: u64 = 0
+    while x + 6 <= n {
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(s, x * 3), pick), mut out, x * 4)
+        x += 4
+    }
+    while x < n {
+        for k in 0..3 { out[x * 4 + k] = s[x * 3 + k] }
+        x += 1
     }
 }
 

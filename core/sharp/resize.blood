@@ -5,22 +5,22 @@
 namespace turboimg.sharp
 
 /// Shrink to `ax.to` by `ay.to`. A loose picture stays loose.
-pub fn shrink(im: Img, ax: Axis, ay: Axis) -> Img needs { std.tasks.Tasks } {
+pub fn shrink(im: Img, move ax: Axis, move ay: Axis) -> Img needs { std.tasks.Tasks, turboimg.geo.Vnni } {
     let bands = if im.loose > 0 { 4 } else { im.bands }
     let out_n = ax.to * ay.to * bands
     let cost = (ax.box + ax.points + 1) * 2 + (im.w / ax.to + 1) * (ay.points + ay.box)
     let step = turboimg.par.chunk_bytes(ax.to * bands, ay.to, cost, std.tasks.Tasks.width())
     if im.is8() {
-        let table = if bands == 3 || bands == 4 { quad_table(ax) } else { [] }
-        let quads = table.view_of()
+        let plan = plan8(move ax, move ay, bands)
         let src = im.b.view_of()
         let stride = if im.loose > 0 { im.loose } else { im.w * bands }
         let out: Vec<u8> = Vec.filled(out_n, 0)
+        let (tw, th) = (plan.ax.to, plan.ay.to)
         std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
-            strip_u8(src, stride, bands, ax, ay, quads, i * step / (ax.to * bands), mut band)
+            strip_u8(src, stride, plan, i * step / (tw * bands), mut band)
         }
-        let small = Img.of_u8(ax.to, ay.to, im.bands, im.space, move out)
-        if im.loose > 0 { small.loose = ax.to * 4 }
+        let small = Img.of_u8(tw, th, im.bands, im.space, move out)
+        if im.loose > 0 { small.loose = tw * 4 }
         return small
     }
     let src = im.f.view_of()
@@ -78,50 +78,126 @@ priv fn quad_table(ax: Axis) -> Vec<i16> {
     out
 }
 
-priv fn strip_u8(src: [u8], stride: u64, bands: u64, ax: Axis, ay: Axis, quads: [i16], first: u64, mut out: [u8]) {
-    let row_in = ax.from * bands
-    let row_out = ax.to * bands
+/// The weights as Pillow's side of the engine keeps them, so that its AVX-VNNI loops can do the sums. It
+/// counts in 1/2^22 where libvips has 1/2^12; both round halves up, so the bytes come out the same.
+/// Column windows start `shift` pixels further on, which makes room for taps that hang off the left end.
+priv fn as_digits(ax: Axis, shift: u64, len: u64, block: u64, inside: bool) -> turboimg.geo.Digits needs { turboimg.geo.Vnni } {
+    let n = ax.points
+    let a = turboimg.geo.Axis { start: [], count: [], at: [], real: [], fixed: [], widest: n.to_u32(), head: 0, tail: ax.to }
+    for i in 0..ax.to {
+        a.start.push(if inside { (ax.start[i].to_i64() + shift.to_i64()).to_u32() } else { 0 })
+        a.count.push(n.to_u32())
+        a.at.push((ax.phase[i].to_u64() * n).to_u32())
+    }
+    for w in ax.fixed { a.fixed.push(w.to_i32() << 10) }
+    turboimg.geo.digits(a, len, block, inside)
+}
+
+/// What every strip of an 8-bit resize shares.
+priv struct Plan8 {
+    ax: Axis,
+    ay: Axis,
+    /// Samples a pixel in the source, and in the rows the columns are summed from: colour is widened to
+    /// four there, which the fast loops want.
+    bands: u64,
+    px: u64,
+    /// The weights for the fast loops, where they can be used.
+    cols: turboimg.geo.Digits,
+    lines: turboimg.geo.Digits,
+    /// The column weights of colour for CPUs without those loops.
+    quads: Vec<i16>,
+}
+
+priv fn plan8(move ax: Axis, move ay: Axis, bands: u64) -> Plan8 needs { turboimg.geo.Vnni } {
+    let none = turboimg.geo.no_digits()
+    let lines = if ay.points > 0 && ax.from * bands >= 32 { as_digits(ay, 0, 0, 4, false) } else { turboimg.geo.no_digits() }
+    if ax.points == 0 || bands == 2 || bands > 4 { return Plan8 { ax, ay, bands, px: bands, cols: move none, lines: move lines, quads: [] } }
+    let cols = if ax.to < 8 { turboimg.geo.no_digits() } else { as_digits(ax, ax.points, ax.mid + ax.points * 2, if bands == 1 { 16 } else { 4 }, true) }
+    let px: u64 = if bands == 3 && cols.usable { 4 } else { bands }
+    let quads = if bands >= 3 && !cols.usable { quad_table(ax) } else { [] }
+    Plan8 { ax, ay, bands, px, cols: move cols, lines: move lines, quads: move quads }
+}
+
+/// One output row's sum over source rows, not yet shrunk sideways.
+priv fn sum_line(base: [u8], step: u64, base_row: u64, p: Plan8, oy: u64, mut offs: [u64], mut tall: [u8]) needs { turboimg.geo.Vnni } {
+    if p.ay.points == 0 {
+        std.slice.copy_bytes(mut tall, base[(oy - base_row) * step..(oy - base_row) * step + tall.len()])
+        return
+    }
+    let k: u64 = 0
+    while k < offs.len() {
+        // The fast loop may have a few more taps, whose weights are zero.
+        let tap = std.num.min(k, p.ay.points - 1)
+        let line = std.num.clamp(p.ay.start[oy].to_i64() + tap.to_i64(), 0, (p.ay.mid - 1).to_i64()).to_u64()
+        offs[k] = (line - base_row) * step
+        k += 1
+    }
+    if p.lines.usable { turboimg.geo.blend_vnni(base, offs, p.lines, oy, 0xffff_ffff, mut tall); return }
+    let at = p.ay.phase[oy].to_u64() * p.ay.points
+    sum_rows(base, offs, p.ay.fixed[at..at + p.ay.points], mut tall)
+}
+
+priv fn strip_u8(src: [u8], stride: u64, p: Plan8, first: u64, mut out: [u8]) needs { turboimg.geo.Vnni } {
+    let (bands, px) = (p.bands, p.px)
+    let row_in = p.ax.from * bands
+    let row_out = p.ax.to * bands
     let rows = out.len() / row_out
-    let (lo, hi) = ay.span(first, first + rows)
+    let (lo, hi) = p.ay.span(first, first + rows)
     let boxed: Vec<u8> = []
-    if ay.box > 1 {
+    if p.ay.box > 1 {
         boxed = Vec.filled((hi - lo) * row_in, 0)
         let sums: Vec<u32> = Vec.filled(row_in, 0)
         for y in lo..hi {
-            box_rows(src, stride, y * ay.box, ay.box, ay.from, mut sums[..], mut boxed[(y - lo) * row_in..(y - lo + 1) * row_in])
+            box_rows(src, stride, y * p.ay.box, p.ay.box, p.ay.from, mut sums[..], mut boxed[(y - lo) * row_in..(y - lo + 1) * row_in])
         }
     }
-    let base = if ay.box > 1 { boxed.view_of() } else { src }
-    let base_row = if ay.box > 1 { lo } else { 0 }
-    let step = if ay.box > 1 { row_in } else { stride }
+    let base = if p.ay.box > 1 { boxed.view_of() } else { src }
+    let base_row = if p.ay.box > 1 { lo } else { 0 }
+    let step = if p.ay.box > 1 { row_in } else { stride }
     let tall: Vec<u8> = Vec.filled(row_in, 0)
-    let pad = ax.points * bands
-    // Room for the taps that hang off each end, plus what a vector load may read past them.
-    let wide: Vec<u8> = Vec.filled(pad * 2 + ax.mid * bands + 32, 0)
-    let offs: Vec<u64> = Vec.filled(ay.points, 0)
+    let offs: Vec<u64> = Vec.filled(if p.lines.usable { p.lines.taps } else { p.ay.points }, 0)
+    let slim: Vec<u8> = Vec.filled(if px != bands { p.ax.mid * bands } else { 0 }, 0)
+    let pad = p.ax.points * px
+    // Two rows, since the fast loop shrinks two at once. Each has room for the taps that hang off its ends, plus
+    // what a vector load may read past them.
+    let one = pad * 2 + p.ax.mid * px + 32
+    let wide: Vec<u8> = Vec.filled(one * 2, 0)
+    let small: Vec<u8> = Vec.filled(if px != bands { p.ax.to * px * 2 } else { 0 }, 0)
     for y in 0..rows {
-        let oy = first + y
-        if ay.points > 0 {
-            for k in 0..ay.points {
-                let line = std.num.clamp(ay.start[oy].to_i64() + k.to_i64(), 0, (ay.mid - 1).to_i64()).to_u64()
-                offs[k] = (line - base_row) * step
-            }
-            let p = ay.phase[oy].to_u64() * ay.points
-            sum_rows(base, offs.view_of(), ay.fixed[p..p + ay.points], mut tall[..])
-        } else {
-            std.slice.copy_bytes(mut tall[..], base[(oy - base_row) * step..(oy - base_row) * step + row_in])
-        }
+        sum_line(base, step, base_row, p, first + y, mut offs[..], mut tall[..])
         let line = tall.view_of()
-        if ax.points == 0 {
-            if ax.box == 1 { std.slice.copy_bytes(mut out[y * row_out..(y + 1) * row_out], line) }
-            else { box_cols(line, bands, ax.box, ax.from, mut out[y * row_out..(y + 1) * row_out]) }
+        if p.ax.points == 0 {
+            if p.ax.box == 1 { std.slice.copy_bytes(mut out[y * row_out..(y + 1) * row_out], line) }
+            else { box_cols(line, bands, p.ax.box, p.ax.from, mut out[y * row_out..(y + 1) * row_out]) }
             continue
         }
-        if ax.box == 1 { std.slice.copy_bytes(mut wide[pad..pad + row_in], line) }
-        else { box_cols(line, bands, ax.box, ax.from, mut wide[pad..pad + ax.mid * bands]) }
-        hang_edges(mut wide[..], bands, ax.points, ax.mid)
-        if bands == 3 || bands == 4 { sum_cols_quad(wide.view_of(), bands, ax, quads, mut out[y * row_out..(y + 1) * row_out]) }
-        else { sum_cols(wide.view_of(), bands, ax, mut out[y * row_out..(y + 1) * row_out]) }
+        let half = if p.cols.usable { y % 2 * one } else { 0 }
+        let (from, to) = (half + pad, half + pad + p.ax.mid * px)
+        if px != bands {
+            if p.ax.box == 1 { widen_rgb_row(line, mut wide[from..to]) }
+            else {
+                box_cols(line, bands, p.ax.box, p.ax.from, mut slim[..])
+                widen_rgb_row(slim.view_of(), mut wide[from..to])
+            }
+        } else if p.ax.box == 1 { std.slice.copy_bytes(mut wide[from..to], line) }
+        else { box_cols(line, bands, p.ax.box, p.ax.from, mut wide[from..to]) }
+        hang_edges(mut wide[half..half + one], px, p.ax.points, p.ax.mid)
+        if !p.cols.usable {
+            if p.quads.len() > 0 { sum_cols_quad(wide.view_of(), bands, p.ax, p.quads.view_of(), mut out[y * row_out..(y + 1) * row_out]) }
+            else { sum_cols(wide.view_of(), bands, p.ax, mut out[y * row_out..(y + 1) * row_out]) }
+            continue
+        }
+        if y % 2 == 0 && y + 1 < rows { continue }
+        // The last row may be alone; then it goes twice.
+        let prior = if half > 0 { 0 } else { half }
+        let top = if half > 0 { y - 1 } else { y }
+        if px == bands {
+            turboimg.geo.squeeze_vnni(wide.view_of(), px, prior, half, p.cols, 0xffff_ffff, mut out, top * row_out, y * row_out)
+        } else {
+            turboimg.geo.squeeze_vnni(wide.view_of(), px, prior, half, p.cols, 0xffff_ffff, mut small[..], 0, p.ax.to * px)
+            pack_rgb_row(small[0..p.ax.to * px], mut out[top * row_out..(top + 1) * row_out])
+            pack_rgb_row(small[p.ax.to * px..], mut out[y * row_out..(y + 1) * row_out])
+        }
     }
 }
 
