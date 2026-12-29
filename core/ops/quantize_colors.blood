@@ -26,6 +26,9 @@ pub struct ColourGroup {
     order: Vec<u32>,
     /// How many colours remain when every band drops 0, 1, 2 or 3 low bits.
     left: [u64; 4],
+    /// For each 8x8x8 block with colours: its lowest corner, then the pixels in its eight 4x4x4 parts, red
+    /// changing slowest. Empty when the image is one chunk.
+    cells: Vec<u32>,
 }
 
 @inline(always)
@@ -108,6 +111,7 @@ priv fn count_buckets(parts: [u32], chunks: u64, lo: u64, hi: u64, room: u64, pl
     let rgb = std.Vec.with_capacity<u32>(room / 2 + 512)
     let count = std.Vec.with_capacity<u32>(room / 2 + 512)
     let left = [0u64; 4]
+    let cells: Vec<u32> = []
     let order = std.Vec.filled<u32>(if places { COLOUR_CHUNK } else { 0 }, 0)
     let start = std.Vec.with_capacity<u32>(hi - lo + 1)
     let n: u64 = 0
@@ -129,10 +133,12 @@ priv fn count_buckets(parts: [u32], chunks: u64, lo: u64, hi: u64, room: u64, pl
             let base = block * 512
             let from = colour_of(((b << 15) + base).to_u32())
             let pairs: u64 = 0
+            let quarter = [cs_u32x8(0); 4]
             for row in 0..64u64 {
                 let v = std.simd.u32x8.load_slice(dense, base + row * 8)
                 let hit = std.simd.boolx8.bitmask(v > cs_u32x8(0)).to_u64()
                 if hit == 0 { continue }
+                quarter[((row >> 5) << 1) | ((row >> 2) & 1)] += v
                 pairs |= colour_pairs(hit) << ((row >> 4) * 4 + ((row >> 1) & 3)) * 4
                 let a = v.to_array()
                 let near = from | (row >> 3).to_u32() | ((row & 7) << 8).to_u32()
@@ -150,6 +156,14 @@ priv fn count_buckets(parts: [u32], chunks: u64, lo: u64, hi: u64, room: u64, pl
             fours = (fours | (fours >> 4)) & 0x0505_0505_0505_0505
             left[2] += ((fours | (fours >> 16)) & 0x0000_ffff_0000_ffff).popcount()
             left[3] += 1
+            if !places {
+                cells.push(from)
+                for q in 0..4u64 {
+                    let a = quarter[q].to_array()
+                    cells.push(a[0] + a[1] + a[2] + a[3])
+                    cells.push(a[4] + a[5] + a[6] + a[7])
+                }
+            }
         }
         if places {
             for e in parts[COLOUR_HEAD + parts[b].to_u64()..COLOUR_HEAD + parts[b + 1].to_u64()] {
@@ -166,7 +180,7 @@ priv fn count_buckets(parts: [u32], chunks: u64, lo: u64, hi: u64, room: u64, pl
     rgb.truncate(n)
     count.truncate(n)
     left[0] = n
-    ColourGroup { first: lo, rgb: rgb, count: count, start: start, order: order, left: left }
+    ColourGroup { first: lo, rgb: rgb, count: count, start: start, order: order, left: left, cells: cells }
 }
 
 pub fn colour_chunks(pixels: u64) -> u64 { (pixels + COLOUR_CHUNK - 1) / COLOUR_CHUNK }
@@ -218,7 +232,7 @@ pub fn count_bytes(uses: [u64], colour: [u32]) -> ColourGroup {
         }
     }
     std.slice.sort_u64(mut sorted)
-    let g = ColourGroup { first: 0, rgb: [], count: [], start: [], order: std.Vec.filled<u32>(256, 0), left: [256, 256, 256, 256] }
+    let g = ColourGroup { first: 0, rgb: [], count: [], start: [], order: std.Vec.filled<u32>(256, 0), left: [256, 256, 256, 256], cells: [] }
     let last = std.u64.MAX
     for e in sorted {
         if e >> 8 != last {
@@ -234,13 +248,14 @@ pub fn count_bytes(uses: [u64], colour: [u32]) -> ColourGroup {
 }
 
 /// A group's colours with `drop` low bits cut from every band, merged. `up[i]` is where colour `i`
-/// went.
-pub struct Coarse { rgb: Vec<u32>, count: Vec<u32>, up: Vec<u32> }
+/// went. `sums` has the red, green and blue of all its pixels before the cut, and their number, for
+/// each merged colour. They wrap at 32 bits, as Pillow's do.
+pub struct Coarse { rgb: Vec<u32>, up: Vec<u32>, sums: Vec<u32> }
 
 @overflow(wrap)
 pub fn coarser(g: ColourGroup, drop: u32) -> Coarse {
     let n = g.rgb.len()
-    let out = Coarse { rgb: [], count: [], up: std.Vec.filled<u32>(n, 0) }
+    let out = Coarse { rgb: [], up: std.Vec.filled<u32>(n, 0), sums: [] }
     let mask = ((0xff >> drop) * 0x01_0101) & 0xff_ffff
     // Colours that merge share their top 5 bits, and those are neighbours in key order.
     let seen = [0u32; 512]
@@ -256,11 +271,15 @@ pub fn coarser(g: ColourGroup, drop: u32) -> Coarse {
         let slot = ((low | (low >> 5) | (low >> 10)) & 511).to_u64()
         if seen[slot] == 0 {
             out.rgb.push(v)
-            out.count.push(0)
+            for _ in 0..4u64 { out.sums.push(0) }
             seen[slot] = out.rgb.len().to_u32()
         }
         let at = (seen[slot] - 1).to_u64()
-        out.count[at] += g.count[i]
+        let many = g.count[i]
+        out.sums[at * 4] += (c & 255) * many
+        out.sums[at * 4 + 1] += ((c >> 8) & 255) * many
+        out.sums[at * 4 + 2] += ((c >> 16) & 255) * many
+        out.sums[at * 4 + 3] += many
         out.up[i] = at.to_u32()
     }
     out

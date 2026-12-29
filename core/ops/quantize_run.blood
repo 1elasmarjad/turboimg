@@ -12,26 +12,16 @@ priv struct QuantizeChoice { palette: Vec<u32>, tags: Vec<Vec<u8>> }
 
 priv fn quantize_indices(n: u64) -> Vec<u64> { std.Vec.from_fn<u64>(n, { i => i }) }
 
-/// Median cut's boxes, as a number for every colour of every group, and how many there are.
+/// Median cut's boxes: one number for each colour it worked on, the first of those that belong to each
+/// group, how a group's own colours map to them if bands had to lose bits, and the pixel sums of every
+/// box. With `grid` above 0 that many bits went, and `tag` has a number for each [[grid_cell]] instead.
+priv struct QuantizeBoxes { tag: Vec<u8>, from: Vec<u64>, merged: Vec<Coarse>, sums: Vec<u32>, count: u64, grid: u32 }
+
 @overflow(wrap)
-priv fn quantize_boxes_of(groups: [ColourGroup], pixels: u32, entries: u64) -> (Vec<Vec<u8>>, u64) needs { std.tasks.Tasks } {
+priv fn quantize_boxes_of(groups: [ColourGroup], pixels: u32, entries: u64) -> QuantizeBoxes needs { std.tasks.Tasks } {
     let at = quantize_indices(groups.len())
     let colours: u64 = 0
     for g in groups { colours += g.rgb.len() }
-    let items: Vec<u64> = []
-    if colours <= MOST_COLOURS {
-        for g in groups {
-            for i in 0..g.rgb.len() { items.push((g.count[i].to_u64() << 32) | g.rgb[i].to_u64()) }
-        }
-        let (tag, boxes) = median_cut(mut items, pixels, entries)
-        let from: u64 = 0
-        let out: Vec<Vec<u8>> = []
-        for g in groups {
-            out.push(tag[from..from + g.rgb.len()].to_vec())
-            from += g.rgb.len()
-        }
-        return (out, boxes)
-    }
     let drop: u64 = 0
     while colours > MOST_COLOURS {
         drop += 1
@@ -39,22 +29,43 @@ priv fn quantize_boxes_of(groups: [ColourGroup], pixels: u32, entries: u64) -> (
         for g in groups { colours += g.left[drop] }
     }
     let less = drop.to_u32()
-    let merged = std.tasks.par_map_dynamic(at, 1, { i => coarser(groups[i], less) })
-    let from: Vec<u64> = []
-    for m in merged {
-        from.push(items.len())
-        for i in 0..m.rgb.len() { items.push((m.count[i].to_u64() << 32) | m.rgb[i].to_u64()) }
+    if drop >= 2 {
+        let (tag, count) = grid_median_cut(groups, less, pixels, entries)
+        let parts = std.tasks.par_map_dynamic(at, 1, { i => grid_box_sums(groups[i], tag, less) })
+        let sums = std.Vec.filled<u32>(KM_SUMS, 0)
+        km_add_all(mut sums, parts)
+        return QuantizeBoxes { tag: tag, from: [], merged: [], sums: sums, count: count, grid: less }
     }
-    let (tag, boxes) = median_cut(mut items, pixels, entries)
-    let out = std.tasks.par_map_dynamic(at, 1, { i =>
-        std.Vec.from_fn<u8>(merged[i].up.len(), { k => tag[from[i] + merged[i].up[k].to_u64()] })
-    })
-    (out, boxes)
+    let merged: Vec<Coarse> = if drop == 0 { [] } else { std.tasks.par_map_dynamic(at, 1, { i => coarser(groups[i], less) }) }
+    let items = std.Vec.with_capacity<u64>(colours)
+    let from: Vec<u64> = []
+    for g in 0..groups.len() {
+        from.push(items.len())
+        if drop == 0 {
+            for i in 0..groups[g].rgb.len() { items.push((groups[g].count[i].to_u64() << 32) | groups[g].rgb[i].to_u64()) }
+        } else {
+            for i in 0..merged[g].rgb.len() { items.push((merged[g].sums[i * 4 + 3].to_u64() << 32) | merged[g].rgb[i].to_u64()) }
+        }
+    }
+    let (tag, count) = median_cut(move items, pixels, entries)
+    let sums = std.Vec.filled<u32>(KM_SUMS, 0)
+    for g in 0..groups.len() {
+        if drop == 0 {
+            let part = km_sums_of(groups[g], tag[from[g]..from[g] + groups[g].rgb.len()])
+            for i in 0..KM_SUMS { sums[i] += part[i] }
+        } else {
+            for i in 0..merged[g].rgb.len() {
+                let to = tag[from[g] + i].to_u64() * 4
+                for k in 0..4u64 { sums[to + k] += merged[g].sums[i * 4 + k] }
+            }
+        }
+    }
+    QuantizeBoxes { tag: tag, from: from, merged: merged, sums: sums, count: count, grid: 0 }
 }
 
-priv fn quantize_nearest_tags(palette: [u32], g: ColourGroup, start: [u8]) -> Vec<u8> {
+priv fn quantize_nearest_tags(palette: [u32], g: ColourGroup, start: [u8], up: [u32], drop: u32) -> Vec<u8> {
     let out = std.Vec.filled<u8>(g.rgb.len(), 0)
-    nearest_entries(palette, g.rgb, start, mut out)
+    nearest_entries(palette, g.rgb, start, up, drop, mut out)
     out
 }
 
@@ -63,14 +74,22 @@ priv fn quantize_nearest_tags(palette: [u32], g: ColourGroup, start: [u8]) -> Ve
 priv fn quantize_choose_palette(groups: [ColourGroup], method: u32, pixels: u32, first: u32, entries: u64, rounds: u64) -> QuantizeChoice needs { std.tasks.Tasks } {
     let at = quantize_indices(groups.len())
     let c = if method == MEDIAN_CUT {
-        let (boxes, count) = quantize_boxes_of(groups, pixels, entries)
-        let palette = entry_averages(km_total_sums(groups, boxes), count)
-        let tags = std.tasks.par_map_dynamic(at, 1, { i => quantize_nearest_tags(palette, groups[i], boxes[i]) })
+        let boxes = quantize_boxes_of(groups, pixels, entries)
+        let palette = entry_averages(boxes.sums, boxes.count)
+        let tags = std.tasks.par_map_dynamic(at, 1, { i =>
+            if boxes.grid > 0 { return quantize_nearest_tags(palette, groups[i], boxes.tag, palette[0..0], boxes.grid) }
+            let start = boxes.tag[boxes.from[i]..if i + 1 < boxes.from.len() { boxes.from[i + 1] } else { boxes.tag.len() }]
+            if boxes.merged.len() > 0 {
+                quantize_nearest_tags(palette, groups[i], start, boxes.merged[i].up, 0)
+            } else {
+                quantize_nearest_tags(palette, groups[i], start, palette[0..0], 0)
+            }
+        })
         QuantizeChoice { palette: palette, tags: tags }
     } else {
         let palette = max_coverage(groups, pixels, first, entries)
         let none: Vec<u8> = []
-        let tags = std.tasks.par_map_dynamic(at, 1, { i => quantize_nearest_tags(palette, groups[i], none) })
+        let tags = std.tasks.par_map_dynamic(at, 1, { i => quantize_nearest_tags(palette, groups[i], none, palette[0..0], 0) })
         QuantizeChoice { palette: palette, tags: tags }
     }
     if rounds > 0 { c.palette = k_means(groups, mut c.tags, c.palette.len(), rounds - 1) }

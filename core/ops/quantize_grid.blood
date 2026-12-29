@@ -1,0 +1,189 @@
+/// Median cut for images with so many colours that Pillow drops 2 or 3 low bits of every band first.
+///
+/// Every cut goes straight across a box, so boxes stay boxes in the literal sense: `low..high` in each
+/// band. What is left of the colour space is a grid of at most 64x64x64 cells. With running sums over it,
+/// the pixels in any slice of any box take eight look-ups, however many colours there are.
+namespace turboimg.ops
+
+/// `sum` has the pixels of all cells below `(r, g, b)` at `(r * side + g) * side + b`; `side` is one more
+/// than the values a band can have.
+priv struct GridSums { sum: Vec<u32>, side: u64 }
+
+/// Tight bounds, one byte per band, and the pixels inside.
+@derive(Copy)
+priv struct GridBox { low: u32, high: u32, pixels: u32 }
+
+/// The cell of a colour that loses `drop` low bits per band, among `1 << (8 - drop)` a side.
+@inline(always)
+pub fn grid_cell(c: u32, drop: u32) -> u64 {
+    let bits = 8 - drop
+    ((((c & 255) >> drop) << (bits * 2)) | ((((c >> 8) & 255) >> drop) << bits) | (((c >> 16) & 255) >> drop)).to_u64()
+}
+
+/// Counts the pixels of every cell from `ColourGroup.cells`, then sums along each band in turn.
+@overflow(wrap)
+priv fn grid_sums(groups: [ColourGroup], drop: u32) -> GridSums needs { std.tasks.Tasks } {
+    let side = (1u64 << (8 - drop).to_u64()) + 1
+    let sum = std.Vec.filled<u32>(side * side * side, 0)
+    for g in groups {
+        let at: u64 = 0
+        while at + 9 <= g.cells.len() {
+            let c = g.cells[at]
+            for k in 0..8u64 {
+                // Bit 2 of each band, which the key's order puts red first.
+                let r = (((c & 255) + (k >> 2 & 1).to_u32() * 4) >> drop).to_u64() + 1
+                let e = ((((c >> 8) & 255) + (k >> 1 & 1).to_u32() * 4) >> drop).to_u64() + 1
+                let b = ((((c >> 16) & 255) + (k & 1).to_u32() * 4) >> drop).to_u64() + 1
+                sum[(r * side + e) * side + b] += g.cells[at + 1 + k]
+            }
+            at += 9
+        }
+    }
+    let plane = side * side
+    std.tasks.par_for_chunks_mut(mut sum, plane * 11) { _, mut part =>
+        for p in 0..part.len() / plane {
+            for e in 1..side {
+                let row = (p * side + e) * side
+                let run: u32 = 0
+                for b in 1..side {
+                    run += part[row + b]
+                    part[row + b] = run + part[row + b - side]
+                }
+            }
+        }
+    }
+    let i = plane
+    while i < sum.len() {
+        let k = std.num.min(8, sum.len() - i)
+        if k == 8 && plane >= 8 {
+            let v = std.simd.u32x8.load_slice(sum, i) + std.simd.u32x8.load_slice(sum, i - plane)
+            v.store_slice(mut sum, i)
+        } else {
+            for q in i..i + k { sum[q] += sum[q - plane] }
+        }
+        i += k
+    }
+    GridSums { sum: sum, side: side }
+}
+
+/// Pixels of box `b` whose value in `band` is in `from..to`.
+@inline(always)
+@overflow(wrap)
+priv fn grid_slab(s: GridSums, b: GridBox, band: u32, from: u32, to: u32) -> u32 {
+    let step = [s.side * s.side, s.side, 1u64]
+    let near = [0u64; 3]
+    let far = [0u64; 3]
+    for k in 0..3u64 {
+        let bit = (k * 8).to_u32()
+        let lo = if k.to_u32() == band { from } else { (b.low >> bit) & 255 }
+        let hi = if k.to_u32() == band { to } else { ((b.high >> bit) & 255) + 1 }
+        near[k] = lo.to_u64() * step[k]
+        far[k] = hi.to_u64() * step[k]
+    }
+    let t = s.sum
+    (t[far[0] + far[1] + far[2]] - t[near[0] + far[1] + far[2]] - t[far[0] + near[1] + far[2]] + t[near[0] + near[1] + far[2]])
+        - (t[far[0] + far[1] + near[2]] - t[near[0] + far[1] + near[2]] - t[far[0] + near[1] + near[2]] + t[near[0] + near[1] + near[2]])
+}
+
+/// Pulls a box's bounds in to the outermost slices that hold pixels.
+priv fn grid_tighten(s: GridSums, b: GridBox) -> GridBox {
+    let c = b
+    if c.pixels == 0 { return c }
+    for band in 0..3u32 {
+        let bit = band * 8
+        let lo = (c.low >> bit) & 255
+        let hi = (c.high >> bit) & 255
+        while lo < hi && grid_slab(s, c, band, lo, lo + 1) == 0 { lo += 1 }
+        while hi > lo && grid_slab(s, c, band, hi, hi + 1) == 0 { hi -= 1 }
+        c.low = (c.low & ~(255u32 << bit)) | (lo << bit)
+        c.high = (c.high & ~(255u32 << bit)) | (hi << bit)
+    }
+    c
+}
+
+/// `cut_box` on the grid.
+@overflow(wrap)
+priv fn grid_cut(s: GridSums, b: GridBox) -> (GridBox, GridBox) {
+    let band = cut_band(b.low, b.high)
+    let bit = band * 8
+    let least = (b.low >> bit) & 255
+    let top = (b.high >> bit) & 255
+    let at = top
+    let taken = grid_slab(s, b, band, at, top + 1)
+    while taken * 2 <= b.pixels && at > least + 1 {
+        at -= 1
+        taken = grid_slab(s, b, band, at, top + 1)
+    }
+    let first = GridBox { low: (b.low & ~(255u32 << bit)) | (at << bit), high: b.high, pixels: taken }
+    let second = GridBox { low: b.low, high: (b.high & ~(255u32 << bit)) | ((at - 1) << bit), pixels: b.pixels - taken }
+    (grid_tighten(s, first), grid_tighten(s, second))
+}
+
+/// `median_cut` for `drop` 2 or 3: the box number of every [[grid_cell]], and how many boxes there are.
+pub fn grid_median_cut(groups: [ColourGroup], drop: u32, pixels: u32, limit: u64) -> (Vec<u8>, u64) needs { std.tasks.Tasks } {
+    let s = grid_sums(groups, drop)
+    let most = (s.side - 2).to_u32() * 0x01_0101
+    let boxes: Vec<GridBox> = []
+    boxes.push(grid_tighten(s, GridBox { low: 0, high: most, pixels: pixels }))
+    let kids = std.Vec.filled<u32>(520, 0)
+    let full = std.Vec.filled<u32>(520, 0)
+    full[0] = pixels
+    let heap = cut_heap_new()
+    cut_heap_add(mut heap, full, 0)
+    for _ in 1..limit {
+        // A box of one colour can't be cut, and leaves the heap for good.
+        let found = false
+        let b: u64 = 0
+        while heap.count > 0 && !found {
+            b = cut_heap_take(mut heap, full).to_u64()
+            found = boxes[b].low != boxes[b].high
+        }
+        if !found { break }
+        let (first, second) = grid_cut(s, boxes[b])
+        let at = boxes.len()
+        kids[b] = at.to_u32()
+        full[at] = first.pixels
+        full[at + 1] = second.pixels
+        boxes.push(first)
+        boxes.push(second)
+        cut_heap_add(mut heap, full, at.to_u32())
+        cut_heap_add(mut heap, full, at.to_u32() + 1)
+    }
+    let bits = (8 - drop).to_u64()
+    let tag = std.Vec.filled<u8>(1u64 << (bits * 3), 0)
+    let next: u64 = 0
+    let todo: Vec<u64> = [0]
+    while todo.len() > 0 {
+        let b = todo.pop() ?? 0
+        if kids[b] != 0 {
+            todo.push(kids[b].to_u64() + 1)
+            todo.push(kids[b].to_u64())
+            continue
+        }
+        let c = boxes[b]
+        for r in (c.low & 255).to_u64()..(c.high & 255).to_u64() + 1 {
+            for g in ((c.low >> 8) & 255).to_u64()..((c.high >> 8) & 255).to_u64() + 1 {
+                let row = ((r << bits) | g) << bits
+                for v in row + ((c.low >> 16) & 255).to_u64()..row + ((c.high >> 16) & 255).to_u64() + 1 { tag[v] = next.to_u8() }
+            }
+        }
+        next += 1
+    }
+    (tag, next)
+}
+
+/// `km_sums_of` with the box of each colour's cell as its entry.
+@overflow(wrap)
+pub fn grid_box_sums(g: ColourGroup, tag: [u8], drop: u32) -> Vec<u32> {
+    let sums = std.Vec.filled<u32>(KM_SUMS, 0)
+    for i in 0..g.rgb.len() {
+        let c = g.rgb[i]
+        let n = g.count[i]
+        let at = tag[grid_cell(c, drop)].to_u64() * 4
+        sums[at] += (c & 255) * n
+        sums[at + 1] += ((c >> 8) & 255) * n
+        sums[at + 2] += ((c >> 16) & 255) * n
+        sums[at + 3] += n
+    }
+    sums
+}
