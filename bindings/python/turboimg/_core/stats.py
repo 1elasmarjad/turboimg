@@ -288,16 +288,20 @@ def getcolors(self, maxcolors):
     return long_list(zip(counts, colors), n)
 
 
-def long_list(items, n: int) -> list:
-    """`list(items)`. The collector would scan a long list of new tuples again and again as it grows
-    and find nothing, which takes a third of the time, so it waits until the list is done."""
+def quietly(make, n: int) -> list:
+    """`make()`, which returns `n` tuples. The collector would scan a long list of new tuples again and again as it
+    grows and find nothing, which takes a third of the time, so it waits until the list is done."""
     if n < 50_000 or not gc.isenabled():
-        return list(items)
+        return make()
     gc.disable()
     try:
-        return list(items)
+        return make()
     finally:
         gc.enable()
+
+
+def long_list(items, n: int) -> list:
+    return quietly(lambda: list(items), n)
 
 
 # -- effects and gradients -----------------------------------------------------------------------
