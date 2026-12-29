@@ -17,6 +17,8 @@ pub struct Look {
     pub page: u64,
     pub pages: u64,
     pub made: bool,
+    /// An SVG already read, as its size takes reading most of it.
+    pub drawing: Option<turboimg.svg.Drawing>,
 }
 
 /// Height of all chosen pages together.
@@ -29,8 +31,8 @@ pub fn input_bytes(slot: u64, main: [u8], aux: [u8], table: [u64]) -> [u8] from 
     aux[at..std.num.min(at + table[slot * 3 + 2], aux.len())]
 }
 
-pub fn look(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Look fails { Fault } {
-    let l = if o.has("createChannels") { look_new(o) } else { look_data(o, main, aux, table)? }
+pub fn look(o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Look needs { turboimg.svg.Outside } fails { Fault } {
+    let l = if o.has("createChannels") { look_new(o) } else { look_data(o, main, aux, table, mut room)? }
     let most = o.num("limitInputPixels", 268402689.0)
     if most > 0.0 && l.head.w.to_f64() * l.height().to_f64() > most { fail Fault { msg: "Input image exceeds pixel limit" } }
     let bands = o.num("limitInputChannels", 5.0)
@@ -53,10 +55,10 @@ priv fn look_new(o: Opts) -> Look {
     h.bands = o.int("createChannels", 3).to_u64()
     h.space = if o.has("createNoiseType") && h.bands < 3 { .Bw } else { .Srgb }
     let n = paged(mut h, o.int("createPageHeight", 0))
-    Look { head: move h, page: 0, pages: n, made: true }
+    Look { head: move h, page: 0, pages: n, made: true, drawing: .None }
 }
 
-priv fn look_data(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Look fails { Fault } {
+priv fn look_data(o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Look needs { turboimg.svg.Outside } fails { Fault } {
     let slot = o.int("slot", 0).to_u64()
     let state = if slot * 3 < table.len() { table[slot * 3] } else { INPUT_MISSING }
     let from_file = o.has("file")
@@ -81,18 +83,30 @@ priv fn look_data(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Look fails { 
             fail Fault { msg: "VipsImage: memory area too small --- should be ${h.w * h.h * h.bands * h.fmt.bytes()} bytes, you passed ${d.len()}" }
         }
         let n = paged(mut h, o.int("rawPageHeight", 0))
-        return Look { head: move h, page: 0, pages: n, made: true }
+        return Look { head: move h, page: 0, pages: n, made: true, drawing: .None }
     }
     let who = if from_file { "file" } else { "buffer" }
     let .Some(kind) = sniff(d) else { fail Fault { msg: "Input $who contains unsupported image format" } }
     if kind == .Vips && !from_file { fail Fault { msg: "Input $who contains unsupported image format" } }
+    if kind == .Svg {
+        let g = try { turboimg.svg.open_svg(d, o.text("svgStylesheet", ""), o.num("density", 72.0), mut room.fonts)? } catch { turboimg.svg.Bad { msg } => { fail Fault { msg: "Input $who has corrupt header: $msg" } } }
+        let (w, h) = g.size(1.0)
+        if w == 0 || h == 0 { fail Fault { msg: "Input $who has corrupt header: svgload_buffer: bad dimensions" } }
+        let v = Head.new(.Svg)
+        v.w = w
+        v.h = h
+        v.bands = 4
+        v.xres = g.dpi / 25.4
+        v.yres = v.xres
+        return Look { head: move v, page: 0, pages: 1, made: false, drawing: .Some(move g) }
+    }
     let sub = o.int("tiffSubifd", -1)
     let from = std.num.max(o.int("page", 0), 0).to_u64()
     let h = try { if kind == .Tiff && sub >= 0 { head_subifd(d, from, sub.to_u64())? } else { head(d, kind)? } } catch { Fault { msg } => { fail Fault { msg: "Input $who has corrupt header: $msg" } } }
     let have = std.num.max(h.pages, 1)
     let page = if kind == .Tiff && sub >= 0 { 0u64 } else { from }
     let want = o.int("pages", 1)
-    if h.pages == 0 { return Look { head: move h, page: 0, pages: 1, made: false } }
+    if h.pages == 0 { return Look { head: move h, page: 0, pages: 1, made: false, drawing: .None } }
     let n = if want < 0 { if page < have { have - page } else { 0 } } else { want.to_u64() }
     if n == 0 || page + n > have {
         let where_ = match kind {
@@ -108,10 +122,10 @@ priv fn look_data(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Look fails { 
         let (p, _) = tiff_page(d, dirs[page], big, wide)?
         h = tiff_head_of(move p, move dirs)
     }
-    Look { head: move h, page, pages: n, made: false }
+    Look { head: move h, page, pages: n, made: false, drawing: .None }
 }
 
-pub fn load(o: Opts, l: Look, shrink: f64, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } fails { Fault } {
+pub fn load(o: Opts, l: Look, shrink: f64, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Img needs { turboimg.svg.Outside } fails { Fault } {
     let w = l.head.w
     let h = l.height()
     let bands = l.head.bands
@@ -127,6 +141,14 @@ pub fn load(o: Opts, l: Look, shrink: f64, main: [u8], aux: [u8], table: [u64], 
         let out: Vec<u8> = Vec.with_capacity<u8>(w * bands * h)
         for _ in 0..h { out.push_bytes(row.view_of()) }
         return Img.of_u8(w, h, bands, l.head.space, move out)
+    }
+    if l.drawing is .Some(g) {
+        // Drawn at the size it is wanted, larger or smaller.
+        let (dw, dh) = g.size(1.0 / shrink)
+        if dw > 32767 || dh > 32767 { fail Fault { msg: if shrink == 1.0 { "Input SVG image exceeds 32767x32767 pixel limit" } else { "Input SVG image will exceed 32767x32767 pixel limit when scaled" } } }
+        if dw == 0 || dh == 0 { fail Fault { msg: "svgload_buffer: bad dimensions" } }
+        let c = try { g.draw(1.0 / shrink, dw, dh, mut room.fonts)? } catch { turboimg.svg.Bad { msg } => { fail Fault { msg } } }
+        return Img.of_u8(dw, dh, 4, .Srgb, c.bytes())
     }
     let d = input_bytes(o.int("slot", 0).to_u64(), main, aux, table)
     if o.has("rawChannels") {

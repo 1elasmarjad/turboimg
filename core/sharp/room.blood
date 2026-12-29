@@ -17,14 +17,16 @@ pub struct Room {
     pub tokens: Vec<u32>,
     pub bits: Vec<u64>,
     pub bytes: Vec<u8>,
+    /// The fonts of this machine, once some text asked for them.
+    pub fonts: turboimg.svg.Fonts,
 }
 
-pub fn Room.new() -> Room { Room { picture: [], behind: 0, wide: [], notes: [], store: [], tokens: [], bits: [], bytes: [] } }
+pub fn Room.new() -> Room { Room { picture: [], behind: 0, wide: [], notes: [], store: [], tokens: [], bits: [], bytes: [], fonts: turboimg.svg.Fonts.new() } }
 
 /// Bytes each buffer takes up. All but pixels are made for the worst case, and a photograph never touches some
 /// nine tenths of them, which costs address space but no memory. They count for a quarter.
-priv fn Room.sizes(r: Room) -> [u64; 7] {
-    [r.behind, r.wide.len(), r.notes.len(), r.store.len(), r.tokens.len(), r.bits.len() * 2, r.bytes.len() / 4]
+priv fn Room.sizes(r: Room) -> [u64; 8] {
+    [r.behind, r.wide.len(), r.notes.len(), r.store.len(), r.tokens.len(), r.bits.len() * 2, r.bytes.len() / 4, r.fonts.size()]
 }
 
 pub fn Room.size(r: Room) -> u64 {
@@ -50,7 +52,8 @@ pub fn Room.trim(mut r: Room, most: u64) -> u64 {
             3 => { r.store = [] },
             4 => { r.tokens = [] },
             5 => { r.bits = [] },
-            _ => { r.bytes = [] },
+            6 => { r.bytes = [] },
+            _ => r.fonts.drop_files(),
         }
     }
     r.size()

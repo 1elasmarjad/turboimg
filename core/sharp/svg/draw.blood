@@ -1,0 +1,443 @@
+/// Walks the document and paints it.
+///
+/// An element that is see-through as a whole, clipped, masked or filtered is painted on a picture of its own
+/// first, no larger than what it covers, and that is then laid over the rest.
+namespace turboimg.svg
+
+/// What painting needs from the outside: threads, decoders for pictures inside, and files for fonts only.
+pub bundle Disk = { std.sys.Fs, std.sys.Env }
+pub bundle Outside = { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner, std.sys.Fs, std.sys.Env }
+
+/// A font already chosen for some style.
+@derive(Copy)
+priv struct Chosen { family: u32, weight: u32, italic: bool, narrow: i64, font: Option<u64> }
+
+/// State of one drawing. `fuel` is what is left of the work it may take: a small file can ask for no end of
+/// it, by nesting layers or by using a group of a group of a group.
+pub struct Painter {
+    pub lists: Lists,
+    pub dpi: f64,
+    pub fuel: u64,
+    chosen: Vec<Chosen>,
+    /// Elements being drawn that a reference led to, so that none can lead back to itself.
+    pub uses: Vec<u32>,
+    pub depth: u64,
+    pub context: (Paint, Paint),
+    /// Pictures within pictures within pictures.
+    pub inside: u64,
+}
+
+pub const FUEL: u64 = 20_000_000_000
+priv const MAX_NEST: u64 = 400
+
+pub fn Painter.new(dpi: f64, inside: u64, fuel: u64) -> Painter {
+    Painter { lists: Lists.new(), dpi, fuel, chosen: [], uses: [], depth: 0, context: (.None, .None), inside }
+}
+
+pub fn Painter.spend(mut p: Painter, n: u64) { p.fuel = if p.fuel > n { p.fuel - n } else { 0 } }
+
+pub fn Painter.lengths_in(p: Painter, l: Length, s: Style) -> f64 { Frame { w: s.font_size, h: s.font_size, dpi: p.dpi, em: s.font_size }.px(l, .X) }
+
+pub fn Painter.font_for(mut p: Painter, s: Style, mut fonts: Fonts) -> Option<u64> needs { std.sys.Fs } {
+    for c in p.chosen { if c.family == s.family && c.weight == s.weight && c.italic == s.italic && c.narrow == s.narrow { return c.font } }
+    let names: str = if s.family == UNSET { "times new roman" } else { p.lists.families[s.family.to_u64()].clone() }
+    let font: Option<u64> = match fonts.pick(names, want_of(s)) { .Some(face) => fonts.load(face), .None => .None }
+    p.chosen.push(Chosen { family: s.family, weight: s.weight, italic: s.italic, narrow: s.narrow, font })
+    font
+}
+
+/// The document and its style sheets: what never changes while drawing.
+pub struct Book { pub doc: Doc, pub sheets: Vec<Sheet> }
+
+pub fn Book.name(b: Book, node: u32) -> view str from { b } { b.doc.nodes[node.to_u64()].name }
+pub fn Book.first(b: Book, node: u32) -> u32 { b.doc.nodes[node.to_u64()].first }
+pub fn Book.next(b: Book, node: u32) -> u32 { b.doc.nodes[node.to_u64()].next }
+
+pub fn Book.style(b: Book, node: u32, from: Style, mut p: Painter) -> Style {
+    p.spend(20)
+    style_of(b.doc, node, from, b.sheets.view_of(), mut p.lists, p.dpi, mut p.fuel)
+}
+
+/// The style of a node where it stands in the document, whoever refers to it.
+pub fn Book.style_there(b: Book, node: u32, mut p: Painter) -> Style {
+    let way: Vec<u32> = []
+    let at = node
+    while at != NONE {
+        way.push(at)
+        at = b.doc.nodes[at.to_u64()].parent
+    }
+    let s = Style.first()
+    let i = way.len()
+    while i > 0 {
+        i -= 1
+        s = b.style(way[i], s, mut p)
+    }
+    s
+}
+
+pub fn Book.len(b: Book, node: u32, s: Style, p: Painter, f: Frame, name: str, side: Side) -> Option<f64> {
+    match place(b.doc, node, s, p.lists, name) { .Some(l) => .Some(Frame { em: s.font_size, ..f }.px(l, side)), .None => .None }
+}
+
+/// The outline of a basic shape or a path.
+pub fn Book.outline(b: Book, node: u32, s: Style, p: Painter, f: Frame) -> Option<Path> {
+    let name = b.name(node)
+    if name == "path" {
+        let .Some(d) = b.doc.attr(node, "d") else { return .Some(Path.new()) }
+        return .Some(path_data(d))
+    }
+    if name == "rect" {
+        let r = Rect { x: b.len(node, s, p, f, "x", .X) ?? 0.0, y: b.len(node, s, p, f, "y", .Y) ?? 0.0, w: b.len(node, s, p, f, "width", .X) ?? 0.0, h: b.len(node, s, p, f, "height", .Y) ?? 0.0 }
+        let rx = b.len(node, s, p, f, "rx", .X)
+        let ry = b.len(node, s, p, f, "ry", .Y)
+        let x = std.num.max(rx ?? (ry ?? 0.0), 0.0)
+        let y = std.num.max(ry ?? (rx ?? 0.0), 0.0)
+        return .Some(round_box(r, x, y))
+    }
+    if name == "circle" || name == "ellipse" {
+        let cx = b.len(node, s, p, f, "cx", .X) ?? 0.0
+        let cy = b.len(node, s, p, f, "cy", .Y) ?? 0.0
+        if name == "circle" {
+            let r = b.len(node, s, p, f, "r", .Both) ?? 0.0
+            return .Some(ellipse(cx, cy, r, r))
+        }
+        let rx = b.len(node, s, p, f, "rx", .X)
+        let ry = b.len(node, s, p, f, "ry", .Y)
+        return .Some(ellipse(cx, cy, rx ?? (ry ?? 0.0), ry ?? (rx ?? 0.0)))
+    }
+    if name == "line" {
+        let l = Path.new()
+        l.go(b.len(node, s, p, f, "x1", .X) ?? 0.0, b.len(node, s, p, f, "y1", .Y) ?? 0.0)
+        l.line(b.len(node, s, p, f, "x2", .X) ?? 0.0, b.len(node, s, p, f, "y2", .Y) ?? 0.0)
+        return .Some(move l)
+    }
+    if name == "polyline" || name == "polygon" {
+        let l = Path.new()
+        let .Some(raw) = b.doc.attr(node, "points") else { return .Some(move l) }
+        let d: [u8] = raw
+        let at: u64 = 0
+        skip(d, mut at)
+        while at < d.len() {
+            let .Some(x) = number(d, mut at) else { break }
+            skip_comma(d, mut at)
+            let .Some(y) = number(d, mut at) else { break }
+            skip_comma(d, mut at)
+            if l.cmds.len() == 0 { l.go(x, y) } else { l.line(x, y) }
+        }
+        if name == "polygon" && l.cmds.len() > 0 { l.close() }
+        return .Some(move l)
+    }
+    .None
+}
+
+/// Whether an element only defines something.
+priv fn only_defines(name: str) -> bool {
+    name == "defs" || name == "symbol" || name == "clipPath" || name == "mask" || name == "pattern" || name == "marker" || name == "linearGradient" || name == "radialGradient" || name == "filter" || name == "style" || name == "title" || name == "desc" || name == "metadata" || name == "script" || name == "stop"
+}
+
+pub fn Book.moves(b: Book, node: u32, s: Style) -> Mat {
+    if s.moves { return s.transform }
+    let .Some(t) = b.doc.attr(node, "transform") else { return SAME }
+    transform(t) ?? SAME
+}
+
+/// Draw an element and all in it. `m` maps its parent's units to pixels.
+pub fn Book.draw(b: Book, node: u32, from: Style, m0: Mat, f: Frame, mut c: Canvas, mut p: Painter, mut fonts: Fonts) needs { Outside } {
+    let name = b.name(node)
+    if name.len() == 0 || only_defines(name) || p.fuel == 0 || p.depth > MAX_NEST { return }
+    let s = b.style(node, from, mut p)
+    if !s.shown { return }
+    b.draw_as(node, s, m0, f, .None, mut c, mut p, mut fonts)
+}
+
+/// Draw with a style already found. `size` is what a `use` says about the size of a symbol.
+pub fn Book.draw_as(b: Book, node: u32, s: Style, m0: Mat, f: Frame, size: Option<(Option<f64>, Option<f64>)>, mut c: Canvas, mut p: Painter, mut fonts: Fonts) needs { Outside } {
+    let m = m0.of(b.moves(node, s))
+    if !m.ok() { return }
+    p.depth += 1
+    let clip = s.clip
+    let was = c.clip
+    if clip != NONE && b.clip_box(clip, m, node, s, f, mut p, mut fonts) is .Some(z) {
+        // A clip that is a box of whole pixels needs no picture of its own.
+        c.clip = c.clip.meet(z)
+        clip = NONE
+    }
+    if s.opacity == 1.0 && clip == NONE && s.mask == NONE && s.filter == UNSET && s.mix == .Normal && !s.isolate {
+        b.content(node, s, m, f, size, mut c, mut p, mut fonts)
+    } else if s.opacity > 0.0 {
+        let box: Bounds = if s.filter == UNSET { b.bounds(node, s, m, f, true, size, mut p, mut fonts) } else { Bounds.none() }
+        let zone = if s.filter == UNSET { box.zone().meet(c.clip) } else { c.clip }
+        if !zone.empty() {
+            let own = if s.clip != NONE || s.mask != NONE || s.filter != UNSET { b.bounds(node, s, SAME, f, false, size, mut p, mut fonts) } else { Bounds.none() }
+            let layer = if s.filter != UNSET { b.filtered(node, s, m, f, size, own, c.clip, mut p, mut fonts) } else {
+                p.spend((zone.w() * zone.h()).to_u64() / 4)
+                let l = Canvas.new(zone)
+                b.content(node, s, m, f, size, mut l, mut p, mut fonts)
+                l
+            }
+            if clip != NONE { b.clip_by(clip, m, own, f, mut layer, mut p, mut fonts) }
+            if s.mask != NONE { b.mask_by(s.mask, m, own, f, mut layer, mut p, mut fonts) }
+            c.lay(layer, s.opacity, s.mix)
+        }
+    }
+    c.clip = was
+    p.depth -= 1
+}
+
+pub fn Book.content(b: Book, node: u32, s: Style, m: Mat, f: Frame, size: Option<(Option<f64>, Option<f64>)>, mut c: Canvas, mut p: Painter, mut fonts: Fonts) needs { Outside } {
+    let name = b.name(node)
+    if name == "g" || name == "a" {
+        b.children(node, s, m, f, mut c, mut p, mut fonts)
+    } else if name == "svg" || name == "symbol" {
+        b.viewport(node, s, m, f, size, mut c, mut p, mut fonts)
+    } else if name == "use" {
+        b.draw_use(node, s, m, f, mut c, mut p, mut fonts)
+    } else if name == "switch" {
+        let at = b.first(node)
+        while at != NONE {
+            if b.name(at).len() > 0 && b.wanted(at) {
+                b.draw(at, s, m, f, mut c, mut p, mut fonts)
+                return
+            }
+            at = b.next(at)
+        }
+    } else if name == "image" {
+        if s.visible { b.draw_image(node, s, m, f, mut c, mut p, mut fonts) }
+    } else if name == "text" {
+        let words = text_words(b.doc, node, s, b.sheets.view_of(), mut p, mut fonts, f)
+        let box = Bounds.none()
+        for w in words { box.join(w.path.bounds(SAME)) }
+        for w in words { if w.style.visible { b.paint(w.path, w.style, m, f, box, mut c, mut p, mut fonts) } }
+    } else if b.outline(node, s, p, f) is .Some(path) {
+        if !s.visible || path.cmds.len() == 0 { return }
+        p.spend(path.cmds.len())
+        b.paint(path, s, m, f, path.bounds(SAME), mut c, mut p, mut fonts)
+        if name != "rect" && name != "circle" && name != "ellipse" && !s.markers_first { b.markers(path, s, m, f, mut c, mut p, mut fonts) }
+    }
+}
+
+pub fn Book.children(b: Book, node: u32, s: Style, m: Mat, f: Frame, mut c: Canvas, mut p: Painter, mut fonts: Fonts) needs { Outside } {
+    let at = b.first(node)
+    while at != NONE {
+        b.draw(at, s, m, f, mut c, mut p, mut fonts)
+        at = b.next(at)
+    }
+}
+
+/// Whether a `switch` may choose this element.
+priv fn Book.wanted(b: Book, node: u32) -> bool {
+    if b.doc.attr(node, "requiredExtensions") is .Some(v) && v.len() > 0 { return false }
+    if b.doc.attr(node, "systemLanguage") is .Some(v) {
+        let list: str = v.to_owned()
+        for l in list.split(",") {
+            let one = l.trim()
+            if one == "en" || one.starts_with("en-") { return true }
+        }
+        return false
+    }
+    true
+}
+
+/// Where a nested picture or symbol sits, how its units map to its parent's, and what its lengths are of.
+priv fn Book.inner(b: Book, node: u32, s: Style, p: Painter, f: Frame, size: Option<(Option<f64>, Option<f64>)>) -> (Rect, Mat, Frame) {
+    let (uw, uh): (Option<f64>, Option<f64>) = size ?? (.None, .None)
+    let symbol = b.name(node) == "symbol"
+    let x = if symbol || node == 0 { 0.0 } else { b.len(node, s, p, f, "x", .X) ?? 0.0 }
+    let y = if symbol || node == 0 { 0.0 } else { b.len(node, s, p, f, "y", .Y) ?? 0.0 }
+    let w = uw ?? (b.len(node, s, p, f, "width", .X) ?? f.w)
+    let h = uh ?? (b.len(node, s, p, f, "height", .Y) ?? f.h)
+    let at = Rect { x, y, w, h }
+    if b.doc.attr(node, "viewBox") is .Some(v) && view_box(v) is .Some(from) {
+        let a = aspect(b.doc.attr(node, "preserveAspectRatio") ?? "")
+        return (if from.empty() { Rect { w: 0.0, ..at } } else { at }, a.fit(from, at), Frame { w: from.w, h: from.h, ..f })
+    }
+    (at, shift(x, y), Frame { w, h, ..f })
+}
+
+/// A nested `svg`, or a `symbol` some `use` asked for.
+priv fn Book.viewport(b: Book, node: u32, s: Style, m: Mat, f: Frame, size: Option<(Option<f64>, Option<f64>)>, mut c: Canvas, mut p: Painter, mut fonts: Fonts) needs { Outside } {
+    let (at, inner, frame) = b.inner(node, s, p, f, size)
+    if at.empty() { return }
+    if s.overflow_set && !s.hidden_overflow {
+        b.children(node, s, m.of(inner), frame, mut c, mut p, mut fonts)
+        return
+    }
+    let was = c.clip
+    if whole_box(m, at) is .Some(z) {
+        c.clip = c.clip.meet(z)
+        b.children(node, s, m.of(inner), frame, mut c, mut p, mut fonts)
+        c.clip = was
+        return
+    }
+    let zone = Bounds.of(at).mapped(m).zone().meet(c.clip)
+    if zone.empty() { return }
+    p.spend((zone.w() * zone.h()).to_u64())
+    let layer = Canvas.new(zone)
+    b.children(node, s, m.of(inner), frame, mut layer, mut p, mut fonts)
+    let edge = Canvas.new(zone)
+    edge.fill(shape_of(flatten_path(box_path(at), m, 0.1), false, zone), .Flat(0xffffffff), 1.0)
+    layer.keep(edge)
+    c.lay(layer, 1.0, .Normal)
+}
+
+/// The pixels a box covers, if it covers each of them wholly.
+pub fn whole_box(m: Mat, r: Rect) -> Option<Zone> {
+    if !(m.b == 0.0 && m.c == 0.0) && !(m.a == 0.0 && m.d == 0.0) { return .None }
+    let q = m.around(r)
+    for v in [q.x, q.y, q.x + q.w, q.y + q.h] { if (v - v.round()).abs() > 0.002 { return .None } }
+    if !(q.w.abs() < 1.0e8 && q.h.abs() < 1.0e8 && q.x.abs() < 1.0e8 && q.y.abs() < 1.0e8) { return .None }
+    .Some(Zone { x0: q.x.round().to_i64(), y0: q.y.round().to_i64(), x1: (q.x + q.w).round().to_i64(), y1: (q.y + q.h).round().to_i64() })
+}
+
+/// The element a `use` points at, unless drawing it is what led here.
+pub fn Book.target(b: Book, node: u32, p: Painter) -> u32 {
+    let .Some(h) = b.doc.href(node) else { return NONE }
+    if !h.starts_with("#") { return NONE }
+    let to = b.doc.find(h[1..])
+    if to == NONE || p.uses.contains(to) { return NONE }
+    // Nor may it hold this very element.
+    let up = node
+    while up != NONE {
+        if up == to { return NONE }
+        up = b.doc.nodes[up.to_u64()].parent
+    }
+    to
+}
+
+priv fn Book.draw_use(b: Book, node: u32, s: Style, m: Mat, f: Frame, mut c: Canvas, mut p: Painter, mut fonts: Fonts) needs { Outside } {
+    let to = b.target(node, p)
+    if to == NONE || p.fuel == 0 { return }
+    let at = shift(b.len(node, s, p, f, "x", .X) ?? 0.0, b.len(node, s, p, f, "y", .Y) ?? 0.0)
+    let size = (b.len(node, s, p, f, "width", .X), b.len(node, s, p, f, "height", .Y))
+    let name = b.name(to)
+    if only_defines(name) && name != "symbol" { return }
+    let t = b.style(to, s, mut p)
+    if !t.shown { return }
+    p.uses.push(to)
+    b.draw_as(to, t, m.of(at), f, .Some(size), mut c, mut p, mut fonts)
+    p.uses.truncate(p.uses.len() - 1)
+}
+
+/// Fill and stroke an outline. `box` is the one its element has, which paint may be measured by.
+pub fn Book.paint(b: Book, path: Path, s: Style, m: Mat, f: Frame, box: Bounds, mut c: Canvas, mut p: Painter, mut fonts: Fonts) needs { Outside } {
+    if s.markers_first { b.markers(path, s, m, f, mut c, mut p, mut fonts) }
+    for step in 0..2 {
+        if (step == 0) != s.stroke_first {
+            if !(s.fill is .None) { b.fill_path(path, s, m, f, box, mut c, mut p, mut fonts) }
+        } else if !(s.stroke is .None) {
+            b.stroke_path(path, s, m, f, box, mut c, mut p, mut fonts)
+        }
+    }
+}
+
+priv fn Book.fill_path(b: Book, path: Path, s: Style, m: Mat, f: Frame, box: Bounds, mut c: Canvas, mut p: Painter, mut fonts: Fonts) needs { Outside } {
+    if path.bounds(m).zone().meet(c.clip).empty() { return }
+    let shape = shape_of(flatten_path(path, m, 0.1), s.evenodd, c.clip)
+    shape.crisp = s.crisp
+    p.spend((shape.zone.w() * shape.zone.h()).to_u64() / 4 + 100)
+    if b.source(s.fill, s.fill_opacity, s, m, f, box, shape.zone, mut p, mut fonts) is .Some(from) { c.fill(shape, from, if from is .Flat(_) { 1.0 } else { s.fill_opacity }) }
+}
+
+/// The outline of a stroke in pixels.
+pub fn stroke_shape(path: Path, s: Style, m: Mat, f: Frame, lists: Lists, clip: Zone) -> Option<Shape> {
+    let own = Frame { em: s.font_size, ..f }
+    let half = own.px(s.stroke_width, .Both) / 2.0
+    let k = m.scale()
+    if !(half > 0.0) { return .None }
+    let slack = 0.1 / k
+    let lines = flatten_path(path, SAME, slack)
+    if s.dash != UNSET {
+        let pattern: Vec<f64> = []
+        for l in lists.dashes[s.dash.to_u64()] { pattern.push(own.px(l, .Both)) }
+        if dashes(lines, pattern.view_of(), own.px(s.dash_offset, .Both)) is .Some(cut) { lines = move cut }
+    }
+    let pieces = stroke_lines(lines, Pen { half, cap: s.cap, join: s.join, miter: s.miter }, slack)
+    let shape = shape_of_pieces(pieces, m, clip)
+    shape.crisp = s.crisp
+    .Some(move shape)
+}
+
+priv fn Book.stroke_path(b: Book, path: Path, s: Style, m: Mat, f: Frame, box: Bounds, mut c: Canvas, mut p: Painter, mut fonts: Fonts) needs { Outside } {
+    let .Some(shape) = stroke_shape(path, s, m, f, p.lists, c.clip) else { return }
+    p.spend((shape.zone.w() * shape.zone.h()).to_u64() / 4 + shape.edge_count())
+    if shape.zone.empty() { return }
+    if b.source(s.stroke, s.stroke_opacity, s, m, f, box, shape.zone, mut p, mut fonts) is .Some(from) { c.fill(shape, from, if from is .Flat(_) { 1.0 } else { s.stroke_opacity }) }
+}
+
+/// The box around an element in the units `m` leads to: its shapes alone, or with their strokes.
+pub fn Book.bounds(b: Book, node: u32, s: Style, m: Mat, f: Frame, strokes: bool, size: Option<(Option<f64>, Option<f64>)>, mut p: Painter, mut fonts: Fonts) -> Bounds needs { Outside } {
+    let name = b.name(node)
+    let out = Bounds.none()
+    if p.fuel == 0 || p.depth > MAX_NEST { return out }
+    p.depth += 1
+    if name == "g" || name == "a" || name == "switch" {
+        out = b.bounds_in(node, s, m, f, strokes, mut p, mut fonts)
+    } else if name == "svg" || name == "symbol" {
+        let (at, inner, frame) = b.inner(node, s, p, f, size)
+        out = b.bounds_in(node, s, m.of(inner), frame, strokes, mut p, mut fonts)
+        if out.any && !(s.overflow_set && !s.hidden_overflow) {
+            let q = Bounds.of(at).mapped(m)
+            out = Bounds { any: true, x0: std.num.max(out.x0, q.x0), y0: std.num.max(out.y0, q.y0), x1: std.num.min(out.x1, q.x1), y1: std.num.min(out.y1, q.y1) }
+            if out.x1 < out.x0 || out.y1 < out.y0 { out = Bounds.none() }
+        }
+    } else if name == "use" {
+        let to = b.target(node, p)
+        if to != NONE && (!only_defines(b.name(to)) || b.name(to) == "symbol") {
+            let at = shift(b.len(node, s, p, f, "x", .X) ?? 0.0, b.len(node, s, p, f, "y", .Y) ?? 0.0)
+            let t = b.style(to, s, mut p)
+            if t.shown {
+                p.uses.push(to)
+                out = b.bounds(to, t, m.of(at).of(b.moves(to, t)), f, strokes, .Some((b.len(node, s, p, f, "width", .X), b.len(node, s, p, f, "height", .Y))), mut p, mut fonts)
+                p.uses.truncate(p.uses.len() - 1)
+                if strokes && t.filter != UNSET { out = Bounds.of(Rect { x: -1.0e8, y: -1.0e8, w: 2.0e8, h: 2.0e8 }) }
+            }
+        }
+    } else if name == "image" {
+        let r = Rect { x: b.len(node, s, p, f, "x", .X) ?? 0.0, y: b.len(node, s, p, f, "y", .Y) ?? 0.0, w: b.len(node, s, p, f, "width", .X) ?? 0.0, h: b.len(node, s, p, f, "height", .Y) ?? 0.0 }
+        // Without a size it is as large as the picture turns out to be.
+        if b.len(node, s, p, f, "width", .X).is_none() || b.len(node, s, p, f, "height", .Y).is_none() {
+            let (w, h) = b.image_size(node, s, f, mut p, mut fonts)
+            r = Rect { w, h, ..r }
+        }
+        out = Bounds.of(r).mapped(m)
+    } else if name == "text" {
+        for w in text_words(b.doc, node, s, b.sheets.view_of(), mut p, mut fonts, f) { out.join(edge_of(w.path, w.style, m, f, strokes)) }
+    } else if b.outline(node, s, p, f) is .Some(path) {
+        p.spend(path.cmds.len())
+        out = edge_of(path, s, m, f, strokes)
+        if strokes && (s.marker_start != NONE || s.marker_mid != NONE || s.marker_end != NONE) { out = Bounds.of(Rect { x: -1.0e8, y: -1.0e8, w: 2.0e8, h: 2.0e8 }) }
+    }
+    p.depth -= 1
+    out
+}
+
+priv fn edge_of(path: Path, s: Style, m: Mat, f: Frame, strokes: bool) -> Bounds {
+    let out = path.bounds(m)
+    if strokes && !(s.stroke is .None) && out.any {
+        let half = Frame { em: s.font_size, ..f }.px(s.stroke_width, .Both) / 2.0
+        // Corners may stick out by the miter limit, square caps by the square root of two.
+        let r = half * (if s.join == .Miter { std.num.max(s.miter, 1.5) } else { 1.5 })
+        let x = r * (m.a * m.a + m.c * m.c).sqrt()
+        let y = r * (m.b * m.b + m.d * m.d).sqrt()
+        out = Bounds { any: true, x0: out.x0 - x, y0: out.y0 - y, x1: out.x1 + x, y1: out.y1 + y }
+    }
+    out
+}
+
+pub fn Book.bounds_in(b: Book, node: u32, from: Style, m: Mat, f: Frame, strokes: bool, mut p: Painter, mut fonts: Fonts) -> Bounds needs { Outside } {
+    let out = Bounds.none()
+    let at = b.first(node)
+    while at != NONE {
+        let name = b.name(at)
+        if name.len() > 0 && !only_defines(name) && p.fuel > 0 {
+            let s = b.style(at, from, mut p)
+            if s.shown {
+                let own = m.of(b.moves(at, s))
+                // A filter may paint outside of the shapes it started from.
+                if strokes && s.filter != UNSET { out.join(Bounds.of(Rect { x: -1.0e8, y: -1.0e8, w: 2.0e8, h: 2.0e8 })) } else if own.ok() { out.join(b.bounds(at, s, own, f, strokes, .None, mut p, mut fonts)) }
+            }
+        }
+        at = b.next(at)
+    }
+    out
+}

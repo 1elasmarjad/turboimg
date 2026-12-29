@@ -19,22 +19,22 @@ priv layer SharpInks(profile: [u8]): turboimg.sharp.Inks {
     fn press() -> Vec<u8> { turboimg.sharp.copy_bytes(profile) }
 }
 
-priv fn answer(kind: u32, opts: [u8], main: [u8], aux: [u8], table: [u64], mut room: turboimg.sharp.Room) -> turboimg.sharp.Reply needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.geo.Vnni, turboimg.jpeg.Inner, turboimg.jpeg_encode.Inner, turboimg.sharp.Inks } fails { turboimg.sharp.Fault } {
+priv fn answer(kind: u32, opts: [u8], main: [u8], aux: [u8], table: [u64], mut room: turboimg.sharp.Room) -> turboimg.sharp.Reply needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.geo.Vnni, turboimg.jpeg.Inner, turboimg.jpeg_encode.Inner, turboimg.sharp.Inks, turboimg.svg.Disk } fails { turboimg.sharp.Fault } {
     let o = turboimg.sharp.Opts { d: turboimg.sharp.copy_bytes(opts) }
     if kind == RUN {
         let j = turboimg.sharp.run(o, main, aux, table, mut room)?
         return turboimg.sharp.save(move j, o, mut room)?
     }
     let info = if kind == ABOUT {
-        turboimg.sharp.about(o, main, aux, table)?
+        turboimg.sharp.about(o, main, aux, table, mut room)?
     } else if kind == STATS {
         let input = o.child("input") ?? turboimg.sharp.Opts { d: [] }
-        let (im, _) = turboimg.sharp.extra_input(input, main, aux, table)?
+        let (im, _) = turboimg.sharp.extra_input(input, main, aux, table, mut room)?
         let i = turboimg.sharp.Info.new()
         turboimg.sharp.stats(im, mut i)
         i
     } else {
-        turboimg.sharp.distance(o, main, aux, table)?
+        turboimg.sharp.distance(o, main, aux, table, mut room)?
     }
     let (json, blobs) = info.finish()
     turboimg.sharp.Reply { data: [], json: std.bytes.of_str(json), blobs: move blobs, tree: false }
@@ -50,7 +50,7 @@ priv fn answer(kind: u32, opts: [u8], main: [u8], aux: [u8], table: [u64], mut r
 pub fn ti_sharp_run(kind: u32, crowd: u32, threads: u32, opts: [u8], main: [u8], aux: [u8], table: [u64], inks: [u8], memory: u64, mut out: [u64]) -> i32 {
     if kind > DISTANCE || crowd == 0 || out.len() < 5 { return turboimg.BAD_ARG }
     let room = std.hot.try_box_take<turboimg.sharp.Room>(memory) ?? turboimg.sharp.Room.new()
-    let reply = provide { std.tasks.PoolTasks, turboimg.asm.Kernels, turboimg.geo.Vnni, turboimg.jpeg.Inner, turboimg.jpeg_encode.Inner, SharpInks(inks) } {
+    let reply = provide { std.tasks.PoolTasks, turboimg.asm.Kernels, turboimg.geo.Vnni, turboimg.jpeg.Inner, turboimg.jpeg_encode.Inner, SharpInks(inks), std.sys.SystemFs, std.sys.SystemEnv } {
         let share = std.num.max(1, std.tasks.Tasks.width() / crowd.to_u64())
         let most = if threads > 0 { std.num.min(share, threads.to_u64()) } else { share }
         provide { SharpShare(most) } {

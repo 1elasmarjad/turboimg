@@ -1,0 +1,435 @@
+/// Clips, masks, markers and pictures: things one element does to another.
+namespace turboimg.svg
+
+/// The pixels a clip lets through, if it is no more than one box that covers whole pixels.
+pub fn Book.clip_box(b: Book, clip: u32, m: Mat, node: u32, s: Style, f: Frame, mut p: Painter, mut fonts: Fonts) -> Option<Zone> needs { Outside } {
+    if b.name(clip) != "clipPath" { return .None }
+    let kid = NONE
+    let at = b.first(clip)
+    while at != NONE {
+        if b.name(at).len() > 0 {
+            if kid != NONE { return .None }
+            kid = at
+        }
+        at = b.next(at)
+    }
+    if kid == NONE || b.name(kid) != "rect" { return .None }
+    let own = b.style_there(clip, mut p)
+    let t = b.style(kid, own, mut p)
+    if own.clip != NONE || t.clip != NONE || !t.shown || !t.visible || b.doc.attr(kid, "rx").is_some() || b.doc.attr(kid, "ry").is_some() || t.places != UNSET { return .None }
+    let to = m.of(b.moves(clip, own))
+    if (b.doc.attr(clip, "clipPathUnits") ?? "") == "objectBoundingBox" {
+        let r = b.bounds(node, s, SAME, f, false, .None, mut p, mut fonts)
+        if !r.any { return .None }
+        to = to.of(shift(r.x0, r.y0)).of(stretch(r.x1 - r.x0, r.y1 - r.y0))
+    }
+    let r = Rect { x: b.len(kid, t, p, f, "x", .X) ?? 0.0, y: b.len(kid, t, p, f, "y", .Y) ?? 0.0, w: b.len(kid, t, p, f, "width", .X) ?? 0.0, h: b.len(kid, t, p, f, "height", .Y) ?? 0.0 }
+    if r.empty() { return .None }
+    whole_box(to.of(b.moves(kid, t)), r)
+}
+
+/// Keep of `layer` what a clip lets through.
+pub fn Book.clip_by(b: Book, clip: u32, m: Mat, box: Bounds, f: Frame, mut layer: Canvas, mut p: Painter, mut fonts: Fonts) needs { Outside } {
+    if b.name(clip) != "clipPath" || p.uses.contains(clip) || p.depth > 300 { return }
+    let s = b.style_there(clip, mut p)
+    let to = m.of(b.moves(clip, s))
+    if (b.doc.attr(clip, "clipPathUnits") ?? "") == "objectBoundingBox" {
+        let r = box.rect()
+        to = to.of(shift(r.x, r.y)).of(stretch(r.w, r.h))
+    }
+    p.spend((layer.zone.w() * layer.zone.h()).to_u64() / 2)
+    let stencil = Canvas.new(layer.zone)
+    p.uses.push(clip)
+    if to.ok() {
+        let at = b.first(clip)
+        while at != NONE {
+            b.clip_with(at, s, to, f, mut stencil, mut p, mut fonts)
+            at = b.next(at)
+        }
+    }
+    p.uses.truncate(p.uses.len() - 1)
+    layer.keep(stencil)
+    if s.clip != NONE { b.clip_by(s.clip, m, box, f, mut layer, mut p, mut fonts) }
+}
+
+/// Add one child of a `clipPath` to its stencil. Only its shape counts, not how it is painted.
+priv fn Book.clip_with(b: Book, node: u32, from: Style, m0: Mat, f: Frame, mut stencil: Canvas, mut p: Painter, mut fonts: Fonts) needs { Outside } {
+    let name = b.name(node)
+    if name.len() == 0 || p.fuel == 0 { return }
+    let s = b.style(node, from, mut p)
+    if !s.shown { return }
+    let m = m0.of(b.moves(node, s))
+    if !m.ok() { return }
+    let shape = Path.new()
+    if name == "use" {
+        let to = b.target(node, p)
+        if to == NONE { return }
+        let at = shift(b.len(node, s, p, f, "x", .X) ?? 0.0, b.len(node, s, p, f, "y", .Y) ?? 0.0)
+        p.uses.push(to)
+        if b.name(to) != "use" && b.name(to) != "g" { b.clip_with(to, s, m.of(at), f, mut stencil, mut p, mut fonts) }
+        p.uses.truncate(p.uses.len() - 1)
+        return
+    } else if name == "text" {
+        for w in text_words(b.doc, node, s, b.sheets.view_of(), mut p, mut fonts, f) { if w.style.visible { shape.append(w.path, SAME) } }
+    } else if b.outline(node, s, p, f) is .Some(path) && s.visible {
+        shape = move path
+    }
+    if shape.cmds.len() == 0 { return }
+    p.spend(shape.cmds.len() + (stencil.zone.w() * stencil.zone.h()).to_u64() / 8)
+    let hit = shape_of(flatten_path(shape, m, 0.1), s.clip_evenodd, stencil.clip)
+    hit.crisp = s.crisp
+    if s.clip == NONE {
+        stencil.fill(hit, .Flat(0xffffffff), 1.0)
+        return
+    }
+    let one = Canvas.new(stencil.zone)
+    one.fill(hit, .Flat(0xffffffff), 1.0)
+    p.depth += 1
+    b.clip_by(s.clip, m, shape.bounds(SAME), f, mut one, mut p, mut fonts)
+    p.depth -= 1
+    stencil.lay(one, 1.0, .Normal)
+}
+
+/// Fade `layer` by how bright a mask is.
+pub fn Book.mask_by(b: Book, mask: u32, m: Mat, box: Bounds, f: Frame, mut layer: Canvas, mut p: Painter, mut fonts: Fonts) needs { Outside } {
+    if b.name(mask) != "mask" || p.uses.contains(mask) || p.depth > 300 { return }
+    let s = b.style_there(mask, mut p)
+    let r = box.rect()
+    let boxed = (b.doc.attr(mask, "maskUnits") ?? "") != "userSpaceOnUse"
+    let list = [mask]
+    let x = b.part(list[..], "x", pct(-10.0), .X, boxed, f)
+    let y = b.part(list[..], "y", pct(-10.0), .Y, boxed, f)
+    let w = b.part(list[..], "width", pct(120.0), .X, boxed, f)
+    let h = b.part(list[..], "height", pct(120.0), .Y, boxed, f)
+    let place = if boxed { Rect { x: r.x + x * r.w, y: r.y + y * r.h, w: w * r.w, h: h * r.h } } else { Rect { x, y, w, h } }
+    p.spend((layer.zone.w() * layer.zone.h()).to_u64())
+    let light = Canvas.new(layer.zone)
+    if !place.empty() {
+        let to = m
+        if (b.doc.attr(mask, "maskContentUnits") ?? "") == "objectBoundingBox" { to = to.of(shift(r.x, r.y)).of(stretch(r.w, r.h)) }
+        let whole = whole_box(m, place)
+        if whole is .Some(z) { light.clip = light.clip.meet(z) }
+        p.uses.push(mask)
+        p.depth += 1
+        if to.ok() { b.children(mask, s, to, f, mut light, mut p, mut fonts) }
+        p.depth -= 1
+        p.uses.truncate(p.uses.len() - 1)
+        if whole.is_none() {
+            let edge = Canvas.new(light.zone)
+            edge.fill(shape_of(flatten_path(box_path(place), m, 0.1), false, edge.zone), .Flat(0xffffffff), 1.0)
+            light.keep(edge)
+        }
+        if !s.mask_alpha { light.brightness() }
+    }
+    layer.keep(light)
+    if s.mask != NONE { b.mask_by(s.mask, m, box, f, mut layer, mut p, mut fonts) }
+}
+
+/// A corner of a path, with the directions in and out of it.
+@derive(Copy)
+priv struct Vertex { x: f64, y: f64, ix: f64, iy: f64, ox: f64, oy: f64, first: bool, last: bool }
+
+priv fn vertices(p: Path) -> Vec<Vertex> {
+    let v: Vec<Vertex> = []
+    let (x, y) = (0.0f64, 0.0f64)
+    let start: u64 = 0
+    for c in p.cmds {
+        let n = v.len()
+        match c {
+            .Move { x: nx, y: ny } => {
+                start = n
+                v.push(Vertex { x: nx, y: ny, ix: 0.0, iy: 0.0, ox: 0.0, oy: 0.0, first: false, last: false })
+                x = nx
+                y = ny
+            },
+            .Line { x: nx, y: ny } => {
+                if n > 0 {
+                    v[n - 1].ox = nx - x
+                    v[n - 1].oy = ny - y
+                }
+                v.push(Vertex { x: nx, y: ny, ix: nx - x, iy: ny - y, ox: 0.0, oy: 0.0, first: false, last: false })
+                x = nx
+                y = ny
+            },
+            .Cubic { x1, y1, x2, y2, x: nx, y: ny } => {
+                // A control point on top of its end says nothing; the next one over does.
+                let (ox, oy) = if x1 != x || y1 != y { (x1 - x, y1 - y) } else if x2 != x || y2 != y { (x2 - x, y2 - y) } else { (nx - x, ny - y) }
+                let (ix, iy) = if x2 != nx || y2 != ny { (nx - x2, ny - y2) } else if x1 != nx || y1 != ny { (nx - x1, ny - y1) } else { (nx - x, ny - y) }
+                if n > 0 {
+                    v[n - 1].ox = ox
+                    v[n - 1].oy = oy
+                }
+                v.push(Vertex { x: nx, y: ny, ix, iy, ox: 0.0, oy: 0.0, first: false, last: false })
+                x = nx
+                y = ny
+            },
+            .Close => {
+                if n > start {
+                    let s = v[start]
+                    let (dx, dy) = (s.x - x, s.y - y)
+                    let even = dx == 0.0 && dy == 0.0
+                    if !even {
+                        v[n - 1].ox = dx
+                        v[n - 1].oy = dy
+                    }
+                    let into = if even { v[n - 1] } else { Vertex { ix: dx, iy: dy, ..s } }
+                    v[start].ix = into.ix
+                    v[start].iy = into.iy
+                    if even {
+                        v[n - 1].ox = s.ox
+                        v[n - 1].oy = s.oy
+                    } else {
+                        v.push(Vertex { x: s.x, y: s.y, ix: dx, iy: dy, ox: s.ox, oy: s.oy, first: false, last: false })
+                    }
+                    x = s.x
+                    y = s.y
+                }
+            },
+        }
+    }
+    let n = v.len()
+    if n > 0 {
+        v[0].first = true
+        v[n - 1].last = true
+    }
+    v
+}
+
+/// The angle halfway between the ways in and out, in radians.
+priv fn Vertex.angle(v: Vertex) -> f64 {
+    let into = v.ix != 0.0 || v.iy != 0.0
+    let out = v.ox != 0.0 || v.oy != 0.0
+    if !into && !out { return 0.0 }
+    if !into { return v.oy.atan2(v.ox) }
+    if !out { return v.iy.atan2(v.ix) }
+    let a = v.iy.atan2(v.ix)
+    let d = v.oy.atan2(v.ox) - a
+    let pi: f64 = 3.141592653589793
+    if d > pi { d -= 2.0 * pi }
+    if d < -pi { d += 2.0 * pi }
+    a + d / 2.0
+}
+
+pub fn Book.markers(b: Book, path: Path, s: Style, m: Mat, f: Frame, mut c: Canvas, mut p: Painter, mut fonts: Fonts) needs { Outside } {
+    if s.marker_start == NONE && s.marker_mid == NONE && s.marker_end == NONE { return }
+    let was = p.context
+    p.context = (if s.fill is .ContextFill || s.fill is .ContextStroke { was.0 } else { s.fill }, if s.stroke is .ContextFill || s.stroke is .ContextStroke { was.1 } else { s.stroke })
+    let width = Frame { em: s.font_size, ..f }.px(s.stroke_width, .Both)
+    for v in vertices(path) {
+        if p.fuel == 0 { break }
+        if v.first && s.marker_start != NONE { b.marker(s.marker_start, v, true, width, m, f, mut c, mut p, mut fonts) }
+        if !v.first && !v.last && s.marker_mid != NONE { b.marker(s.marker_mid, v, false, width, m, f, mut c, mut p, mut fonts) }
+        if v.last && s.marker_end != NONE { b.marker(s.marker_end, v, false, width, m, f, mut c, mut p, mut fonts) }
+    }
+    p.context = was
+}
+
+priv fn Book.marker(b: Book, node: u32, v: Vertex, start: bool, width: f64, m: Mat, f: Frame, mut c: Canvas, mut p: Painter, mut fonts: Fonts) needs { Outside } {
+    if b.name(node) != "marker" || p.uses.contains(node) || p.depth > 300 { return }
+    let s = b.style_there(node, mut p)
+    let mw = b.len(node, s, p, f, "markerWidth", .X) ?? 3.0
+    let mh = b.len(node, s, p, f, "markerHeight", .Y) ?? 3.0
+    if !(mw > 0.0 && mh > 0.0) { return }
+    let turn = v.angle()
+    if b.doc.attr(node, "orient") is .Some(o) {
+        let how = o.trim()
+        if how == "auto-start-reverse" { if start { turn += 3.141592653589793 } } else if how != "auto" {
+            turn = if transform("rotate($how)") is .Some(r) { r.b.atan2(r.a) } else { 0.0 }
+        }
+    } else {
+        turn = 0.0
+    }
+    let k = if (b.doc.attr(node, "markerUnits") ?? "") == "userSpaceOnUse" { 1.0 } else { width }
+    let to = m.of(shift(v.x, v.y)).of(Mat { a: turn.cos(), b: turn.sin(), c: -turn.sin(), d: turn.cos(), e: 0.0, f: 0.0 }).of(stretch(k, k))
+    let (rx, ry) = (b.len(node, s, p, f, "refX", .X) ?? 0.0, b.len(node, s, p, f, "refY", .Y) ?? 0.0)
+    let view = Rect { x: 0.0, y: 0.0, w: mw, h: mh }
+    let frame = Frame { w: mw, h: mh, ..f }
+    if b.doc.attr(node, "viewBox") is .Some(raw) && view_box(raw) is .Some(from) {
+        if from.empty() { return }
+        let fit = aspect(b.doc.attr(node, "preserveAspectRatio") ?? "").fit(from, Rect { x: 0.0, y: 0.0, w: mw, h: mh })
+        to = to.of(Mat { e: 0.0, f: 0.0, ..fit }).of(shift(-rx, -ry))
+        view = from
+        frame = Frame { w: from.w, h: from.h, ..f }
+    } else {
+        to = to.of(shift(-rx, -ry))
+    }
+    if !to.ok() { return }
+    p.uses.push(node)
+    p.depth += 1
+    let was = c.clip
+    let whole = whole_box(to, view)
+    if s.overflow_set && !s.hidden_overflow {
+        b.children(node, s, to, frame, mut c, mut p, mut fonts)
+    } else if whole is .Some(z) {
+        c.clip = c.clip.meet(z)
+        b.children(node, s, to, frame, mut c, mut p, mut fonts)
+    } else {
+        let zone = Bounds.of(view).mapped(to).zone().meet(c.clip)
+        if !zone.empty() {
+            p.spend((zone.w() * zone.h()).to_u64())
+            let layer = Canvas.new(zone)
+            b.children(node, s, to, frame, mut layer, mut p, mut fonts)
+            let edge = Canvas.new(zone)
+            edge.fill(shape_of(flatten_path(box_path(view), to, 0.1), false, zone), .Flat(0xffffffff), 1.0)
+            layer.keep(edge)
+            c.lay(layer, 1.0, .Normal)
+        }
+    }
+    c.clip = was
+    p.depth -= 1
+    p.uses.truncate(p.uses.len() - 1)
+}
+
+priv fn sixty_four(c: u8) -> u32 {
+    if c >= 'A' && c <= 'Z' { return (c - 'A').to_u32() }
+    if c >= 'a' && c <= 'z' { return (c - 'a').to_u32() + 26 }
+    if c >= '0' && c <= '9' { return (c - '0').to_u32() + 52 }
+    if c == '+' || c == '-' { return 62 }
+    if c == '/' || c == '_' { return 63 }
+    99
+}
+
+/// The bytes of a `data:` address. There is no other kind: nothing outside the document is ever read.
+pub fn data_of(href: str) -> Option<Vec<u8>> {
+    let d: [u8] = href
+    let at: u64 = 0
+    skip(d, mut at)
+    if at + 5 > d.len() || text_of(d[at..at + 5]).lower() != "data:" { return .None }
+    let comma = at
+    while comma < d.len() && d[comma] != ',' { comma += 1 }
+    if comma >= d.len() { return .None }
+    let coded = text_of(d[at..comma]).lower().trim().ends_with("base64")
+    let out: Vec<u8> = Vec.with_capacity<u8>(d.len() - comma)
+    let bits: u32 = 0
+    let have: u32 = 0
+    let i = comma + 1
+    while i < d.len() {
+        let c = d[i]
+        i += 1
+        if c == '%' && i + 1 < d.len() && digit_of(d[i]) < 16 && digit_of(d[i + 1]) < 16 {
+            c = (digit_of(d[i]) * 16 + digit_of(d[i + 1])).to_u8()
+            i += 2
+        }
+        if !coded {
+            out.push(c)
+            continue
+        }
+        let v = sixty_four(c)
+        if v > 63 { continue }
+        bits = ((bits << 6) | v) & 0xffffff
+        have += 6
+        if have >= 8 {
+            have -= 8
+            out.push(((bits >> have) & 255).to_u8())
+        }
+    }
+    .Some(move out)
+}
+
+/// The picture an `image` shows. One that is an SVG is drawn at the size it will have, `w` by `h` pixels, or
+/// at its own if those are 0.
+priv fn Book.picture(b: Book, node: u32, w: f64, h: f64, mut p: Painter, mut fonts: Fonts) -> Option<Canvas> needs { Outside } {
+    let .Some(href) = b.doc.href(node) else { return .None }
+    let .Some(d) = data_of(href) else { return .None }
+    p.spend(d.len())
+    if !is_svg(d.view_of()) { return turboimg.sharp.picture_in(d.view_of()) }
+    if p.inside > 4 { return .None }
+    draw_inside(d.view_of(), w, h, mut p, mut fonts)
+}
+
+pub fn Book.image_size(b: Book, node: u32, s: Style, f: Frame, mut p: Painter, mut fonts: Fonts) -> (f64, f64) needs { Outside } {
+    let w = b.len(node, s, p, f, "width", .X)
+    let h = b.len(node, s, p, f, "height", .Y)
+    let (nw, nh): (f64, f64) = match b.picture(node, 0.0, 0.0, mut p, mut fonts) { .Some(c) => (c.zone.w().to_f64(), c.zone.h().to_f64()), .None => (0.0, 0.0) }
+    if nw == 0.0 || nh == 0.0 { return (w ?? 0.0, h ?? 0.0) }
+    if w is .Some(a) { return (a, h ?? a * nh / nw) }
+    if h is .Some(a) { return (a * nw / nh, a) }
+    (nw, nh)
+}
+
+pub fn Book.draw_image(b: Book, node: u32, s: Style, m: Mat, f: Frame, mut c: Canvas, mut p: Painter, mut fonts: Fonts) needs { Outside } {
+    let x = b.len(node, s, p, f, "x", .X) ?? 0.0
+    let y = b.len(node, s, p, f, "y", .Y) ?? 0.0
+    let given = (b.len(node, s, p, f, "width", .X), b.len(node, s, p, f, "height", .Y))
+    let (w, h) = if given.0.is_some() && given.1.is_some() { (given.0 ?? 0.0, given.1 ?? 0.0) } else { b.image_size(node, s, f, mut p, mut fonts) }
+    let at = Rect { x, y, w, h }
+    if at.empty() || Bounds.of(at).mapped(m).zone().meet(c.clip).empty() { return }
+    let (sx, sy) = ((m.a * m.a + m.b * m.b).sqrt(), (m.c * m.c + m.d * m.d).sqrt())
+    let .Some(im) = b.picture(node, w * sx, h * sy, mut p, mut fonts) else { return }
+    if im.zone.empty() { return }
+    let size = Rect { x: 0.0, y: 0.0, w: im.zone.w().to_f64(), h: im.zone.h().to_f64() }
+    let a = aspect(b.doc.attr(node, "preserveAspectRatio") ?? "")
+    let fit = a.fit(size, at)
+    // What it covers: its own box, cut to the place it was given if it is larger.
+    let hold = Bounds.of(fit.around(size))
+    let shown = Rect { x: std.num.max(hold.x0, x), y: std.num.max(hold.y0, y), w: 0.0, h: 0.0 }
+    shown.w = std.num.min(hold.x1, x + w) - shown.x
+    shown.h = std.num.min(hold.y1, y + h) - shown.y
+    let shape = shape_of(flatten_path(box_path(shown), m, 0.1), false, c.clip)
+    p.spend((shape.zone.w() * shape.zone.h()).to_u64() + (im.zone.w() * im.zone.h()).to_u64())
+    if shape.zone.empty() { return }
+    let to = m.of(fit)
+    if s.smooth_images { im = shrunk(move im, mut to) }
+    // Beyond its edge a picture goes on with its last pixels, so that the edge stays sharp.
+    c.fill(shape, .Tile(Tile { canvas: move im, back: to.back(), again: false, smooth: s.smooth_images }), 1.0)
+}
+
+/// Bring a picture that will be drawn much smaller near its final size by averaging, and adjust the map.
+priv fn shrunk(move im: Canvas, mut to: Mat) -> Canvas needs { std.tasks.Tasks } {
+    let kx = (to.a * to.a + to.b * to.b).sqrt()
+    let ky = (to.c * to.c + to.d * to.d).sqrt()
+    if kx >= 0.75 && ky >= 0.75 { return im }
+    let (w, h) = (im.zone.w().to_u64(), im.zone.h().to_u64())
+    let nw = std.num.max((w.to_f64() * std.num.min(kx, 1.0)).round().to_u64(), 1)
+    let nh = std.num.max((h.to_f64() * std.num.min(ky, 1.0)).round().to_u64(), 1)
+    let wide = averaged(im.px.view_of(), w, h, nw, false)
+    let both = averaged(wide.view_of(), nw, h, nh, true)
+    to = to.of(stretch(w.to_f64() / nw.to_f64(), h.to_f64() / nh.to_f64()))
+    let z = Zone { x0: 0, y0: 0, x1: nw.to_i64(), y1: nh.to_i64() }
+    Canvas { zone: z, clip: z, px: move both }
+}
+
+/// Each of `n` new columns (or rows) is the mean of the old ones it covers, by how much it covers.
+priv fn averaged(src: [u32], w: u64, h: u64, n: u64, down: bool) -> Vec<u32> needs { std.tasks.Tasks } {
+    let old = if down { h } else { w }
+    let k = old.to_f64() / n.to_f64()
+    let out_w = if down { w } else { n }
+    let out: Vec<u32> = Vec.filled(out_w * (if down { n } else { h }), 0)
+    let first: Vec<u64> = []
+    let starts: Vec<u64> = []
+    let parts: Vec<f32> = []
+    for i in 0..n {
+        let (a, z) = (i.to_f64() * k, (i + 1).to_f64() * k)
+        first.push(std.num.min(a.to_u64(), old - 1))
+        starts.push(parts.len())
+        let j = first[i]
+        while j < old && j.to_f64() < z - 1e-9 {
+            parts.push(((std.num.min(z, (j + 1).to_f64()) - std.num.max(a, j.to_f64())) / k).to_f32())
+            j += 1
+        }
+    }
+    starts.push(parts.len())
+    let rows = out.len() / out_w
+    let tall = std.num.max(turboimg.par.chunk_bytes(out_w * 4, rows, (k * 8.0).to_u64() + 8, std.tasks.Tasks.width()) / (out_w * 4), 1)
+    let (firsts, offs, weights) = (first.view_of(), starts.view_of(), parts.view_of())
+    std.tasks.par_for_chunks_mut(mut out[..], tall * out_w) { c, mut band =>
+        for r in 0..band.len() / out_w {
+            let y = c * tall + r
+            for x in 0..out_w {
+                let i = if down { y } else { x }
+                let sum = [0.0f32; 4]
+                for t in offs[i]..offs[i + 1] {
+                    let j = firsts[i] + t - offs[i]
+                    let v = if down { src[j * w + x] } else { src[y * w + j] }
+                    let q = weights[t]
+                    sum[0] += (v & 255).to_f32() * q
+                    sum[1] += ((v >> 8) & 255).to_f32() * q
+                    sum[2] += ((v >> 16) & 255).to_f32() * q
+                    sum[3] += (v >> 24).to_f32() * q
+                }
+                band[r * out_w + x] = (sum[0] + 0.5).to_u32() | ((sum[1] + 0.5).to_u32() << 8) | ((sum[2] + 0.5).to_u32() << 16) | ((sum[3] + 0.5).to_u32() << 24)
+            }
+        }
+    }
+    out
+}

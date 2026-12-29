@@ -1,0 +1,175 @@
+/// Numbers, lengths and lists as SVG writes them. Each reader starts at `at`, moves it past what it took,
+/// and leaves it alone if there was nothing to take.
+namespace turboimg.svg
+
+@derive(Copy, Eq)
+pub enum Unit { Px, Pct, Em, Ex, In, Cm, Mm, Pt, Pc }
+
+@derive(Copy)
+pub struct Length { pub v: f64, pub unit: Unit }
+
+pub fn px(v: f64) -> Length { Length { v, unit: .Px } }
+pub fn pct(v: f64) -> Length { Length { v, unit: .Pct } }
+
+pub fn skip(d: [u8], mut at: u64) { while at < d.len() && is_space(d[at]) { at += 1 } }
+
+/// Past spaces and at most one comma.
+pub fn skip_comma(d: [u8], mut at: u64) {
+    skip(d, mut at)
+    if at < d.len() && d[at] == ',' {
+        at += 1
+        skip(d, mut at)
+    }
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv const TENS: [f64; 23] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]
+
+pub fn number(d: [u8], mut at: u64) -> Option<f64> {
+    let p = at
+    let minus = false
+    if p < d.len() && (d[p] == '+' || d[p] == '-') {
+        minus = d[p] == '-'
+        p += 1
+    }
+    let m: u64 = 0
+    let digits: u64 = 0
+    let scale: i64 = 0
+    while p < d.len() && is_digit(d[p]) {
+        if m < 100_000_000_000_000_000 { m = m * 10 + (d[p] - '0').to_u64() } else { scale += 1 }
+        digits += 1
+        p += 1
+    }
+    if p < d.len() && d[p] == '.' && (digits > 0 || (p + 1 < d.len() && is_digit(d[p + 1]))) {
+        p += 1
+        while p < d.len() && is_digit(d[p]) {
+            if m < 100_000_000_000_000_000 {
+                m = m * 10 + (d[p] - '0').to_u64()
+                scale -= 1
+            }
+            digits += 1
+            p += 1
+        }
+    }
+    if digits == 0 { return .None }
+    if p < d.len() && (d[p] == 'e' || d[p] == 'E') {
+        let q = p + 1
+        let down = false
+        if q < d.len() && (d[q] == '+' || d[q] == '-') {
+            down = d[q] == '-'
+            q += 1
+        }
+        // "2em" is no exponent.
+        if q < d.len() && is_digit(d[q]) {
+            let e: i64 = 0
+            while q < d.len() && is_digit(d[q]) {
+                if e < 10000 { e = e * 10 + (d[q] - '0').to_i64() }
+                q += 1
+            }
+            scale += if down { -e } else { e }
+            p = q
+        }
+    }
+    let v = m.to_f64()
+    let far = std.num.min(std.num.max(scale, -400), 400)
+    while far > 0 {
+        let step = std.num.min(far, 22)
+        v = v * TENS[step.to_u64()]
+        far -= step
+    }
+    while far < 0 {
+        let step = std.num.min(-far, 22)
+        v = v / TENS[step.to_u64()]
+        far += step
+    }
+    if !v.is_finite() { return .None }
+    at = p
+    .Some(if minus { -v } else { v })
+}
+
+/// All numbers of a list. An empty answer if there is anything else in it.
+pub fn numbers(s: str) -> Vec<f64> {
+    let b = std.bytes.of_str(s)
+    let d = b.view_of()
+    let out: Vec<f64> = []
+    let at: u64 = 0
+    skip(d, mut at)
+    while at < d.len() {
+        let .Some(v) = number(d, mut at) else { return [] }
+        out.push(v)
+        skip_comma(d, mut at)
+    }
+    out
+}
+
+pub fn length_at(d: [u8], mut at: u64) -> Option<Length> {
+    let p = at
+    let .Some(v) = number(d, mut p) else { return .None }
+    let from = p
+    while p < d.len() && ((d[p] >= 'a' && d[p] <= 'z') || (d[p] >= 'A' && d[p] <= 'Z') || d[p] == '%') { p += 1 }
+    let u = text_of(d[from..p]).lower()
+    let unit: Unit = if u == "" || u == "px" { .Px } else if u == "%" { .Pct } else if u == "em" { .Em } else if u == "ex" { .Ex } else if u == "in" { .In } else if u == "cm" { .Cm } else if u == "mm" { .Mm } else if u == "pt" { .Pt } else if u == "pc" { .Pc } else { return .None }
+    at = p
+    .Some(Length { v, unit })
+}
+
+pub fn length(s: str) -> Option<Length> {
+    let b = std.bytes.of_str(s)
+    let d = b.view_of()
+    let at: u64 = 0
+    skip(d, mut at)
+    let l = length_at(d, mut at)
+    skip(d, mut at)
+    if at != d.len() { return .None }
+    l
+}
+
+pub fn lengths(s: str) -> Vec<Length> {
+    let b = std.bytes.of_str(s)
+    let d = b.view_of()
+    let out: Vec<Length> = []
+    let at: u64 = 0
+    skip(d, mut at)
+    while at < d.len() {
+        let .Some(v) = length_at(d, mut at) else { return [] }
+        out.push(v)
+        skip_comma(d, mut at)
+    }
+    out
+}
+
+pub fn plain(s: str) -> Option<f64> {
+    let all = numbers(s)
+    if all.len() == 1 { .Some(all[0]) } else { .None }
+}
+
+/// A number from 0 to 1, or a percentage.
+pub fn share(s: str) -> Option<f64> {
+    let .Some(l) = length(s) else { return .None }
+    if l.unit == .Px { return .Some(std.num.min(std.num.max(l.v, 0.0), 1.0)) }
+    if l.unit == .Pct { return .Some(std.num.min(std.num.max(l.v / 100.0, 0.0), 1.0)) }
+    .None
+}
+
+/// Which side a percentage is of.
+@derive(Copy, Eq)
+pub enum Side { X, Y, Both }
+
+/// What lengths are measured against at some place in the picture.
+@derive(Copy)
+pub struct Frame { pub w: f64, pub h: f64, pub dpi: f64, pub em: f64 }
+
+pub fn Frame.px(f: Frame, l: Length, side: Side) -> f64 {
+    match l.unit {
+        .Px => l.v,
+        .Pct => l.v / 100.0 * (match side { .X => f.w, .Y => f.h, .Both => ((f.w * f.w + f.h * f.h) / 2.0).sqrt() }),
+        .Em => l.v * f.em,
+        .Ex => l.v * f.em / 2.0,
+        .In => l.v * f.dpi,
+        .Cm => l.v * f.dpi / 2.54,
+        .Mm => l.v * f.dpi / 25.4,
+        .Pt => l.v * f.dpi / 72.0,
+        .Pc => l.v * f.dpi / 6.0,
+    }
+}

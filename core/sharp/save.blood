@@ -53,18 +53,21 @@ priv fn format_of(name: str) -> str {
     ""
 }
 
+/// What a picture is written as when nobody says: its own format, and PNG for a drawing.
+priv fn kept_as(from: Kind) -> str { if from is .Svg { "png" } else { from.nick() } }
+
 priv fn pick_format(o: Opts, from: Kind) -> str fails { Fault } {
     let asked = o.text("formatOut", "input")
     let file = o.text("fileOut", "")
     if file.len() == 0 {
-        if asked == "input" { return from.nick() }
+        if asked == "input" { return kept_as(from) }
         for ok in ["jpeg", "png", "webp", "gif", "tiff", "raw", "dz"] {
             if asked == ok { return asked }
         }
         fail Fault { msg: "Unsupported output format $asked" }
     }
     let pick = if asked == "input" { format_of(file) } else { asked }
-    if pick == "" { pick = from.nick() }
+    if pick == "" { pick = kept_as(from) }
     if pick == "v" || pick == "vips" { return "v" }
     for ok in ["jpeg", "png", "webp", "gif", "tiff", "dz"] {
         if pick == ok { return pick }

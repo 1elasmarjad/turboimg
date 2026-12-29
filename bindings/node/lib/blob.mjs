@@ -31,7 +31,7 @@ const defaults = {
 };
 
 // Options for formats and features this build does not have.
-const unused = /^(heif|jxl|jp2|tile[A-Z]|pdf|openSlide|svg[A-Z]|debuglog|queueListener|streamOut|typedArrayOut|resolveWithObject|booleanBufferIn)/;
+const unused = /^(heif|jxl|jp2|tile[A-Z]|pdf|openSlide|svgHigh|debuglog|queueListener|streamOut|typedArrayOut|resolveWithObject|booleanBufferIn)/;
 
 // What each key's value may be without being sent: its default, and `false` where there is none.
 const quiet = new Map(Object.entries(defaults));

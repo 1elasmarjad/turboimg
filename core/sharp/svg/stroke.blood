@@ -1,0 +1,239 @@
+/// Strokes: the outline of a line of some width, with its caps, corners and dashes.
+///
+/// Every piece (a segment, a corner, a cap) becomes a small polygon of its own, all turning the same way.
+/// Filled together under the nonzero rule they add up to the stroke, however it crosses itself.
+namespace turboimg.svg
+
+@derive(Copy)
+pub struct Pen { pub half: f64, pub cap: Cap, pub join: Join, pub miter: f64 }
+
+/// Polygons, one after another in the order `ends` says.
+pub struct Pieces { pub x: Vec<f64>, pub y: Vec<f64>, pub ends: Vec<u64> }
+
+priv const MOST_POINTS: u64 = 6_000_000
+
+/// Close the polygon made of the points since the last one, turning it round if it goes the wrong way.
+priv fn Pieces.end(mut p: Pieces) {
+    let from = if p.ends.len() > 0 { p.ends[p.ends.len() - 1] } else { 0 }
+    let to = p.x.len()
+    if to < from + 3 {
+        p.x.truncate(from)
+        p.y.truncate(from)
+        return
+    }
+    let area: f64 = 0.0
+    for i in from..to {
+        let j = if i + 1 == to { from } else { i + 1 }
+        area += p.x[i] * p.y[j] - p.x[j] * p.y[i]
+    }
+    if area < 0.0 {
+        let (a, b) = (from, to - 1)
+        while a < b {
+            let (ax, ay) = (p.x[a], p.y[a])
+            p.x[a] = p.x[b]
+            p.y[a] = p.y[b]
+            p.x[b] = ax
+            p.y[b] = ay
+            a += 1
+            b -= 1
+        }
+    }
+    p.ends.push(to)
+}
+
+priv fn Pieces.at(mut p: Pieces, x: f64, y: f64) {
+    p.x.push(x)
+    p.y.push(y)
+}
+
+/// A whole circle: simple, and right for caps and corners alike.
+priv fn Pieces.dot(mut p: Pieces, x: f64, y: f64, r: f64, sides: u64) {
+    for i in 0..sides {
+        let a = 6.283185307179586 * i.to_f64() / sides.to_f64()
+        p.at(x + r * a.cos(), y + r * a.sin())
+    }
+    p.end()
+}
+
+/// The stroke of all runs in `l`. `slack` is how far off a round edge may be, in the same units.
+pub fn stroke_lines(l: Lines, pen: Pen, slack: f64) -> Pieces {
+    let out = Pieces { x: [], y: [], ends: [] }
+    if !(pen.half > 0.0) { return out }
+    // Sides a circle needs so that no chord strays further than the slack.
+    let sides = std.num.min(std.num.max((3.141592653589793 / std.num.max(2.0 * slack / pen.half, 1e-6).sqrt()).ceil(), 8.0), 400.0).to_u64()
+    for r in l.runs {
+        if out.x.len() > MOST_POINTS { return out }
+        stroke_run(l, r, pen, sides, mut out)
+    }
+    out
+}
+
+priv fn stroke_run(l: Lines, r: Run, pen: Pen, sides: u64, mut out: Pieces) {
+    // Points that differ from the one before.
+    let keep: Vec<u64> = []
+    for i in r.from..r.to {
+        if keep.len() > 0 {
+            let k = keep[keep.len() - 1]
+            if (l.x[i] - l.x[k]).abs() < 1e-9 && (l.y[i] - l.y[k]).abs() < 1e-9 { continue }
+        }
+        keep.push(i)
+    }
+    if r.closed && keep.len() > 1 {
+        let (a, b) = (keep[0], keep[keep.len() - 1])
+        if (l.x[a] - l.x[b]).abs() < 1e-9 && (l.y[a] - l.y[b]).abs() < 1e-9 { keep.truncate(keep.len() - 1) }
+    }
+    let n = keep.len()
+    let h = pen.half
+    if n == 1 {
+        let (x, y) = (l.x[keep[0]], l.y[keep[0]])
+        // A move alone draws nothing, a line to nowhere draws its caps.
+        if r.to - r.from < 2 && !r.closed { return }
+        if pen.cap == .Round { out.dot(x, y, h, sides) }
+        if pen.cap == .Square {
+            out.at(x - h, y - h)
+            out.at(x + h, y - h)
+            out.at(x + h, y + h)
+            out.at(x - h, y + h)
+            out.end()
+        }
+        return
+    }
+    let segs = if r.closed { n } else { n - 1 }
+    let (ux, uy) = (0.0f64, 0.0f64)
+    for i in 0..segs {
+        let (a, b) = (keep[i], keep[(i + 1) % n])
+        let (dx, dy) = (l.x[b] - l.x[a], l.y[b] - l.y[a])
+        let len = (dx * dx + dy * dy).sqrt()
+        let (vx, vy) = (dx / len, dy / len)
+        let (ax, ay, bx, by) = (l.x[a], l.y[a], l.x[b], l.y[b])
+        if !r.closed && pen.cap == .Square {
+            if i == 0 {
+                ax -= vx * h
+                ay -= vy * h
+            }
+            if i + 1 == segs {
+                bx += vx * h
+                by += vy * h
+            }
+        }
+        out.at(ax + vy * h, ay - vx * h)
+        out.at(bx + vy * h, by - vx * h)
+        out.at(bx - vy * h, by + vx * h)
+        out.at(ax - vy * h, ay + vx * h)
+        out.end()
+        if i > 0 { corner(l.x[a], l.y[a], ux, uy, vx, vy, pen, l.bends[a], sides, mut out) }
+        ux = vx
+        uy = vy
+    }
+    if r.closed {
+        let (a, b) = (keep[0], keep[1 % n])
+        let (dx, dy) = (l.x[b] - l.x[a], l.y[b] - l.y[a])
+        let len = (dx * dx + dy * dy).sqrt()
+        corner(l.x[a], l.y[a], ux, uy, dx / len, dy / len, pen, l.bends[a], sides, mut out)
+    } else if pen.cap == .Round {
+        out.dot(l.x[keep[0]], l.y[keep[0]], h, sides)
+        out.dot(l.x[keep[n - 1]], l.y[keep[n - 1]], h, sides)
+    }
+}
+
+/// Fill the wedge outside the corner where direction `u` turns into `v`.
+priv fn corner(x: f64, y: f64, ux: f64, uy: f64, vx: f64, vy: f64, pen: Pen, bend: bool, sides: u64, mut out: Pieces) {
+    let cross = ux * vy - uy * vx
+    let dot = ux * vx + uy * vy
+    if cross.abs() < 1e-9 && dot > 0.0 { return }
+    let h = pen.half
+    let gentle = bend && dot > 0.7
+    if !gentle && (bend || pen.join == .Round) {
+        out.dot(x, y, h, sides)
+        return
+    }
+    // The outer side is on the left of a right turn, and the other way round.
+    let k = if cross > 0.0 { h } else { -h }
+    let (ax, ay) = (x + uy * k, y - ux * k)
+    let (bx, by) = (x + vy * k, y - vx * k)
+    out.at(x, y)
+    out.at(ax, ay)
+    // 1 / sin(half the angle), squared, is 2 / (1 + dot): the miter limit without any trigonometry.
+    if (gentle || pen.join == .Miter) && dot > -0.999999 && (gentle || 2.0 / (1.0 + dot) <= pen.miter * pen.miter + 1e-9) {
+        let t = k / (1.0 + dot)
+        out.at(x + (uy + vy) * t, y - (ux + vx) * t)
+    }
+    out.at(bx, by)
+    out.end()
+}
+
+/// Cut lines into dashes. Lengths are in the units of `l`; they must be at least 0 and add up to more.
+pub fn dashes(l: Lines, pattern: [f64], start: f64) -> Option<Lines> {
+    let total: f64 = 0.0
+    for v in pattern { total += v }
+    if !(total > 1e-9) || !total.is_finite() { return .None }
+    let odd = pattern.len() % 2 == 1
+    let round = if odd { total * 2.0 } else { total }
+    let way: f64 = 0.0
+    for r in l.runs { way += run_length(l, r) }
+    if !(way / total * pattern.len().to_f64() < 1_000_000.0) { return .None }
+    let out = Lines { x: [], y: [], runs: [], bends: [] }
+    let skip_by = start - (start / round).floor() * round
+    let n = pattern.len()
+    let first: u64 = 0
+    while skip_by >= pattern[first % n] && first < 4 * n {
+        skip_by -= pattern[first % n]
+        first += 1
+    }
+    for r in l.runs {
+        let k = first
+        let left = pattern[k % n] - skip_by
+        let on = k % 2 == 0
+        let began_on = on
+        let m = r.to - r.from
+        let segs = if r.closed { m } else { m - 1 }
+        let run_at = out.x.len()
+        let first_run = out.runs.len()
+        if on { out.put(l.x[r.from], l.y[r.from], false) }
+        for i in 0..segs {
+            let a = r.from + i
+            let b = r.from + (i + 1) % m
+            let (dx, dy) = (l.x[b] - l.x[a], l.y[b] - l.y[a])
+            let len = (dx * dx + dy * dy).sqrt()
+            let at: f64 = 0.0
+            while len - at > left {
+                at += left
+                let (px, py) = (l.x[a] + dx * at / len, l.y[a] + dy * at / len)
+                if on {
+                    out.put(px, py, false)
+                    out.runs.push(Run { from: run_at, to: out.x.len(), closed: false })
+                } else {
+                    run_at = out.x.len()
+                    out.put(px, py, false)
+                }
+                on = !on
+                k += 1
+                left = pattern[k % n]
+            }
+            left -= len - at
+            if on { out.put(l.x[b], l.y[b], l.bends[b]) }
+        }
+        if on {
+            let whole = out.runs.len() == first_run
+            if r.closed && began_on && !whole {
+                // The last dash runs into the first: one dash over the seam.
+                let head = out.runs[first_run]
+                for i in head.from + 1..head.to { out.put(out.x[i], out.y[i], out.bends[i]) }
+                out.runs[first_run] = Run { from: run_at, to: out.x.len(), closed: false }
+            } else {
+                out.runs.push(Run { from: run_at, to: out.x.len(), closed: false })
+            }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn run_length(l: Lines, r: Run) -> f64 {
+    let sum: f64 = 0.0
+    for i in r.from + 1..r.to { sum += ((l.x[i] - l.x[i - 1]) * (l.x[i] - l.x[i - 1]) + (l.y[i] - l.y[i - 1]) * (l.y[i] - l.y[i - 1])).sqrt() }
+    if r.closed && r.to > r.from + 1 {
+        let (dx, dy) = (l.x[r.from] - l.x[r.to - 1], l.y[r.from] - l.y[r.to - 1])
+        sum += (dx * dx + dy * dy).sqrt()
+    }
+    sum
+}

@@ -93,14 +93,14 @@ priv fn settle_in(move im: Img, space: Space) -> Img needs { std.tasks.Tasks, tu
 }
 
 /// Composite the overlays on to the picture.
-pub fn lay(move im: Img, layers: Vec<Opts>, o: Opts, main: [u8], aux: [u8], table: [u64]) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks, turboimg.jpeg.Inner } fails { Fault } {
+pub fn lay(move im: Img, layers: Vec<Opts>, o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks, turboimg.jpeg.Inner, turboimg.svg.Disk } fails { Fault } {
     let space = Space.parse(o.text("colourspacePipeline", "last")) ?? .Srgb
     let list: Vec<Layer> = []
     let w = im.w.to_i64()
     let h = im.h.to_i64()
     for c in layers {
         let input = c.child("input") ?? Opts { d: [] }
-        let (top, about) = extra_input(input, main, aux, table)?
+        let (top, about) = extra_input(input, main, aux, table, mut room)?
         if input.on("autoOrient", false) {
             let (by, mirror) = upright(about.orientation)
             if by != 0 { top = turn(move top, by) }
@@ -141,7 +141,7 @@ pub fn lay(move im: Img, layers: Vec<Opts>, o: Opts, main: [u8], aux: [u8], tabl
 }
 
 /// Tone and band work after compositing, and the move to the output colour space.
-pub fn finish(move j: Job, o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks, turboimg.jpeg.Inner } fails { Fault } {
+pub fn finish(move j: Job, o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Job needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks, turboimg.jpeg.Inner, turboimg.svg.Disk } fails { Fault } {
     let lift = o.num("gammaOut", 0.0)
     if lift >= 1.0 && lift <= 3.0 { j.im = gamma(move j.im, lift) }
     let a = o.nums("linearA")
@@ -154,7 +154,7 @@ pub fn finish(move j: Job, o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job 
     if cw != 0 && ch != 0 { j.im = clahe(move j.im, cw.to_u64(), ch.to_u64(), o.int("claheMaxSlope", 3).to_u64())? }
     if o.child("boolean") is .Some(input) {
         no_gain(j.gain.on, "Boolean")?
-        let (b, _) = extra_input(input, main, aux, table)?
+        let (b, _) = extra_input(input, main, aux, table, mut room)?
         j.im = boolean(move j.im, to_space(move b, o), BoolOp.parse(o.text("booleanOp", "and")))?
     }
     if o.has("bandBoolOp") { j.im = bandbool(move j.im, BoolOp.parse(o.text("bandBoolOp", "and"))) }
@@ -197,11 +197,11 @@ priv fn slack(room: u64, side: str) -> u64 {
 }
 
 /// Lay several inputs out in a grid. Returns the sheet and how many pages it holds.
-pub fn join_inputs(list: Vec<Opts>, how: Opts, o: Opts, main: [u8], aux: [u8], table: [u64]) -> (Img, u64) needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks, turboimg.jpeg.Inner } fails { Fault } {
+pub fn join_inputs(list: Vec<Opts>, how: Opts, o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> (Img, u64) needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks, turboimg.jpeg.Inner, turboimg.svg.Disk } fails { Fault } {
     let parts: Vec<Img> = []
     let clear = false
     for one in list {
-        let (im, _) = extra_input(one, main, aux, table)?
+        let (im, _) = extra_input(one, main, aux, table, mut room)?
         let im2 = to_space(move im, o)
         if im2.has_alpha() { clear = true }
         parts.push(move im2)

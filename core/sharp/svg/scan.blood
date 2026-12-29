@@ -1,0 +1,239 @@
+/// Turns outlines into coverage: how much of each pixel lies inside, from 0 to 255.
+///
+/// Each row of pixels is cut into 15 thin lines. Along a line the crossings with the outline are exact to
+/// 1/256 of a pixel, so upright edges come out exact and sloping ones very nearly. The winding rule is applied
+/// on every line, so shapes that overlap themselves are right too.
+namespace turboimg.svg
+
+priv const LINES: i64 = 15
+priv const LINES_F: f64 = 15.0
+
+/// One edge from top to bottom: the first and last line it crosses, where, and how far it moves per line,
+/// in 1/2^32 of a pixel.
+@derive(Copy)
+priv struct Edge { from: i32, to: i32, x: i64, step: i64, way: i32 }
+
+pub struct Shape { edges: Vec<Edge>, pub evenodd: bool, pub zone: Zone, pub crisp: bool }
+
+priv fn Shape.edge(mut s: Shape, x0: f64, y0: f64, x1: f64, y1: f64) {
+    let down = y1 > y0
+    let (ax, ay, bx, by) = if down { (x0, y0, x1, y1) } else { (x1, y1, x0, y0) }
+    // Lines lie halfway into their 1/15.
+    let from = std.num.max((ay * LINES_F - 0.5).ceil(), s.zone.y0.to_f64() * LINES_F)
+    let to = std.num.min((by * LINES_F - 0.5).ceil(), s.zone.y1.to_f64() * LINES_F)
+    if !(from < to) { return }
+    let slope = (bx - ax) / (by - ay)
+    let at = ax + ((from + 0.5) / LINES_F - ay) * slope
+    let most = 4.0e8
+    let x = std.num.min(std.num.max(at, -most), most)
+    let end = std.num.min(std.num.max(at + (to - 1.0 - from) * slope / LINES_F, -most), most)
+    let lines = to - from - 1.0
+    let step = if lines > 0.0 { (end - x) / lines } else { 0.0 }
+    s.edges.push(Edge { from: from.to_i32(), to: to.to_i32(), x: (x * 4294967296.0).to_i64(), step: (step * 4294967296.0).to_i64(), way: if down { 1 } else { -1 } })
+}
+
+priv fn Shape.settle(mut s: Shape) { s.edges.sort_by { a, b => a.from.cmp(b.from) } }
+
+/// Runs of lines, each closed by itself.
+pub fn shape_of(l: Lines, evenodd: bool, clip: Zone) -> Shape {
+    let b = Bounds.none()
+    for i in 0..l.x.len() { b.add(l.x[i], l.y[i]) }
+    let s = Shape { edges: Vec.with_capacity<Edge>(l.x.len()), evenodd, zone: b.zone().meet(clip), crisp: false }
+    if s.zone.empty() { return s }
+    for r in l.runs {
+        let p = r.to - 1
+        for i in r.from..r.to {
+            s.edge(l.x[p], l.y[p], l.x[i], l.y[i])
+            p = i
+        }
+    }
+    s.settle()
+    s
+}
+
+/// The pieces of a stroke, mapped by `m`.
+pub fn shape_of_pieces(p: Pieces, m: Mat, clip: Zone) -> Shape {
+    let b = Bounds.none()
+    let xs: Vec<f64> = Vec.with_capacity<f64>(p.x.len())
+    let ys: Vec<f64> = Vec.with_capacity<f64>(p.x.len())
+    for i in 0..p.x.len() {
+        xs.push(m.x(p.x[i], p.y[i]))
+        ys.push(m.y(p.x[i], p.y[i]))
+        b.add(xs[i], ys[i])
+    }
+    let s = Shape { edges: Vec.with_capacity<Edge>(p.x.len()), evenodd: false, zone: b.zone().meet(clip), crisp: false }
+    if s.zone.empty() { return s }
+    let from: u64 = 0
+    for to in p.ends {
+        let k = to - 1
+        for i in from..to {
+            s.edge(xs[k], ys[k], xs[i], ys[i])
+            k = i
+        }
+        from = to
+    }
+    s.settle()
+    s
+}
+
+@derive(Copy)
+priv struct Live { x: i64, step: i64, to: i32, way: i32 }
+
+/// What one thread needs to go through a shape row by row.
+pub struct Scanner { live: Vec<Live>, next: u64, sums: Vec<i32>, pub cover: Vec<u8>, y: i64 }
+
+/// Ready to give rows from `y` on, which is inside the shape's zone.
+pub fn Shape.scanner(s: Shape, y: i64) -> Scanner {
+    let w = s.zone.w().to_u64()
+    let r = Scanner { live: [], next: 0, sums: Vec.filled(w + 2, 0), cover: Vec.filled(w, 0), y }
+    let first = (y * LINES).to_i32()
+    while r.next < s.edges.len() && s.edges[r.next].from < first {
+        let e = s.edges[r.next]
+        if e.to > first { r.live.push(Live { x: e.x + e.step * (first - e.from).to_i64(), step: e.step, to: e.to, way: e.way }) }
+        r.next += 1
+    }
+    r
+}
+
+/// Order by crossing. The order hardly changes from line to line, so insertion does it.
+priv fn sort_live(mut v: [Live]) -> bool {
+    let moved = false
+    for i in 1..v.len() {
+        let e = v[i]
+        let j = i
+        while j > 0 && v[j - 1].x > e.x {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        if j != i {
+            v[j] = e
+            moved = true
+        }
+    }
+    moved
+}
+
+/// Add `k` lines' worth of everything right of `x`, which is in 1/2^32 pixels from the left of `sums`.
+@inline
+priv fn edge_at(mut sums: [i32], x: i64, k: i32, most: i64) {
+    let q = std.num.min(std.num.max((x + 8388608) >> 24, 0), most)
+    let at = (q >> 8).to_u64()
+    let part = (q & 255).to_i32()
+    sums[at] += (256 - part) * k
+    sums[at + 1] += part * k
+}
+
+/// The coverage of the next row goes into `cover`. Answers the part of the row that may hold anything.
+pub fn Scanner.row(mut r: Scanner, s: Shape) -> (u64, u64) {
+    let first = (r.y * LINES).to_i32()
+    let last = first + 15
+    r.y += 1
+    let w = s.zone.w().to_u64()
+    let most = w.to_i64() * 256
+    let off = s.zone.x0 << 32
+    let i: u64 = 0
+    let kept: u64 = 0
+    while i < r.live.len() {
+        if r.live[i].to > first {
+            r.live[kept] = r.live[i]
+            kept += 1
+        }
+        i += 1
+    }
+    r.live.truncate(kept)
+    while r.next < s.edges.len() && s.edges[r.next].from == first {
+        let e = s.edges[r.next]
+        r.live.push(Live { x: e.x, step: e.step, to: e.to, way: e.way })
+        r.next += 1
+    }
+    if r.live.len() == 0 && (r.next >= s.edges.len() || s.edges[r.next].from >= last) { return (0, 0) }
+    // If no edge begins or ends in this row and none cross, one look at the winding serves all 15 lines.
+    let whole = r.next >= s.edges.len() || s.edges[r.next].from >= last
+    let _ = sort_live(mut r.live[..])
+    if whole {
+        let before = std.i64.MIN
+        for e in r.live {
+            // One that ends early may move too far per line to look any further ahead.
+            if e.to < last {
+                whole = false
+                break
+            }
+            let end = e.x + e.step * 14
+            if end < before { whole = false }
+            before = end
+        }
+    }
+    let lo: i64 = std.i64.MAX
+    let hi: i64 = std.i64.MIN
+    if whole {
+        let wind: i32 = 0
+        for k in 0..r.live.len() {
+            let e = r.live[k]
+            let was = inside(wind, s.evenodd)
+            wind += e.way
+            let now = inside(wind, s.evenodd)
+            let end = e.x + e.step * 14
+            if was != now {
+                let sign: i32 = if now { 1 } else { -1 }
+                if e.step == 0 { edge_at(mut r.sums[..], e.x - off, 15 * sign, most) } else {
+                    let x = e.x - off
+                    for _ in 0..15 {
+                        edge_at(mut r.sums[..], x, sign, most)
+                        x += e.step
+                    }
+                }
+                lo = std.num.min(lo, std.num.min(e.x, end))
+                hi = std.num.max(hi, std.num.max(e.x, end))
+            }
+            r.live[k].x = e.x + e.step * 15
+        }
+    } else {
+        for line in first..last {
+            if line > first {
+                kept = 0
+                for k in 0..r.live.len() {
+                    if r.live[k].to > line {
+                        r.live[kept] = r.live[k]
+                        kept += 1
+                    }
+                }
+                r.live.truncate(kept)
+                while r.next < s.edges.len() && s.edges[r.next].from == line {
+                    let e = s.edges[r.next]
+                    r.live.push(Live { x: e.x, step: e.step, to: e.to, way: e.way })
+                    r.next += 1
+                }
+                let _ = sort_live(mut r.live[..])
+            }
+            let wind: i32 = 0
+            for k in 0..r.live.len() {
+                let e = r.live[k]
+                let was = inside(wind, s.evenodd)
+                wind += e.way
+                let now = inside(wind, s.evenodd)
+                if was != now {
+                    edge_at(mut r.sums[..], e.x - off, if now { 1 } else { -1 }, most)
+                    lo = std.num.min(lo, e.x)
+                    hi = std.num.max(hi, e.x)
+                }
+                r.live[k].x = e.x + e.step
+            }
+        }
+    }
+    if lo > hi { return (0, 0) }
+    let from = std.num.min(std.num.max(((lo - off) >> 32) - 1, 0), w.to_i64()).to_u64()
+    let to = std.num.min(std.num.max(((hi - off) >> 32) + 2, 0), w.to_i64()).to_u64()
+    let sum: i32 = 0
+    for x in from..to {
+        sum += r.sums[x]
+        r.sums[x] = 0
+        r.cover[x] = if s.crisp { if sum >= 1920 { 255 } else { 0 } } else { ((sum * 17 + 128) >> 8).to_u8() }
+    }
+    // What lies past the last column stays behind.
+    for x in to..std.num.min(to + 2, w + 2) { r.sums[x] = 0 }
+    (from, to)
+}
+
+@inline
+priv fn inside(wind: i32, evenodd: bool) -> bool { if evenodd { wind & 1 != 0 } else { wind != 0 } }
+pub fn Shape.edge_count(s: Shape) -> u64 { s.edges.len() }

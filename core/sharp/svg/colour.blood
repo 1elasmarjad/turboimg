@@ -1,0 +1,199 @@
+/// Colours as CSS writes them, and paints: a colour, nothing, or something defined elsewhere.
+namespace turboimg.svg
+
+/// Straight, 0xAABBGGRR.
+@derive(Copy, Eq)
+pub struct Ink { pub v: u32 }
+
+pub const BLACK: Ink = Ink { v: 0xff000000 }
+
+pub fn ink(r: u32, g: u32, b: u32, a: u32) -> Ink { Ink { v: r | (g << 8) | (b << 16) | (a << 24) } }
+pub fn Ink.r(c: Ink) -> u32 { c.v & 255 }
+pub fn Ink.g(c: Ink) -> u32 { (c.v >> 8) & 255 }
+pub fn Ink.b(c: Ink) -> u32 { (c.v >> 16) & 255 }
+pub fn Ink.a(c: Ink) -> u32 { c.v >> 24 }
+
+@derive(Copy, Eq)
+pub enum Tone { Current, Flat(Ink) }
+
+@derive(Copy, Eq)
+pub enum Paint {
+    None,
+    Tone(Tone),
+    /// The node of a gradient or pattern, and what to use if it is none.
+    Ref { node: u32, bare: bool, other: Tone },
+    /// Whatever fills or strokes the shape a marker sits on.
+    ContextFill,
+    ContextStroke,
+}
+
+priv fn byte_of(v: f64) -> u32 { std.num.min(std.num.max(v + 0.5, 0.0), 255.0).to_u32() }
+
+priv fn hex(d: [u8]) -> Option<Ink> {
+    let n = d.len()
+    let v = [0u32; 8]
+    if n > 8 { return .None }
+    for i in 0..n {
+        v[i] = digit_of(d[i])
+        if v[i] > 15 { return .None }
+    }
+    match n {
+        3 => .Some(ink(v[0] * 17, v[1] * 17, v[2] * 17, 255)),
+        4 => .Some(ink(v[0] * 17, v[1] * 17, v[2] * 17, v[3] * 17)),
+        6 => .Some(ink(v[0] * 16 + v[1], v[2] * 16 + v[3], v[4] * 16 + v[5], 255)),
+        8 => .Some(ink(v[0] * 16 + v[1], v[2] * 16 + v[3], v[4] * 16 + v[5], v[6] * 16 + v[7])),
+        _ => .None,
+    }
+}
+
+/// One of the three curves of HSL.
+priv fn hue_part(p: f64, q: f64, t0: f64) -> f64 {
+    let t = t0 - t0.floor()
+    if t * 6.0 < 1.0 { return p + (q - p) * 6.0 * t }
+    if t * 2.0 < 1.0 { return q }
+    if t * 3.0 < 2.0 { return p + (q - p) * (2.0 / 3.0 - t) * 6.0 }
+    p
+}
+
+priv fn hsl(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
+    let q = if l <= 0.5 { l * (1.0 + s) } else { l + s - l * s }
+    let p = 2.0 * l - q
+    (hue_part(p, q, h / 360.0 + 1.0 / 3.0), hue_part(p, q, h / 360.0), hue_part(p, q, h / 360.0 - 1.0 / 3.0))
+}
+
+priv fn unit01(v: f64) -> f64 { std.num.min(std.num.max(v, 0.0), 1.0) }
+
+/// The inside of `rgb(...)` and its kin: three parts and maybe an alpha, with commas or without.
+priv fn function(name: str, d: [u8]) -> Option<Ink> {
+    let v: Vec<Length> = []
+    let at: u64 = 0
+    skip(d, mut at)
+    while at < d.len() {
+        let .Some(n) = number(d, mut at) else { return .None }
+        let from = at
+        while at < d.len() && ((d[at] >= 'a' && d[at] <= 'z') || d[at] == '%') { at += 1 }
+        let u = text_of(d[from..at])
+        v.push(if u == "%" { pct(n) } else if u == "rad" { px(n * 57.29577951308232) } else if u == "turn" { px(n * 360.0) } else if u == "grad" { px(n * 0.9) } else { px(n) })
+        skip_comma(d, mut at)
+        if at < d.len() && d[at] == '/' {
+            at += 1
+            skip(d, mut at)
+        }
+    }
+    if v.len() != 3 && v.len() != 4 { return .None }
+    let a = if v.len() == 4 { unit01(if v[3].unit == .Pct { v[3].v / 100.0 } else { v[3].v }) } else { 1.0 }
+    if name == "rgb" || name == "rgba" {
+        let c = [0u32; 3]
+        for i in 0..3 { c[i] = byte_of(if v[i].unit == .Pct { v[i].v * 2.55 } else { v[i].v }) }
+        return .Some(ink(c[0], c[1], c[2], byte_of(a * 255.0)))
+    }
+    if name == "hsl" || name == "hsla" {
+        let (r, g, b) = hsl(v[0].v, unit01(v[1].v / 100.0), unit01(v[2].v / 100.0))
+        return .Some(ink(byte_of(r * 255.0), byte_of(g * 255.0), byte_of(b * 255.0), byte_of(a * 255.0)))
+    }
+    if name == "hwb" {
+        let w = unit01(v[1].v / 100.0)
+        let k = unit01(v[2].v / 100.0)
+        if w + k > 1.0 {
+            let sum = w + k
+            w = w / sum
+            k = k / sum
+        }
+        let (r, g, b) = hsl(v[0].v, 1.0, 0.5)
+        let of = 1.0 - w - k
+        return .Some(ink(byte_of((r * of + w) * 255.0), byte_of((g * of + w) * 255.0), byte_of((b * of + w) * 255.0), byte_of(a * 255.0)))
+    }
+    .None
+}
+
+pub fn tone(s: str) -> Option<Tone> {
+    let t = s.trim().lower()
+    if t == "currentcolor" { return .Some(.Current) }
+    if t == "transparent" { return .Some(.Flat(ink(0, 0, 0, 0))) }
+    let b = std.bytes.of_str(t)
+    let d = b.view_of()
+    if d.len() == 0 { return .None }
+    if d[0] == '#' { return match hex(d[1..]) { .Some(c) => .Some(.Flat(c)), .None => .None } }
+    let open = std.text.find_byte_in(t, 0, t.len(), '(')
+    if open < t.len() {
+        if d[d.len() - 1] != ')' { return .None }
+        return match function(text_of(d[0..open]), d[open + 1..d.len() - 1]) { .Some(c) => .Some(.Flat(c)), .None => .None }
+    }
+    let lo: u64 = 0
+    let hi = NAMES.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match NAMES[mid].cmp(t) {
+            .Equal => {
+                let v = VALUES[mid]
+                return .Some(.Flat(ink(v >> 16, (v >> 8) & 255, v & 255, 255)))
+            },
+            .Less => { lo = mid + 1 },
+            .Greater => { hi = mid },
+        }
+    }
+    .None
+}
+
+/// The id in `url(#id)`, and where the text goes on after it. Anything outside the document counts as no id.
+pub fn url(s: str) -> Option<(str, u64)> {
+    let b = std.bytes.of_str(s)
+    let d = b.view_of()
+    if d.len() < 5 || !text_of(d[0..4]).eq("url(") { return .None }
+    let end: u64 = 4
+    while end < d.len() && d[end] != ')' { end += 1 }
+    if end >= d.len() { return .None }
+    let from: u64 = 4
+    let to = end
+    skip(d, mut from)
+    while to > from && is_space(d[to - 1]) { to -= 1 }
+    if to > from + 1 && (d[from] == '"' || d[from] == '\'') && d[to - 1] == d[from] {
+        from += 1
+        to -= 1
+    }
+    if from >= to || d[from] != '#' { return .Some(("", end + 1)) }
+    .Some((text_of(d[from + 1..to]), end + 1))
+}
+
+pub fn paint(s0: str, doc: Doc) -> Option<Paint> {
+    let s = s0.trim()
+    if s == "none" { return .Some(.None) }
+    if s == "context-fill" { return .Some(.ContextFill) }
+    if s == "context-stroke" { return .Some(.ContextStroke) }
+    if url(s) is .Some((id, end)) {
+        let rest = s[end..].trim()
+        let other = tone(rest)
+        return .Some(.Ref { node: doc.find(id), bare: other.is_none(), other: other ?? .Flat(ink(0, 0, 0, 0)) })
+    }
+    match tone(s) { .Some(t) => .Some(.Tone(t)), .None => .None }
+}
+
+priv const NAMES: [str; 148] = [
+    "aliceblue", "antiquewhite", "aqua", "aquamarine", "azure", "beige", "bisque", "black", "blanchedalmond", "blue", "blueviolet", "brown",
+    "burlywood", "cadetblue", "chartreuse", "chocolate", "coral", "cornflowerblue", "cornsilk", "crimson", "cyan", "darkblue", "darkcyan",
+    "darkgoldenrod", "darkgray", "darkgreen", "darkgrey", "darkkhaki", "darkmagenta", "darkolivegreen", "darkorange", "darkorchid", "darkred",
+    "darksalmon", "darkseagreen", "darkslateblue", "darkslategray", "darkslategrey", "darkturquoise", "darkviolet", "deeppink", "deepskyblue",
+    "dimgray", "dimgrey", "dodgerblue", "firebrick", "floralwhite", "forestgreen", "fuchsia", "gainsboro", "ghostwhite", "gold", "goldenrod", "gray",
+    "green", "greenyellow", "grey", "honeydew", "hotpink", "indianred", "indigo", "ivory", "khaki", "lavender", "lavenderblush", "lawngreen",
+    "lemonchiffon", "lightblue", "lightcoral", "lightcyan", "lightgoldenrodyellow", "lightgray", "lightgreen", "lightgrey", "lightpink",
+    "lightsalmon", "lightseagreen", "lightskyblue", "lightslategray", "lightslategrey", "lightsteelblue", "lightyellow", "lime", "limegreen", "linen",
+    "magenta", "maroon", "mediumaquamarine", "mediumblue", "mediumorchid", "mediumpurple", "mediumseagreen", "mediumslateblue", "mediumspringgreen",
+    "mediumturquoise", "mediumvioletred", "midnightblue", "mintcream", "mistyrose", "moccasin", "navajowhite", "navy", "oldlace", "olive",
+    "olivedrab", "orange", "orangered", "orchid", "palegoldenrod", "palegreen", "paleturquoise", "palevioletred", "papayawhip", "peachpuff", "peru",
+    "pink", "plum", "powderblue", "purple", "rebeccapurple", "red", "rosybrown", "royalblue", "saddlebrown", "salmon", "sandybrown", "seagreen",
+    "seashell", "sienna", "silver", "skyblue", "slateblue", "slategray", "slategrey", "snow", "springgreen", "steelblue", "tan", "teal", "thistle",
+    "tomato", "turquoise", "violet", "wheat", "white", "whitesmoke", "yellow", "yellowgreen",
+]
+priv const VALUES: [u32; 148] = [
+    0xf0f8ff, 0xfaebd7, 0x00ffff, 0x7fffd4, 0xf0ffff, 0xf5f5dc, 0xffe4c4, 0x000000, 0xffebcd, 0x0000ff, 0x8a2be2, 0xa52a2a, 0xdeb887, 0x5f9ea0,
+    0x7fff00, 0xd2691e, 0xff7f50, 0x6495ed, 0xfff8dc, 0xdc143c, 0x00ffff, 0x00008b, 0x008b8b, 0xb8860b, 0xa9a9a9, 0x006400, 0xa9a9a9, 0xbdb76b,
+    0x8b008b, 0x556b2f, 0xff8c00, 0x9932cc, 0x8b0000, 0xe9967a, 0x8fbc8f, 0x483d8b, 0x2f4f4f, 0x2f4f4f, 0x00ced1, 0x9400d3, 0xff1493, 0x00bfff,
+    0x696969, 0x696969, 0x1e90ff, 0xb22222, 0xfffaf0, 0x228b22, 0xff00ff, 0xdcdcdc, 0xf8f8ff, 0xffd700, 0xdaa520, 0x808080, 0x008000, 0xadff2f,
+    0x808080, 0xf0fff0, 0xff69b4, 0xcd5c5c, 0x4b0082, 0xfffff0, 0xf0e68c, 0xe6e6fa, 0xfff0f5, 0x7cfc00, 0xfffacd, 0xadd8e6, 0xf08080, 0xe0ffff,
+    0xfafad2, 0xd3d3d3, 0x90ee90, 0xd3d3d3, 0xffb6c1, 0xffa07a, 0x20b2aa, 0x87cefa, 0x778899, 0x778899, 0xb0c4de, 0xffffe0, 0x00ff00, 0x32cd32,
+    0xfaf0e6, 0xff00ff, 0x800000, 0x66cdaa, 0x0000cd, 0xba55d3, 0x9370db, 0x3cb371, 0x7b68ee, 0x00fa9a, 0x48d1cc, 0xc71585, 0x191970, 0xf5fffa,
+    0xffe4e1, 0xffe4b5, 0xffdead, 0x000080, 0xfdf5e6, 0x808000, 0x6b8e23, 0xffa500, 0xff4500, 0xda70d6, 0xeee8aa, 0x98fb98, 0xafeeee, 0xdb7093,
+    0xffefd5, 0xffdab9, 0xcd853f, 0xffc0cb, 0xdda0dd, 0xb0e0e6, 0x800080, 0x663399, 0xff0000, 0xbc8f8f, 0x4169e1, 0x8b4513, 0xfa8072, 0xf4a460,
+    0x2e8b57, 0xfff5ee, 0xa0522d, 0xc0c0c0, 0x87ceeb, 0x6a5acd, 0x708090, 0x708090, 0xfffafa, 0x00ff7f, 0x4682b4, 0xd2b48c, 0x008080, 0xd8bfd8,
+    0xff6347, 0x40e0d0, 0xee82ee, 0xf5deb3, 0xffffff, 0xf5f5f5, 0xffff00, 0x9acd32,
+]

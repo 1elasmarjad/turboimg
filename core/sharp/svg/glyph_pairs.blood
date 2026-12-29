@@ -1,0 +1,153 @@
+/// The two things fonts say about neighbouring glyphs that every Latin text needs: kerning, and ligatures
+/// such as fi. Scripts whose letters change shape (Arabic, the Indic ones) would need far more.
+namespace turboimg.svg
+
+/// Old-style kerning tables of the plain kind.
+pub fn kern_tables(d: [u8], at: u64, len: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if at == 0 || len < 4 || be16(d, at) != 0 { return out }
+    let p = at + 4
+    for _ in 0..std.num.min(be16(d, at + 2), 16) {
+        let cover = be16(d, p + 4)
+        if cover >> 8 == 0 && cover & 7 == 1 { out.push(p) }
+        let size = be16(d, p + 2)
+        if size == 0 { return out }
+        p += size
+    }
+    out
+}
+
+/// Every subtable of lookup type `want` that the features named in `tags` lead to, for Latin or for the
+/// default script. `wrap` is the type that only points at another one.
+pub fn lookups(d: [u8], at: u64, tags: [str; 3], want: u64, wrap: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if at == 0 { return out }
+    let (scripts, features, list) = (at + be16(d, at + 4), at + be16(d, at + 6), at + be16(d, at + 8))
+    let lang: u64 = 0
+    for i in 0..std.num.min(be16(d, scripts), 200) {
+        let s = scripts + 2 + i * 6
+        let tag = be32(d, s)
+        let here = scripts + be16(d, s + 4)
+        if (tag == be32("latn", 0) || (tag == be32("DFLT", 0) && lang == 0)) && be16(d, here) > 0 { lang = here + be16(d, here) }
+    }
+    if lang == 0 { return out }
+    let picked: Vec<u64> = []
+    for i in 0..std.num.min(be16(d, lang + 4), 400) {
+        let f = features + 2 + be16(d, lang + 6 + i * 2) * 6
+        let tag = be32(d, f)
+        if tag != be32(tags[0], 0) && tag != be32(tags[1], 0) && tag != be32(tags[2], 0) { continue }
+        let t = features + be16(d, f + 4)
+        for k in 0..std.num.min(be16(d, t + 2), 100) {
+            let n = be16(d, t + 4 + k * 2)
+            if !picked.contains(n) { picked.push(n) }
+        }
+    }
+    picked.sort()
+    for n in picked {
+        if n >= be16(d, list) { continue }
+        let l = list + be16(d, list + 2 + n * 2)
+        let kind = be16(d, l)
+        for k in 0..std.num.min(be16(d, l + 4), 400) {
+            let sub = l + be16(d, l + 6 + k * 2)
+            if kind == want { out.push(sub) } else if kind == wrap && be16(d, sub + 2) == want { out.push(sub + be32(d, sub + 4)) }
+        }
+    }
+    out
+}
+
+/// The place of a glyph in a coverage table.
+priv fn covered(d: [u8], at: u64, g: u64) -> Option<u64> {
+    let form = be16(d, at)
+    let lo: u64 = 0
+    let hi = be16(d, at + 2)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if form == 1 {
+            let v = be16(d, at + 4 + mid * 2)
+            if v == g { return .Some(mid) }
+            if v < g { lo = mid + 1 } else { hi = mid }
+        } else {
+            let r = at + 4 + mid * 6
+            if g < be16(d, r) { hi = mid } else if g > be16(d, r + 2) { lo = mid + 1 } else { return .Some(be16(d, r + 4) + g - be16(d, r)) }
+        }
+    }
+    .None
+}
+
+priv fn class_of(d: [u8], at: u64, g: u64) -> u64 {
+    if be16(d, at) == 1 {
+        let first = be16(d, at + 2)
+        return if g >= first && g < first + be16(d, at + 4) { be16(d, at + 6 + (g - first) * 2) } else { 0 }
+    }
+    let lo: u64 = 0
+    let hi = be16(d, at + 2)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let r = at + 4 + mid * 6
+        if g < be16(d, r) { hi = mid } else if g > be16(d, r + 2) { lo = mid + 1 } else { return be16(d, r + 4) }
+    }
+    0
+}
+
+/// How much closer glyph `b` comes to `a`, in parts of the font size.
+pub fn Font.kerning(f: Font, a: u32, b: u32) -> f64 {
+    let d = f.d.view_of()
+    let (l, r) = (a.to_u64(), b.to_u64())
+    for t in f.gpos {
+        let .Some(at) = covered(d, t + be16(d, t + 2), l) else { continue }
+        let (v1, v2) = (be16(d, t + 4), be16(d, t + 6))
+        let size = (v1.popcount() + v2.popcount()) * 2
+        // The advance comes after the two placements, if they are there.
+        let skip_by = (v1 & 3).popcount() * 2
+        if be16(d, t) == 1 {
+            let set = t + be16(d, t + 10 + at * 2)
+            let lo: u64 = 0
+            let hi = be16(d, set)
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                let p = set + 2 + mid * (2 + size)
+                let g = be16(d, p)
+                if g == r { return if v1 & 4 != 0 { sbe16(d, p + 2 + skip_by).to_f64() / f.units } else { 0.0 } }
+                if g < r { lo = mid + 1 } else { hi = mid }
+            }
+        } else if be16(d, t) == 2 {
+            let c1 = class_of(d, t + be16(d, t + 8), l)
+            let c2 = class_of(d, t + be16(d, t + 10), r)
+            if c1 >= be16(d, t + 12) || c2 >= be16(d, t + 14) { continue }
+            let p = t + 16 + (c1 * be16(d, t + 14) + c2) * size
+            return if v1 & 4 != 0 { sbe16(d, p + skip_by).to_f64() / f.units } else { 0.0 }
+        }
+    }
+    if f.gpos.len() > 0 { return 0.0 }
+    let key = (l << 16) | r
+    for t in f.kern {
+        let lo: u64 = 0
+        let hi = be16(d, t + 6)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let v = be32(d, t + 14 + mid * 6)
+            if v == key { return sbe16(d, t + 18 + mid * 6).to_f64() / f.units }
+            if v < key { lo = mid + 1 } else { hi = mid }
+        }
+    }
+    0.0
+}
+
+/// If the glyphs from `at` on can be one, that one and how many it stands for.
+pub fn Font.ligature(f: Font, glyphs: [u32], at: u64) -> Option<(u32, u64)> {
+    let d = f.d.view_of()
+    for t in f.gsub {
+        if be16(d, t) != 1 { continue }
+        let .Some(i) = covered(d, t + be16(d, t + 2), glyphs[at].to_u64()) else { continue }
+        let set = t + be16(d, t + 6 + i * 2)
+        for k in 0..std.num.min(be16(d, set), 500) {
+            let l = set + be16(d, set + 2 + k * 2)
+            let n = be16(d, l + 2)
+            if n < 2 || at + n > glyphs.len() { continue }
+            let same = true
+            for j in 1..n { if be16(d, l + 2 + j * 2) != glyphs[at + j].to_u64() { same = false } }
+            if same { return .Some((be16(d, l).to_u32(), n)) }
+        }
+    }
+    .None
+}

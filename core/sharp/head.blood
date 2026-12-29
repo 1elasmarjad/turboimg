@@ -3,7 +3,7 @@
 namespace turboimg.sharp
 
 @derive(Copy, Eq)
-pub enum Kind { Jpeg, Png, Webp, Gif, Tiff, Vips, Raw }
+pub enum Kind { Jpeg, Png, Webp, Gif, Tiff, Vips, Svg, Raw }
 
 pub fn Kind.nick(k: Kind) -> str {
     match k {
@@ -13,6 +13,7 @@ pub fn Kind.nick(k: Kind) -> str {
         .Gif => "gif",
         .Tiff => "tiff",
         .Vips => "vips",
+        .Svg => "svg",
         .Raw => "raw",
     }
 }
@@ -119,6 +120,7 @@ pub fn sniff(d: [u8]) -> Option<Kind> {
         if d[0] == 'I' && d[1] == 'I' && (d[2] == 42 || d[2] == 43) && d[3] == 0 { return .Some(.Tiff) }
         if d[0] == 'M' && d[1] == 'M' && d[2] == 0 && (d[3] == 42 || d[3] == 43) { return .Some(.Tiff) }
     }
+    if turboimg.svg.is_svg(d) { return .Some(.Svg) }
     .None
 }
 
@@ -133,6 +135,7 @@ pub fn head_with(d: [u8], kind: Kind, gains: bool) -> Head fails { Fault } {
         .Gif => head_gif(d)?,
         .Tiff => head_tiff(d)?,
         .Vips => head_vips(d)?,
+        .Svg => { fail Fault { msg: "an SVG is read whole" } },
         .Raw => { fail Fault { msg: "raw pixels have no header" } },
     }
     if h.exif.len() > 0 {

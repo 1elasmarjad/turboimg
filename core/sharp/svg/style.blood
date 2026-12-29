@@ -1,0 +1,370 @@
+/// What an element looks like, after attributes, style sheets and its parents have had their say.
+namespace turboimg.svg
+
+@derive(Copy, Eq)
+pub enum Cap { Butt, Round, Square }
+@derive(Copy, Eq)
+pub enum Join { Miter, Round, Bevel }
+@derive(Copy, Eq)
+pub enum Anchor { Start, Middle, End }
+@derive(Copy, Eq)
+pub enum Mix { Normal, Multiply, Screen, Overlay, Darken, Lighten, Dodge, Burn, Hard, Soft, Difference, Exclusion, Hue, Saturation, Color, Luminosity }
+
+/// Index of nothing, for the tables in `Lists`.
+pub const UNSET: u32 = 0xffffffff
+
+/// Values that take up room, kept apart so that `Style` stays a plain copy.
+pub struct Lists { pub dashes: Vec<Vec<Length>>, pub families: Vec<str>, pub filters: Vec<str>, pub places: Vec<Vec<Decl>> }
+
+pub fn Lists.new() -> Lists { Lists { dashes: [], families: [], filters: [], places: [] } }
+
+@derive(Copy)
+pub struct Style {
+    // Handed down to children.
+    pub color: Ink,
+    pub fill: Paint,
+    pub fill_opacity: f64,
+    pub evenodd: bool,
+    pub clip_evenodd: bool,
+    pub stroke: Paint,
+    pub stroke_opacity: f64,
+    pub stroke_width: Length,
+    pub cap: Cap,
+    pub join: Join,
+    pub miter: f64,
+    pub dash: u32,
+    pub dash_offset: Length,
+    pub visible: bool,
+    pub stroke_first: bool,
+    pub markers_first: bool,
+    pub crisp: bool,
+    pub smooth_images: bool,
+    pub linear_filters: bool,
+    pub marker_start: u32,
+    pub marker_mid: u32,
+    pub marker_end: u32,
+    pub font_size: f64,
+    pub family: u32,
+    pub weight: u32,
+    pub italic: bool,
+    pub narrow: i64,
+    pub letter_spacing: Length,
+    pub word_spacing: Length,
+    pub anchor: Anchor,
+    pub rtl: bool,
+    pub keep_space: bool,
+    // Its own.
+    pub opacity: f64,
+    pub shown: bool,
+    pub clip: u32,
+    pub mask: u32,
+    /// The clip or mask named something that isn't there, which hides the element.
+    pub filter: u32,
+    pub hidden_overflow: bool,
+    pub overflow_set: bool,
+    pub mix: Mix,
+    pub isolate: bool,
+    pub stop_color: Tone,
+    pub stop_opacity: f64,
+    pub flood_color: Tone,
+    pub flood_opacity: f64,
+    pub underline: bool,
+    pub overline: bool,
+    pub strike: bool,
+    pub baseline_shift: Length,
+    pub sub_super: i64,
+    pub baseline: u32,
+    pub mask_alpha: bool,
+    /// A CSS `transform`, which wins over the attribute.
+    pub moves: bool,
+    pub transform: Mat,
+    /// Positions and sizes given as CSS.
+    pub places: u32,
+}
+
+pub fn Style.first() -> Style {
+    Style {
+        color: BLACK, fill: .Tone(.Flat(BLACK)), fill_opacity: 1.0, evenodd: false, clip_evenodd: false,
+        stroke: .None, stroke_opacity: 1.0, stroke_width: px(1.0), cap: .Butt, join: .Miter, miter: 4.0, dash: UNSET, dash_offset: px(0.0),
+        visible: true, stroke_first: false, markers_first: false, crisp: false, smooth_images: true, linear_filters: true,
+        marker_start: NONE, marker_mid: NONE, marker_end: NONE,
+        font_size: 12.0, family: UNSET, weight: 400, italic: false, narrow: 0, letter_spacing: px(0.0), word_spacing: px(0.0), anchor: .Start, rtl: false, keep_space: false,
+        opacity: 1.0, shown: true, clip: NONE, mask: NONE, filter: UNSET, hidden_overflow: false, overflow_set: false, mix: .Normal, isolate: false,
+        stop_color: .Flat(BLACK), stop_opacity: 1.0, flood_color: .Flat(BLACK), flood_opacity: 1.0,
+        underline: false, overline: false, strike: false, baseline_shift: px(0.0), sub_super: 0, baseline: 0, mask_alpha: false, moves: false, transform: SAME, places: UNSET,
+    }
+}
+
+/// What a child starts from.
+pub fn Style.child(s: Style) -> Style {
+    let o = Style.first()
+    Style {
+        opacity: 1.0, shown: true, clip: NONE, mask: NONE, filter: UNSET, hidden_overflow: false, overflow_set: false, mix: .Normal, isolate: false,
+        stop_color: o.stop_color, stop_opacity: 1.0, flood_color: o.flood_color, flood_opacity: 1.0,
+        underline: false, overline: false, strike: false, baseline_shift: px(0.0), sub_super: 0, baseline: 0, mask_alpha: false, moves: false, transform: SAME, places: UNSET, ..s
+    }
+}
+
+pub fn Style.flat(s: Style, t: Tone) -> Ink { match t { .Current => s.color, .Flat(c) => c } }
+
+priv fn ref_of(v: str, doc: Doc) -> Option<u32> {
+    if v == "none" { return .Some(NONE) }
+    match url(v) { .Some((id, _)) => .Some(doc.find(id)), .None => .None }
+}
+
+priv const GEOMETRY: [str; 9] = ["x", "y", "width", "height", "cx", "cy", "r", "rx", "ry"]
+
+/// Set one property. `css` says it came from a style sheet or `style`, where a few more names count.
+/// Values that make no sense change nothing.
+pub fn Style.put(mut s: Style, from: Style, name: str, value0: str, css: bool, doc: Doc, mut lists: Lists, dpi: f64) {
+    let value = value0.trim()
+    let same = value == "inherit"
+    let is_font = name.starts_with("font") || name == "letter-spacing" || name == "word-spacing"
+    if name == "fill" {
+        if same { s.fill = from.fill } else if paint(value, doc) is .Some(p) { s.fill = p }
+    } else if name == "stroke" {
+        if same { s.stroke = from.stroke } else if paint(value, doc) is .Some(p) { s.stroke = p }
+    } else if name == "color" {
+        if !same && tone(value) is .Some(t) { s.color = match t { .Current => from.color, .Flat(c) => c } }
+    } else if name == "opacity" {
+        if same { s.opacity = from.opacity } else if share(value) is .Some(v) { s.opacity = v }
+    } else if name == "fill-opacity" {
+        if share(value) is .Some(v) { s.fill_opacity = v }
+    } else if name == "stroke-opacity" {
+        if share(value) is .Some(v) { s.stroke_opacity = v }
+    } else if name == "stroke-width" {
+        if length(value) is .Some(l) && l.v >= 0.0 { s.stroke_width = l }
+    } else if name == "fill-rule" {
+        s.evenodd = if value == "evenodd" { true } else if value == "nonzero" { false } else { s.evenodd }
+    } else if name == "clip-rule" {
+        s.clip_evenodd = if value == "evenodd" { true } else if value == "nonzero" { false } else { s.clip_evenodd }
+    } else if name == "display" {
+        s.shown = value != "none"
+    } else if name == "visibility" {
+        if value == "visible" { s.visible = true } else if value == "hidden" || value == "collapse" { s.visible = false }
+    } else if name == "transform" && css {
+        if transform(value) is .Some(m) {
+            s.moves = true
+            s.transform = m
+        }
+    } else if name == "stop-color" {
+        if same { s.stop_color = from.stop_color } else if tone(value) is .Some(t) { s.stop_color = t }
+    } else if name == "stop-opacity" {
+        if same { s.stop_opacity = from.stop_opacity } else if share(value) is .Some(v) { s.stop_opacity = v }
+    } else if name == "clip-path" {
+        if same { s.clip = from.clip } else if ref_of(value, doc) is .Some(n) { s.clip = n }
+    } else if name == "mask" {
+        if same { s.mask = from.mask } else if ref_of(value, doc) is .Some(n) { s.mask = n }
+    } else if name == "mask-type" {
+        s.mask_alpha = value == "alpha"
+    } else if name == "filter" {
+        s.filter = if same { from.filter } else if value == "none" { UNSET } else {
+            lists.filters.push(value.clone())
+            (lists.filters.len() - 1).to_u32()
+        }
+    } else if name == "overflow" {
+        s.hidden_overflow = value == "hidden" || value == "scroll"
+        s.overflow_set = true
+    } else if name.starts_with("stroke-") {
+        s.put_stroke(name, value, mut lists)
+    } else if name.starts_with("marker") {
+        if ref_of(value, doc) is .Some(n) {
+            if name == "marker" || name == "marker-start" { s.marker_start = n }
+            if name == "marker" || name == "marker-mid" { s.marker_mid = n }
+            if name == "marker" || name == "marker-end" { s.marker_end = n }
+        }
+    } else if name == "flood-color" {
+        if same { s.flood_color = from.flood_color } else if tone(value) is .Some(t) { s.flood_color = t }
+    } else if name == "flood-opacity" {
+        if share(value) is .Some(v) { s.flood_opacity = v }
+    } else if name == "color-interpolation-filters" {
+        s.linear_filters = value != "sRGB"
+    } else if name == "mix-blend-mode" {
+        s.mix = mix_of(value) ?? s.mix
+    } else if name == "isolation" {
+        s.isolate = value == "isolate"
+    } else if name == "paint-order" {
+        let fill = value.find("fill") ?? 1000
+        let stroke = value.find("stroke") ?? 1001
+        let markers = value.find("markers") ?? 1002
+        s.stroke_first = stroke < fill
+        s.markers_first = markers < fill && markers < stroke
+    } else if name == "shape-rendering" {
+        s.crisp = value == "crispEdges" || value == "optimizeSpeed"
+    } else if name == "image-rendering" {
+        s.smooth_images = !(value == "pixelated" || value == "crisp-edges" || value == "optimizeSpeed")
+    } else if is_font {
+        s.put_font(from, name, value, mut lists, dpi)
+    } else if name == "text-anchor" {
+        s.anchor = if value == "middle" { .Middle } else if value == "end" { .End } else if value == "start" { .Start } else { s.anchor }
+    } else if name == "text-decoration" || name == "text-decoration-line" {
+        s.underline = value.contains("underline")
+        s.overline = value.contains("overline")
+        s.strike = value.contains("line-through")
+    } else if name == "direction" {
+        s.rtl = value == "rtl"
+    } else if name == "baseline-shift" {
+        if value == "sub" { s.sub_super = -1 } else if value == "super" { s.sub_super = 1 } else if length(value) is .Some(l) { s.baseline_shift = l }
+    } else if name == "dominant-baseline" || name == "alignment-baseline" {
+        s.baseline = baseline_of(value)
+    } else if name == "white-space" {
+        s.keep_space = value.starts_with("pre")
+    } else if css {
+        for g in GEOMETRY {
+            if g == name {
+                if s.places == UNSET {
+                    s.places = lists.places.len().to_u32()
+                    lists.places.push([])
+                }
+                lists.places[s.places.to_u64()].push(Decl { name: name.clone(), value: value.clone(), loud: false })
+                return
+            }
+        }
+    }
+}
+
+priv fn Style.put_stroke(mut s: Style, name: str, value: str, mut lists: Lists) {
+    if name == "stroke-linecap" {
+        s.cap = if value == "round" { .Round } else if value == "square" { .Square } else if value == "butt" { .Butt } else { s.cap }
+    } else if name == "stroke-linejoin" {
+        s.join = if value == "round" { .Round } else if value == "bevel" { .Bevel } else if value.starts_with("miter") { .Miter } else { s.join }
+    } else if name == "stroke-miterlimit" {
+        if plain(value) is .Some(v) && v >= 1.0 { s.miter = v }
+    } else if name == "stroke-dasharray" {
+        if value == "none" {
+            s.dash = UNSET
+            return
+        }
+        let all = lengths(value)
+        if all.len() == 0 { return }
+        for l in all { if l.v < 0.0 { return } }
+        s.dash = lists.dashes.len().to_u32()
+        lists.dashes.push(move all)
+    } else if name == "stroke-dashoffset" {
+        if length(value) is .Some(l) { s.dash_offset = l }
+    }
+}
+
+priv fn Style.put_font(mut s: Style, from: Style, name: str, value: str, mut lists: Lists, dpi: f64) {
+    if name == "font-size" {
+        let steps = ["xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large"]
+        let grow: f64 = 0.5787037037037037
+        for word in steps {
+            if value == word { s.font_size = 12.0 * grow }
+            grow = grow * 1.2
+        }
+        if value == "larger" { s.font_size = from.font_size * 1.2 } else if value == "smaller" { s.font_size = from.font_size / 1.2 } else if length(value) is .Some(l) && l.v >= 0.0 {
+            s.font_size = Frame { w: from.font_size, h: from.font_size, dpi, em: from.font_size }.px(l, .X)
+        }
+    } else if name == "font-family" {
+        s.family = lists.families.len().to_u32()
+        lists.families.push(value.clone())
+    } else if name == "font-weight" {
+        s.weight = if value == "bold" { 700 } else if value == "normal" { 400 } else if value == "bolder" { if from.weight < 400 { 400 } else if from.weight < 600 { 700 } else { 900 } } else if value == "lighter" { if from.weight < 600 { 100 } else if from.weight < 800 { 400 } else { 700 } } else if plain(value) is .Some(v) && v >= 1.0 && v <= 1000.0 { v.to_u32() } else { s.weight }
+    } else if name == "font-style" {
+        s.italic = value == "italic" || value.starts_with("oblique")
+    } else if name == "font-stretch" {
+        let names = ["ultra-condensed", "extra-condensed", "condensed", "semi-condensed", "normal", "semi-expanded", "expanded", "extra-expanded", "ultra-expanded"]
+        for i in 0..names.len() { if value == names[i] { s.narrow = i.to_i64() - 4 } }
+    } else if name == "letter-spacing" {
+        if value == "normal" { s.letter_spacing = px(0.0) } else if length(value) is .Some(l) { s.letter_spacing = l }
+    } else if name == "word-spacing" {
+        if value == "normal" { s.word_spacing = px(0.0) } else if length(value) is .Some(l) { s.word_spacing = l }
+    } else if name == "font" {
+        // [style] [weight] size[/line-height] family
+        let at: u64 = 0
+        while at < value.len() {
+            while at < value.len() && value.byte(at) == ' ' { at += 1 }
+            let end = at
+            while end < value.len() && value.byte(end) != ' ' { end += 1 }
+            let word: str = value[at..end].clone()
+            let slash = word.find("/") ?? word.len()
+            let size: str = word[0..slash].clone()
+            let c = if word.len() > 0 { word.byte(0) } else { 0 }
+            let is_weight = word == "bold" || word == "bolder" || word == "lighter" || (word.len() == 3 && plain(word).is_some())
+            if is_weight {
+                s.put_font(from, "font-weight", word, mut lists, dpi)
+            } else if word == "italic" || word == "oblique" {
+                s.italic = true
+            } else if (c >= '0' && c <= '9') || c == '.' || word == "medium" || word == "small" || word == "large" {
+                s.put_font(from, "font-size", size, mut lists, dpi)
+                let rest = value[end..].clone().trim()
+                if rest.len() > 0 { s.put_font(from, "font-family", rest, mut lists, dpi) }
+                return
+            }
+            at = end
+        }
+    }
+}
+
+/// 0 for the alphabetic baseline, else which line of the font sits at `y`.
+priv fn baseline_of(v: str) -> u32 {
+    if v == "middle" { return 1 }
+    if v == "central" { return 2 }
+    if v == "hanging" { return 3 }
+    if v == "text-before-edge" || v == "before-edge" || v == "text-top" { return 4 }
+    if v == "text-after-edge" || v == "after-edge" || v == "text-bottom" || v == "ideographic" { return 5 }
+    if v == "mathematical" { return 6 }
+    0
+}
+
+pub fn mix_of(v: str) -> Option<Mix> {
+    if v == "normal" { return .Some(.Normal) }
+    if v == "multiply" { return .Some(.Multiply) }
+    if v == "screen" { return .Some(.Screen) }
+    if v == "overlay" { return .Some(.Overlay) }
+    if v == "darken" { return .Some(.Darken) }
+    if v == "lighten" { return .Some(.Lighten) }
+    if v == "color-dodge" { return .Some(.Dodge) }
+    if v == "color-burn" { return .Some(.Burn) }
+    if v == "hard-light" { return .Some(.Hard) }
+    if v == "soft-light" { return .Some(.Soft) }
+    if v == "difference" { return .Some(.Difference) }
+    if v == "exclusion" { return .Some(.Exclusion) }
+    if v == "hue" { return .Some(.Hue) }
+    if v == "saturation" { return .Some(.Saturation) }
+    if v == "color" { return .Some(.Color) }
+    if v == "luminosity" { return .Some(.Luminosity) }
+    .None
+}
+
+/// Everything that applies to one element, weakest first: attributes, the caller's sheet, the document's
+/// sheets, `style`, and at last whatever was marked important.
+pub fn style_of(doc: Doc, node: u32, from: Style, sheets: [Sheet], mut lists: Lists, dpi: f64, mut fuel: u64) -> Style {
+    let s = from.child()
+    let n = doc.nodes[node.to_u64()]
+    let own: Vec<Decl> = []
+    for i in n.attrs..n.attrs_end {
+        let a = doc.attrs[i]
+        if a.name == "style" { own = declarations(a.value) } else if a.name == "xml:space" { s.keep_space = a.value == "preserve" } else { s.put(from, a.name, a.value, false, doc, mut lists, dpi) }
+    }
+    let loud: Vec<(u64, u64, u64)> = []
+    for k in 0..sheets.len() {
+        for i in 0..sheets[k].rules.len() {
+            let r = sheets[k].rules[i]
+            if !r.fits(doc, node, mut fuel) { continue }
+            let block = sheets[k].blocks[r.decls]
+            for j in 0..block.len() {
+                if block[j].loud { loud.push((k, r.decls, j)) } else { s.put(from, block[j].name, block[j].value, true, doc, mut lists, dpi) }
+            }
+        }
+    }
+    for d in own { if !d.loud { s.put(from, d.name, d.value, true, doc, mut lists, dpi) } }
+    for (k, b, j) in loud { s.put(from, sheets[k].blocks[b][j].name, sheets[k].blocks[b][j].value, true, doc, mut lists, dpi) }
+    for d in own { if d.loud { s.put(from, d.name, d.value, true, doc, mut lists, dpi) } }
+    s
+}
+
+/// A position or size of an element: from CSS if it is there, else from its attribute.
+pub fn place(doc: Doc, node: u32, s: Style, lists: Lists, name: str) -> Option<Length> {
+    if s.places != UNSET {
+        let all = lists.places[s.places.to_u64()]
+        let i = all.len()
+        while i > 0 {
+            i -= 1
+            if all[i].name == name && length(all[i].value) is .Some(l) { return .Some(l) }
+        }
+    }
+    let .Some(v) = doc.attr(node, name) else { return .None }
+    length(v)
+}

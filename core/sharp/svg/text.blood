@@ -1,0 +1,302 @@
+/// `<text>`: gathers the letters of an element and its spans, finds a glyph for each, and sets them in line.
+///
+/// It does what librsvg does and no more: of a list of positions only the first counts, and `rotate`,
+/// `textLength` and `textPath` do nothing.
+namespace turboimg.svg
+
+/// One character, how it looks, and any step to the side before it.
+@derive(Copy)
+priv struct Letter { c: u32, look: u64, chunk: u64, dx: f64, dy: f64 }
+
+/// A stretch of text that starts at a place of its own.
+@derive(Copy)
+priv struct Chunk { x: Option<f64>, y: Option<f64>, anchor: Anchor, rtl: bool }
+
+priv struct Gathered { letters: Vec<Letter>, looks: Vec<Style>, shifts: Vec<f64>, chunks: Vec<Chunk>, dx: f64, dy: f64 }
+
+/// Letters that look alike, as one outline in user units.
+pub struct Words { pub style: Style, pub path: Path }
+
+/// Shifted up by `lift` user units already, on account of the elements around.
+priv fn gather(doc: Doc, node: u32, s: Style, sheets: [Sheet], mut p: Painter, f: Frame, lift: f64, depth: u64, mut g: Gathered) {
+    let at = if doc.nodes[node.to_u64()].first != NONE { doc.nodes[node.to_u64()].first } else { NONE }
+    let look = g.looks.len()
+    g.looks.push(s)
+    g.shifts.push(lift)
+    while at != NONE {
+        let n = doc.nodes[at.to_u64()]
+        if n.name.len() == 0 {
+            add_letters(n.text, s.keep_space, look, mut g)
+        } else if (n.name == "tspan" || n.name == "a" || n.name == "tref") && depth < 100 {
+            let c = style_of(doc, at, s, sheets, mut p.lists, p.dpi, mut p.fuel)
+            // Lines under the text go on through its spans.
+            c.underline = c.underline || s.underline
+            c.overline = c.overline || s.overline
+            c.strike = c.strike || s.strike
+            if c.shown {
+                let inner = Frame { em: c.font_size, ..f }
+                if n.name != "a" { begin(doc, at, c, inner, mut g) }
+                let up = lift + inner_shift(c, s)
+                if n.name == "tref" {
+                    let k = g.looks.len()
+                    g.looks.push(c)
+                    g.shifts.push(up)
+                    if doc.href(at) is .Some(h) && h.starts_with("#") {
+                        let words: str = ""
+                        all_text(doc, doc.find(h[1..]), 0, mut words)
+                        add_letters(words, c.keep_space, k, mut g)
+                    }
+                } else {
+                    gather(doc, at, c, sheets, mut p, inner, up, depth + 1, mut g)
+                }
+            }
+        }
+        at = n.next
+    }
+}
+
+priv fn inner_shift(c: Style, parent: Style) -> f64 {
+    let own = c.baseline_shift
+    let up = if c.sub_super > 0 { parent.font_size * 0.4 } else if c.sub_super < 0 { -parent.font_size * 0.2 } else { 0.0 }
+    up + Frame { w: parent.font_size, h: parent.font_size, dpi: 72.0, em: c.font_size }.px(own, .Y)
+}
+
+priv fn all_text(doc: Doc, node: u32, depth: u64, mut out: str) {
+    if node == NONE || depth > 100 || out.len() > 1_000_000 { return }
+    let at = doc.nodes[node.to_u64()].first
+    while at != NONE {
+        let n = doc.nodes[at.to_u64()]
+        if n.name.len() == 0 { out.push(n.text) } else { all_text(doc, at, depth + 1, mut out) }
+        at = n.next
+    }
+}
+
+/// Take in the position attributes of an element. A new `x` or `y` starts a new chunk.
+priv fn begin(doc: Doc, node: u32, s: Style, f: Frame, mut g: Gathered) {
+    let one = [Option<f64>.None, .None, .None, .None]
+    let names = ["x", "y", "dx", "dy"]
+    for i in 0..4 {
+        if doc.attr(node, names[i]) is .Some(v) {
+            let all = lengths(v)
+            if all.len() > 0 { one[i] = .Some(f.px(all[0], if i % 2 == 0 { .X } else { .Y })) }
+        }
+    }
+    if one[0].is_some() || one[1].is_some() { g.chunks.push(Chunk { x: one[0], y: one[1], anchor: s.anchor, rtl: s.rtl }) }
+    g.dx += one[2] ?? 0.0
+    g.dy += one[3] ?? 0.0
+}
+
+priv fn add_letters(text: str, keep: bool, look: u64, mut g: Gathered) {
+    for ch in text.chars() {
+        let c: u32 = ch
+        if c == '\n' || c == '\t' || c == '\r' { c = ' ' }
+        if c == ' ' && !keep {
+            let n = g.letters.len()
+            if n == 0 || g.letters[n - 1].c == ' ' { continue }
+        }
+        g.letters.push(Letter { c, look, chunk: g.chunks.len() - 1, dx: g.dx, dy: g.dy })
+        g.dx = 0.0
+        g.dy = 0.0
+    }
+}
+
+/// A glyph in its place.
+@derive(Copy)
+priv struct Set { font: u64, glyph: u32, look: u64, x: f64, y: f64, advance: f64 }
+
+/// Lay out a `<text>` element. `s` is its style and `f` what its lengths are measured against.
+pub fn text_words(doc: Doc, node: u32, s: Style, sheets: [Sheet], mut p: Painter, mut fonts: Fonts, f: Frame) -> Vec<Words> needs { std.sys.Fs, std.sys.Env } {
+    let g = Gathered { letters: [], looks: [], shifts: [], chunks: [Chunk { x: .Some(0.0), y: .Some(0.0), anchor: s.anchor, rtl: s.rtl }], dx: 0.0, dy: 0.0 }
+    let inner = Frame { em: s.font_size, ..f }
+    begin(doc, node, s, inner, mut g)
+    if g.chunks.len() > 1 {
+        // The element's own place is where it all begins, not a second chunk.
+        let c = g.chunks[1]
+        g.chunks.truncate(1)
+        g.chunks[0].x = .Some(c.x ?? 0.0)
+        g.chunks[0].y = .Some(c.y ?? 0.0)
+    }
+    gather(doc, node, s, sheets, mut p, inner, inner_shift(s, s), 0, mut g)
+    while g.letters.len() > 0 && g.letters[g.letters.len() - 1].c == ' ' && !g.looks[g.letters[g.letters.len() - 1].look].keep_space { g.letters.truncate(g.letters.len() - 1) }
+    let out: Vec<Words> = []
+    if g.letters.len() == 0 { return out }
+    fonts.look()
+    fonts.tidy()
+    let (x, y) = (0.0f64, 0.0f64)
+    let at: u64 = 0
+    while at < g.letters.len() {
+        let end = at
+        while end < g.letters.len() && g.letters[end].chunk == g.letters[at].chunk { end += 1 }
+        let c = g.chunks[g.letters[at].chunk]
+        x = c.x ?? x
+        y = c.y ?? y
+        let from = x
+        let set = line_up(g, at, end, c.rtl, mut p, mut fonts, mut x, mut y)
+        let whole = x - from
+        let back = match c.anchor { .Start => 0.0, .Middle => whole / 2.0, .End => whole }
+        if c.rtl { back = match c.anchor { .Start => whole, .Middle => whole / 2.0, .End => 0.0 } }
+        x -= back
+        draw_set(g, set.view_of(), back, fonts, mut p, mut out)
+        at = end
+    }
+    out
+}
+
+/// Find glyphs for letters `from..to` and put them side by side from (`x`, `y`) on.
+priv fn line_up(g: Gathered, from: u64, to: u64, rtl: bool, mut p: Painter, mut fonts: Fonts, mut x: f64, mut y: f64) -> Vec<Set> needs { std.sys.Fs } {
+    let text: Vec<u32> = []
+    for i in from..to { text.push(g.letters[i].c) }
+    let order: Vec<u64> = []
+    let turned = false
+    if rtl || has_rtl(text.view_of()) {
+        let (o, right) = visual_order(text.view_of(), rtl)
+        for i in 0..text.len() { if right[i] { text[i] = mirrored(text[i]) } }
+        join_arabic(mut text[..])
+        order = o
+        turned = true
+    }
+    let out: Vec<Set> = []
+    // One glyph list per stretch of letters that share a look and a font.
+    let k: u64 = 0
+    let last_font = std.u64.MAX
+    let last_look = std.u64.MAX
+    let last_glyph: u32 = 0
+    let main_font: Option<u64> = .None
+    while k < text.len() {
+        let i = if turned { order[k] } else { k }
+        let l = g.letters[from + i]
+        if text[i] == 0 {
+            k += 1
+            continue
+        }
+        let s = g.looks[l.look]
+        if l.look != last_look {
+            main_font = p.font_for(s, mut fonts)
+            last_look = l.look
+            last_font = std.u64.MAX
+        }
+        let want = want_of(s)
+        let .Some(main) = main_font else { return out }
+        // A font that lacks the letter gives way to one that has it, for this letter alone.
+        let font = if fonts.font(main).glyph(text[i]) != 0 || text[i] < 33 { main } else { fonts.other(text[i], want) ?? main }
+        x += l.dx
+        y += l.dy
+        let fnt = fonts.font(font)
+        let glyph = fnt.glyph(text[i])
+        let spread = p.lengths_in(s.letter_spacing, s)
+        let used: u64 = 1
+        if spread == 0.0 && !turned && fnt.gsub.len() > 0 {
+            // See whether a few letters melt into one.
+            let ahead: Vec<u32> = [glyph]
+            while ahead.len() < 4 && k + ahead.len() < text.len() {
+                let n = g.letters[from + k + ahead.len()]
+                if n.look != l.look || n.dx != 0.0 || n.dy != 0.0 { break }
+                ahead.push(fnt.glyph(text[k + ahead.len()]))
+            }
+            if fnt.ligature(ahead.view_of(), 0) is .Some((one, count)) {
+                glyph = one
+                used = count
+            }
+        }
+        if font == last_font && l.dx == 0.0 { x += fnt.kerning(last_glyph, glyph) * s.font_size }
+        let advance = fnt.advance(glyph) * s.font_size
+        out.push(Set { font, glyph, look: l.look, x, y: y - g.shifts[l.look], advance })
+        x += advance + spread
+        last_font = font
+        last_glyph = glyph
+        k += used
+    }
+    out
+}
+
+pub fn want_of(s: Style) -> Want { Want { weight: s.weight.to_i64(), italic: s.italic, width: 5 + s.narrow } }
+
+/// Turn glyphs into outlines, `back` to the left of where they were put.
+priv fn draw_set(g: Gathered, set: [Set], back: f64, fonts: Fonts, mut p: Painter, mut out: Vec<Words>) {
+    let at: u64 = 0
+    while at < set.len() {
+        let look = set[at].look
+        let s = g.looks[look]
+        let path = Path.new()
+        let font = fonts.font(set[at].font)
+        let down = baseline_off(s.baseline, font) * s.font_size
+        let end = at
+        while end < set.len() && set[end].look == look {
+            let one = set[end]
+            let f = fonts.font(one.font)
+            let k = s.font_size / f.units
+            let lean = if s.italic && !fonts.face_of(one.font).leans() { 0.2 } else { 0.0 }
+            let m = Mat { a: k, b: 0.0, c: lean * k, d: -k, e: one.x - back, f: one.y + down }
+            let shape = f.outline(one.glyph)
+            p.spend(shape.cmds.len() + 1)
+            path.append(shape, m)
+            if s.weight >= 600 && !fonts.face_of(one.font).is_bold() { path.fatten(shape, m, s.font_size / 48.0 / k) }
+            end += 1
+        }
+        let (x0, x1) = (set[at].x - back, set[end - 1].x + set[end - 1].advance - back)
+        let y = set[at].y + down
+        let thick = font.underline_size * s.font_size
+        if s.underline { path.bar(x0, y + font.underline_at * s.font_size - thick / 2.0, x1, thick) }
+        if s.overline { path.bar(x0, y - font.ascent * s.font_size, x1, thick) }
+        if s.strike { path.bar(x0, y - font.strike_at * s.font_size - font.strike_size * s.font_size / 2.0, x1, font.strike_size * s.font_size) }
+        out.push(Words { style: s, path: move path })
+        at = end
+    }
+}
+
+priv fn baseline_off(kind: u32, f: Font) -> f64 {
+    match kind {
+        1 => f.x_height / 2.0,
+        2 => (f.ascent - f.descent) / 2.0,
+        3 => f.ascent * 0.8,
+        4 => f.ascent,
+        5 => -f.descent,
+        6 => f.ascent * 0.5,
+        _ => 0.0,
+    }
+}
+
+priv fn Path.bar(mut p: Path, x0: f64, y: f64, x1: f64, h: f64) {
+    p.go(x0, y)
+    p.line(x1, y)
+    p.line(x1, y + h)
+    p.line(x0, y + h)
+    p.close()
+}
+
+pub fn Path.append(mut p: Path, q: Path, m: Mat) {
+    for c in q.cmds {
+        match c {
+            .Move { x, y } => p.go(m.x(x, y), m.y(x, y)),
+            .Line { x, y } => p.line(m.x(x, y), m.y(x, y)),
+            .Cubic { x1, y1, x2, y2, x, y } => p.cubic(m.x(x1, y1), m.y(x1, y1), m.x(x2, y2), m.y(x2, y2), m.x(x, y), m.y(x, y)),
+            .Close => p.close(),
+        }
+    }
+}
+
+/// Add an edge of `half` font units on both sides of an outline, for a bold the family doesn't have.
+priv fn Path.fatten(mut p: Path, q: Path, m: Mat, half: f64) {
+    let l = flatten_path(q, SAME, half / 8.0)
+    let edge = stroke_lines(l, Pen { half, cap: .Butt, join: .Miter, miter: 4.0 }, half / 8.0)
+    // The two kinds of font turn their outlines opposite ways. The edge must turn like the glyph, or the two
+    // would cancel out where they overlap.
+    let area: f64 = 0.0
+    for r in l.runs {
+        let k = r.to - 1
+        for i in r.from..r.to {
+            area += l.x[k] * l.y[i] - l.x[i] * l.y[k]
+            k = i
+        }
+    }
+    let from: u64 = 0
+    for to in edge.ends {
+        for j in from..to {
+            let i = if area < 0.0 { to - 1 - (j - from) } else { j }
+            let (x, y) = (m.x(edge.x[i], edge.y[i]), m.y(edge.x[i], edge.y[i]))
+            if j == from { p.go(x, y) } else { p.line(x, y) }
+        }
+        p.close()
+        from = to
+    }
+}

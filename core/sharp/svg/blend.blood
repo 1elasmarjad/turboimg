@@ -1,0 +1,81 @@
+/// The blend modes of CSS, on premultiplied pixels. The formulas are those of the W3C's Compositing and
+/// Blending text.
+namespace turboimg.svg
+
+priv fn one(mix: Mix, s: f32, d: f32) -> f32 {
+    match mix {
+        .Multiply => s * d,
+        .Screen => s + d - s * d,
+        .Overlay => hard(d, s),
+        .Darken => std.num.min(s, d),
+        .Lighten => std.num.max(s, d),
+        .Dodge => if d <= 0.0 { 0.0 } else if s >= 1.0 { 1.0 } else { std.num.min(d / (1.0 - s), 1.0) },
+        .Burn => if d >= 1.0 { 1.0 } else if s <= 0.0 { 0.0 } else { 1.0 - std.num.min((1.0 - d) / s, 1.0) },
+        .Hard => hard(s, d),
+        .Soft => {
+            if s <= 0.5 { d - (1.0 - 2.0 * s) * d * (1.0 - d) } else {
+                let g = if d <= 0.25 { ((16.0 * d - 12.0) * d + 4.0) * d } else { d.sqrt() }
+                d + (2.0 * s - 1.0) * (g - d)
+            }
+        },
+        .Difference => (s - d).abs(),
+        .Exclusion => s + d - 2.0 * s * d,
+        _ => s,
+    }
+}
+
+priv fn hard(s: f32, d: f32) -> f32 { if s <= 0.5 { 2.0 * s * d } else { 1.0 - 2.0 * (1.0 - s) * (1.0 - d) } }
+
+priv fn lum(c: [f32; 3]) -> f32 { 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2] }
+
+priv fn with_lum(c0: [f32; 3], l: f32) -> [f32; 3] {
+    let c = c0
+    let d = l - lum(c)
+    for i in 0..3 { c[i] += d }
+    let m = lum(c)
+    let lo = std.num.min(c[0], std.num.min(c[1], c[2]))
+    let hi = std.num.max(c[0], std.num.max(c[1], c[2]))
+    if lo < 0.0 && m > lo { for i in 0..3 { c[i] = m + (c[i] - m) * m / (m - lo) } }
+    if hi > 1.0 && hi > m { for i in 0..3 { c[i] = m + (c[i] - m) * (1.0 - m) / (hi - m) } }
+    c
+}
+
+priv fn sat(c: [f32; 3]) -> f32 { std.num.max(c[0], std.num.max(c[1], c[2])) - std.num.min(c[0], std.num.min(c[1], c[2])) }
+
+priv fn with_sat(c0: [f32; 3], s: f32) -> [f32; 3] {
+    let c = c0
+    let lo = std.num.min(c[0], std.num.min(c[1], c[2]))
+    let range = sat(c)
+    for i in 0..3 { c[i] = if range > 0.0 { (c[i] - lo) * s / range } else { 0.0 } }
+    c
+}
+
+pub fn blend(s: u32, d: u32, mix: Mix) -> u32 {
+    let sa = (s >> 24).to_f32() / 255.0
+    let da = (d >> 24).to_f32() / 255.0
+    if sa == 0.0 { return d }
+    if da == 0.0 { return s }
+    let a = [0.0f32; 3]
+    let b = [0.0f32; 3]
+    let shift: u32 = 0
+    for i in 0..3 {
+        a[i] = std.num.min(((s >> shift) & 255).to_f32() / 255.0 / sa, 1.0)
+        b[i] = std.num.min(((d >> shift) & 255).to_f32() / 255.0 / da, 1.0)
+        shift += 8
+    }
+    let c = match mix {
+        .Hue => with_lum(with_sat(a, sat(b)), lum(b)),
+        .Saturation => with_lum(with_sat(b, sat(a)), lum(b)),
+        .Color => with_lum(a, lum(b)),
+        .Luminosity => with_lum(b, lum(a)),
+        _ => [one(mix, a[0], b[0]), one(mix, a[1], b[1]), one(mix, a[2], b[2])],
+    }
+    let out: u32 = ((sa + da - sa * da) * 255.0 + 0.5).to_u32() << 24
+    shift = 0
+    for i in 0..3 {
+        let v = (1.0 - da) * sa * a[i] + (1.0 - sa) * da * b[i] + sa * da * c[i]
+        out |= (std.num.min(std.num.max(v, 0.0), 1.0) * 255.0 + 0.5).to_u32() << shift
+        shift += 8
+    }
+    out
+}

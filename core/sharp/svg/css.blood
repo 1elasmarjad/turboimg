@@ -1,0 +1,332 @@
+/// Style sheets: enough of CSS for the sheets drawing programs and people put in SVG files. Rules inside
+/// `@media` and other at-rules are left out, and so is any rule with a selector not known here.
+namespace turboimg.svg
+
+pub struct Decl { pub name: str, pub value: str, pub loud: bool }
+
+priv enum Test { Has, Is, Word, Dash, Starts, Ends, Contains }
+priv struct AttrTest { name: str, how: Test, value: str }
+
+@derive(Copy, Eq)
+priv enum Link { Inside, Child, Next, Later }
+
+@derive(Copy, Eq)
+priv enum Spot { First, Last, Only, Root }
+
+/// One step of a selector, such as `g.big#top`, and how it hangs on the step before it.
+priv struct Step { link: Link, tag: str, id: str, classes: Vec<str>, tests: Vec<AttrTest>, spots: Vec<Spot> }
+
+pub struct Rule { steps: Vec<Step>, weight: u64, decls: u64 }
+
+/// `rules` are in the order they win: later ones over earlier ones.
+pub struct Sheet { pub rules: Vec<Rule>, pub blocks: Vec<Vec<Decl>> }
+
+pub fn Sheet.new() -> Sheet { Sheet { rules: [], blocks: [] } }
+
+/// Past spaces and comments.
+priv fn gap(d: [u8], mut at: u64) {
+    loop {
+        skip(d, mut at)
+        if at + 1 < d.len() && d[at] == '/' && d[at + 1] == '*' {
+            at += 2
+            while at + 1 < d.len() && !(d[at] == '*' && d[at + 1] == '/') { at += 1 }
+            at = std.num.min(at + 2, d.len())
+            continue
+        }
+        // Left over from hiding a sheet from very old browsers.
+        if at + 3 < d.len() && d[at] == '<' && d[at + 1] == '!' && d[at + 2] == '-' && d[at + 3] == '-' {
+            at += 4
+            continue
+        }
+        if at + 2 < d.len() && d[at] == '-' && d[at + 1] == '-' && d[at + 2] == '>' {
+            at += 3
+            continue
+        }
+        return
+    }
+}
+
+priv fn word(d: [u8], mut at: u64) -> str {
+    let from = at
+    while at < d.len() && ((d[at] >= 'a' && d[at] <= 'z') || (d[at] >= 'A' && d[at] <= 'Z') || (d[at] >= '0' && d[at] <= '9') || d[at] == '-' || d[at] == '_' || d[at] >= 128) { at += 1 }
+    text_of(d[from..at])
+}
+
+/// To the next of `a` or `b` outside quotes and brackets.
+priv fn until(d: [u8], mut at: u64, a: u8, b: u8) {
+    let deep: u64 = 0
+    while at < d.len() {
+        let c = d[at]
+        if deep == 0 && (c == a || c == b) { return }
+        if c == '"' || c == '\'' {
+            at += 1
+            while at < d.len() && d[at] != c { at += 1 }
+        } else if c == '(' {
+            deep += 1
+        } else if c == ')' && deep > 0 {
+            deep -= 1
+        }
+        at += 1
+    }
+}
+
+/// `name: value; name: value`, as in a rule or a `style` attribute.
+pub fn declarations(d: [u8]) -> Vec<Decl> {
+    let out: Vec<Decl> = []
+    let at: u64 = 0
+    while at < d.len() {
+        gap(d, mut at)
+        let name = word(d, mut at)
+        gap(d, mut at)
+        if name.len() > 0 && at < d.len() && d[at] == ':' {
+            at += 1
+            gap(d, mut at)
+            let from = at
+            until(d, mut at, ';', ';')
+            let value = text_of(d[from..at]).trim()
+            let loud = false
+            if value.ends_with("important") {
+                let cut = value.len() - 9
+                let head = value[0..cut].trim()
+                if head.ends_with("!") {
+                    loud = true
+                    value = head[0..head.len() - 1].trim()
+                }
+            }
+            if value.contains("/*") {
+                // A comment inside a value is rare; drop everything from it on.
+                value = value[0..value.find("/*") ?? 0].trim()
+            }
+            if value.len() > 0 { out.push(Decl { name: name.lower(), value: move value, loud }) }
+        } else {
+            until(d, mut at, ';', ';')
+        }
+        at += 1
+    }
+    out
+}
+
+priv fn quoted(d: [u8], mut at: u64) -> str {
+    if at < d.len() && (d[at] == '"' || d[at] == '\'') {
+        let q = d[at]
+        let from = at + 1
+        at = from
+        while at < d.len() && d[at] != q { at += 1 }
+        let s = text_of(d[from..at])
+        at = std.num.min(at + 1, d.len())
+        return s
+    }
+    word(d, mut at)
+}
+
+/// One selector of a list, or nothing if some of it isn't understood.
+priv fn selector(d: [u8]) -> Option<(Vec<Step>, u64)> {
+    let steps: Vec<Step> = []
+    let weight: u64 = 0
+    let at: u64 = 0
+    let link: Link = .Inside
+    gap(d, mut at)
+    while at < d.len() {
+        let s = Step { link, tag: "", id: "", classes: [], tests: [], spots: [] }
+        let start = at
+        while at < d.len() {
+            let c = d[at]
+            if c == '*' {
+                at += 1
+            } else if c == '#' {
+                at += 1
+                s.id = word(d, mut at)
+                weight += 1_000_000
+            } else if c == '.' {
+                at += 1
+                s.classes.push(word(d, mut at))
+                weight += 1000
+            } else if c == '[' {
+                at += 1
+                gap(d, mut at)
+                let name = word(d, mut at)
+                gap(d, mut at)
+                let how: Test = .Has
+                if at < d.len() && d[at] != ']' {
+                    how = match d[at] { '~' => .Word, '|' => .Dash, '^' => .Starts, '$' => .Ends, '*' => .Contains, _ => .Is }
+                    if d[at] != '=' { at += 1 }
+                    if at >= d.len() || d[at] != '=' { return .None }
+                    at += 1
+                    gap(d, mut at)
+                }
+                let value = if how is .Has { "" } else { quoted(d, mut at) }
+                gap(d, mut at)
+                if at >= d.len() || d[at] != ']' || name.len() == 0 { return .None }
+                at += 1
+                s.tests.push(AttrTest { name, how, value })
+                weight += 1000
+            } else if c == ':' {
+                at += 1
+                let name = word(d, mut at)
+                s.spots.push(if name == "first-child" { .First } else if name == "last-child" { .Last } else if name == "only-child" { .Only } else if name == "root" { .Root } else { return .None })
+                weight += 1000
+            } else if at == start {
+                s.tag = word(d, mut at)
+                if s.tag.len() == 0 { return .None }
+                weight += 1
+            } else {
+                break
+            }
+        }
+        if at == start { return .None }
+        steps.push(move s)
+        let was = at
+        gap(d, mut at)
+        if at >= d.len() { break }
+        link = if d[at] == '>' { .Child } else if d[at] == '+' { .Next } else if d[at] == '~' { .Later } else if at > was { .Inside } else { return .None }
+        if link != .Inside {
+            at += 1
+            gap(d, mut at)
+        }
+    }
+    if steps.len() == 0 { return .None }
+    .Some((move steps, weight))
+}
+
+/// Add the rules of one sheet. Those of a later sheet win over earlier ones of the same weight.
+pub fn Sheet.read(mut sheet: Sheet, css: str) {
+    let b = std.bytes.of_str(css)
+    let d = b.view_of()
+    let at: u64 = 0
+    loop {
+        gap(d, mut at)
+        if at >= d.len() { return }
+        if d[at] == '@' {
+            until(d, mut at, ';', '{')
+            if at < d.len() && d[at] == '{' {
+                let deep: u64 = 0
+                while at < d.len() {
+                    if d[at] == '{' { deep += 1 } else if d[at] == '}' {
+                        deep -= 1
+                        if deep == 0 { break }
+                    }
+                    at += 1
+                }
+            }
+            at += 1
+            continue
+        }
+        let from = at
+        until(d, mut at, '{', '}')
+        let head_end = at
+        if at >= d.len() { return }
+        at += 1
+        if d[head_end] == '}' { continue }
+        let body = at
+        until(d, mut at, '}', '}')
+        let block = declarations(d[body..at])
+        at += 1
+        let which = sheet.blocks.len()
+        sheet.blocks.push(move block)
+        let p = from
+        while p < head_end {
+            let start = p
+            until(d[0..head_end], mut p, ',', ',')
+            if selector(d[start..p]) is .Some((steps, weight)) { sheet.rules.push(Rule { steps: move steps, weight, decls: which }) }
+            p += 1
+        }
+    }
+}
+
+/// Put rules in the order they win. Equal weights keep the order they were written in.
+pub fn Sheet.settle(mut sheet: Sheet) {
+    sheet.rules.sort_by { a, b => a.weight.cmp(b.weight) }
+}
+
+priv fn has_word(list: str, w: str) -> bool {
+    for part in list.split(" ") { if part.trim() == w { return true } }
+    false
+}
+
+priv fn Step.fits(s: Step, doc: Doc, node: u32) -> bool {
+    let n = node.to_u64()
+    if s.tag.len() > 0 && doc.nodes[n].name != s.tag { return false }
+    if s.id.len() > 0 {
+        let .Some(id) = doc.attr(node, "id") else { return false }
+        if id != s.id { return false }
+    }
+    if s.classes.len() > 0 {
+        let .Some(list) = doc.attr(node, "class") else { return false }
+        for c in s.classes { if !has_word(list, c) { return false } }
+    }
+    for t in s.tests {
+        let .Some(v) = doc.attr(node, t.name) else { return false }
+        let ok = match t.how {
+            .Has => true,
+            .Is => v == t.value,
+            .Word => has_word(v, t.value),
+            .Dash => v == t.value || v.starts_with("${t.value}-"),
+            .Starts => t.value.len() > 0 && v.starts_with(t.value),
+            .Ends => t.value.len() > 0 && v.ends_with(t.value),
+            .Contains => t.value.len() > 0 && v.contains(t.value),
+        }
+        if !ok { return false }
+    }
+    for p in s.spots {
+        let first = doc.before(node) == NONE
+        let last = doc.after(node) == NONE
+        let ok = match p { .First => first, .Last => last, .Only => first && last, .Root => node == 0 }
+        if !ok { return false }
+    }
+    true
+}
+
+/// The element after this one, past any text.
+pub fn Doc.after(d: Doc, node: u32) -> u32 {
+    let at = d.nodes[node.to_u64()].next
+    while at != NONE && d.nodes[at.to_u64()].name.len() == 0 { at = d.nodes[at.to_u64()].next }
+    at
+}
+
+pub fn Doc.before(d: Doc, node: u32) -> u32 {
+    let parent = d.nodes[node.to_u64()].parent
+    if parent == NONE { return NONE }
+    let at = d.nodes[parent.to_u64()].first
+    let found = NONE
+    while at != node && at != NONE {
+        if d.nodes[at.to_u64()].name.len() > 0 { found = at }
+        at = d.nodes[at.to_u64()].next
+    }
+    found
+}
+
+/// Whether steps up to `k` fit, the last one at `node`. `fuel` bounds the work a hostile sheet can ask for.
+priv fn Rule.fits_from(r: Rule, doc: Doc, node: u32, k: u64, mut fuel: u64) -> bool {
+    if fuel == 0 { return false }
+    fuel -= 1
+    if !r.steps[k].fits(doc, node) { return false }
+    if k == 0 { return true }
+    match r.steps[k].link {
+        .Child => {
+            let p = doc.nodes[node.to_u64()].parent
+            p != NONE && r.fits_from(doc, p, k - 1, mut fuel)
+        },
+        .Inside => {
+            let p = doc.nodes[node.to_u64()].parent
+            while p != NONE {
+                if r.fits_from(doc, p, k - 1, mut fuel) { return true }
+                p = doc.nodes[p.to_u64()].parent
+            }
+            false
+        },
+        .Next => {
+            let p = doc.before(node)
+            p != NONE && r.fits_from(doc, p, k - 1, mut fuel)
+        },
+        .Later => {
+            let p = doc.before(node)
+            while p != NONE {
+                if r.fits_from(doc, p, k - 1, mut fuel) { return true }
+                p = doc.before(p)
+            }
+            false
+        },
+    }
+}
+
+pub fn Rule.fits(r: Rule, doc: Doc, node: u32, mut fuel: u64) -> bool { r.fits_from(doc, node, r.steps.len() - 1, mut fuel) }

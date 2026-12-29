@@ -3,7 +3,7 @@ Package {
     name: "turboimg"
     src: "."
     version: "0.1.0"
-    caps: [.Scheduler, .Fs]
+    caps: [.Scheduler, .Fs, .Env]
     deps: [Dep { name: "image", source: .Blood }]
     ffi: Ffi {
         symbols: ["ti_*", "tiasm_*", "memcpy", "sin", "cos"]

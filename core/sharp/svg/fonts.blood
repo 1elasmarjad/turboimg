@@ -1,0 +1,317 @@
+/// Finds the fonts of this machine and picks the one a style asks for.
+///
+/// Directories come from fontconfig's settings where there are any, else from where each system keeps its
+/// fonts. Only names and weights are read up front; a font is loaded when some text wants it. The result is
+/// kept with the job's other memory, so a second picture finds everything ready.
+namespace turboimg.svg
+
+pub struct Face { path: str, index: u64, names: Vec<str>, weight: i64, italic: bool, width: i64 }
+
+priv struct Opened { face: u64, font: Font }
+
+pub struct Fonts { looked: bool, faces: Vec<Face>, open: Vec<Opened>, held: u64, lacking: Vec<u32> }
+
+pub fn Fonts.new() -> Fonts { Fonts { looked: false, faces: [], open: [], held: 0, lacking: [] } }
+
+priv const MOST_FILES: u64 = 8000
+priv const MOST_HELD: u64 = 64_000_000
+
+/// Bytes of font files kept.
+pub fn Fonts.size(f: Fonts) -> u64 { f.held }
+
+pub fn Fonts.drop_files(mut f: Fonts) {
+    f.open = []
+    f.held = 0
+}
+
+priv fn slurp(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let none: Vec<u8> = []
+    try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => none }
+}
+
+/// Every `<dir>` of a fontconfig file.
+priv fn dirs_in(conf: str, home: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let d: [u8] = conf
+    let at: u64 = 0
+    while (try conf.find_from("<dir", at)) is .Ok(p) {
+        let open = p + 4
+        while open < d.len() && d[open] != '>' { open += 1 }
+        let end = open
+        while end < d.len() && d[end] != '<' { end += 1 }
+        if open >= d.len() { return out }
+        let head = text_of(d[p..open])
+        let name = text_of(d[open + 1..end]).trim()
+        if head.contains("xdg") { name = "$home/.local/share/$name" } else if name.starts_with("~") { name = "$home${name[1..]}" }
+        if name.len() > 1 { out.push(move name) }
+        at = end
+    }
+    out
+}
+
+priv fn font_dirs() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    if std.os.target() is .Windows {
+        out.push("${std.sys.Env.var("WINDIR") ?? "C:\\Windows"}\\Fonts")
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(v) { out.push("$v\\Microsoft\\Windows\\Fonts") }
+    }
+    let home = std.sys.Env.var("HOME") ?? "/root"
+    let named = std.sys.Env.var("FONTCONFIG_FILE") ?? ""
+    let place = std.sys.Env.var("FONTCONFIG_PATH") ?? ""
+    let conf = if named.len() > 0 { named.clone() } else if place.len() > 0 { "$place/fonts.conf" } else { "/etc/fonts/fonts.conf" }
+    let raw = slurp(conf)
+    for one in dirs_in(text_of(raw.view_of()), home) { out.push(one.clone()) }
+    if place.len() > 0 { out.push(place) }
+    if std.os.target() is .MacOs {
+        out.push("/System/Library/Fonts")
+        out.push("/Library/Fonts")
+        out.push("$home/Library/Fonts")
+    } else if out.len() == 0 {
+        out.push("/usr/share/fonts")
+        out.push("/usr/local/share/fonts")
+        out.push("$home/.fonts")
+        out.push("$home/.local/share/fonts")
+    }
+    out
+}
+
+pub fn Fonts.look(mut f: Fonts) needs { std.sys.Fs, std.sys.Env } {
+    if f.looked { return }
+    f.looked = true
+    let left: Vec<(str, u64)> = []
+    for d in font_dirs() { left.push((d.clone(), 0)) }
+    left.reverse()
+    let seen: u64 = 0
+    let been: Vec<str> = []
+    while (try left.pop()).ok() is .Some((dir, depth)) {
+        if been.contains(dir) || been.len() > 2000 { continue }
+        been.push(dir.clone())
+        let none: Vec<std.sys.DirEntry> = []
+        let list = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => none }
+        for e in list {
+            let path = "$dir/${e.name}"
+            let low = e.name.lower()
+            if low.ends_with(".ttf") || low.ends_with(".otf") || low.ends_with(".ttc") || low.ends_with(".otc") {
+                seen += 1
+                if seen <= MOST_FILES { f.scan(path) }
+            } else if (e.kind is .Dir || e.kind is .Symlink) && depth < 6 && !e.name.contains(".") {
+                left.push((move path, depth + 1))
+            }
+        }
+    }
+}
+
+priv fn piece(fd: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.with_capacity(len)
+    let _ = try { std.sys.Fs.read_at(fd, at, len, mut b)? } catch { std.sys.IoError { .. } => 0u64 }
+    let out: Vec<u8> = []
+    out.push_bytes(b.view_of())
+    out
+}
+
+/// Note the fonts of one file: read their names and weights, not their glyphs.
+priv fn Fonts.scan(mut f: Fonts, path: str) needs { std.sys.Fs } {
+    let opened = try { Option<std.os.Fd>.Some(std.sys.Fs.open(path, .Read)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(fd) = opened else { return }
+    let head = piece(fd, 0, 1024)
+    let h = head.view_of()
+    let many = be32(h, 0) == 0x74746366
+    let n = if many { std.num.min(be32(h, 8), 64) } else { 1 }
+    for i in 0..n {
+        let start = if many { be32(h, 12 + i * 4) } else { 0 }
+        let dir = piece(fd, start, 1024)
+        let d = dir.view_of()
+        let (name_at, name_len, os2, drawn) = (0u64, 0u64, 0u64, false)
+        for k in 0..std.num.min(be16(d, 4), 60) {
+            let t = 12 + k * 16
+            let tag = be32(d, t)
+            if tag == be32("name", 0) {
+                name_at = be32(d, t + 8)
+                name_len = std.num.min(be32(d, t + 12), 200_000)
+            }
+            if tag == be32("OS/2", 0) { os2 = be32(d, t + 8) }
+            if tag == be32("glyf", 0) || tag == be32("CFF ", 0) { drawn = true }
+        }
+        if !drawn || name_len < 6 { continue }
+        let names = names_of(piece(fd, name_at, name_len).view_of())
+        if names.len() == 0 { continue }
+        let o = if os2 > 0 { piece(fd, os2, 80) } else { [] }
+        let v = o.view_of()
+        let bits = be16(v, 62)
+        let weight = if v.len() >= 64 { be16(v, 4).to_i64() } else { 400 }
+        if weight < 10 { weight = weight * 100 }
+        f.faces.push(Face { path: path.clone(), index: i, names, weight, italic: bits & 1 != 0 || bits & 512 != 0, width: if v.len() >= 64 { be16(v, 6).to_i64() } else { 5 } })
+    }
+    try { std.sys.Fs.close(move fd)? } catch { std.sys.IoError { .. } => {} }
+}
+
+/// Family names, in lower case: the plain one, and the one that covers more than four styles.
+priv fn names_of(d: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let texts = be16(d, 4)
+    for i in 0..std.num.min(be16(d, 2), 2000) {
+        let r = 6 + i * 12
+        let what = be16(d, r + 6)
+        if what != 1 && what != 16 { continue }
+        let platform = be16(d, r)
+        let from = std.num.min(texts + be16(d, r + 10), d.len())
+        let raw = d[from..std.num.min(from + be16(d, r + 8), d.len())]
+        let s = std.bytes.Bytes.new()
+        if platform == 1 { for c in raw { if c < 128 { s.push_byte(c) } } } else {
+            for k in 0..raw.len() / 2 {
+                let c = be16(raw, k * 2)
+                if c < 128 { s.push_byte(c.to_u8()) } else if c < 0x800 {
+                    s.push_byte((0xc0 | (c >> 6)).to_u8())
+                    s.push_byte((0x80 | (c & 63)).to_u8())
+                } else {
+                    s.push_byte((0xe0 | (c >> 12)).to_u8())
+                    s.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+                    s.push_byte((0x80 | (c & 63)).to_u8())
+                }
+            }
+        }
+        let name = (s.to_str() ?? "").lower()
+        if name.len() > 0 && !out.contains(name) { out.push(move name) }
+    }
+    out
+}
+
+/// Families that stand in for each other, most of them with letters of the same width. The first of a row is
+/// any name a file may ask for, separated by commas; the rest is tried in turn.
+priv const STAND_INS: [(str, str); 12] = [
+    ("arial,helvetica,arimo,liberation sans,nimbus sans,albany,helvetica neue", "arial,liberation sans,arimo,helvetica,nimbus sans,helvetica neue,texgyreheros,free sans"),
+    ("times new roman,times,tinos,liberation serif,nimbus roman,thorndale", "times new roman,liberation serif,tinos,times,nimbus roman,texgyretermes,free serif"),
+    ("courier new,courier,cousine,liberation mono,nimbus mono ps,cumberland", "courier new,liberation mono,cousine,courier,nimbus mono ps,texgyrecursor,free mono"),
+    ("calibri,carlito", "calibri,carlito"),
+    ("cambria,caladea", "cambria,caladea"),
+    ("georgia,gelasio", "georgia,gelasio"),
+    ("palatino,palatino linotype,book antiqua,p052", "palatino,palatino linotype,p052,tex gyre pagella"),
+    ("arial narrow,liberation sans narrow,helvetica narrow,helvetica condensed", "arial narrow,liberation sans narrow,nimbus sans narrow"),
+    ("bookman,bookman old style,urw bookman", "bookman old style,bookman,urw bookman"),
+    ("avant garde,itc avant garde gothic,urw gothic", "urw gothic"),
+    ("new century schoolbook,century schoolbook,c059", "century schoolbook,c059"),
+    ("zapf chancery,itc zapf chancery,z003", "z003"),
+]
+
+priv const SERIF: str = "dejavu serif,noto serif,times new roman,liberation serif,nimbus roman,times,georgia"
+priv const SANS: str = "dejavu sans,noto sans,verdana,arial,liberation sans,nimbus sans,segoe ui,helvetica,helvetica neue,open sans,roboto,ubuntu,lato"
+priv const MONO: str = "dejavu sans mono,noto sans mono,consolas,liberation mono,courier new,menlo,nimbus mono ps,courier"
+priv const CURSIVE: str = "itc zapf chancery std,zapfino,comic sans ms,z003"
+priv const ARE_SERIF: str = ",georgia,times,times new roman,cambria,palatino,garamond,baskerville,didot,bodoni,constantia,book antiqua,dejavu serif,bitstream vera serif,noto serif,ui-serif,"
+priv const ARE_MONO: str = ",consolas,menlo,monaco,courier,courier new,andale mono,inconsolata,lucida console,ui-monospace,dejavu sans mono,"
+
+/// What a style asks of a font.
+@derive(Copy)
+pub struct Want { pub weight: i64, pub italic: bool, pub width: i64 }
+
+priv fn far(want: i64, have: i64) -> i64 {
+    // CSS: normal weights look nearby first, light ones look for lighter, bold ones for bolder.
+    if want == have { return 0 }
+    if want >= 400 && want <= 500 {
+        if have >= want && have <= 500 { return have - want }
+        if have < want { return 1000 + want - have }
+        return 2000 + have - want
+    }
+    if want < 400 { return if have < want { want - have } else { 1000 + have - want } }
+    if have > want { have - want } else { 1000 + want - have }
+}
+
+/// The face of a family that comes nearest, if the family is there.
+priv fn Fonts.nearest(f: Fonts, family: str, w: Want) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least = std.i64.MAX
+    for i in 0..f.faces.len() {
+        let face = f.faces[i]
+        if !face.names.contains(family) { continue }
+        let off = (face.width - w.width).abs() * 100_000 + (if face.italic == w.italic { 0i64 } else { 10_000 }) + far(w.weight, face.weight)
+        if off < least {
+            least = off
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+priv fn Fonts.first_of(f: Fonts, list: str, w: Want) -> Option<u64> {
+    for name in list.split(",") { if f.nearest(name, w) is .Some(i) { return .Some(i) } }
+    .None
+}
+
+priv fn unquoted(raw: str) -> str {
+    let n = raw.trim()
+    if n.len() >= 2 && (n.starts_with("\"") || n.starts_with("'")) { n[1..n.len() - 1].lower() } else { n.lower() }
+}
+
+/// The face for a `font-family` list.
+pub fn Fonts.pick(f: Fonts, families: str, w: Want) -> Option<u64> {
+    let serif = false
+    let mono = false
+    let any = false
+    for raw in families.split(",") {
+        let name = unquoted(raw)
+        if name.len() == 0 { continue }
+        if f.nearest(name, w) is .Some(i) { return .Some(i) }
+        for (asked, instead) in STAND_INS {
+            for a in asked.split(",") { if a == name { if f.first_of(instead, w) is .Some(i) { return .Some(i) } } }
+        }
+        let list: str = if name == "serif" { SERIF } else if name == "sans-serif" || name == "system-ui" || name == "ui-sans-serif" { SANS } else if name == "monospace" { MONO } else if name == "cursive" { CURSIVE } else { "" }
+        if list.len() > 0 && f.first_of(list, w) is .Some(i) { return .Some(i) }
+        if !any {
+            any = true
+            serif = ARE_SERIF.contains(",$name,")
+            mono = ARE_MONO.contains(",$name,")
+        }
+    }
+    let last: str = if serif { SERIF } else if mono { MONO } else { SANS }
+    if f.first_of(last, w) is .Some(i) { return .Some(i) }
+    if f.first_of(SANS, w) is .Some(i) { return .Some(i) }
+    if f.faces.len() > 0 { .Some(0) } else { .None }
+}
+
+/// Load a face, or find it loaded. The answer is its place in the list of open fonts.
+pub fn Fonts.load(mut f: Fonts, face: u64) -> Option<u64> needs { std.sys.Fs } {
+    for i in 0..f.open.len() { if f.open[i].face == face { return .Some(i) } }
+    let data = slurp(f.faces[face].path)
+    let n = data.len()
+    let .Some(font) = Font.open(move data, f.faces[face].index) else { return .None }
+    f.held += n
+    f.open.push(Opened { face, font: move font })
+    .Some(f.open.len() - 1)
+}
+
+pub fn Fonts.font(f: Fonts, i: u64) -> view Font from { f } { f.open[i].font }
+pub fn Fonts.face_of(f: Fonts, i: u64) -> view Face from { f } { f.faces[f.open[i].face] }
+pub fn Face.is_bold(f: Face) -> bool { f.weight >= 600 }
+pub fn Face.leans(f: Face) -> bool { f.italic }
+
+/// Between pictures: let go of loaded files if they add up to too much.
+pub fn Fonts.tidy(mut f: Fonts) {
+    if f.held > MOST_HELD || f.open.len() > 24 { f.drop_files() }
+    if f.lacking.len() > 100_000 { f.lacking = [] }
+}
+
+/// An open font that has character `c`, for when the one asked for doesn't.
+pub fn Fonts.other(mut f: Fonts, c: u32, w: Want) -> Option<u64> needs { std.sys.Fs } {
+    for i in 0..f.open.len() { if f.open[i].font.glyph(c) != 0 && f.faces[f.open[i].face].italic == w.italic && f.faces[f.open[i].face].is_bold() == (w.weight >= 600) { return .Some(i) } }
+    if f.lacking.contains(c) { return .None }
+    for name in "dejavu sans,noto sans,arial,liberation sans,segoe ui,segoe ui symbol,noto sans cjk sc,noto sans cjk jp,microsoft yahei,yu gothic,malgun gothic,pingfang sc,droid sans fallback,arial unicode ms,wenquanyi zen hei,noto sans symbols,noto sans symbols2,symbola,free sans,free serif".split(",") {
+        if f.nearest(name, w) is .Some(face) && f.load(face) is .Some(i) && f.open[i].font.glyph(c) != 0 { return .Some(i) }
+    }
+    // One face of each family is enough to know.
+    let tried: Vec<str> = []
+    for face in 0..f.faces.len() {
+        if f.held > MOST_HELD * 2 { break }
+        let name = f.faces[face].names[0].clone()
+        if tried.contains(name) { continue }
+        tried.push(name)
+        if f.load(face) is .Some(i) {
+            if f.open[i].font.glyph(c) != 0 { return .Some(i) }
+            if i + 1 == f.open.len() {
+                f.held -= f.open[i].font.d.len()
+                f.open.truncate(i)
+            }
+        }
+    }
+    f.lacking.push(c)
+    .None
+}
