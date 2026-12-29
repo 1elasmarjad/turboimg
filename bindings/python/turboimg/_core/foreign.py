@@ -47,7 +47,7 @@ def map_buffer(target, size, codec: str, offset: int, args) -> ImagingCore:
         if n and MODES[mode][2] == px:
             check(lib.ti_unpack(
                 {1: 24, 2: 25, 4: 26}[px], pin.ptr + offset, h * stride, stride, im.buf.ptr, n, row, w, h, ystep <= 0))
-        im.layout = storage.Layout(False, h <= 1)
+        im.layout = storage.TIGHT if h <= 1 else storage.LOOSE
     im.readonly = int(pin.readonly)
     return im
 
@@ -227,7 +227,7 @@ def new_arrow(mode: str, size, schema_capsule, array_capsule) -> ImagingCore:
     im.buf.shares -= 1
     im._switch(Buffer.borrowed(data + width * a.offset, im.nbytes, array_capsule))
     im.readonly = 1
-    im.layout = storage.Layout(False, True)
+    im.layout = storage.TIGHT
     return im
 
 
