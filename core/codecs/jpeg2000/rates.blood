@@ -28,18 +28,13 @@ fn cut_block(rates: [u32], gains: [f64], had: u32, limit: f64) -> Cut {
     Cut { passes: n, gain: if n == had { 0.0 } else { gain - base } }
 }
 
-fn cut_all(c: CodedTile, had: [u32], limit: f64, mut out: [Cut]) needs { std.tasks.Tasks } {
-    let each: u64 = 512
-    std.tasks.par_for_chunks_mut(mut out, each) { g, mut part =>
-        for j in 0..part.len() {
-            let i = g * each + j
-            let k = c.codes[i]
-            let s = c.groups[k.group]
-            let a = k.first.to_u64()
-            let b = a + k.passes.to_u64()
-            part[j] = cut_block(s.rates[a..b], s.gains[a..b], had[i], limit)
-        }
+/// The bytes of code a layer adds, without the packets' headers.
+fn code_size(c: CodedTile, from: [u32], to: [u32]) -> u64 {
+    let total: u64 = 0
+    for i in 0..c.codes.len() {
+        if from[i] != to[i] { total += (code_end(c, c.codes[i], to[i]) - code_end(c, c.codes[i], from[i])).to_u64() }
     }
+    total
 }
 
 /// The bytes a layer's packets take together.
@@ -119,6 +114,7 @@ pub fn choose_cuts(p: EncodePlan, t: Tile, c: CodedTile, sizes: [f32; 100], powe
     let reached: f64 = 0.0
     for l in 0..layers {
         let limit: f64 = -1.0
+        let hulls: Vec<Hulls> = []
         if sizes[l] > 0.0 {
             let lo = least
             let hi = greatest
@@ -127,11 +123,12 @@ pub fn choose_cuts(p: EncodePlan, t: Tile, c: CodedTile, sizes: [f32; 100], powe
             let good: f64 = 0.0
             let at: f64 = 0.0
             let fits = false
+            hulls = make_hulls(c, had)
             for i in 0..128 {
                 let next = (lo + hi) / 2.0
                 if std.f64.abs(next - at) <= 0.5e-5 * at { break }
                 at = next
-                cut_all(c, had, at, mut trial)
+                cut_all(c, had, at, mut hulls, mut trial)
                 let same = true
                 let gain: f64 = 0.0
                 for j in 0..n {
@@ -143,9 +140,13 @@ pub fn choose_cuts(p: EncodePlan, t: Tile, c: CodedTile, sizes: [f32; 100], powe
                     continue
                 }
                 if !same || i == 0 {
-                    copy_heads(heads, mut scratch)
-                    let size = used + layer_size(t, c, l.to_u32(), had, now, mut scratch, mut scrap)
-                    fits = size <= most && (p.most == 0 || size <= p.most)
+                    let cap = if p.most == 0 { most } else { std.num.min(most, p.most) }
+                    // The headers only add to it.
+                    fits = used + code_size(c, had, now) <= cap
+                    if fits {
+                        copy_heads(heads, mut scratch)
+                        fits = used + layer_size(t, c, l.to_u32(), had, now, mut scratch, mut scrap) <= cap
+                    }
                 }
                 if fits { hi = at; good = at } else { lo = at }
             }
@@ -153,7 +154,7 @@ pub fn choose_cuts(p: EncodePlan, t: Tile, c: CodedTile, sizes: [f32; 100], powe
         }
         if limit < 0.0 { for j in 0..n { now[j] = c.codes[j].passes } }
         else {
-            cut_all(c, had, limit, mut trial)
+            cut_all(c, had, limit, mut hulls, mut trial)
             let gain: f64 = 0.0
             for j in 0..n { now[j] = trial[j].passes; gain += trial[j].gain }
             reached = if l == 0 { gain } else { reached + gain }

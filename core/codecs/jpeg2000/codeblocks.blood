@@ -42,35 +42,31 @@ fn pixels_of(p: EncodePlan, q: SaveOptions, t: Tile) -> Pixels {
     }
 }
 
-/// The levels of every component: entry `comp * numres + r` splits resolution `r`. The one of the lowest
-/// resolution is empty unless there is nothing to split.
-fn make_levels(im: [u8], p: EncodePlan, px: Pixels, t: Tile) -> Vec<Vec<i32>> needs { std.tasks.Tasks } {
+/// The levels of a component: entry `r` splits resolution `r`. The one of the lowest resolution is empty
+/// unless there is nothing to split.
+fn make_levels(im: [u8], px: Pixels, t: Tile, comp: u64) -> Vec<Vec<i32>> needs { std.tasks.Tasks } {
     let out: Vec<Vec<i32>> = []
-    for comp in 0..t.n {
-        let c = t.comps[comp]
-        let from = out.len()
-        for _ in 0..c.numres { out.push([]) }
-        let top = c.numres.to_u64() - 1
-        if top == 0 {
-            let k = t.res[c.res]
-            let w = (k.x1 - k.x0).to_u64()
-            let d: Vec<i32> = Vec.filled(w * (k.y1 - k.y0).to_u64(), 0i32)
-            std.tasks.par_for_chunks_mut(mut d, w * 64) { i, mut band =>
-                for j in 0..band.len() / w { pixel_row(im, px, comp, i * 64 + j, mut band[j * w..(j + 1) * w]) }
-            }
-            out[from] = d
-            continue
+    let c = t.comps[comp]
+    for _ in 0..c.numres { out.push([]) }
+    let top = c.numres.to_u64() - 1
+    if top == 0 {
+        let k = t.res[c.res]
+        let w = (k.x1 - k.x0).to_u64()
+        let d: Vec<i32> = Vec.filled(w * (k.y1 - k.y0).to_u64(), 0i32)
+        std.tasks.par_for_chunks_mut(mut d, w * 64) { i, mut band =>
+            for j in 0..band.len() / w { pixel_row(im, px, comp, i * 64 + j, mut band[j * w..(j + 1) * w]) }
         }
-        let s = LevelIn { top: true, comp: comp, first: 0, stride: 0 }
-        for down in 0..top {
-            let r = top - down
-            let v = level_of(t.res[c.res + r - 1], t.res[c.res + r])
-            let d: Vec<i32> = Vec.filled(v.w * v.h, 0i32)
-            let above = if down == 0 { from } else { from + r + 1 }
-            forward_level(im, out[above].view_of(), px, s, v, mut d)
-            out[from + r] = d
-            s = LevelIn { top: false, comp: comp, first: v.cy * v.w, stride: 2 * v.w }
-        }
+        out[0] = d
+        return out
+    }
+    let s = LevelIn { top: true, comp: comp, first: 0, stride: 0 }
+    for down in 0..top {
+        let r = top - down
+        let v = level_of(t.res[c.res + r - 1], t.res[c.res + r])
+        let d: Vec<i32> = Vec.filled(v.w * v.h, 0i32)
+        forward_level(im, out[if down == 0 { 0 } else { r + 1 }].view_of(), px, s, v, mut d)
+        out[r] = d
+        s = LevelIn { top: false, comp: comp, first: v.cy * v.w, stride: 2 * v.w }
     }
     out
 }
@@ -78,6 +74,7 @@ fn make_levels(im: [u8], p: EncodePlan, px: Pixels, t: Tile) -> Vec<Vec<i32>> ne
 /// A band's place in the levels.
 @derive(Copy)
 struct BandIn {
+    comp: u64,
     level: u64,
     at: u64,
     stride: u64,
@@ -92,7 +89,6 @@ fn bands_in(p: EncodePlan, t: Tile) -> Vec<BandIn> {
     let out: Vec<BandIn> = []
     for comp in 0..t.n {
         let c = t.comps[comp]
-        let from = comp * c.numres.to_u64()
         let exact = p.tcp.comps[comp].exact
         for r in 0..c.numres.to_u64() {
             let k = t.res[c.res + r]
@@ -100,14 +96,14 @@ fn bands_in(p: EncodePlan, t: Tile) -> Vec<BandIn> {
                 let band = t.bands[k.band + b]
                 let gain: f64 = if exact || band.orient == 0 { 1.0 } else if band.orient == 3 { 4.0 } else { 2.0 }
                 let q = BandIn {
-                    level: from, at: 0, stride: (k.x1 - k.x0).to_u64(), block0: band.block0, blocks: band.blocks, orient: band.orient,
+                    comp: comp, level: 0, at: 0, stride: (k.x1 - k.x0).to_u64(), block0: band.block0, blocks: band.blocks, orient: band.orient,
                     step: band.step,
                     weight: mix_norm(p, comp) * band_norm(exact, c.numres - 1 - r.to_u32(), band.orient) * (band.step.to_f64() / gain),
                 }
                 if c.numres > 1 {
                     let up = std.num.max(r, 1)
                     let v = level_of(t.res[c.res + up - 1], t.res[c.res + up])
-                    q.level = from + up
+                    q.level = up
                     q.stride = 2 * v.w
                     q.at = (if band.orient >= 2 { 1 - v.cy } else { v.cy }) * v.w + if (band.orient & 1) == 1 { v.lw } else { 0 }
                 }
@@ -118,7 +114,7 @@ fn bands_in(p: EncodePlan, t: Tile) -> Vec<BandIn> {
     out
 }
 
-fn encode_group(levels: Vec<Vec<i32>>, bands: Vec<BandIn>, t: Tile, exact: bool, measure: bool, from: u64, to: u64) -> BlockGroup {
+fn encode_group(levels: [Vec<Vec<i32>>], bands: Vec<BandIn>, t: Tile, exact: bool, measure: bool, from: u64, to: u64) -> BlockGroup {
     let g = BlockGroup { bytes: [], rates: [], gains: [], codes: [] }
     let t1 = new_t1_out()
     let b: u64 = 0
@@ -130,7 +126,7 @@ fn encode_group(levels: Vec<Vec<i32>>, bands: Vec<BandIn>, t: Tile, exact: bool,
             at: q.at + k.y.to_u64() * q.stride + k.x.to_u64(), stride: q.stride, w: k.w.to_u64(), h: k.h.to_u64(), orient: q.orient,
             exact: exact, step: q.step, weight: q.weight,
         }
-        encode_block(levels[q.level].view_of(), s, measure, mut t1)
+        encode_block(levels[q.comp][q.level].view_of(), s, measure, mut t1)
         g.codes.push(BlockCode {
             group: 0, at: g.bytes.len().to_u32(), len: t1.len, passes: t1.passes, numbps: t1.numbps, first: g.rates.len().to_u32(),
         })
@@ -144,7 +140,9 @@ fn encode_group(levels: Vec<Vec<i32>>, bands: Vec<BandIn>, t: Tile, exact: bool,
 
 /// Transforms and codes a tile. `measure` keeps what the rate control needs.
 pub fn code_blocks(im: [u8], p: EncodePlan, q: SaveOptions, t: Tile, measure: bool) -> CodedTile needs { std.tasks.Tasks } {
-    let levels = make_levels(im, p, pixels_of(p, q, t), t)
+    let px = pixels_of(p, q, t)
+    let comps: [u64; 4] = [0, 1, 2, 3]
+    let levels = std.tasks.par_map_dynamic(comps[0..t.n], 1, |comp: u64| -> Vec<Vec<i32>> { make_levels(im, px, t, comp) })
     let bands = bands_in(p, t)
     let n = t.blocks.len()
     let each = std.num.clamp(n / (std.tasks.Tasks.width() * 16), 1u64, 64u64)
@@ -154,7 +152,7 @@ pub fn code_blocks(im: [u8], p: EncodePlan, q: SaveOptions, t: Tile, measure: bo
     while at < n { starts.push(at); at += each }
     let exact = p.tcp.comps[0].exact
     let groups = std.tasks.par_map_dynamic(starts.view_of(), 1, |from: u64| -> BlockGroup {
-        encode_group(levels, bands, t, exact, measure, from, std.num.min(from + each, n))
+        encode_group(levels.view_of(), bands, t, exact, measure, from, std.num.min(from + each, n))
     })
     let codes: Vec<BlockCode> = Vec.with_capacity(n)
     for g in 0..groups.len() {

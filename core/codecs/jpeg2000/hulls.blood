@@ -1,0 +1,117 @@
+/// A quick way to find how many passes of each block a limit keeps, for the many limits the rate search tries.
+///
+/// OpenJPEG goes through the passes and moves on to each that removes at least `limit` error per byte since
+/// the last it moved to. That ends at the pass where `gain - limit * rate` is greatest, which is a corner of
+/// the convex hull of the passes. So the hull is made once, and a limit only picks a corner by its slope.
+/// Where a slope is so near the limit that rounding could decide, OpenJPEG's way is taken after all.
+namespace turboimg.j2k
+
+/// The hulls of some blocks. A corner is a pass count, and the slope of the edge that leads to it.
+struct Hulls {
+    slopes: Vec<f64>,
+    passes: Vec<u32>,
+    blocks: Vec<HullOf>,
+}
+
+@derive(Copy)
+struct HullOf {
+    from: u32,
+    n: u32,
+    /// How many corners the last limit reached: the next one is usually near.
+    at: u32,
+    /// False for the rare block whose passes are not in the order the hull needs.
+    usable: bool,
+}
+
+const HULL_BLOCKS: u64 = 64
+
+@overflow(wrap)
+fn add_hull(rates: [u32], gains: [f64], had: u32, mut h: Hulls) {
+    let from = h.passes.len()
+    let k = HullOf { from: from.to_u32(), n: 0, at: 0, usable: true }
+    let rate0: u32 = if had == 0 { 0 } else { rates[had - 1] }
+    let gain0: f64 = if had == 0 { 0.0 } else { gains[had - 1] }
+    let rate = rate0
+    let gain = gain0
+    for i in had.to_u64()..rates.len() {
+        let r = rates[i]
+        let g = gains[i]
+        if r < rate || (r == rate && g < gain) { k.usable = false; break }
+        if r == rate && g == gain { continue }
+        rate = r
+        gain = g
+        // Drops the corners that now lie under an edge.
+        while true {
+            let n = h.passes.len()
+            let last = n > from
+            let a = if last { h.passes[n - 1] } else { had }
+            let ra = if last { rates[a - 1] } else { rate0 }
+            let ga = if last { gains[a - 1] } else { gain0 }
+            let slope = if r == ra { 1.7976931348623157e308 } else { (g - ga) / (r - ra).to_f64() }
+            if last && slope >= h.slopes[n - 1] {
+                let _ = h.passes.pop() ?? 0
+                let _ = h.slopes.pop() ?? 0.0
+                continue
+            }
+            h.passes.push(i.to_u32() + 1)
+            h.slopes.push(slope)
+            break
+        }
+    }
+    k.n = (h.passes.len() - from).to_u32()
+    h.blocks.push(k)
+}
+
+/// The hulls of all blocks, from the passes they had in earlier layers.
+fn make_hulls(c: CodedTile, had: [u32]) -> Vec<Hulls> needs { std.tasks.Tasks } {
+    let n = c.codes.len()
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at < n { starts.push(at); at += HULL_BLOCKS }
+    std.tasks.par_map_dynamic(starts.view_of(), 1, |from: u64| -> Hulls {
+        let h = Hulls { slopes: [], passes: [], blocks: [] }
+        for i in from..std.num.min(from + HULL_BLOCKS, n) {
+            let k = c.codes[i]
+            let s = c.groups[k.group]
+            let a = k.first.to_u64()
+            let b = a + k.passes.to_u64()
+            add_hull(s.rates[a..b], s.gains[a..b], had[i], mut h)
+        }
+        h
+    })
+}
+
+@inline(always)
+fn too_near(slope: f64, limit: f64) -> bool {
+    std.f64.abs(slope - limit) <= 1.0e-9 * (std.f64.abs(slope) + std.f64.abs(limit)) + 1.0e-14
+}
+
+/// Passes that `limit` keeps of each block.
+fn cut_all(c: CodedTile, had: [u32], limit: f64, mut hulls: Vec<Hulls>, mut out: [Cut]) {
+    let i: u64 = 0
+    for g in 0..hulls.len() {
+        for j in 0..hulls[g].blocks.len() {
+            let k = hulls[g].blocks[j]
+            let from = k.from.to_u64()
+            let n = k.n.to_u64()
+            let at = k.at.to_u64()
+            let slopes = hulls[g].slopes[from..from + n]
+            while at < n && slopes[at] >= limit { at += 1 }
+            while at > 0 && slopes[at - 1] < limit { at -= 1 }
+            let sure = k.usable && !(at < n && too_near(slopes[at], limit)) && !(at > 0 && too_near(slopes[at - 1], limit))
+            let q = c.codes[i]
+            let a = q.first.to_u64()
+            let b = a + q.passes.to_u64()
+            if sure {
+                let passes = if at == 0 { had[i] } else { hulls[g].passes[from + at - 1] }
+                out[i] = Cut { passes: passes, gain: 0.0 }
+                if passes != had[i] {
+                    let gains = c.groups[q.group].gains[a..b]
+                    out[i].gain = gains[passes - 1] - if had[i] == 0 { 0.0 } else { gains[had[i] - 1] }
+                }
+            } else { out[i] = cut_block(c.groups[q.group].rates[a..b], c.groups[q.group].gains[a..b], had[i], limit) }
+            hulls[g].blocks[j].at = at.to_u32()
+            i += 1
+        }
+    }
+}
