@@ -57,14 +57,12 @@ priv fn spline(p: Patch, ax: f64, ay: f64) -> f64 {
     let low = 1.0 - b
     let near_x = 1.0 - left
     let near_y = 1.0 - top
-    let sum = a * top * p.at(0, -1)
-        + left * b * p.at(-1, 0)
-        + (a + b) * p.at(0, 0)
-        + (near_x * b + right) * p.at(1, 0)
-        + (near_y * a + low) * p.at(0, 1)
-        + (near_y * right + near_x * low) * p.at(1, 1)
-        + (top - a * top) * p.at(1, -1)
-        + (left - left * b) * p.at(-1, 1)
+    let uno = a * top
+    let one = left * b
+    // Added up in libvips' order, on which the last bit depends.
+    let sum = ((uno * p.at(0, -1) + one * p.at(-1, 0)) + ((a + b) * p.at(0, 0) + (near_x * b + right) * p.at(1, 0)))
+        + (((near_y * a + low) * p.at(0, 1) + (near_y * right + near_x * low) * p.at(1, 1))
+            + ((top - uno) * p.at(1, -1) + (left - one) * p.at(-1, 1)))
     sum * 0.25
 }
 

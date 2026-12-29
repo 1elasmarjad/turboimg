@@ -2057,7 +2057,10 @@ class Image:
             raise ValueError(msg)
 
         if mode != "F":
-            flatLut = [round(i) for i in flatLut]
+            try:  # whole numbers from 0 to 255, as most tables are, need no rounding
+                flatLut = bytes(flatLut) if isinstance(flatLut, (list, tuple, bytes)) else [round(i) for i in flatLut]
+            except (TypeError, ValueError):
+                flatLut = [round(i) for i in flatLut]
         return self._new(self.im.point(flatLut, mode))
 
     def putalpha(self, alpha: Image | int) -> None:
@@ -3849,8 +3852,9 @@ def merge(mode: str, bands: Sequence[Image]) -> Image:
     if getmodebands(mode) != len(bands):
         msg = "wrong number of bands"
         raise ValueError(msg)
+    kind = getmodetype(mode)
     for band in bands[1:]:
-        if band.mode != getmodetype(mode):
+        if band.mode != kind:
             msg = "mode mismatch"
             raise ValueError(msg)
         if band.size != bands[0].size:

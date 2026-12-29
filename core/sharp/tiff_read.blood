@@ -512,7 +512,7 @@ priv fn tiff_jpeg(d: [u8], p: TiffPage, care: Care) -> Img needs { std.tasks.Tas
             } else {
                 whole.push_bytes(part)
             }
-            let tile = jpeg_pixels(whole.view_of(), 1, bands, care)?
+            let tile = jpeg_tight(whole.view_of(), bands, care)?
             let x0 = tx * p.bw
             let y0 = ty * p.bh
             let wide = std.num.min(tile.w, p.w - x0) * bands

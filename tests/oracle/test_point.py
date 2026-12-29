@@ -5,7 +5,7 @@ import numpy as np
 import PIL.Image as Real
 import pytest
 import turboimg.Image as Ours
-from parity import both
+from parity import both, words
 from test_convert import MODES, SIZES, compare
 
 # Not LA, La or PA: Pillow reads past the end of the table for two-band targets, so their alpha is noise.
@@ -17,6 +17,8 @@ def luts(n, seed):
     yield "random", rng.integers(0, 256, n).tolist()
     yield "clipped", rng.integers(-300, 600, n).tolist()
     yield "identity", [i % 256 for i in range(n)]
+    yield "bits", [(i & a) ^ b for a, b in rng.integers(0, 256, (n // 256, 2)).tolist() for i in range(256)]
+    yield "nearly bits", [(i & 0xF0) ^ (i == 129) for i in range(n)]
     yield "same", rng.integers(0, 256, 256).tolist() * (n // 256)
     if n == 1024:
         same = rng.integers(0, 256, 256).tolist()
@@ -34,6 +36,22 @@ def test_every_pair(source, target):
         a, b = both(source, size, seed)
         for what, lut in luts(256 * bands, seed):
             compare(a, b, lambda im: im.im.point(lut, target), f"{source}>{target} {what}")
+
+
+@pytest.mark.parametrize("lut", [[True] * 256, [1.5] * 256, [2.5, 3.5] * 128, [-1] * 256, [256] * 256, tuple(range(256)), bytes(256),
+                                 bytearray(range(256)), range(256), np.arange(256), np.arange(256, dtype=np.uint8), [0] * 255, 5, None, "ab"])
+@pytest.mark.parametrize("mode", [None, "L", "I", "F"])
+def test_public_tables(lut, mode):
+    """`Image.point` rounds a table before it hands it on."""
+    a, b = both("L", (5, 5))
+    results = []
+    for im in (a, b):
+        try:
+            out = im.point(lut, mode)
+            results.append((out.mode, out.tobytes()))
+        except Exception as e:  # noqa: BLE001
+            results.append((type(e), words(e)))
+    assert results[0] == results[1]
 
 
 def test_i_to_l():

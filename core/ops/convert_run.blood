@@ -215,16 +215,29 @@ pub fn px_chunk(n: u64, spx: u64, dpx: u64, cost: u64) -> u64 needs { std.tasks.
     turboimg.par.chunk_bytes((spx + dpx) * 32, blocks, cost, std.tasks.Tasks.width()) / (spx + dpx) * dpx
 }
 
-pub fn convert(op: u32, s: [u8], mut d: [u8]) -> bool needs { std.tasks.Tasks } {
+pub fn convert(op: u32, s: [u8], mut d: [u8]) -> bool needs { std.tasks.Tasks, turboimg.asm.Kernels } {
     let (spx, dpx) = convert_sizes(op)
     if d.len() == 0 { return true }
     if !convert_run(op, s[0..0], mut d[0..0]) { return false }
+    let big = d.len() >= turboimg.par.STREAM_BYTES
     let step = px_chunk(d.len() / dpx, spx, dpx, if op >= 10 && op <= 12 { 3 } else { 1 })
     std.tasks.par_for_chunks_mut(mut d, step) { i, mut band =>
         let from = i * step / dpx * spx
-        let _ = convert_run(op, s[from..from + band.len() / dpx * spx], mut band)
+        let part = s[from..from + band.len() / dpx * spx]
+        if big { convert_streamed(op, part, mut band, spx, dpx) } else { let _ = convert_run(op, part, mut band) }
     }
     true
+}
+
+priv fn convert_streamed(op: u32, s: [u8], mut d: [u8], spx: u64, dpx: u64) needs { turboimg.asm.Kernels } {
+    let block: [u8; 16384] = [0; 16384]
+    let at: u64 = 0
+    while at < d.len() {
+        let k = std.num.min(d.len() - at, turboimg.par.STREAM_BLOCK)
+        let _ = convert_run(op, s[at / dpx * spx..(at + k) / dpx * spx], mut block[0..k])
+        turboimg.par.stream(block[0..k], mut d[at..at + k])
+        at += k
+    }
 }
 
 pub fn convert_with_key(op: u32, s: [u8], mut d: [u8], key: u32, with: u32, on_source: bool) -> bool needs { std.tasks.Tasks } {
@@ -239,6 +252,17 @@ pub fn convert_with_key(op: u32, s: [u8], mut d: [u8], key: u32, with: u32, on_s
     true
 }
 
+/// The matrix kernel on one stretch of pixels.
+pub fn matrix_run(s: [u8], mut d: [u8], m: [f32], to_l: bool) {
+    if to_l {
+        cs_lanes(s, mut d, 4, 1, { p => px_matrix(p, m[0..4]) })
+    } else {
+        cs_lanes(s, mut d, 4, 4, { p =>
+            px_matrix(p, m[0..4]) | (px_matrix(p, m[4..8]) << cs_u32x8(8)) | (px_matrix(p, m[8..12]) << cs_u32x8(16)) | cs_u32x8(ALPHA)
+        })
+    }
+}
+
 /// `convert_matrix`: four weights to `L`, or twelve to three bands. `m` holds twelve either way.
 pub fn convert_matrix(s: [u8], mut d: [u8], m: [f32], to_l: bool) needs { std.tasks.Tasks } {
     let dpx: u64 = if to_l { 1 } else { 4 }
@@ -247,12 +271,6 @@ pub fn convert_matrix(s: [u8], mut d: [u8], m: [f32], to_l: bool) needs { std.ta
     std.tasks.par_for_chunks_mut(mut d, step) { i, mut band =>
         let from = i * step / dpx * 4
         let part = s[from..from + band.len() / dpx * 4]
-        if to_l {
-            cs_lanes(part, mut band, 4, 1, { p => px_matrix(p, m[0..4]) })
-        } else {
-            cs_lanes(part, mut band, 4, 4, { p =>
-                px_matrix(p, m[0..4]) | (px_matrix(p, m[4..8]) << cs_u32x8(8)) | (px_matrix(p, m[8..12]) << cs_u32x8(16)) | cs_u32x8(ALPHA)
-            })
-        }
+        matrix_run(part, mut band, m, to_l)
     }
 }

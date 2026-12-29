@@ -134,7 +134,7 @@ priv fn km_round(g: ColourGroup, palette: [u32], rows: [KmRow], mut t: KmTurn) {
     t.pixels = 0
     for i in 0..KM_SUMS { t.sums[i] = 0 }
     let first = std.Vec.filled<u8>(if rows.len() == 0 { n } else { 0 }, 0)
-    if rows.len() == 0 { nearest_entries(palette, g.rgb, t.tag, mut first) }
+    if rows.len() == 0 { nearest_entries(palette, g.rgb, t.tag, g.rgb[0..0], 0, mut first) }
     for i in 0..n {
         let from = t.tag[i]
         let c = g.rgb[i]

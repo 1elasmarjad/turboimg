@@ -291,7 +291,7 @@ priv fn gif_pack(src: [u8], code: u64) -> Vec<u8> {
     out
 }
 
-pub fn save_gif(move im: Img, o: Opts, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks } fails { Fault } {
+pub fn save_gif(move im: Img, o: Opts, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks, turboimg.sharp.Inks } fails { Fault } {
     let how = GifHow {
         bits: o.int("gifBitdepth", 8).to_u64(),
         effort: o.int("gifEffort", 7).to_u64(),

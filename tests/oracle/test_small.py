@@ -103,3 +103,20 @@ def test_pixel_access():
             im.im.pixel_access(0, 0)
         with pytest.raises(TypeError):
             im.im.pixel_access("a")
+
+
+@pytest.mark.parametrize("size", SIZES)
+def test_merge(size):
+    for mode in MODES:
+        count = len(RI.new(mode, (1, 1)).getbands())
+        results = []
+        for I, at in ((RI, 0), (OI, 1)):
+            bands = [pair("L", size, seed)[at] for seed in range(count)]
+            shades = [pair("P", size, seed)[at] for seed in range(count)]
+            other = [*bands[:-1], pair("L", (3, 3))[at]]
+            results.append([
+                result(lambda: I.core.merge(mode, *(b.im for b in each)).getbbox() and I.Image()._new(I.core.merge(mode, *(b.im for b in each))))
+                for each in (bands, shades, other, bands[:-1], bands * 2)
+            ] + [result(lambda: I.merge(mode, bands)), result(lambda: I.core.merge(mode, *bands))])
+        for a, b in zip(*results):
+            assert str(a).replace("PIL.Image.Image", "Image") == str(b).replace("turboimg.Image.Image", "Image") or a[0] is b[0] is TypeError

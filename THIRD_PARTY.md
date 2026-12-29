@@ -12,11 +12,16 @@ sources at hand. The texts of their licences are in [`licenses/`](licenses).
 | `core/codecs/tiff/` | libtiff | libtiff |
 | `core/codecs/deflate/` (behaviour on damaged data) | zlib | zlib |
 | `core/sharp/icc*` | Little CMS | MIT |
+| `core/sharp/gain*` | libultrahdr | Apache 2.0 or MIT |
+| `bindings/node/lib/profiles/cmyk.icm` | Graeme W. Gill's profile, as libvips ships it | public domain |
 | JPEG 2000 | OpenJPEG | BSD |
 | The RGBA resampler's design | Blood's `pkg/image` | MIT |
 | `core/sharp/` | **libvips 8.18.8** | **LGPL 2.1 or later** |
 
 This software is based in part on the work of the Independent JPEG Group.
+
+Writing HDR gain maps uses a technique Adobe holds patents on and licenses separately; libultrahdr carries the notice
+"This product includes Gain Map technology under license by Adobe". Read Adobe's terms before shipping `core/sharp/gain*`.
 
 ## libvips needs a decision
 

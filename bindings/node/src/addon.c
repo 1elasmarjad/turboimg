@@ -19,13 +19,62 @@
 
 #include <node_api.h>
 
-typedef int32_t (*run_fn)(uint32_t kind, uint32_t crowd, const uint8_t *opts, size_t opts_len, const uint8_t *main, size_t main_len,
-                          const uint8_t *aux, size_t aux_len, const uint64_t *table, size_t table_len, uint64_t *out, size_t out_len);
+typedef int32_t (*run_fn)(uint32_t kind, uint32_t crowd, uint32_t threads, const uint8_t *opts, size_t opts_len, const uint8_t *main, size_t main_len,
+                          const uint8_t *aux, size_t aux_len, const uint64_t *table, size_t table_len, const uint8_t *inks, size_t inks_len, uint64_t memory,
+                          uint64_t *out, size_t out_len);
 typedef int32_t (*take_fn)(uint64_t handle, uint8_t *data, size_t data_len, uint8_t *json, size_t json_len, uint8_t *blobs, size_t blobs_len);
+
+typedef uint64_t (*memory_new_fn)(void);
+typedef uint64_t (*memory_trim_fn)(uint64_t memory, uint64_t most);
+typedef int32_t (*memory_drop_fn)(uint64_t memory);
 
 static run_fn engine_run;
 static take_fn engine_take;
+static memory_new_fn engine_memory_new;
+static memory_trim_fn engine_memory_trim;
+static memory_drop_fn engine_memory_drop;
 static char load_error[512];
+
+/* The profile for CMYK pictures without one. A file, mapped once; pages nobody needs are never read. */
+static const uint8_t *inks;
+static size_t inks_len;
+
+/* Buffers of finished jobs, kept for the next ones, since fresh memory is slow to touch for the first time.
+   They hold no more than `keep_most` bytes together, which sharp.cache() sets. */
+#define SHELF 16
+static atomic_ullong shelf[SHELF];
+static atomic_ullong kept, kept_high;
+static atomic_ullong keep_most = 50 * 1024 * 1024;
+
+static uint64_t borrow_memory(void) {
+  for (int i = 0; i < SHELF; i++) {
+    uint64_t m = atomic_exchange(&shelf[i], 0);
+    if (!m) continue;
+    atomic_fetch_sub(&kept, engine_memory_trim(m, UINT64_MAX));
+    return m;
+  }
+  return engine_memory_new();
+}
+
+static void return_memory(uint64_t m) {
+  if (!m) return;
+  uint64_t most = atomic_load(&keep_most), others = atomic_load(&kept);
+  uint64_t size = engine_memory_trim(m, others < most ? most - others : 0);
+  /* Counted before it is on the shelf, since the next job may take it at once. */
+  uint64_t now = atomic_fetch_add(&kept, size) + size;
+  if (now > atomic_load(&kept_high)) atomic_store(&kept_high, now);
+  if (size) {
+    for (int i = 0; i < SHELF; i++) {
+      unsigned long long empty = 0;
+      if (atomic_compare_exchange_strong(&shelf[i], &empty, m)) return;
+    }
+  }
+  atomic_fetch_sub(&kept, size);
+  engine_memory_drop(m);
+}
+
+/* Threads one job may use, or 0 for all of them. */
+static atomic_uint threads_most;
 
 /* Jobs waiting for a worker thread, and jobs on one. */
 static atomic_int waiting, working;
@@ -60,6 +109,8 @@ typedef struct {
   /* The answer. */
   uint8_t *data, *json, *blobs;
   size_t data_len, json_len, blobs_len;
+  /* The data is a list of files, to go next to out_path. */
+  int tree;
   char error[512];
   napi_ref keep, callback;
   napi_async_work work;
@@ -82,6 +133,9 @@ static int load_engine(void) {
   }
   engine_run = (run_fn)(void *)GetProcAddress(lib, "ti_sharp_run");
   engine_take = (take_fn)(void *)GetProcAddress(lib, "ti_sharp_take");
+  engine_memory_new = (memory_new_fn)(void *)GetProcAddress(lib, "ti_sharp_memory_new");
+  engine_memory_trim = (memory_trim_fn)(void *)GetProcAddress(lib, "ti_sharp_memory_trim");
+  engine_memory_drop = (memory_drop_fn)(void *)GetProcAddress(lib, "ti_sharp_memory_drop");
 #else
   char path[4096];
   Dl_info info;
@@ -101,12 +155,23 @@ static int load_engine(void) {
   }
   engine_run = (run_fn)dlsym(lib, "ti_sharp_run");
   engine_take = (take_fn)dlsym(lib, "ti_sharp_take");
+  engine_memory_new = (memory_new_fn)dlsym(lib, "ti_sharp_memory_new");
+  engine_memory_trim = (memory_trim_fn)dlsym(lib, "ti_sharp_memory_trim");
+  engine_memory_drop = (memory_drop_fn)dlsym(lib, "ti_sharp_memory_drop");
 #endif
-  if (!engine_run || !engine_take) {
+  if (!engine_run || !engine_take || !engine_memory_new || !engine_memory_trim || !engine_memory_drop) {
     snprintf(load_error, sizeof load_error, "the turboimg library is out of date");
     return 0;
   }
   return 1;
+}
+
+static char *text_of(napi_env env, napi_value v) {
+  size_t n = 0;
+  if (napi_get_value_string_utf8(env, v, NULL, 0, &n) != napi_ok) return NULL;
+  char *s = malloc(n + 1);
+  if (s) napi_get_value_string_utf8(env, v, s, n + 1, &n);
+  return s;
 }
 
 static void read_input(input_t *in) {
@@ -158,21 +223,97 @@ static void drop_input(input_t *in) {
   in->owned = NULL;
 }
 
-static void write_file(job_t *job) {
+/* setInks(path): where the CMYK profile is. */
+static napi_value set_inks(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1], none;
+  static input_t file;
+  napi_get_undefined(env, &none);
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  if (inks) return none;
+  file.path = text_of(env, argv[0]);
+  read_input(&file);
+  inks_len = file.len;
+  inks = file.data;
+  return none;
+}
+
+static void write_file(job_t *job, const char *path, const uint8_t *data, size_t len) {
 #ifdef _WIN32
   wchar_t wide[4096];
-  MultiByteToWideChar(CP_UTF8, 0, job->out_path, -1, wide, 4096);
+  MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, 4096);
   FILE *f = _wfopen(wide, L"wb");
 #else
-  FILE *f = fopen(job->out_path, "wb");
+  FILE *f = fopen(path, "wb");
 #endif
   if (!f) {
-    snprintf(job->error, sizeof job->error, "%s: unable to open for write\nunix error: %s", job->out_path, strerror(errno));
+    snprintf(job->error, sizeof job->error, "%s: unable to open for write\nunix error: %s", path, strerror(errno));
     return;
   }
-  size_t done = fwrite(job->data, 1, job->data_len, f);
-  if (fclose(f) != 0 || done != job->data_len)
-    snprintf(job->error, sizeof job->error, "%s: write error\nunix error: %s", job->out_path, strerror(errno));
+  size_t done = fwrite(data, 1, len, f);
+  if (fclose(f) != 0 || done != len)
+    snprintf(job->error, sizeof job->error, "%s: write error\nunix error: %s", path, strerror(errno));
+}
+
+static int is_slash(char c) {
+#ifdef _WIN32
+  if (c == '\\') return 1;
+#endif
+  return c == '/';
+}
+
+/* Makes every folder on the way to a file. */
+static void make_folders(char *path) {
+  for (char *p = path + 1; *p; p++) {
+    if (!is_slash(*p)) continue;
+    char was = *p;
+    *p = 0;
+#ifdef _WIN32
+    wchar_t wide[4096];
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, 4096);
+    CreateDirectoryW(wide, NULL);
+#else
+    mkdir(path, 0777);
+#endif
+    *p = was;
+  }
+}
+
+/* Writes a list of files into the folder of out_path. Each is: length of the name (4 bytes), the
+   name, length of the data (8 bytes), the data. A folder that can't be made shows when its file
+   can't be opened. */
+static void write_tree(job_t *job) {
+  size_t folder = strlen(job->out_path), at = 0, last = 0;
+  while (folder && !is_slash(job->out_path[folder - 1])) folder--;
+  char *path = NULL;
+  while (at + 4 <= job->data_len && !job->error[0]) {
+    uint32_t name;
+    uint64_t size;
+    memcpy(&name, job->data + at, 4);
+    at += 4;
+    if (name > job->data_len - at || job->data_len - at - name < 8) break;
+    char *next = malloc(folder + name + 1);
+    if (!next) {
+      snprintf(job->error, sizeof job->error, "Out of memory");
+      break;
+    }
+    memcpy(next, job->out_path, folder);
+    memcpy(next + folder, job->data + at, name);
+    next[folder + name] = 0;
+    at += name;
+    memcpy(&size, job->data + at, 8);
+    at += 8;
+    size_t dir = folder + name;
+    while (dir && !is_slash(next[dir - 1])) dir--;
+    if (!path || dir != last || memcmp(path, next, dir) != 0) make_folders(next);
+    free(path);
+    path = next;
+    last = dir;
+    if (size > job->data_len - at) break;
+    write_file(job, path, job->data + at, (size_t)size);
+    at += (size_t)size;
+  }
+  free(path);
 }
 
 static uint8_t *room(size_t n) { return n ? malloc(n) : nothing; }
@@ -184,7 +325,7 @@ static void do_job(job_t *job) {
   uint8_t *joined = NULL;
   const uint8_t *aux = nothing;
   size_t aux_len = 0, at = 0;
-  uint64_t out[4] = {0};
+  uint64_t out[5] = {0};
   if (!table) goto no_memory;
   for (uint32_t i = 0; i < job->n_inputs; i++) {
     read_input(&job->inputs[i]);
@@ -204,8 +345,10 @@ static void do_job(job_t *job) {
     aux = joined;
   }
   input_t *first = job->n_inputs ? &job->inputs[0] : NULL;
-  int32_t status = engine_run(job->kind, crowd(), job->opts, job->opts_len, first && first->len ? first->data : nothing, first ? first->len : 0, aux, aux_len, table,
-                              job->n_inputs ? job->n_inputs * 3 : 3, out, 4);
+  uint64_t buffers = job->kind == 0 ? borrow_memory() : 0;
+  int32_t status = engine_run(job->kind, crowd(), atomic_load(&threads_most), job->opts, job->opts_len, first && first->len ? first->data : nothing, first ? first->len : 0, aux, aux_len, table,
+                              job->n_inputs ? job->n_inputs * 3 : 3, inks ? inks : nothing, inks_len, buffers, out, 5);
+  return_memory(buffers);
   if (status != 1) {
     snprintf(job->error, sizeof job->error, "The image could not be processed (engine status %d)", (int)status);
     goto done;
@@ -213,14 +356,17 @@ static void do_job(job_t *job) {
   job->data_len = out[1];
   job->json_len = out[2];
   job->blobs_len = out[3];
+  job->tree = (int)out[4];
   job->data = room(job->data_len);
   job->json = room(job->json_len);
   job->blobs = room(job->blobs_len);
   if (!job->data || !job->json || !job->blobs) goto no_memory;
   if (engine_take(out[0], job->data, job->data_len, job->json, job->json_len, job->blobs, job->blobs_len) != 1)
     snprintf(job->error, sizeof job->error, "The image could not be processed (lost answer)");
+  else if (job->out_path && job->tree)
+    write_tree(job);
   else if (job->out_path && job->data_len)
-    write_file(job);
+    write_file(job, job->out_path, job->data, job->data_len);
   goto done;
 no_memory:
   snprintf(job->error, sizeof job->error, "Out of memory");
@@ -296,14 +442,6 @@ static void complete(napi_env env, napi_status status, void *arg) {
   napi_call_function(env, self, callback, 4, argv, NULL);
 }
 
-static char *text_of(napi_env env, napi_value v) {
-  size_t n = 0;
-  if (napi_get_value_string_utf8(env, v, NULL, 0, &n) != napi_ok) return NULL;
-  char *s = malloc(n + 1);
-  if (s) napi_get_value_string_utf8(env, v, s, n + 1, &n);
-  return s;
-}
-
 /* run(kind, options, inputs, outPath, callback). Without a callback it runs here and now and
    returns [error, json, blobs, data]. */
 static napi_value run(napi_env env, napi_callback_info info) {
@@ -377,6 +515,41 @@ static napi_value counters(napi_env env, napi_callback_info info) {
   return o;
 }
 
+/* memory(most): how much finished jobs may leave for the next ones. Without `most` it only answers: how many
+   bytes they hold now, and the most they ever held. */
+static napi_value memory(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  double most;
+  napi_value arg, o, v;
+  napi_get_cb_info(env, info, &argc, &arg, NULL, NULL);
+  if (argc && napi_get_value_double(env, arg, &most) == napi_ok && most >= 0) {
+    atomic_store(&keep_most, (unsigned long long)most);
+    for (int i = 0; i < SHELF && atomic_load(&kept) > most; i++) {
+      uint64_t m = atomic_exchange(&shelf[i], 0);
+      if (!m) continue;
+      atomic_fetch_sub(&kept, engine_memory_trim(m, UINT64_MAX));
+      engine_memory_drop(m);
+    }
+  }
+  napi_create_object(env, &o);
+  napi_create_double(env, (double)atomic_load(&kept), &v);
+  napi_set_named_property(env, o, "current", v);
+  napi_create_double(env, (double)atomic_load(&kept_high), &v);
+  napi_set_named_property(env, o, "high", v);
+  return o;
+}
+
+/* threads(most) */
+static napi_value set_threads(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  uint32_t most;
+  napi_value arg, none;
+  napi_get_cb_info(env, info, &argc, &arg, NULL, NULL);
+  if (argc && napi_get_value_uint32(env, arg, &most) == napi_ok) atomic_store(&threads_most, most);
+  napi_get_undefined(env, &none);
+  return none;
+}
+
 NAPI_MODULE_INIT() {
   napi_value f;
   const char *threads = getenv("UV_THREADPOOL_SIZE");
@@ -387,7 +560,13 @@ NAPI_MODULE_INIT() {
   }
   napi_create_function(env, "run", NAPI_AUTO_LENGTH, run, NULL, &f);
   napi_set_named_property(env, exports, "run", f);
+  napi_create_function(env, "setInks", NAPI_AUTO_LENGTH, set_inks, NULL, &f);
+  napi_set_named_property(env, exports, "setInks", f);
   napi_create_function(env, "counters", NAPI_AUTO_LENGTH, counters, NULL, &f);
   napi_set_named_property(env, exports, "counters", f);
+  napi_create_function(env, "memory", NAPI_AUTO_LENGTH, memory, NULL, &f);
+  napi_set_named_property(env, exports, "memory", f);
+  napi_create_function(env, "threads", NAPI_AUTO_LENGTH, set_threads, NULL, &f);
+  napi_set_named_property(env, exports, "threads", f);
   return exports;
 }

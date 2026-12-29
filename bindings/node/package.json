@@ -26,6 +26,7 @@
     "build/turboimg.node",
     "build/libturboimg.*",
     "lib/index.d.ts",
+    "lib/profiles",
     "NOTICE.md"
   ],
   "scripts": {

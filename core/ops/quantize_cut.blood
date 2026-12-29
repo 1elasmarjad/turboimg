@@ -2,25 +2,37 @@
 ///
 /// Pillow keeps three linked lists per box, sorted by red, green and blue. A split only ever moves
 /// whole runs of equal values, so a histogram along the split axis finds the same cut without
-/// sorting, and the boxes are ranges of one array.
+/// sorting, and the boxes are ranges of an array.
+///
+/// How a box splits depends on nothing but its colours. So boxes that will surely or probably split
+/// do so ahead of time, in parallel, and Pillow's heap then only picks which of those splits count.
 namespace turboimg.ops
 
-/// `lo..hi` are the box's colours. `low` and `high` hold its smallest and largest value per band.
+/// `lo..hi` of store `part` are the box's colours. `low` and `high` hold its smallest and largest value
+/// per band. `kid` is the number of the first of its two halves, or 0 while it is whole.
 @derive(Copy)
-priv struct CutBox { lo: u64, hi: u64, pixels: u32, low: u32, high: u32 }
+priv struct CutBox { part: u64, lo: u64, hi: u64, pixels: u32, low: u32, high: u32, kid: u32 }
+
+/// Colours as `count << 32 | rgb`, and where each was in the caller's list.
+priv struct CutStore { items: Vec<u64>, ids: Vec<u32> }
+
+/// A box splits ahead of time on its own thread when it has this many colours.
+const CUT_SHARE: u64 = 3000
 
 /// Pillow's binary heap, move for move: which of two equally full boxes splits first decides the
-/// result. Slot 0 is unused.
-priv struct CutHeap { slots: [u32; 520], count: u64 }
+/// result. Slot 0 is unused. `full` has the pixels of every box.
+pub struct CutHeap { slots: [u32; 520], count: u64 }
 
 @overflow(wrap)
-priv fn cut_fuller(boxes: [CutBox], a: u32, b: u32) -> i32 { boxes[a.to_u64()].pixels.to_i32() - boxes[b.to_u64()].pixels.to_i32() }
+priv fn cut_fuller(full: [u32], a: u32, b: u32) -> i32 { full[a.to_u64()].to_i32() - full[b.to_u64()].to_i32() }
 
-priv fn cut_heap_add(mut h: CutHeap, boxes: [CutBox], x: u32) {
+pub fn cut_heap_new() -> CutHeap { CutHeap { slots: [0u32; 520], count: 0 } }
+
+pub fn cut_heap_add(mut h: CutHeap, full: [u32], x: u32) {
     h.count += 1
     let k = h.count
     while k != 1 {
-        if cut_fuller(boxes, x, h.slots[k / 2]) <= 0 { break }
+        if cut_fuller(full, x, h.slots[k / 2]) <= 0 { break }
         h.slots[k] = h.slots[k / 2]
         k /= 2
     }
@@ -28,15 +40,15 @@ priv fn cut_heap_add(mut h: CutHeap, boxes: [CutBox], x: u32) {
 }
 
 /// Takes the fullest box. The heap must not be empty.
-priv fn cut_heap_take(mut h: CutHeap, boxes: [CutBox]) -> u32 {
+pub fn cut_heap_take(mut h: CutHeap, full: [u32]) -> u32 {
     let top = h.slots[1]
     let v = h.slots[h.count]
     h.count -= 1
     let k: u64 = 1
     while k * 2 <= h.count {
         let l = k * 2
-        if l < h.count && cut_fuller(boxes, h.slots[l], h.slots[l + 1]) < 0 { l += 1 }
-        if cut_fuller(boxes, v, h.slots[l]) > 0 { break }
+        if l < h.count && cut_fuller(full, h.slots[l], h.slots[l + 1]) < 0 { l += 1 }
+        if cut_fuller(full, v, h.slots[l]) > 0 { break }
         h.slots[k] = h.slots[l]
         k = l
     }
@@ -85,94 +97,234 @@ priv fn cut_bounds(items: [u64], lo: u64, hi: u64) -> (u32, u32) {
     (l, h)
 }
 
-/// Cuts a box across its widest band, weighted by how bright that band looks. The half with the
-/// higher values comes first. `spare` is scratch.
+/// The band a box splits across: its widest, weighted by how bright that band looks.
 @overflow(wrap)
-priv fn cut_box(mut items: [u64], mut ids: [u32], b: CutBox, mut spare: [u64], mut spare_ids: [u32]) -> (CutBox, CutBox) {
+pub fn cut_band(low: u32, high: u32) -> u32 {
     let wide: u32 = 0
     let band: u32 = 0
     for k in 0..3u32 {
         let weight: u32 = if k == 0 { 77 } else if k == 1 { 150 } else { 29 }
-        let w = (((b.high >> (k * 8)) & 255) - ((b.low >> (k * 8)) & 255)) * weight
+        let w = (((high >> (k * 8)) & 255) - ((low >> (k * 8)) & 255)) * weight
         if w > wide {
             wide = w
             band = k
         }
     }
+    band
+}
+
+/// Where a box splits: the bit its band starts at, the lowest value of the brighter half, and how many
+/// pixels that half has.
+@overflow(wrap)
+priv fn cut_place(items: [u64], b: CutBox) -> (u64, u64, u32) {
+    let band = cut_band(b.low, b.high)
     let shift = (band * 8).to_u64()
     let least = ((b.low >> (band * 8)) & 255).to_u64()
-    let sums = [0u32; 256]
-    for e in items[b.lo..b.hi] { sums[(e >> shift) & 255] += (e >> 32).to_u32() }
+    // Neighbours often have the same value. Four counters each keep them from waiting on each other.
+    let sums = [0u32; 1024]
+    let i = b.lo
+    while i + 4 <= b.hi {
+        let v = [items[i], items[i + 1], items[i + 2], items[i + 3]]
+        sums[(v[0] >> shift) & 255] += (v[0] >> 32).to_u32()
+        sums[((v[1] >> shift) & 255) + 256] += (v[1] >> 32).to_u32()
+        sums[((v[2] >> shift) & 255) + 512] += (v[2] >> 32).to_u32()
+        sums[((v[3] >> shift) & 255) + 768] += (v[3] >> 32).to_u32()
+        i += 4
+    }
+    while i < b.hi {
+        sums[(items[i] >> shift) & 255] += (items[i] >> 32).to_u32()
+        i += 1
+    }
     // Values from the top until more than half the pixels are taken, but never all of them.
     let at = ((b.high >> (band * 8)) & 255).to_u64()
-    let taken = sums[at]
+    let taken = sums[at] + sums[at + 256] + sums[at + 512] + sums[at + 768]
     while taken * 2 <= b.pixels && at > least + 1 {
         at -= 1
-        taken += sums[at]
+        taken += sums[at] + sums[at + 256] + sums[at + 512] + sums[at + 768]
     }
-    let edge = at
+    (shift, at, taken)
+}
+
+/// The two halves of `b` once its colours are parted at `keep`. The brighter one comes first.
+@overflow(wrap)
+priv fn cut_halves(items: [u64], b: CutBox, part: u64, lo: u64, keep: u64, taken: u32) -> (CutBox, CutBox) {
+    let hi = lo + (b.hi - b.lo)
+    let (l0, h0) = cut_bounds(items, lo, keep)
+    let (l1, h1) = cut_bounds(items, keep, hi)
+    (CutBox { part: part, lo: lo, hi: keep, pixels: taken, low: l0, high: h0, kid: 0 },
+        CutBox { part: part, lo: keep, hi: hi, pixels: b.pixels - taken, low: l1, high: h1, kid: 0 })
+}
+
+/// Splits a box where it lies. `spare` is scratch.
+@overflow(wrap)
+priv fn cut_box(mut s: CutStore, b: CutBox, mut spare: CutStore) -> (CutBox, CutBox) {
+    let (shift, edge, taken) = cut_place(s.items, b)
+    while spare.items.len() < b.hi - b.lo {
+        spare.items.push(0)
+        spare.ids.push(0)
+    }
     let keep = b.lo
     let away: u64 = 0
     for i in b.lo..b.hi {
-        let e = items[i]
-        let id = ids[i]
+        let e = s.items[i]
+        let id = s.ids[i]
         let up = if (e >> shift) & 255 >= edge { 1u64 } else { 0u64 }
-        items[keep] = e
-        ids[keep] = id
-        spare[away] = e
-        spare_ids[away] = id
+        s.items[keep] = e
+        s.ids[keep] = id
+        spare.items[away] = e
+        spare.ids[away] = id
         keep += up
         away += 1 - up
     }
-    std.slice.copy_from(mut items[keep..b.hi], spare[0..away])
-    std.slice.copy_from(mut ids[keep..b.hi], spare_ids[0..away])
-    let (l0, h0) = cut_bounds(items, b.lo, keep)
-    let (l1, h1) = cut_bounds(items, keep, b.hi)
-    (CutBox { lo: b.lo, hi: keep, pixels: taken, low: l0, high: h0 }, CutBox { lo: keep, hi: b.hi, pixels: b.pixels - taken, low: l1, high: h1 })
+    std.slice.copy_from(mut s.items[keep..b.hi], spare.items[0..away])
+    std.slice.copy_from(mut s.ids[keep..b.hi], spare.ids[0..away])
+    cut_halves(s.items, b, b.part, b.lo, keep, taken)
+}
+
+/// Splits a box into a new store, which will be number `part`: one half from its start, the other from
+/// its end. The order of colours inside a box doesn't matter.
+@overflow(wrap)
+priv fn cut_apart(from: CutStore, b: CutBox, part: u64) -> (CutBox, CutBox, CutStore) {
+    let (shift, edge, taken) = cut_place(from.items, b)
+    let n = b.hi - b.lo
+    let out = CutStore { items: std.Vec.filled<u64>(n, 0), ids: std.Vec.filled<u32>(n, 0) }
+    let keep: u64 = 0
+    let back = n
+    for i in b.lo..b.hi {
+        let e = from.items[i]
+        let id = from.ids[i]
+        let up = if (e >> shift) & 255 >= edge { 1u64 } else { 0u64 }
+        let to = (keep & (0 - up)) | ((back - 1) & (up - 1))
+        out.items[to] = e
+        out.ids[to] = id
+        keep += up
+        back -= 1 - up
+    }
+    let (first, second) = cut_halves(out.items, b, part, 0, keep, taken)
+    (first, second, out)
+}
+
+/// Whether to split a box before the heap asks. With `limit` boxes in the end, one that holds more than
+/// its even share of the pixels nearly always splits.
+@inline
+priv fn cut_likely(b: CutBox, pixels: u32, limit: u64) -> bool {
+    b.low != b.high && b.pixels.to_u64() * limit >= pixels.to_u64()
+}
+
+/// A box with everything below it that is likely to split. `kid`s count from the start of `boxes`.
+priv struct CutTree { store: CutStore, boxes: Vec<CutBox> }
+
+priv fn cut_grow(from: CutStore, b: CutBox, part: u64, pixels: u32, limit: u64) -> CutTree {
+    let (first, second, store) = cut_apart(from, b, part)
+    let t = CutTree { store: store, boxes: [] }
+    t.boxes.push(first)
+    t.boxes.push(second)
+    let spare = CutStore { items: [], ids: [] }
+    let i: u64 = 0
+    while i < t.boxes.len() {
+        let c = t.boxes[i]
+        if cut_likely(c, pixels, limit) {
+            let (x, y) = cut_box(mut t.store, c, mut spare)
+            t.boxes[i].kid = t.boxes.len().to_u32()
+            t.boxes.push(x)
+            t.boxes.push(y)
+        }
+        i += 1
+    }
+    t
+}
+
+/// Splits likely boxes: large ones one level at a time, each on a thread, then smaller ones with all
+/// that is below them.
+priv fn cut_ahead(mut stores: Vec<CutStore>, mut boxes: Vec<CutBox>, pixels: u32, limit: u64) needs { std.tasks.Tasks } {
+    let level: Vec<u64> = [0]
+    let small: Vec<u64> = []
+    while level.len() > 0 {
+        let large: Vec<u64> = []
+        for i in level {
+            if !cut_likely(boxes[i], pixels, limit) { continue }
+            if boxes[i].hi - boxes[i].lo >= CUT_SHARE * 2 { large.push(i) } else { small.push(i) }
+        }
+        let base = stores.len()
+        let turn = std.Vec.from_fn<u64>(large.len(), { i => i })
+        let done = std.tasks.par_map_dynamic(turn, 1, { i => cut_apart(stores[boxes[large[i]].part], boxes[large[i]], base + i) })
+        level = []
+        for i in 0..large.len() {
+            let at = boxes.len()
+            boxes[large[i]].kid = at.to_u32()
+            boxes.push(done[i].0)
+            boxes.push(done[i].1)
+            level.push(at)
+            level.push(at + 1)
+        }
+        for d in move done { stores.push(d.2) }
+    }
+    let base = stores.len()
+    let turn = std.Vec.from_fn<u64>(small.len(), { i => i })
+    let trees = std.tasks.par_map_dynamic(turn, 1, { i => cut_grow(stores[boxes[small[i]].part], boxes[small[i]], base + i, pixels, limit) })
+    for i in 0..small.len() {
+        let at = boxes.len().to_u32()
+        boxes[small[i]].kid = at
+        for b in trees[i].boxes {
+            let c = b
+            if c.kid != 0 { c.kid += at }
+            boxes.push(c)
+        }
+    }
+    for t in move trees { stores.push(t.store) }
 }
 
 /// Splits colours into at most `limit` boxes and gives each colour its box number. An item is
-/// `count << 32 | rgb`; the items get reordered. Also returns the number of boxes.
+/// `count << 32 | rgb`. Also returns the number of boxes.
 @overflow(wrap)
-pub fn median_cut(mut items: [u64], pixels: u32, limit: u64) -> (Vec<u8>, u64) {
+pub fn median_cut(move items: Vec<u64>, pixels: u32, limit: u64) -> (Vec<u8>, u64) needs { std.tasks.Tasks } {
     let n = items.len()
-    let ids = std.Vec.filled<u32>(n, 0)
-    for i in 0..n { ids[i] = i.to_u32() }
-    let spare = std.Vec.filled<u64>(n, 0)
-    let spare_ids = std.Vec.filled<u32>(n, 0)
     let (low, high) = cut_bounds(items, 0, n)
     let boxes: Vec<CutBox> = []
-    boxes.push(CutBox { lo: 0, hi: n, pixels: pixels, low: low, high: high })
-    let heap = CutHeap { slots: [0u32; 520], count: 0 }
-    cut_heap_add(mut heap, boxes, 0)
-    let split = [false; 520]
+    boxes.push(CutBox { part: 0, lo: 0, hi: n, pixels: pixels, low: low, high: high, kid: 0 })
+    let stores: Vec<CutStore> = []
+    stores.push(CutStore { items: items, ids: std.Vec.from_fn<u32>(n, { i => i.to_u32() }) })
+    if n >= CUT_SHARE && std.tasks.Tasks.width() > 1 { cut_ahead(mut stores, mut boxes, pixels, limit) }
+    let spare = CutStore { items: [], ids: [] }
+    let full = std.Vec.from_fn<u32>(boxes.len(), { i => boxes[i].pixels })
+    let heap = cut_heap_new()
+    cut_heap_add(mut heap, full, 0)
+    let split = std.Vec.filled<bool>(boxes.len() + 520, false)
     for _ in 1..limit {
         // A box of one colour can't be cut, and leaves the heap for good.
         let found = false
-        let b: u32 = 0
+        let b: u64 = 0
         while heap.count > 0 && !found {
-            b = cut_heap_take(mut heap, boxes)
-            found = boxes[b.to_u64()].low != boxes[b.to_u64()].high
+            b = cut_heap_take(mut heap, full).to_u64()
+            found = boxes[b].low != boxes[b].high
         }
         if !found { break }
-        let (first, second) = cut_box(mut items, mut ids, boxes[b.to_u64()], mut spare, mut spare_ids)
-        split[b.to_u64()] = true
-        let at = boxes.len().to_u32()
-        boxes.push(first)
-        boxes.push(second)
-        cut_heap_add(mut heap, boxes, at)
-        cut_heap_add(mut heap, boxes, at + 1)
+        if boxes[b].kid == 0 {
+            let (first, second) = cut_box(mut stores[boxes[b].part], boxes[b], mut spare)
+            boxes[b].kid = boxes.len().to_u32()
+            full.push(first.pixels)
+            full.push(second.pixels)
+            boxes.push(first)
+            boxes.push(second)
+        }
+        split[b] = true
+        cut_heap_add(mut heap, full, boxes[b].kid)
+        cut_heap_add(mut heap, full, boxes[b].kid + 1)
     }
-    // Boxes are numbered depth first, which is their order in the array.
-    let leaves: Vec<u64> = []
-    for i in 0..boxes.len() {
-        if !split[i] { leaves.push((boxes[i].lo << 32) | i) }
-    }
-    std.slice.sort_u64(mut leaves)
+    // Boxes are numbered depth first, brighter half before darker.
     let tag = std.Vec.filled<u8>(n, 0)
-    for k in 0..leaves.len() {
-        let b = boxes[leaves[k] & 0xffff_ffff]
-        for i in b.lo..b.hi { tag[ids[i].to_u64()] = k.to_u8() }
+    let next: u64 = 0
+    let todo: Vec<u64> = [0]
+    while todo.len() > 0 {
+        let b = todo.pop() ?? 0
+        let c = boxes[b]
+        if split[b] {
+            todo.push(c.kid.to_u64() + 1)
+            todo.push(c.kid.to_u64())
+            continue
+        }
+        for id in stores[c.part].ids[c.lo..c.hi] { tag[id.to_u64()] = next.to_u8() }
+        next += 1
     }
-    (tag, leaves.len())
+    (tag, next)
 }

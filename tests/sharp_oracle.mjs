@@ -155,6 +155,39 @@ for (const hue of [60, 150, 210, 240]) add(`modulate pattern ${hue}`, (s) => s(a
 add('clahe concert', (s) => s(at('concert.jpg')).clahe({ width: 5, height: 5, maxSlope: 0 }));
 add('composite premultiplied', (s) => s(at('input.below.composite.premultiplied.png')).composite([{ input: at('input.above.composite.premultiplied.png'), blend: 'colour-burn', top: 0, left: 0, premultiplied: true }]));
 add('cmyk resize', (s) => s(CMYK).resize(320));
+const XCMYK = at('XCMYK 2017.icc');
+const TABLES = at('hilutite.icm');
+add('ink noicc resize', (s) => s(NOICC).resize(320));
+for (const [n, f] of Object.entries({ cmyk: CMYK, noicc: NOICC })) {
+  for (const c of ['lab', 'xyz', 'scrgb', 'rgb16', 'b-w', 'cmyk']) add(`ink ${n} pipeline ${c}`, (s) => s(f).resize(320).pipelineColourspace(c));
+  add(`ink ${n} round trip`, (s) => s(f).resize(320).pipelineColourspace('cmyk').toColourspace('cmyk'));
+  add(`ink ${n} to other ink`, (s) => s(f).resize(320).pipelineColourspace('cmyk').toColourspace('cmyk').withIccProfile(XCMYK));
+  add(`ink ${n} grey`, (s) => s(f).resize(320).greyscale());
+  add(`ink ${n} to p3`, (s) => s(f).resize(320).withIccProfile('p3'));
+}
+for (const [n, f] of Object.entries({ jpg: LAND, rgba: RGBA, grey: PNG, wide: P3 })) {
+  add(`tables ${n} to cmyk`, (s) => s(f).withIccProfile('cmyk'));
+  add(`tables ${n} to xcmyk`, (s) => s(f).withIccProfile(XCMYK));
+  add(`tables ${n} to hilutite`, (s) => s(f).withIccProfile(TABLES));
+  add(`tables ${n} linear to xcmyk`, (s) => s(f).pipelineColourspace('scrgb').withIccProfile(XCMYK));
+  add(`tables ${n} linear to hilutite`, (s) => s(f).pipelineColourspace('scrgb').withIccProfile(TABLES));
+}
+// Pictures that already carry a table profile, made by the real sharp.
+for (const p of [TABLES, XCMYK]) {
+  const n = path.basename(p, path.extname(p)).split(' ')[0];
+  const make = () => real(LAND).withIccProfile(p).tiff({ compression: 'none' }).toBuffer();
+  add(`tables from ${n}`, async (s) => s(await make()));
+  add(`tables from ${n} lab`, async (s) => s(await make()).pipelineColourspace('lab'));
+  add(`tables from ${n} scrgb`, async (s) => s(await make()).pipelineColourspace('scrgb'));
+  add(`tables from ${n} to p3`, async (s) => s(await make()).withIccProfile('p3'));
+}
+
+// What each output format makes of each kind of picture. The real sharp reads both files back.
+for (const [n, f] of Object.entries({ jpg: SMALL, grey: PNG, rgba: RGBA, png16: PNG16, cmyk: NOICC, clear: at('d.png'), 'grey alpha': at('bgbn4a08.png'), 'grey alpha 16': at('bggn4a16.png'), 'alpha 16': at('16-bit-grey-alpha.png'), lab: at('cielab-dagams.tiff'), gif: at('grey-plus-alpha.gif') })) {
+  for (const [kind, options] of [['jpeg'], ['png'], ['webp', { lossless: true }], ['tiff'], ['tiff', { compression: 'none' }], ['tiff', { compression: 'lzw' }], ['tiff', { compression: 'deflate', tile: true }]]) {
+    add(`save ${n} as ${kind} ${options ? Object.values(options)[0] : ''}`.trim(), async (s) => real(await s(f).toFormat(kind, options).toBuffer()));
+  }
+}
 
 const words = process.argv.slice(2);
 const all = words.includes('--all') && words.splice(words.indexOf('--all'), 1);

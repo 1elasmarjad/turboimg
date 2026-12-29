@@ -105,9 +105,10 @@ priv fn entries_settle_tie(near: Entries, palette: [u32], c: u32, reach: u32, st
 }
 
 /// Nearest entries of `rgb`, which must be in key order to be quick. `start` holds the entry each
-/// colour starts from; empty means entry 0.
+/// colour starts from; empty means entry 0. Only ties need it, so it can come unfinished: with `up`,
+/// colour `i` starts from `start[up[i]]`, and with `drop`, `start` has one entry for each [[grid_cell]].
 @overflow(wrap)
-pub fn nearest_entries(palette: [u32], rgb: [u32], start: [u8], mut out: [u8]) {
+pub fn nearest_entries(palette: [u32], rgb: [u32], start: [u8], up: [u32], drop: u32, mut out: [u8]) {
     let all = entries_of(palette)
     let wide = entries_none()
     let near = entries_none()
@@ -154,7 +155,8 @@ pub fn nearest_entries(palette: [u32], rgb: [u32], start: [u8], mut out: [u8]) {
             while tied != 0 {
                 let k = tied.trailing_zeros().to_u64() & 7
                 tied &= tied - 1
-                out[i + k] = entries_settle_tie(near, palette, rgb[i + k], a[k] >> 8, if start.len() == 0 { 0 } else { start[i + k].to_u32() })
+                let from = if drop > 0 { grid_cell(rgb[i + k], drop) } else if up.len() > 0 { up[i + k].to_u64() } else { i + k }
+                out[i + k] = entries_settle_tie(near, palette, rgb[i + k], a[k] >> 8, if start.len() == 0 { 0 } else { start[from].to_u32() })
             }
             i += m
         }

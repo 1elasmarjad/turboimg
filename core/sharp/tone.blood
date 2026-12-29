@@ -22,7 +22,7 @@ pub fn gamma(move im: Img, exponent: f64) -> Img needs { std.tasks.Tasks } {
     if im.is8() {
         let table: Vec<u8> = []
         let scale = 255.0f64.pow(1.0 / exponent) / 255.0
-        for i in 0..256u64 { table.push(trunc_u8((i.to_f64().pow(1.0 / exponent) * (1.0 / scale)).to_f32())) }
+        for i in 0..256u64 { table.push(trunc_u8(i.to_f64().pow(1.0 / exponent).to_f32() * (1.0 / scale).to_f32())) }
         return apply_table(move im, table.view_of(), skip)
     }
     let top: f64 = match im.fmt {
@@ -40,7 +40,7 @@ pub fn gamma(move im: Img, exponent: f64) -> Img needs { std.tasks.Tasks } {
     std.tasks.par_for_chunks_mut(mut im.f[..], step) { i, mut band =>
         let _ = i
         for k in 0..band.len() {
-            if k % n != last { band[k] = (band[k].to_f64().pow(1.0 / exponent) / scale).to_f32() }
+            if k % n != last { band[k] = band[k].to_f64().pow(1.0 / exponent).to_f32() * (1.0 / scale).to_f32() }
         }
     }
     settle(mut im.f, im.fmt)
@@ -71,7 +71,8 @@ pub fn negate(move im: Img, alpha: bool) -> Img needs { std.tasks.Tasks } {
     im
 }
 
-/// `sample * a + b`, one pair per band or one for all.
+/// `sample * a + b`, one pair per band or one for all. libvips works in 32 bits when one pair does for
+/// every band and in 64 when not, and cuts down to whole numbers from there.
 pub fn linear(move im: Img, a: [f64], b: [f64], fmt: Fmt) -> Img needs { std.tasks.Tasks } {
     let n = im.bands
     let w = im.w
@@ -79,13 +80,24 @@ pub fn linear(move im: Img, a: [f64], b: [f64], fmt: Fmt) -> Img needs { std.tas
     let space = im.space
     let f = floats(move im)
     let step = turboimg.par.chunk_bytes(w * n, h, 8, std.tasks.Tasks.width())
+    if a.len() == 1 && b.len() == 1 {
+        let one = a[0].to_f32()
+        let plus = b[0].to_f32()
+        std.tasks.par_for_chunks_mut(mut f[..], step) { i, mut band =>
+            let _ = i
+            for k in 0..band.len() { band[k] = band[k] * one + plus }
+        }
+        return from_floats(w, h, n, fmt, space, move f)
+    }
+    let whole = fmt.is_int()
     std.tasks.par_for_chunks_mut(mut f[..], step) { i, mut band =>
         let _ = i
         for k in 0..band.len() {
             let c = k % n
             let x = if a.len() == 0 { 1.0 } else { a[std.num.min(c, a.len() - 1)] }
             let y = if b.len() == 0 { 0.0 } else { b[std.num.min(c, b.len() - 1)] }
-            band[k] = (band[k].to_f64() * x + y).to_f32()
+            let v = band[k].to_f64() * x + y
+            band[k] = if whole { v.trunc().to_f32() } else { v.to_f32() }
         }
     }
     from_floats(w, h, n, fmt, space, move f)
@@ -105,7 +117,7 @@ pub fn linear_step(move im: Img, a: [f64], b: [f64]) -> Img needs { std.tasks.Ta
 }
 
 /// Multiply each pixel by a square matrix. The result is float, as libvips leaves it.
-pub fn recomb(move im: Img, m: [f64]) -> Img needs { std.tasks.Tasks } {
+pub fn recomb(move im: Img, m: [f64]) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } {
     let rgb = convert(move im, .Srgb)
     let n = rgb.bands
     let size: u64 = if m.len() == 9 { 3 } else { 4 }
@@ -137,7 +149,7 @@ pub fn recomb(move im: Img, m: [f64]) -> Img needs { std.tasks.Tasks } {
 }
 
 /// Change brightness, saturation, hue and lightness in LCh.
-pub fn modulate(move im: Img, brightness: f64, saturation: f64, turn_by: f64, lightness: f64) -> Img needs { std.tasks.Tasks } {
+pub fn modulate(move im: Img, brightness: f64, saturation: f64, turn_by: f64, lightness: f64) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } {
     let back = im.space
     let has = im.has_alpha()
     let (colour, alpha) = if has { split_alpha(move im) } else { (move im, blank(0, 0, 1, .U8, .Bw)) }
@@ -148,7 +160,7 @@ pub fn modulate(move im: Img, brightness: f64, saturation: f64, turn_by: f64, li
 }
 
 /// Colour a greyscale version of the picture, strongest in the mid tones.
-pub fn tint(move im: Img, rgb: [f64]) -> Img needs { std.tasks.Tasks } {
+pub fn tint(move im: Img, rgb: [f64]) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } {
     let back: Space = if im.space == .Rgb { .Srgb } else { im.space }
     let one = Img.of_f32(1, 1, 3, .F32, .Srgb, [rgb[0].to_f32(), rgb[1].to_f32(), rgb[2].to_f32()])
     let target = convert(cast(move one, .U8), .Lab)
@@ -185,9 +197,9 @@ pub fn tint(move im: Img, rgb: [f64]) -> Img needs { std.tasks.Tasks } {
 }
 
 /// Stretch lightness so that the `lower` and `upper` percentiles become black and white.
-pub fn normalise(move im: Img, lower: i64, upper: i64) -> Img needs { std.tasks.Tasks } {
+pub fn normalise(move im: Img, lower: i64, upper: i64) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } {
     let back: Space = if im.space == .Rgb { .Srgb } else { im.space }
-    let lab = convert(Img { w: im.w, h: im.h, bands: im.bands, fmt: im.fmt, space: im.space, b: im.b.clone(), f: im.f.clone(), cut_short: false }, .Lab)
+    let lab = convert(Img { w: im.w, h: im.h, bands: im.bands, fmt: im.fmt, space: im.space, b: im.b.clone(), f: im.f.clone(), cut_short: false, loose: 0 }, .Lab)
     let n = lab.bands
     let count = lab.w * lab.h
     let hist: [u64; 256] = [0; 256]
@@ -204,11 +216,12 @@ pub fn normalise(move im: Img, lower: i64, upper: i64) -> Img needs { std.tasks.
     let hi = if upper == 100 { high.trunc() } else { percentile(hist, top, count, upper) }
     if (hi - lo).abs() <= 1.0 { return im }
     let f = 100.0 / (hi - lo).to_f64()
-    let a = -(lo.to_f64() * f)
+    let a = (-(lo.to_f64() * f)).to_f32()
+    let by = f.to_f32()
     let step = turboimg.par.chunk_bytes(lab.w * n, lab.h, 4, std.tasks.Tasks.width())
     std.tasks.par_for_chunks_mut(mut lab.f[..], step) { i, mut band =>
         let _ = i
-        for p in 0..band.len() / n { band[p * n] = (band[p * n].to_f64() * f + a).to_f32() }
+        for p in 0..band.len() / n { band[p * n] = band[p * n] * by + a }
     }
     let has = im.has_alpha()
     let out = convert(move lab, back)
@@ -232,7 +245,7 @@ priv fn percentile(hist: [u64; 256], top: u64, count: u64, percent: i64) -> f32 
 }
 
 /// 255 where the sample reaches `level`, 0 elsewhere.
-pub fn threshold(move im: Img, level: f64, grey: bool) -> Img needs { std.tasks.Tasks } {
+pub fn threshold(move im: Img, level: f64, grey: bool) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } {
     let src = if grey { convert(move im, .Bw) } else { im }
     let t = level.to_f32()
     if src.is8() {
@@ -246,11 +259,11 @@ pub fn threshold(move im: Img, level: f64, grey: bool) -> Img needs { std.tasks.
 }
 
 /// Make white see-through.
-pub fn unflatten(move im: Img) -> Img needs { std.tasks.Tasks } {
+pub fn unflatten(move im: Img) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } {
     let space = im.space
     let has = im.has_alpha()
     let (colour, alpha) = if has { split_alpha(move im) } else { (move im, blank(0, 0, 1, .U8, .Bw)) }
-    let grey = convert(Img { w: colour.w, h: colour.h, bands: colour.bands, fmt: colour.fmt, space: colour.space, b: colour.b.clone(), f: colour.f.clone(), cut_short: false }, .Bw)
+    let grey = convert(Img { w: colour.w, h: colour.h, bands: colour.bands, fmt: colour.fmt, space: colour.space, b: colour.b.clone(), f: colour.f.clone(), cut_short: false, loose: 0 }, .Bw)
     let mask: Vec<u8> = Vec.with_capacity<u8>(grey.w * grey.h)
     for i in 0..grey.w * grey.h {
         let on: u8 = if grey.b[i * grey.bands] < 255 { 255 } else { 0 }

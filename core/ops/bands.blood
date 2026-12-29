@@ -3,7 +3,34 @@ namespace turboimg.ops
 
 /// Copies bands into planes of `n` bytes that start every `gap` bytes of `dst`. `picks` holds the
 /// source byte of each plane, eight bits apiece.
-pub fn split_bands(src: [u8], n: u64, planes: u64, gap: u64, picks: u32, mut dst: [u8]) needs { std.tasks.Tasks } {
+pub fn split_bands(src: [u8], n: u64, planes: u64, gap: u64, picks: u32, mut dst: [u8]) needs { std.tasks.Tasks, turboimg.asm.Kernels } {
+    let usual = (planes == 2 && picks == 0x300) || (planes == 3 && picks == 0x20100) || (planes == 4 && picks == 0x3020100)
+    if usual && split_at_once(src, n, planes, gap, mut dst) { return }
+    split_in_turn(src, n, planes, gap, picks, mut dst)
+}
+
+/// Every plane in one pass over the pixels, which are most of the memory to read. The planes aren't one
+/// piece of `dst` per thread, so threads get its address and write parts that don't meet.
+priv fn split_at_once(src: [u8], n: u64, planes: u64, gap: u64, mut dst: [u8]) -> bool needs { std.tasks.Tasks, turboimg.asm.Kernels } {
+    let base = turboimg.asm.Kernels.address(mut dst)
+    let whole = n / 32
+    if base == 0 || whole == 0 || dst.len() < gap * (planes - 1) + n || src.len() < n * 4 { return false }
+    let step = turboimg.par.rows_per_chunk(32 * (4 + planes), whole, 1, std.tasks.Tasks.width())
+    let done = Vec.filled<u64>((whole - 1) / step + 1, 0)
+    std.tasks.par_for_chunks_mut(mut done, 1) { i, mut out =>
+        let from = i * step
+        let blocks = std.num.min(step, whole - from)
+        let last = if planes == 2 { gap } else { gap * 3 }
+        let at: [u64; 4] = [from * 32, from * 32 + gap, from * 32 + gap * 2, from * 32 + last]
+        out[0] = turboimg.asm.Kernels.split_bands(src[from * 128..(from + blocks) * 128], base, at, blocks, planes)
+    }
+    for i in whole * 32..n {
+        for p in 0..planes { dst[p * gap + i] = src[i * 4 + if planes == 2 && p == 1 { 3 } else { p }] }
+    }
+    true
+}
+
+priv fn split_in_turn(src: [u8], n: u64, planes: u64, gap: u64, picks: u32, mut dst: [u8]) needs { std.tasks.Tasks } {
     let total = gap * (planes - 1) + n
     let step = turboimg.par.chunk_bytes(64, (total + 63) / 64, 5, std.tasks.Tasks.width())
     std.tasks.par_for_chunks_mut(mut dst[0..total], step) { i, mut band =>
@@ -25,40 +52,48 @@ pub fn split_bands(src: [u8], n: u64, planes: u64, gap: u64, picks: u32, mut dst
 @inline(always)
 priv fn plane_pick(picks: u32, p: u64) -> u64 { ((picks >> (p * 8).to_u32()) & 255).to_u64() }
 
+/// Pixels joined at a time when a plane is missing, and so the size of the zeros that stand in for it.
+const MERGE_STEP: u64 = 4096
+
 /// Joins two to four planes of `n` bytes into four-byte pixels. Two make L,0,0,A; three leave the
 /// fourth byte zero, as Pillow's merge does.
-pub fn merge_bands(a: [u8], b: [u8], c: [u8], d: [u8], planes: u64, n: u64, mut dst: [u8]) needs { std.tasks.Tasks } {
+pub fn merge_bands(a: [u8], b: [u8], c: [u8], d: [u8], planes: u64, n: u64, mut dst: [u8]) needs { std.tasks.Tasks, turboimg.asm.Kernels } {
+    let big = n * 4 >= turboimg.par.STREAM_BYTES
     let step = turboimg.par.chunk_bytes(4, n, 2, std.tasks.Tasks.width())
     std.tasks.par_for_chunks_mut(mut dst[0..n * 4], step) { i, mut band =>
-        let from = i * (step / 4)
-        let to = from + band.len() / 4
-        if planes == 4 {
-            turboimg.ops.interleave4(mut band, a[from..to], b[from..to], c[from..to], d[from..to], to - from)
-        } else if planes == 3 {
-            turboimg.ops.interleave3(mut band, a[from..to], b[from..to], c[from..to], to - from, 0)
-        } else {
-            interleave_ends(mut band, a[from..to], b[from..to], to - from)
+        let none: [u8; 4096] = [0; 4096]
+        let start = i * (step / 4)
+        let count = band.len() / 4
+        let at: u64 = 0
+        while at < count {
+            let k = std.num.min(count - at, if planes == 4 && !big { count } else { MERGE_STEP })
+            let x = start + at
+            let p1 = if planes == 2 { none[0..k] } else { b[x..x + k] }
+            let p2 = if planes == 2 { none[0..k] } else { c[x..x + k] }
+            let p3 = if planes == 2 { b[x..x + k] } else if planes == 3 { none[0..k] } else { d[x..x + k] }
+            if big {
+                zip_streamed(a[x..x + k], p1, p2, p3, k, mut band[at * 4..(at + k) * 4])
+            } else {
+                zip_planes(a[x..x + k], p1, p2, p3, k, mut band[at * 4..(at + k) * 4])
+            }
+            at += k
         }
     }
 }
 
-/// `a, 0, 0, b, ..`
-priv fn interleave_ends(mut out: [u8], a: [u8], b: [u8], n: u64) {
-    let i: u64 = 0
-    let first = std.simd.u8x32.from_array([0, 128, 128, 128, 1, 128, 128, 128, 2, 128, 128, 128, 3, 128, 128, 128,
-        4, 128, 128, 128, 5, 128, 128, 128, 6, 128, 128, 128, 7, 128, 128, 128])
-    let last = std.simd.u8x32.from_array([128, 128, 128, 0, 128, 128, 128, 1, 128, 128, 128, 2, 128, 128, 128, 3,
-        128, 128, 128, 4, 128, 128, 128, 5, 128, 128, 128, 6, 128, 128, 128, 7])
-    while i + 16 <= n {
-        let va = std.simd.u8x32.swizzle(turboimg.ops.doubled(a, i), first)
-        let vb = std.simd.u8x32.swizzle(turboimg.ops.doubled(b, i), last)
-        (va | vb).store(mut out, i * 4)
-        i += 8
-    }
-    while i < n {
-        std.bytes.store_u32_le_slice(mut out, i * 4, a[i].to_u32() | (b[i].to_u32() << 24))
-        i += 1
-    }
+/// At most `MERGE_STEP` pixels, written around the cache.
+priv fn zip_streamed(a: [u8], b: [u8], c: [u8], d: [u8], n: u64, mut out: [u8]) needs { turboimg.asm.Kernels } {
+    let block: [u8; 16384] = [0; 16384]
+    zip_planes(a, b, c, d, n, mut block[0..n * 4])
+    turboimg.par.stream(block[0..n * 4], mut out)
+}
+
+/// Weaves whole planes. The kernel reads 32 bytes at a time, so the last pixels, whose planes may end at
+/// the edge of someone else's memory, take the plain loop.
+priv fn zip_planes(a: [u8], b: [u8], c: [u8], d: [u8], n: u64, mut out: [u8]) needs { turboimg.asm.Kernels } {
+    let whole = n / 32 * 32
+    let done = if turboimg.asm.Kernels.zip4(a, b, c, d, mut out, whole) == 1 { whole } else { 0 }
+    turboimg.ops.interleave4(mut out[done * 4..n * 4], a[done..n], b[done..n], c[done..n], d[done..n], n - done)
 }
 
 /// Writes a plane into one band of four-byte pixels.
