@@ -11,7 +11,7 @@ from .buffers import Buffer
 from .image import FLOAT32, I16, INT32, ImagingCore
 from .native import check, lib
 
-_floats = Struct("4f")
+_floats = Struct("<4f")
 _map = Struct("<4d").pack
 _INT_MAX = 2**31 - 1
 _NEAREST = 0
@@ -19,6 +19,7 @@ _NEAREST = 0
 _REACH = {4: 0.5, 2: 1.0, 5: 1.0, 3: 2.0, 1: 3.0, 6: 2.5, 7: 4.5}
 # Tests set this to 256, which keeps the engine to the kernels every CPU can run
 _PLAIN = 0
+_KINDS = {INT32: 3, FLOAT32: 4}
 # Which channels a kernel writes, by number of bands. The others come out as zero.
 _KEEP = {1: 0xFFFFFFFF, 2: 0xFF0000FF, 3: 0x00FFFFFF, 4: 0xFFFFFFFF}
 
@@ -27,7 +28,7 @@ def _kind(im) -> int:
     """How the engine should read the pixels: bytes, 16-bit, big-endian 16-bit, int32 or float32."""
     if im.type == I16:
         return 2 if im.mode == "I;16N" else 1
-    return {INT32: 3, FLOAT32: 4}.get(im.type, 0)
+    return _KINDS.get(im.type, 0)
 
 
 def _cropped(im, box):
@@ -98,7 +99,9 @@ def resize(self, size, resample=_NEAREST, box=None):
     reach = _REACH.get(resample)
     if reach is None:
         raise ValueError("unsupported resampling filter")
-    if _too_big(x0, x1, xsize, reach) or _too_big(y0, y1, ysize, reach):
+    # Below this sum no filter comes near the limit.
+    if xsize + ysize + self.xsize + self.ysize > 10_000_000 and (
+            _too_big(x0, x1, xsize, reach) or _too_big(y0, y1, ysize, reach)):
         raise MemoryError
     if not self.xsize or not self.ysize:
         return ImagingCore(self.mode, (xsize, ysize))
@@ -107,10 +110,10 @@ def resize(self, size, resample=_NEAREST, box=None):
     out = self.like(size=(xsize, ysize))
     # Only strong downscales of large images use the scratch rows.
     room = out.linesize * self.ysize if ysize * 2 < self.ysize and self.ysize > 64 else 0
-    scratch = Buffer(room)
+    scratch = Buffer(room) if room else None
     check(lib.ti_resample(
         self.buf.ptr, self.nbytes, self.xsize, self.ysize, self.pixelsize, _kind(self), _KEEP[self.bands], resample + _PLAIN,
-        x0, y0, x1, y1, scratch.ptr, room, out.buf.ptr, out.nbytes, xsize, ysize))
+        _floats.pack(x0, y0, x1, y1), 16, scratch.ptr if room else 0, room, out.buf.ptr, out.nbytes, xsize, ysize))
     return out
 
 
@@ -163,7 +166,7 @@ def transform(self, box, im, method, data, filter=_NEAREST, fill=1):
         raise TypeError("argument must be a sequence") from None
     if n != _ENTRIES.get(method):
         raise ValueError("wrong number of matrix entries")
-    a = array("d", list(data)).tolist()
+    a = array("d", list(data))
     if im.mode != self.mode:
         raise ValueError("image has wrong mode")
     if filter not in (0, 2, 3):
@@ -176,12 +179,12 @@ def transform(self, box, im, method, data, filter=_NEAREST, fill=1):
     if im is self:
         im = im.copy()
     out = self.wptr()
-    a += [0.0] * (8 - n)
+    a.extend([0.0] * (8 - n))
     # Covering the whole image with `fill` set leaves none of the old pixels.
     fresh = bool(fill) and x0 == y0 == 0 and (x1, y1) == self.size
     check(lib.ti_transform(
         im.buf.ptr, im.nbytes, im.xsize, im.ysize, im.pixelsize, _kind(im), _KEEP[im.bands], method, filter, bool(fill), fresh,
-        *a, out, self.nbytes, self.xsize, self.ysize, x0, y0, x1, y1))
+        a.tobytes(), 64, out, self.nbytes, self.xsize, self.ysize, x0, y0, x1, y1))
 
 
 def install(cls, module) -> None:
