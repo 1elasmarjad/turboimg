@@ -1,0 +1,171 @@
+/// Changes made in Lab or LCh: brightness, saturation, hue and stretched lightness.
+///
+/// 8-bit colour goes through row by row in planes; nothing the size of the picture is made but the result.
+namespace turboimg.sharp
+
+/// Whether the rows below can take it.
+priv fn in_planes(im: Img) -> bool { im.is8() && (im.space == .Srgb || im.space == .Rgb) && im.bands >= 3 }
+
+/// Copy what follows the colour bands.
+@inline
+priv fn follow(src: [u8], n: u64, mut out: [u8]) {
+    for e in 3..n {
+        for x in 0..std.num.min(src.len(), out.len()) / n { out[x * n + e] = src[x * n + e] }
+    }
+}
+
+/// Turning the hue and stretching the chroma is a turn and a stretch of the two colour axes, so there is no
+/// need to go to angles and back.
+priv fn modulate_rows(im: Img, bright: f32, light: f32, vivid: f64, turn_by: f64) -> Img needs { std.tasks.Tasks } {
+    let angle = turn_by * std.f64.PI / 180.0
+    let c = (vivid * angle.cos()).to_f32()
+    let s = (vivid * angle.sin()).to_f32()
+    let w = im.w
+    let n = im.bands
+    let row = w * n
+    let src = im.b.view_of()
+    let t = LabTables.new()
+    let out: Vec<u8> = Vec.filled(row * im.h, 0)
+    let step = turboimg.par.chunk_bytes(row, im.h, 12, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        let p = LabPlanes.new(w)
+        for y in 0..band.len() / row {
+            let at = i * step + y * row
+            light_row(src[at..at + row], n, t, mut p.l[..], mut p.a[..], mut p.b[..])
+            lab_from_light(mut p.l[..], mut p.a[..], mut p.b[..])
+            swing(mut p.l[..], mut p.a[..], mut p.b[..], bright, light, c, s)
+            rgb_from_lab(mut p.l[..], mut p.a[..], mut p.b[..], t, n, mut band[y * row..(y + 1) * row])
+            follow(src[at..at + row], n, mut band[y * row..(y + 1) * row])
+        }
+    }
+    Img.of_u8(w, im.h, n, im.space, move out)
+}
+
+priv fn swing(mut l: [f32], mut a: [f32], mut b: [f32], bright: f32, light: f32, c: f32, s: f32) {
+    if a.len() != l.len() || b.len() != l.len() { return }
+    for x in 0..l.len() {
+        let u = a[x]
+        let v = b[x]
+        l[x] = l[x] * bright + light
+        a[x] = u * c - v * s
+        b[x] = u * s + v * c
+    }
+}
+
+priv fn normalise_rows(im: Img, lower: i64, upper: i64) -> Option<Img> needs { std.tasks.Tasks } {
+    let w = im.w
+    let h = im.h
+    let n = im.bands
+    let row = w * n
+    let src = im.b.view_of()
+    let t = LabTables.new()
+    // Each part counts for itself: 256 bins, then its lowest and highest value.
+    let part = std.num.max(turboimg.par.chunk_bytes(row, h, 6, std.tasks.Tasks.width()) / row, 1)
+    let parts = (h + part - 1) / part
+    let counts: Vec<u32> = Vec.filled(parts * 258, 0)
+    std.tasks.par_for_chunks_mut(mut counts[..], 258) { i, mut bins =>
+        let p = LabPlanes.new(w)
+        let low = std.f32.INFINITY
+        let high = std.f32.NEG_INFINITY
+        for y in i * part..std.num.min((i + 1) * part, h) {
+            light_row(src[y * row..(y + 1) * row], n, t, mut p.l[..], mut p.a[..], mut p.b[..])
+            lightness_from_light(mut p.l[..], p.a.view_of(), p.b.view_of())
+            for v in p.l {
+                if v < low { low = v }
+                if v > high { high = v }
+                bins[trunc_u8(v).to_u64()] += 1
+            }
+        }
+        bins[256] = std.f32.to_bits(low)
+        bins[257] = std.f32.to_bits(high)
+    }
+    let hist: [u64; 256] = [0; 256]
+    let low = std.f32.from_bits(counts[256])
+    let high = std.f32.from_bits(counts[257])
+    for i in 0..parts {
+        for k in 0..256u64 { hist[k] += counts[i * 258 + k].to_u64() }
+        low = std.num.min(low, std.f32.from_bits(counts[i * 258 + 256]))
+        high = std.num.max(high, std.f32.from_bits(counts[i * 258 + 257]))
+    }
+    let .Some((by, a)) = stretch(hist, low, high, w * h, lower, upper) else { return .None }
+    let out: Vec<u8> = Vec.filled(row * h, 0)
+    let step = turboimg.par.chunk_bytes(row, h, 12, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        let p = LabPlanes.new(w)
+        for y in 0..band.len() / row {
+            let at = i * step + y * row
+            light_row(src[at..at + row], n, t, mut p.l[..], mut p.a[..], mut p.b[..])
+            lab_from_light(mut p.l[..], mut p.a[..], mut p.b[..])
+            for x in 0..w { p.l[x] = p.l[x] * by + a }
+            rgb_from_lab(mut p.l[..], mut p.a[..], mut p.b[..], t, n, mut band[y * row..(y + 1) * row])
+            follow(src[at..at + row], n, mut band[y * row..(y + 1) * row])
+        }
+    }
+    .Some(Img.of_u8(w, h, n, im.space, move out))
+}
+
+/// What to multiply lightness by and add so that the percentiles become 0 and 100. `None` if they are too close.
+priv fn stretch(hist: [u64; 256], low: f32, high: f32, count: u64, lower: i64, upper: i64) -> Option<(f32, f32)> {
+    let top = trunc_u8(high).to_u64()
+    let lo = if lower == 0 { low.trunc() } else { percentile(hist, top, count, lower) }
+    let hi = if upper == 100 { high.trunc() } else { percentile(hist, top, count, upper) }
+    if (hi - lo).abs() <= 1.0 { return .None }
+    let f = 100.0 / (hi - lo).to_f64()
+    let a = (-(lo.to_f64() * f)).to_f32()
+    .Some((f.to_f32(), a))
+}
+
+/// Change brightness, saturation, hue and lightness in LCh.
+pub fn modulate(move im: Img, brightness: f64, saturation: f64, turn_by: f64, lightness: f64) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } {
+    let back = im.space
+    let has = im.has_alpha()
+    if in_planes(im) { return modulate_rows(im, brightness.to_f32(), lightness.to_f32(), saturation, turn_by) }
+    let (colour, alpha) = if has { split_alpha(move im) } else { (move im, blank(0, 0, 1, .U8, .Bw)) }
+    let lch = convert(move colour, .Lch)
+    let moved = linear(move lch, [brightness, saturation, 1.0], [lightness, 0.0, turn_by], .F32)
+    let out = convert(move moved, back)
+    if has { join_bands(move out, move alpha, back) } else { out }
+}
+
+/// Stretch lightness so that the `lower` and `upper` percentiles become black and white.
+pub fn normalise(move im: Img, lower: i64, upper: i64) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } {
+    let back: Space = if im.space == .Rgb { .Srgb } else { im.space }
+    if in_planes(im) { return normalise_rows(im, lower, upper) ?? move im }
+    let lab = convert(Img { w: im.w, h: im.h, bands: im.bands, fmt: im.fmt, space: im.space, b: im.b.clone(), f: im.f.clone(), cut_short: false, loose: 0 }, .Lab)
+    let n = lab.bands
+    let count = lab.w * lab.h
+    let hist: [u64; 256] = [0; 256]
+    let low = lab.f[0]
+    let high = lab.f[0]
+    for i in 0..count {
+        let v = lab.f[i * n]
+        if v < low { low = v }
+        if v > high { high = v }
+        hist[trunc_u8(v).to_u64()] += 1
+    }
+    let .Some((by, a)) = stretch(hist, low, high, count, lower, upper) else { return im }
+    let step = turboimg.par.chunk_bytes(lab.w * n, lab.h, 4, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut lab.f[..], step) { i, mut band =>
+        let _ = i
+        for p in 0..band.len() / n { band[p * n] = band[p * n] * by + a }
+    }
+    let has = im.has_alpha()
+    let out = convert(move lab, back)
+    if !has { return out }
+    let m = out.bands
+    let alpha = take_bands(im, im.bands - 1, 1, .Bw)
+    join_bands(take_bands(out, 0, m - 1, back), move alpha, back)
+}
+
+/// The first bin whose share of the running total passes `percent`. The histogram ends at the
+/// largest value seen, and the running total is scaled to that length, as `vips_percent` does.
+priv fn percentile(hist: [u64; 256], top: u64, count: u64, percent: i64) -> f32 {
+    let sum: u64 = 0
+    let len = top + 1
+    for i in 0..len {
+        sum += hist[i]
+        let scaled = (sum.to_f64() * top.to_f64() / count.to_f64()).trunc()
+        if scaled > percent.to_f64() / 100.0 * len.to_f64() { return i.to_f32() }
+    }
+    len.to_f32()
+}

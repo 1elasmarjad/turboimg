@@ -1,6 +1,6 @@
-/// Rows of 8-bit sRGB to 16-bit Lab and back, one plane per band so that eight pixels go at a time.
+/// Rows of 8-bit sRGB to grey, to Lab and back, one plane per band so that eight pixels go at a time.
 ///
-/// `convert` in `colour.blood` goes pixel by pixel between any two spaces. These two routes give the
+/// `convert` in `colour.blood` goes pixel by pixel between any two spaces. These routes give the
 /// numbers it gives, give or take the last bit of a cube root.
 namespace turboimg.sharp
 
@@ -49,19 +49,35 @@ priv fn lab_short(v: f32) -> f32 {
     (if a < 32767.0 { a } else { 32767.0 }).trunc()
 }
 
-/// The first three of `n` bands, or the first of one or two as grey, to `l`, `a` and `b`.
+/// A row's worth of Lab, one plane each, for any thread to keep to itself.
+pub struct LabPlanes { pub l: Vec<f32>, pub a: Vec<f32>, pub b: Vec<f32> }
+
+pub fn LabPlanes.new(w: u64) -> LabPlanes { LabPlanes { l: Vec.filled(w, 0.0), a: Vec.filled(w, 0.0), b: Vec.filled(w, 0.0) } }
+
+/// The first three of `n` bands, or the first of one or two as grey, to 16-bit `l`, `a` and `b`.
 pub fn lab_row(src: [u8], n: u64, t: LabTables, mut l: [f32], mut a: [f32], mut b: [f32]) {
-    let w = std.num.min(src.len() / n, std.num.min(l.len(), std.num.min(a.len(), b.len())))
-    let (g, h) = if n > 2 { (1u64, 2u64) } else { (0u64, 0u64) }
-    for x in 0..w {
-        l[x] = t.linear[src[x * n].to_u64()]
-        a[x] = t.linear[src[x * n + g].to_u64()]
-        b[x] = t.linear[src[x * n + h].to_u64()]
+    light_row(src, n, t, mut l, mut a, mut b)
+    lab_from_light(mut l, mut a, mut b)
+    if a.len() != l.len() || b.len() != l.len() { return }
+    for x in 0..l.len() {
+        l[x] = lab_short(l[x] * 327.67)
+        a[x] = lab_short(a[x] * 256.0)
+        b[x] = lab_short(b[x] * 256.0)
     }
-    lab_from_light(mut l[0..w], mut a[0..w], mut b[0..w])
 }
 
-priv fn lab_from_light(mut l: [f32], mut a: [f32], mut b: [f32]) {
+/// Linear light, by table.
+pub fn light_row(src: [u8], n: u64, t: LabTables, mut r: [f32], mut g: [f32], mut b: [f32]) {
+    let w = std.num.min(src.len() / n, std.num.min(r.len(), std.num.min(g.len(), b.len())))
+    let (i, j) = if n > 2 { (1u64, 2u64) } else { (0u64, 0u64) }
+    for x in 0..w {
+        r[x] = t.linear[src[x * n].to_u64()]
+        g[x] = t.linear[src[x * n + i].to_u64()]
+        b[x] = t.linear[src[x * n + j].to_u64()]
+    }
+}
+
+pub fn lab_from_light(mut l: [f32], mut a: [f32], mut b: [f32]) {
     let w = l.len()
     if a.len() != w || b.len() != w { return }
     for x in 0..w {
@@ -69,14 +85,35 @@ priv fn lab_from_light(mut l: [f32], mut a: [f32], mut b: [f32]) {
         let p = labs_bend(xx / WHITE_X)
         let q = labs_bend(yy / WHITE_Y)
         let r = labs_bend(zz / WHITE_Z)
-        l[x] = lab_short((116.0 * q - 16.0) * 327.67)
-        a[x] = lab_short(500.0 * (p - q) * 256.0)
-        b[x] = lab_short(200.0 * (q - r) * 256.0)
+        l[x] = 116.0 * q - 16.0
+        a[x] = 500.0 * (p - q)
+        b[x] = 200.0 * (q - r)
     }
 }
 
-/// Back again: the planes become the first bands of `out`, and are lost.
+/// Only the lightness: red, green and blue light in, `l` out in place of red.
+pub fn lightness_from_light(mut l: [f32], g: [f32], b: [f32]) {
+    let w = l.len()
+    if g.len() != w || b.len() != w { return }
+    for x in 0..w {
+        let (_, yy, _) = linear_to_xyz(l[x], g[x], b[x])
+        l[x] = 116.0 * labs_bend(yy / WHITE_Y) - 16.0
+    }
+}
+
+/// Back from 16-bit Lab: the planes become the first bands of `out`, and are lost.
 pub fn lab_row_back(mut l: [f32], mut a: [f32], mut b: [f32], t: LabTables, n: u64, mut out: [u8]) {
+    if a.len() != l.len() || b.len() != l.len() { return }
+    for x in 0..l.len() {
+        l[x] = l[x] / 327.67
+        a[x] = a[x] / 256.0
+        b[x] = b[x] / 256.0
+    }
+    rgb_from_lab(mut l, mut a, mut b, t, n, mut out)
+}
+
+/// The same from Lab proper.
+pub fn rgb_from_lab(mut l: [f32], mut a: [f32], mut b: [f32], t: LabTables, n: u64, mut out: [u8]) {
     lab_to_light(mut l, mut a, mut b, n < 3)
     gamma_band(l, t, n, 0, mut out)
     if n > 2 {
@@ -85,12 +122,55 @@ pub fn lab_row_back(mut l: [f32], mut a: [f32], mut b: [f32], t: LabTables, n: u
     }
 }
 
+/// How bright each pixel of an 8-bit colour picture is, in 8 bits. Bands past the third follow along.
+pub fn grey_rows(im: Img) -> Img needs { std.tasks.Tasks } {
+    let w = im.w
+    let n = im.bands
+    let m = n - 2
+    let src = im.b.view_of()
+    let t = LabTables.new()
+    // What each band adds to the brightness, ready weighed.
+    let red = [0.0f32; 256]
+    let green = [0.0f32; 256]
+    let blue = [0.0f32; 256]
+    for i in 0..256u64 {
+        red[i] = luma(t.linear[i], 0.0, 0.0)
+        green[i] = luma(0.0, t.linear[i], 0.0)
+        blue[i] = luma(0.0, 0.0, t.linear[i])
+    }
+    let out: Vec<u8> = Vec.filled(w * im.h * m, 0)
+    let step = turboimg.par.chunk_bytes(w * m, im.h, 6, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        let l: Vec<f32> = Vec.filled(w, 0.0)
+        for y in 0..band.len() / (w * m) {
+            let at = (i * step / (w * m) + y) * w * n
+            let from = src[at..at + w * n]
+            weigh_row(from, n, red, green, blue, mut l[..])
+            for x in 0..w { l[x] = gamma_place(l[x]) }
+            let d = y * w * m
+            gamma_band(l.view_of(), t, m, 0, mut band[d..d + w * m])
+            for e in 1..m {
+                for x in 0..w { band[d + x * m + e] = from[x * n + 2 + e] }
+            }
+        }
+    }
+    Img.of_u8(w, im.h, m, .Bw, move out)
+}
+
+priv fn weigh_row(src: [u8], n: u64, red: [f32; 256], green: [f32; 256], blue: [f32; 256], mut out: [f32]) {
+    if n < 3 || src.len() < out.len() * n { return }
+    for x in 0..out.len() {
+        let p = src[x * n..x * n + 3]
+        out[x] = red[p[0].to_u64()] + green[p[1].to_u64()] + blue[p[2].to_u64()]
+    }
+}
+
 /// Lab to places in the gamma table, for red, green and blue, or for grey in `l` alone.
 priv fn lab_to_light(mut l: [f32], mut a: [f32], mut b: [f32], grey: bool) {
     let w = l.len()
     if a.len() != w || b.len() != w { return }
     for x in 0..w {
-        let (xx, yy, zz) = lab_to_xyz_flat(l[x] / 327.67, a[x] / 256.0, b[x] / 256.0)
+        let (xx, yy, zz) = lab_to_xyz_flat(l[x], a[x], b[x])
         let (r, g, bb) = xyz_to_linear(xx, yy, zz)
         l[x] = gamma_place(if grey { luma(r, g, bb) } else { r })
         a[x] = gamma_place(g)

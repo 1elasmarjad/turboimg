@@ -267,9 +267,20 @@ priv fn pick_u8(src: [u8], bands: u64, first: u64, n: u64, mut dst: [u8]) {
         }
         return
     }
+    if n == 1 && bands == 3 { return pick_one(src[first..], 3, mut dst) }
+    if n == 1 && bands == 4 { return pick_one(src[first..], 4, mut dst) }
     for p in 0..px {
         for k in 0..n { dst[p * n + k] = src[p * bands + first + k] }
     }
+}
+
+/// One band. Every caller names its `bands`, which lets the compiler shuffle whole blocks.
+@inline(always)
+priv fn pick_one(src: [u8], bands: u64, mut dst: [u8]) {
+    let n = dst.len()
+    if n == 0 { return }
+    let s = src[0..(n - 1) * bands + 1]
+    for p in 0..n { dst[p] = s[p * bands] }
 }
 
 /// Put two pictures of the same size side by side in one, band after band. The result takes the
@@ -313,6 +324,37 @@ pub fn join_bands(move a: Img, move b: Img, space: Space) -> Img needs { std.tas
         }
     }
     Img.of_f32(w, h, n, fmt, space, move out)
+}
+
+/// Grey three times over, and what follows it: `n` bands become two more.
+pub fn spread_grey(im: Img) -> Img needs { std.tasks.Tasks } {
+    let n = im.bands
+    let m = n + 2
+    let row = im.w * m
+    let step = turboimg.par.chunk_bytes(row, im.h, if im.is8() { 1 } else { 4 }, std.tasks.Tasks.width())
+    if im.is8() {
+        let src = im.b.view_of()
+        let out: Vec<u8> = Vec.filled(row * im.h, 0)
+        std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band => spread_run(src[i * step / m * n..], n, mut band) }
+        return Img.of_u8(im.w, im.h, m, .Srgb, move out)
+    }
+    let src = im.f.view_of()
+    let out: Vec<f32> = Vec.filled(row * im.h, 0.0)
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band => spread_run(src[i * step / m * n..], n, mut band) }
+    Img.of_f32(im.w, im.h, m, im.fmt, .Srgb, move out)
+}
+
+priv fn spread_run<T: std.Copy>(src: [T], n: u64, mut out: [T]) {
+    let m = n + 2
+    let count = out.len() / m
+    let from = src[0..count * n]
+    for p in 0..count {
+        let v = from[p * n]
+        out[p * m] = v
+        out[p * m + 1] = v
+        out[p * m + 2] = v
+        for k in 1..n { out[p * m + 2 + k] = from[p * n + k] }
+    }
 }
 
 /// Three bands and one more, side by side.

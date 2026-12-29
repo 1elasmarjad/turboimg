@@ -103,8 +103,9 @@ pub fn convert_from(move im: Img, to: Space, own: [u8]) -> Img needs { std.tasks
     if from == .Cmyk || to == .Cmyk {
         if through_ink(im, to, own) is .Some(out) { return move out }
     }
-    // Grey with fractions keeps them on its way to three equal bands.
-    if from == .Bw && to == .Srgb && im.fmt == .F32 { return spread_grey(move im) }
+    if from == .Srgb && to == .Bw && im.is8() { return grey_rows(im) }
+    // Grey keeps its fractions, if it has any, on its way to three equal bands.
+    if from == .Bw && to == .Srgb && (im.is8() || im.fmt == .F32) { return spread_grey(im) }
     let extra = im.bands - nc
     let mc = to.colours()
     let n = im.bands
@@ -150,22 +151,6 @@ pub fn convert_from(move im: Img, to: Space, own: [u8]) -> Img needs { std.tasks
         }
     }
     Img.of_f32(w, h, m, fmt, to, move out)
-}
-
-/// Grey three times over, and what follows it.
-priv fn spread_grey(move im: Img) -> Img needs { std.tasks.Tasks } {
-    let n = im.bands
-    let row = im.w * (n + 2)
-    let src = im.f.view_of()
-    let out: Vec<f32> = Vec.filled(row * im.h, 0.0)
-    let step = turboimg.par.chunk_bytes(row, im.h, 4, std.tasks.Tasks.width())
-    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
-        let first = i * step / (n + 2)
-        for p in 0..band.len() / (n + 2) {
-            for k in 0..n + 2 { band[p * (n + 2) + k] = src[(first + p) * n + k - std.num.min(k, 2)] }
-        }
-    }
-    Img.of_f32(im.w, im.h, n + 2, .F32, .Srgb, move out)
 }
 
 /// Convert one row. `src` is scratch and is overwritten.

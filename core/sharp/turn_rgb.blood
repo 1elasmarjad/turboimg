@@ -1,0 +1,79 @@
+/// Mirrors and quarter turns of three-byte pixels, four or five at a time. Pillow's side of the engine turns
+/// pixels of 1, 2 and 4 bytes; nothing there is packed in threes.
+namespace turboimg.sharp
+
+/// Source rows walked at once, so that they stay in cache from one output row to the next.
+priv const TURN_STRIP: u64 = 64
+
+/// Write output rows from `first` on of a `sw` by `sh` picture turned clockwise (`right`) or the other way.
+pub fn turn_rgb(src: [u8], sw: u64, sh: u64, right: bool, first: u64, mut out: [u8]) {
+    let row = sh * 3
+    let rows = out.len() / row
+    // Output row `j` of a group takes pixel `j`, or `3 - j`, of each of four source rows.
+    let pick = [std.simd.u8x16.splat(255); 16]
+    for j in 0..4u64 {
+        for r in 0..4u64 {
+            let m: [u8; 16] = [255u8; 16]
+            for k in 0..3u64 { m[r * 3 + k] = ((if right { j } else { 3 - j }) * 3 + k).to_u8() }
+            pick[j * 4 + r] = std.simd.u8x16.from_array(m)
+        }
+    }
+    let x0: u64 = 0
+    while x0 < sh {
+        let x1 = std.num.min(x0 + TURN_STRIP, sh)
+        let y: u64 = 0
+        while y < rows {
+            let oy = first + y
+            // The leftmost of the four source columns. Loads take 16 bytes and stores spill 4, which the next
+            // store covers, so the ends of rows go one by one.
+            let col = if right { oy } else { sw - 1 - std.num.min(oy + 3, sw - 1) }
+            let wide = y + 4 <= rows && col * 3 + 16 <= sw * 3 && (right || oy + 3 < sw)
+            let x = x0
+            if wide {
+                while x + 4 <= x1 && x + 6 <= sh {
+                    let a = rgb_at(src, sw, sh, right, x, col)
+                    let b = rgb_at(src, sw, sh, right, x + 1, col)
+                    let c = rgb_at(src, sw, sh, right, x + 2, col)
+                    let d = rgb_at(src, sw, sh, right, x + 3, col)
+                    for j in 0..4u64 {
+                        let v = std.simd.u8x16.swizzle(a, pick[j * 4]) | std.simd.u8x16.swizzle(b, pick[j * 4 + 1])
+                            | std.simd.u8x16.swizzle(c, pick[j * 4 + 2]) | std.simd.u8x16.swizzle(d, pick[j * 4 + 3])
+                        v.store(mut out, (y + j) * row + x * 3)
+                    }
+                    x += 4
+                }
+            }
+            let some = if wide { 4u64 } else { 1u64 }
+            while x < x1 {
+                let sy = if right { sh - 1 - x } else { x }
+                for j in 0..some {
+                    let sx = if right { oy + j } else { sw - 1 - oy - j }
+                    for k in 0..3u64 { out[(y + j) * row + x * 3 + k] = src[(sy * sw + sx) * 3 + k] }
+                }
+                x += 1
+            }
+            y += some
+        }
+        x0 = x1
+    }
+}
+
+@inline(always)
+priv fn rgb_at(src: [u8], sw: u64, sh: u64, right: bool, x: u64, col: u64) -> simd<u8, 16> {
+    std.simd.u8x16.load(src, ((if right { sh - 1 - x } else { x }) * sw + col) * 3)
+}
+
+/// One row, right to left.
+pub fn mirror_rgb(src: [u8], mut out: [u8]) {
+    let w = std.num.min(src.len(), out.len()) / 3
+    let back = std.simd.u8x16.from_array([13, 14, 15, 10, 11, 12, 7, 8, 9, 4, 5, 6, 1, 2, 3, 255])
+    let x: u64 = 0
+    while x + 6 <= w {
+        std.simd.u8x16.swizzle(std.simd.u8x16.load(src, (w - x - 5) * 3 - 1), back).store(mut out, x * 3)
+        x += 5
+    }
+    while x < w {
+        for k in 0..3u64 { out[x * 3 + k] = src[(w - 1 - x) * 3 + k] }
+        x += 1
+    }
+}
