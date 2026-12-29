@@ -6,22 +6,40 @@ import os
 
 from .buffers import Buffer
 from .codec import CONFIG, MEMORY, OVERRUN, UNKNOWN, Decoder, WholeEncoder, address, packed_rows
-from .native import check, lib
-from .raw import find_packer, raw_encoder
+from .native import OK, check, lib
+from .raw import _BAND, find_packer, raw_encoder
 from .rawrows import RowDecoder
 
 _PACKBITS, _PCX, _SUN, _TGA, _HEX, _XBM = range(6)
 _SGI_HEADER, _SGI_NOTE = 512, 20
+_WORTH = 1 << 18  # image bytes that may be worth more than one thread
 
 
 class _RunDecoder(RowDecoder):
+    takes_views = True
     kind = 0
     a = b = 0
+    at_once = False  # whether `ti_rle_image` knows the kind
 
     def decode(self, data):
         ptr, n, keep = address(data)
+        if self.at_once and not self.st[0] and self._whole(ptr, n):
+            return -1, 0
         check(lib.ti_rle_decode(self.kind, ptr, n, self.row, self.a, self.b, self.st, 8, self.rows.ptr, self.rows.nbytes))
         return self.finish()
+
+    def _whole(self, ptr, n) -> bool:
+        """Fills the image in one go, if the file is all here and nothing is unusual about it."""
+        im = self.im
+        if self.st[4] or self.op >= _BAND or self.need > self.row or (self.xsize, self.ysize) != im.size or im.nbytes < _WORTH:
+            return False
+        out = Buffer(im.nbytes)  # the image must stay as it was if this fails
+        if lib.ti_rle_image(
+                self.kind, ptr, n, self.op, self.xsize, self.ysize, self.row, self.a, self.b, self.ystep < 0,
+                out.ptr, im.nbytes, im.linesize) != OK:
+            return False
+        im.take(out)
+        return True
 
 
 class PackbitsDecoder(_RunDecoder):
@@ -37,14 +55,14 @@ class HexDecoder(_RunDecoder):
 
 
 class XbmDecoder(_RunDecoder):
-    kind, offset = _XBM, False
+    kind, offset, at_once = _XBM, False, True
 
     def __init__(self, *args):
         super().__init__("1", "1;R")
 
 
 class PcxDecoder(_RunDecoder):
-    kind = _PCX
+    kind, at_once = _PCX, True
 
     def __init__(self, mode, rawmode, stride):
         super().__init__(mode, rawmode)
@@ -66,7 +84,7 @@ class PcxDecoder(_RunDecoder):
 
 
 class TgaRleDecoder(_RunDecoder):
-    kind = _TGA
+    kind, at_once = _TGA, True
 
     def __init__(self, mode, rawmode, ystep=1, depth=8):
         super().__init__(mode, rawmode)
@@ -127,6 +145,8 @@ class PcdDecoder(RowDecoder):
 class _DirectDecoder(Decoder):
     """Writes the image itself, without rows in between."""
 
+    takes_views = True
+
     def __init__(self):
         self.st = (ctypes.c_uint64 * 8)()
 
@@ -178,87 +198,88 @@ class BcnDecoder(_DirectDecoder):
     def decode(self, data):
         im = self.im
         ptr, n, keep = address(data)
+        blocks = (self.xsize + 3) // 4 * ((self.ysize + 3) // 4)
+        whole = (self.xsize, self.ysize) == im.size and n >= blocks * (8 if self.n in (1, 4) else 16) and not self.st[4]
         check(lib.ti_bcn_decode(
             ptr, n, self.n, self.signed, self.xoff, self.yoff, self.xsize, self.ysize, self.st, 8,
-            im.wptr(), im.nbytes, im.linesize))
+            im.overwrite() if whole and not self.st[0] else im.wptr(), im.nbytes, im.linesize))
         return self._status()
 
 
 _BCN_MODES = {1: "RGBA", 2: "RGBA", 3: "RGBA", 7: "RGBA", 4: "L", 5: "RGB", 6: "RGB"}
 
 
-class _PackedEncoder(WholeEncoder):
+class _RunEncoder(WholeEncoder):
+    """Compresses bands of rows side by side, then puts them together."""
+
     def __init__(self, mode, rawmode):
         raw_encoder(mode, rawmode)  # raises for a pair that has no packer
-        self.mode, self.rawmode = mode, rawmode
+        self.op, self.bits = find_packer(mode, rawmode)
 
-    def _compress(self, unit, planes, flip):
-        ptr, stride, row, keep = packed_rows(self, self.rawmode)
-        h = self.ysize
-        if unit is None:
-            unit = max(row // self.xsize, 1)
-        if planes == 0 and row < unit * self.xsize:  # bits: Pillow reads past the row; here it reads zeros
-            row, stride, ptr, keep = self._padded(ptr, stride, row, unit * self.xsize)
-        out = Buffer(lib.ti_rle_slot(row, unit, planes) * h)
-        size = (ctypes.c_uint64 * 1)()
+    def _compress(self, unit, planes, flip) -> int:
+        im, w, h = self.im, self.xsize, self.ysize
+        line, px = im.linesize, im.pixelsize
+        self._work = work = Buffer(lib.ti_rle_slot(self.op, w, unit, planes) * h)
+        spots, count = (ctypes.c_uint64 * (2 * h))(), (ctypes.c_uint64 * 1)()
         check(lib.ti_rle_encode(
-            ptr, stride * (h - 1) + row, stride, row, h, unit, planes, flip, out.ptr, out.nbytes, size, 1))
-        self._keep = out
-        return (ctypes.c_char * size[0]).from_address(out.ptr)
+            self.op, im.buf.ptr + self.yoff * line + self.xoff * px, line * (h - 1) + w * px, line, w, h, unit, planes, flip,
+            work.ptr, work.nbytes, spots, 2 * h, count, 1))
+        self._spots = spots, count[0] * 2
+        self._size = sum(spots[1:count[0] * 2:2])
+        return self._size
 
-    def _padded(self, ptr, stride, row, want):
-        wide = Buffer(want * self.ysize, zero=True)
-        for y in range(self.ysize):
-            ctypes.memmove(wide.ptr + y * want, ptr + y * stride, row)
-        return want, want, wide.ptr, wide
+    def fill(self, ptr):
+        check(lib.ti_gather(self._work.ptr, self._work.nbytes, *self._spots, ptr, self._size))
 
 
-class TgaRleEncoder(_PackedEncoder):
+class TgaRleEncoder(_RunEncoder):
     def __init__(self, mode, rawmode, ystep=1):
         super().__init__(mode, rawmode)
         self.ystep = ystep
 
-    def produce(self, bufsize):
-        return self._compress(None, 0, 1 if self.ystep < 0 else 0)
+    def prepare(self, bufsize):
+        # With less than a byte per pixel Pillow reads past the row; this reads zeros.
+        return self._compress(max(self.bits // 8, 1), 0, self.ystep < 0)
 
 
-class PcxEncoder(_PackedEncoder):
+class PcxEncoder(_RunEncoder):
     def __init__(self, mode, rawmode, bits=8):
         super().__init__(mode, rawmode)
 
-    def produce(self, bufsize):
-        bits, planes = find_packer(self.mode, self.rawmode)[1], 1
-        if bits == 24:
-            bits, planes = 8, 3
+    def prepare(self, bufsize):
+        bits, planes = (8, 3) if self.bits == 24 else (self.bits, 1)
         return self._compress((self.xsize * bits + 7) // 8, planes, 0)
 
 
-class XbmEncoder(_PackedEncoder):
+class XbmEncoder(WholeEncoder):
     def __init__(self, *args):
-        super().__init__("1", "1;R")
+        pass
 
-    def produce(self, bufsize):
+    def prepare(self, bufsize):
         if bufsize < 6 * (self.xsize + 7) // 8:
             self.errcode = MEMORY
-            return b""
-        ptr, stride, row, keep = packed_rows(self, self.rawmode)
-        out = Buffer(lib.ti_hextext_size(row * self.ysize, 0))
-        check(lib.ti_xbm_encode(ptr, row * self.ysize, out.ptr, out.nbytes))
-        self._keep = out
-        return (ctypes.c_char * out.nbytes).from_address(out.ptr)
+            return 0
+        self._rows, _, row, self._keep_rows = packed_rows(self, "1;R")
+        self._size = lib.ti_hextext_size(row * self.ysize, 0)
+        self._from = row * self.ysize
+        return self._size
+
+    def fill(self, ptr):
+        check(lib.ti_xbm_encode(self._rows, self._from, ptr, self._size))
 
 
 class EpsEncoder(WholeEncoder):
     def __init__(self, *args):
         pass
 
-    def produce(self, bufsize):
-        im, h = self.im, self.ysize
-        row, skip = self.xsize * im.pixelsize, im.bands == 3
-        out = Buffer(lib.ti_hextext_size((row // 4 * 3 if skip else row) * h, 1))
-        check(lib.ti_eps_encode(im.buf.ptr, im.nbytes, im.linesize, row, h, 1 if skip else 0, out.ptr, out.nbytes))
-        self._keep = out
-        return (ctypes.c_char * out.nbytes).from_address(out.ptr)
+    def prepare(self, bufsize):
+        self._row, self._skip = self.xsize * self.im.pixelsize, self.im.bands == 3
+        self._size = lib.ti_hextext_size((self._row // 4 * 3 if self._skip else self._row) * self.ysize, 1)
+        return self._size
+
+    def fill(self, ptr):
+        im = self.im
+        check(lib.ti_eps_encode(im.buf.ptr, im.nbytes, im.linesize, self._row, self.ysize, 1 if self._skip else 0, ptr, self._size))
 
 
 class BcnEncoder(WholeEncoder):
@@ -269,14 +290,15 @@ class BcnEncoder(WholeEncoder):
         size = 16 if self.n in (2, 3, 5) else 8
         return (bufsize - 1) // size * size
 
-    def produce(self, bufsize):
-        im, w, h = self.im, self.xsize, self.ysize
-        out = Buffer((w + 3) // 4 * ((h + 3) // 4) * (16 if self.n in (2, 3, 5) else 8))
+    def prepare(self, bufsize):
+        self._size = (self.xsize + 3) // 4 * ((self.ysize + 3) // 4) * (16 if self.n in (2, 3, 5) else 8)
+        return self._size
+
+    def fill(self, ptr):
+        im = self.im
         check(lib.ti_bcn_encode(
-            im.buf.ptr, im.nbytes, w, h, im.linesize, im.pixelsize, 1 if im.mode in ("RGBA", "LA") else 0,
-            max(self.n, 0), out.ptr, out.nbytes))
-        self._keep = out
-        return (ctypes.c_char * out.nbytes).from_address(out.ptr)
+            im.buf.ptr, im.nbytes, self.xsize, self.ysize, im.linesize, im.pixelsize, 1 if im.mode in ("RGBA", "LA") else 0,
+            max(self.n, 0), ptr, self._size))
 
 
 _STATUS = {

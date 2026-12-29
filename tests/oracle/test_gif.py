@@ -204,3 +204,50 @@ def test_fixture_frames_and_resave(path):
                 log.append(f"{type(e).__name__}: {e}")
         results.append(log)
     assert results[0] == results[1]
+
+
+def walk(I, source, order):
+    """What a reader sees that goes to frames in this order: pixels, or the kind of error."""
+    log = []
+    with I.open(source) as im:
+        for i in order:
+            try:
+                im.seek(i)
+                im.load()
+                log.append((im.mode, im.size, sorted(im.info), im.convert("RGBA").tobytes()))
+            except Exception as e:  # noqa: BLE001
+                log.append((type(e).__name__, str(e)))
+    return log
+
+
+@pytest.mark.parametrize("kind", ["RGB", "P", "L", "RGBA"])
+def test_frames_in_any_order(kind, tmp_path):
+    """Frames are decoded ahead of time from the second on, from memory and from a file."""
+    data = saved(RI, frames_file(kind, 5), disposal=2)
+    path = tmp_path / "a.gif"
+    path.write_bytes(data)
+    n = RI.open(io.BytesIO(data)).n_frames
+    for order in (range(n + 1), [n - 1], [2, 1, 2, 0, 3], [1, 1, 0, n - 1]):
+        want = walk(RI, io.BytesIO(data), order)
+        assert walk(OI, io.BytesIO(data), order) == want
+        assert walk(OI, path, order) == want
+
+
+def test_damaged_frames():
+    rng = random.Random(3)
+    good = saved(RI, frames_file("RGB", 6))
+    for _ in range(80):
+        data = bytearray(good)
+        if rng.random() < 0.5:
+            del data[rng.randrange(len(data) // 4, len(data)):]
+        for _ in range(rng.randrange(3)):
+            data[rng.randrange(800, len(data))] = rng.randrange(256)
+        want, got = (outcome(I, bytes(data)) for I in (RI, OI))
+        assert got == want
+
+
+def outcome(I, data):
+    try:
+        return walk(I, io.BytesIO(data), range(8))
+    except Exception as e:  # noqa: BLE001
+        return type(e).__name__

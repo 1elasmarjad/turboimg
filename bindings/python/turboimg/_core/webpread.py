@@ -11,9 +11,11 @@ from .webpfile import Broken, Demux, Frame, Short, headers
 
 _HEAD = lib.ti_webp_headroom()
 _HEAD_LOSSLESS = lib.ti_webp_lossless_headroom()
-# Whoever asks for a second frame usually wants the rest, so that many are decoded ahead. A frame bigger
-# than this keeps enough cores busy by itself.
-_AHEAD, _SMALL = 4, 1 << 20
+# Whoever asks for a second frame usually wants the rest, so up to that many are decoded ahead, as long
+# as they stay under this many pixels together. A frame bigger than `_SMALL` keeps enough cores busy by
+# itself.
+_AHEAD, _HELD, _SMALL = 16, 1 << 22, 1 << 20
+_THREADS = 4
 
 
 def decode_frame(b: bytes, base: int, f: Frame) -> Buffer | None:
@@ -67,12 +69,23 @@ class WebPAnimDecoder:
 
     def _decode(self, i: int) -> Buffer | None:
         """Frame `i`, with the next few started on when this isn't the first."""
-        frames = self._file.frames
-        early, now = self._early, self._early.pop(i, None)
-        for k in range(i + 1, min(i + 1 + _AHEAD, len(frames)) if i else 0):
-            if k not in early and frames[k].width * frames[k].height <= _SMALL:
-                self._pool = self._pool or ThreadPoolExecutor(_AHEAD)
+        frames, early = self._file.frames, self._early
+        fresh, held = [], 0
+        for k in range(i, min(i + 1 + _AHEAD, len(frames)) if i else 0):
+            n = frames[k].width * frames[k].height
+            held += n
+            if held > _HELD and k > i:
+                break
+            if k not in early and n <= _SMALL:
+                fresh.append(k)
+        # The caller decodes frame `i` itself if nobody has started on it. Long frames go first, since the
+        # rest fit beside them.
+        fresh.sort(key=lambda k: frames[k].start - frames[k].end)
+        for k in fresh:
+            if k != i:
+                self._pool = self._pool or ThreadPoolExecutor(_THREADS)
                 early[k] = self._pool.submit(decode_frame, self._b, self._pin.ptr, frames[k])
+        now = early.pop(i, None)
         return now.result() if now else decode_frame(self._b, self._pin.ptr, frames[i])
 
     def advance(self) -> tuple[Buffer, int]:

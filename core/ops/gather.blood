@@ -1,0 +1,55 @@
+/// Joining what lies apart: the output of several workers, or the planes of a picture.
+namespace turboimg.ops
+
+/// Weaves whole planes into pixels in one pass over the image.
+pub fn weave_planes(src: [u8], planes: u64, w: u64, h: u64, flip: bool, mut dst: [u8]) needs { std.tasks.Tasks } {
+    let step = turboimg.par.chunk_bytes(w * 4, h, 2, std.tasks.Tasks.width())
+    let n = w * h
+    std.tasks.par_for_chunks_mut(mut dst, step) { i, mut band =>
+        for r in 0..band.len() / (w * 4) {
+            let y = i * (step / (w * 4)) + r
+            let at = (if flip { h - 1 - y } else { y }) * w
+            let a = src[at..at + w]
+            let b = src[n + at..n + at + w]
+            let c = src[n * 2 + at..n * 2 + at + w]
+            let to = r * w * 4
+            if planes == 3 { turboimg.ops.interleave3(mut band[to..to + w * 4], a, b, c, w, 0) }
+            else { turboimg.ops.interleave4(mut band[to..to + w * 4], a, b, c, src[n * 3 + at..n * 3 + at + w], w) }
+        }
+    }
+}
+
+/// Copies the pieces of `src` one after the other to `out`. `spots` holds the offset and size of each. The
+/// pieces are still in the caches of whoever made them, so several threads fetch much faster than one.
+@overflow(wrap)
+pub fn gather(src: [u8], spots: [u64], mut out: [u8]) needs { std.tasks.Tasks } {
+    let n = spots.len() / 2
+    if n == 0 || out.len() == 0 { return }
+    let ends: Vec<u64> = Vec.with_capacity(n)
+    let total: u64 = 0
+    for i in 0..n {
+        total += spots[i * 2 + 1]
+        ends.push(total)
+    }
+    let marks = ends.view_of()
+    let step = (turboimg.par.chunk_bytes(4096, out.len() / 4096 + 1, 1, std.tasks.Tasks.width()))
+    std.tasks.par_for_chunks_mut(mut out, step) { i, mut part =>
+        let from = i * step
+        // The first piece that ends past `from`.
+        let lo: u64 = 0
+        let hi = n
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if marks[mid] <= from { lo = mid + 1 } else { hi = mid }
+        }
+        let to: u64 = 0
+        while to < part.len() {
+            let size = spots[lo * 2 + 1]
+            let skip = from + to + size - marks[lo]
+            let k = std.num.min(size - skip, part.len() - to)
+            let _ = std.slice.copy_bytes(mut part[to..to + k], src[spots[lo * 2] + skip..spots[lo * 2] + skip + k])
+            to += k
+            lo += 1
+        }
+    }
+}

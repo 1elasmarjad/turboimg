@@ -44,3 +44,25 @@ pub fn ti_gif_encode(
     len[0] = turboimg.gif.pack_blocks(work[0..n], bufsize, mut out)
     turboimg.OK
 }
+
+/// Lists frames from the one whose data starts at `from`, `FOUND` words each; `count[0]` says how many.
+@export("ti_gif_find")
+pub fn ti_gif_find(data: [u8], from: u64, mut out: [u64], mut count: [u64]) -> i32 {
+    if from > data.len() || count.len() < 1 { return turboimg.BAD_ARG }
+    count[0] = turboimg.gif.find_frames(data, from, mut out)
+    turboimg.OK
+}
+
+/// Decodes the listed frames into `slot` bytes of `out` each, a lone one with help of `scratch`; see `turboimg.gif.decode_frames`.
+@export("ti_gif_decode_ahead")
+pub fn ti_gif_decode_ahead(data: [u8], frames: [u64], slot: u64, mut scratch: [u8], mut out: [u8]) -> i32 {
+    let n = frames.len() / turboimg.gif.FOUND
+    if n == 0 || n > 1 << 16 || slot == 0 || slot > 1 << 33 || out.len() < n * slot || (n == 1 && scratch.len() < slot + turboimg.gif.PAD) { return turboimg.BAD_ARG }
+    for i in 0..n {
+        let f = frames[i * turboimg.gif.FOUND..(i + 1) * turboimg.gif.FOUND]
+        if f[0] > f[1] || f[1] > data.len() || f[2] == 0 || f[3] == 0 || f[2] > 65_535 || f[3] > 65_535 || f[4] > 255 { return turboimg.BAD_ARG }
+        if f[2] * f[3] >= slot { return turboimg.BAD_ARG }
+    }
+    provide { std.tasks.PoolTasks } { turboimg.gif.decode_frames(data, frames, slot, mut scratch, mut out[0..n * slot]) }
+    turboimg.OK
+}

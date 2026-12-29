@@ -30,7 +30,7 @@ fn put_run(mut out: [u8], at: u64, n: u64, v: u8) {
 
 @inline
 @overflow(wrap)
-fn put_copy(mut out: [u8], at: u64, src: [u8], from: u64, n: u64) {
+pub fn put_copy(mut out: [u8], at: u64, src: [u8], from: u64, n: u64) {
     if at + n + 32 > out.len() || from + n + 32 > src.len() {
         let _ = std.slice.copy_bytes(mut out[at..at + n], src[from..from + n])
         return
@@ -147,10 +147,11 @@ pub fn tga(src: [u8], row: u64, total: u64, start: u64, depth: u64, mut out: [u8
     Step { pos, used: at, done: true, err: 0 }
 }
 
-/// `n` bytes of one repeated pixel of `depth` bytes.
+/// `n` bytes of one repeated pixel of `depth` bytes. Files with one bit a pixel say 0 for both.
 @inline
 @overflow(wrap)
 priv fn put_pixels(mut out: [u8], at: u64, n: u64, src: [u8], from: u64, depth: u64) {
+    if n == 0 { return }
     if depth == 1 {
         put_run(mut out, at, n, src[from])
         return

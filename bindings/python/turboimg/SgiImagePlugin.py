@@ -28,6 +28,7 @@ import os
 import struct
 
 from . import Image, ImageFile
+from ._core.rawrows import planes_at_once
 from ._binary import i16be as i16
 from ._binary import o8
 
@@ -130,6 +131,13 @@ class SgiImageFile(ImageFile.ImageFile):
                     "sgi_rle", (0, 0, *self.size), headlen, (rawmode, orientation, bpc)
                 )
             ]
+
+    def load_at_once(self) -> bool:
+        """turboimg: plain planes go into the image together. One at a time would mean three or four trips
+        over all of it."""
+        if len(self.tile) not in (3, 4) or self.tile[0].codec_name != "raw":
+            return False
+        return planes_at_once(self, self.tile[0].offset, len(self.tile))
 
 
 def _save(im: Image.Image, fp: IO[bytes], filename: str | bytes) -> None:

@@ -1,9 +1,12 @@
 /// Compressing the strips of a TIFF, in parallel.
 namespace turboimg.tiff
 
-/// Rows to compress: `row` bytes each, `stride` apart, `per` to a strip.
+/// Image rows to compress: `op` packs `pixels` of them, `stride` bytes apart, and the first `row` bytes of
+/// that count. `per` rows go in a strip.
 @derive(Copy)
 pub struct Strips {
+    pub op: u32
+    pub pixels: u64
     pub row: u64
     pub stride: u64
     pub h: u64
@@ -32,18 +35,33 @@ pub fn strip_slot(s: Strips) -> u64 {
 
 @overflow(wrap)
 priv fn encode_strip(src: [u8], s: Strips, rows: u64, mut out: [u8]) -> u64 needs { std.tasks.Tasks } {
+    let plain = s.op == turboimg.ops.PACK_COPY1 && s.compression != C_PACKBITS
+    let predict = s.samples.predictor != 1
+    if plain && s.stride == s.row && !predict && src.len() >= rows * s.row + 8 { return press(src, s, rows, s.stride, mut out) }
+    let line = s.pixels * turboimg.ops.pack_pixel_bytes(s.op)
+    let packed = turboimg.ops.pack_row_bytes(s.op, s.pixels)
     if s.compression == C_PACKBITS {
         let at: u64 = 0
-        for y in 0..rows { at = packbits_row(src[y * s.stride..y * s.stride + s.row], mut out, at) }
+        let tight: Vec<u8> = Vec.filled(packed + 40, 0)
+        let equal: Vec<u64> = Vec.filled(turboimg.rle.equal_words(s.row), 0)
+        for y in 0..rows {
+            turboimg.ops.pack_row(s.op, mut tight[0..packed], src[y * s.stride..y * s.stride + line], s.pixels)
+            turboimg.rle.equal_next(tight.view_of(), s.row, 1, 0, mut equal.view_of_mut())
+            at = packbits_row(tight.view_of()[0..s.row], equal.view_of(), mut out, at)
+        }
         return at
     }
-    let predict = s.samples.predictor != 1
-    if s.stride == s.row && !predict && src.len() >= rows * s.row + 8 { return press(src, s, rows, s.stride, mut out) }
-    let tight: Vec<u8> = Vec.filled(rows * s.row + 8, 0)
+    // Rows go in place one over the end of the other, when more is packed than counts.
+    let tight: Vec<u8> = Vec.filled(rows * s.row + packed + 8, 0)
+    let other: Vec<u8> = Vec.filled(if predict { packed } else { 0 }, 0)
     for y in 0..rows {
-        let line = src[y * s.stride..y * s.stride + s.row]
-        if predict { do_row(line, s.samples, mut tight[y * s.row..(y + 1) * s.row]) }
-        else { let _ = std.slice.copy_bytes(mut tight[y * s.row..(y + 1) * s.row], line) }
+        let from = src[y * s.stride..y * s.stride + line]
+        if predict {
+            turboimg.ops.pack_row(s.op, mut other.view_of_mut(), from, s.pixels)
+            do_row(other.view_of()[0..s.row], s.samples, mut tight[y * s.row..(y + 1) * s.row])
+        } else {
+            turboimg.ops.pack_row(s.op, mut tight[y * s.row..y * s.row + packed], from, s.pixels)
+        }
     }
     press(tight, s, rows, s.row, mut out)
 }
@@ -64,9 +82,9 @@ priv fn press(src: [u8], s: Strips, rows: u64, stride: u64, mut out: [u8]) -> u6
     fax_encode(src, stride, rows, s.width, f, mut out)
 }
 
-/// Compresses every strip into `out`, closed up one after the other, and notes their sizes.
+/// Compresses every strip into its own part of `out`, and notes where each one is and its size.
 @overflow(wrap)
-pub fn encode(src: [u8], s: Strips, mut sizes: [u64], mut out: [u8]) needs { std.tasks.Tasks } {
+pub fn encode(src: [u8], s: Strips, mut spots: [u64], mut out: [u8]) needs { std.tasks.Tasks } {
     let slot = strip_slot(s)
     let count = (s.h + s.per - 1) / s.per
     std.tasks.par_for_chunks_mut(mut out[0..slot * count], slot) { i, mut band =>
@@ -76,11 +94,8 @@ pub fn encode(src: [u8], s: Strips, mut sizes: [u64], mut out: [u8]) needs { std
         if s.reversed { for k in 8..8 + n { band[k] = turboimg.ops.flip_bits(band[k]) } }
         std.bytes.store_u64_le_slice(mut band, 0, n)
     }
-    let to: u64 = 0
     for i in 0..count {
-        let n = std.bytes.load_u64_le(out, i * slot)
-        std.slice.copy_within(mut out, to, i * slot + 8, n)
-        sizes[i] = n
-        to += n
+        spots[i * 2] = i * slot + 8
+        spots[i * 2 + 1] = std.bytes.load_u64_le(out, i * slot)
     }
 }

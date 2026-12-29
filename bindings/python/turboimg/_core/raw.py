@@ -5,10 +5,8 @@
 from __future__ import annotations
 
 import os
-from ctypes import c_char
 from operator import index
 
-from .buffers import Buffer
 from .image import ImagingCore
 from .native import check, lib
 from .pointers import Pinned, raw_bytes
@@ -158,6 +156,7 @@ class RawDecoder:
     """Takes a file's bytes in any number of pieces, and writes whole rows as they complete."""
 
     pulls_fd = False
+    takes_views = True
 
     def __init__(self, op: int, bits: int, rawmode: str, stride: int, ystep: int):
         self._op, self._bits, self._rawmode, self._stride, self._up = op, bits, rawmode, stride, ystep < 0
@@ -175,6 +174,8 @@ class RawDecoder:
             raise ValueError("decoder already has an image")
         self._im, self._box = im, (x0, y0, x1 - x0, y1 - y0)
         self._need = row_bytes(self._rawmode, self._bits, x1 - x0)
+        # Bytes worth reading at once; see `ImageFile.load`.
+        self.block = min((self._stride or self._need) * (y1 - y0), 1 << 26)
 
     def setfd(self, fd) -> None:
         self._fd = fd
@@ -201,8 +202,9 @@ class RawDecoder:
         im = self._im
         line = im.linesize
         first = y + (h - self._row - rows if self._up else self._row)
+        to = im.overwrite() if rows == im.ysize and w == im.xsize and self._op < _BAND else im.wptr()
         check(lib.ti_unpack(
-            self._op, pin.ptr + at, pin.nbytes - at, stride, im.wptr() + first * line + x * im.pixelsize,
+            self._op, pin.ptr + at, pin.nbytes - at, stride, to + first * line + x * im.pixelsize,
             (rows - 1) * line + w * im.pixelsize, line, w, rows, self._up))
         self._row += rows
         if rows == left:
@@ -277,14 +279,13 @@ class RawEncoder:
         return self._errcode
 
     def encode_to_memory(self, fp, bufsize: int = 16384) -> int:
-        """All of it into a `BytesIO`, which copies what it is given and shows nobody the pieces."""
+        """All of it into a `BytesIO`, which shows nobody the pieces."""
+        from .codec import lay_down
+
         stride = self._stride_or_fail(bufsize)
-        while stride and self._errcode == 0:
-            rows = min(self._box[3] - self._row, max(1, (16 << 20) // stride))
-            n = rows * stride
-            block = Buffer(n)
-            self._fill(block.unread(), n, stride, rows)
-            fp.write((c_char * n).from_address(block.ptr))
+        if stride and self._errcode == 0:
+            rows = self._box[3] - self._row
+            lay_down(fp, rows * stride, lambda ptr: self._fill(ptr, rows * stride, stride, rows))
         return self._errcode
 
     def encode_to_pyfd(self) -> tuple[int, int]:
