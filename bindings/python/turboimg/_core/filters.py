@@ -49,10 +49,10 @@ def _blur(self, fn, *args):
         return out
     usable = self.mode in _BLUR_MODES
     n, stride, h, px = (self.nbytes, self.linesize, self.ysize, self.pixelsize) if usable else (0, 0, 0, 1)
-    room = (stride + (self.xsize // 540 + 1) * 192) * (h + 32) if n > _SCRATCH_MIN else 0  # see blur_scratch in core/ops/blur.blood
+    room = (stride + (self.xsize // 960 + 1) * 192) * (h + 32) if n > _SCRATCH_MIN else 0  # see blur_scratch in core/ops/blur.blood
     scratch = Buffer(room) if room else None
     status = fn(
-        self.buf.ptr, n, stride, h, px, *args, out.buf.ptr, out.buf.ptr, n, scratch.ptr if scratch else 0, room)
+        self.buf.ptr, n, stride, h, px, *args, out.buf.ptr, n, scratch.ptr if scratch else 0, room)
     if status in _BLUR_ERRORS:
         raise ValueError(_BLUR_ERRORS[status])
     check(status if usable else BAD_MODE)
