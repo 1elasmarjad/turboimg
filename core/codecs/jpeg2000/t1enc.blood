@@ -1,0 +1,320 @@
+/// Coding a block, bit plane by bit plane: the mirror image of `t1dec.blood`, with the same flag words.
+///
+/// A plane's bits are gathered first, four rows to a word and spaced like the flags, so a pass never has to
+/// look at the coefficients again. Only the rate control does: it wants to know how much error every pass
+/// removes, and that part is left out when nobody asks.
+namespace turboimg.j2k
+
+/// Bits below the ones that are coded, kept to measure the error.
+const FRACTION: u32 = 6
+
+pub struct T1Out {
+    flags: [u32; 4096],
+    /// Magnitudes with their fraction, row by row.
+    mag: [u32; 4096],
+    /// Signs and the current plane, a word for each column of four.
+    signs: [u32; 1024],
+    bits: [u32; 1024],
+    cx: [u32; 32],
+    buf: [u8; 32768],
+    mq: MqOut,
+    w: u64,
+    h: u64,
+    zc: u32,
+    passes: u32,
+    numbps: i32,
+    len: u32,
+    /// For each pass, where the code can be cut after it and the error removed so far.
+    rates: [u32; 128],
+    gains: [f64; 128],
+}
+
+pub fn new_t1_out() -> T1Out {
+    T1Out {
+        flags: [0; 4096], mag: [0; 4096], signs: [0; 1024], bits: [0; 1024], cx: [0; 32], buf: [0; 32768], mq: mq_out(), w: 0, h: 0,
+        zc: 0, passes: 0, numbps: 0, len: 0, rates: [0; 128], gains: [0.0; 128],
+    }
+}
+
+@overflow(wrap)
+fn load_exact_row(a: [i32], mut mag: [u32], mut sign: [u32], r: u32) -> u32 {
+    let n = std.num.min(mag.len(), sign.len())
+    let p = a[0..n]
+    let all: u32 = 0
+    for i in 0..n {
+        let v = p[i]
+        let m = ((if v < 0 { 0 - v } else { v }) << FRACTION.to_i32()).to_u32()
+        mag[i] = m
+        all |= m
+    }
+    for i in 0..n { sign[i] |= (p[i].to_u32() >> 31) << r }
+    all
+}
+
+/// Divides by the step size and rounds half to even, in f64 because large values don't fit f32's fraction.
+@overflow(wrap)
+fn load_smooth_row(a: [i32], step: f32, mut mag: [u32], mut sign: [u32], r: u32) -> u32 {
+    let n = std.num.min(mag.len(), sign.len())
+    let p = a[0..n]
+    let all: u32 = 0
+    for i in 0..n {
+        let x = (float_of(p[i]) / step) * 64.0f32
+        let v = (x.to_f64() + 6755399441055744.0).to_bits().to_u32().to_i32()
+        let m = (if v < 0 { 0 - v } else { v }).to_u32()
+        mag[i] = m
+        all |= m
+    }
+    for i in 0..n { sign[i] |= (p[i].to_u32() >> 31) << r }
+    all
+}
+
+@overflow(wrap)
+fn gather_plane(a: [u32], w: u64, shift: u32, r: u32, mut bits: [u32]) {
+    let n = bits.len()
+    let p = a[0..n]
+    if r == 0 { for i in 0..n { bits[i] = (p[i] >> shift) & 1 } }
+    else { for i in 0..n { bits[i] = bits[i] | (((p[i] >> shift) & 1) << r) } }
+}
+
+fn gather_bits(mut t: T1Out, plane: u32) {
+    let w = t.w
+    for y in 0..t.h {
+        let at = (y / 4) * w
+        gather_plane(t.mag[y * w..(y + 1) * w], w, plane + FRACTION, (y & 3).to_u32() * 3, mut t.bits[at..at + w])
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn gain_new(x: u32, plane: u32) -> i32 {
+    if plane > 0 { GAIN_NEW[(x >> plane) & 127] } else { GAIN_NEW_LAST[x & 127] }
+}
+
+@inline(always)
+@overflow(wrap)
+fn gain_refine(x: u32, plane: u32) -> i32 {
+    if plane > 0 { GAIN_REFINE[(x >> plane) & 127] } else { GAIN_REFINE_LAST[x & 127] }
+}
+
+/// Codes the sign of a coefficient that became significant and tells its neighbours.
+@inline(always)
+@overflow(wrap)
+fn put_sign(mut t: T1Out, mut m: MqOut, mut f: u32, at: u64, stride: u64, r: u32, s: u32) {
+    let k = SIGN_CONTEXTS[sign_index(f, t.flags[(at - 1) & 4095], t.flags[(at + 1) & 4095], r) & 255].to_u32()
+    mq_put(mut m, mut t.buf, mut t.cx, k & 31, s ^ (k >> 7))
+    spread(mut t.flags, mut f, at, stride, r, s, false)
+}
+
+@inline(always)
+@overflow(wrap)
+fn put_near(mut t: T1Out, plane: u32, measure: bool) -> i32 {
+    let m = t.mq
+    let w = t.w
+    let stride = w + 2
+    let sum: i32 = 0
+    let y: u64 = 0
+    while y < t.h {
+        let rows = rows_of(t.h, y)
+        let fp = (y / 4 + 1) * stride + 1
+        let bp = y / 4 * w
+        for x in 0..w {
+            let at = fp + x
+            let f = t.flags[at & 4095]
+            let todo = rows_near(f) & ~(f >> 4) & ~(f >> 21) & rows
+            if todo == 0 { continue }
+            let b = t.bits[(bp + x) & 1023]
+            while true {
+                let r = todo.trailing_zeros()
+                let d = (b >> r) & 1
+                mq_put(mut m, mut t.buf, mut t.cx, ZERO_CONTEXTS[(t.zc + ((f >> r) & 0x1ff)) & 2047].to_u32(), d)
+                if d != 0 {
+                    put_sign(mut t, mut m, mut f, at, stride, r, (t.signs[(bp + x) & 1023] >> r) & 1)
+                    if measure { sum += gain_new(t.mag[(y * w + x + (r / 3).to_u64() * w) & 4095], plane) }
+                    f |= 0x20_0000u32 << r
+                    todo = rows_near(f) & ~(f >> 4) & ~(f >> 21) & rows & (0xffff_fffeu32 << r)
+                } else {
+                    f |= 0x20_0000u32 << r
+                    todo &= todo - 1
+                }
+                if todo == 0 { break }
+            }
+            t.flags[at & 4095] = f
+        }
+        y += 4
+    }
+    t.mq = m
+    sum
+}
+
+@inline(always)
+@overflow(wrap)
+fn put_refine(mut t: T1Out, plane: u32, measure: bool) -> i32 {
+    let m = t.mq
+    let w = t.w
+    let stride = w + 2
+    let sum: i32 = 0
+    let y: u64 = 0
+    while y < t.h {
+        let rows = rows_of(t.h, y)
+        let fp = (y / 4 + 1) * stride + 1
+        let bp = y / 4 * w
+        for x in 0..w {
+            let at = fp + x
+            let f = t.flags[at & 4095]
+            let todo = (f >> 4) & ~(f >> 21) & rows
+            if todo == 0 { continue }
+            t.flags[at & 4095] = f | (todo << 20)
+            let b = t.bits[(bp + x) & 1023]
+            while todo != 0 {
+                let r = todo.trailing_zeros()
+                let near: u32 = if ((f >> r) & 0x1ef) != 0 { 15 } else { 14 }
+                mq_put(mut m, mut t.buf, mut t.cx, if ((f >> (20 + r)) & 1) != 0 { 16 } else { near }, (b >> r) & 1)
+                if measure { sum += gain_refine(t.mag[(y * w + x + (r / 3).to_u64() * w) & 4095], plane) }
+                todo &= todo - 1
+            }
+        }
+        y += 4
+    }
+    t.mq = m
+    sum
+}
+
+@inline(always)
+@overflow(wrap)
+fn put_clean(mut t: T1Out, plane: u32, measure: bool) -> i32 {
+    let m = t.mq
+    let w = t.w
+    let stride = w + 2
+    let sum: i32 = 0
+    let y: u64 = 0
+    while y < t.h {
+        let rows = rows_of(t.h, y)
+        let fp = (y / 4 + 1) * stride + 1
+        let bp = y / 4 * w
+        for x in 0..w {
+            let at = fp + x
+            let f = t.flags[at & 4095]
+            let b = t.bits[(bp + x) & 1023]
+            let todo = ~((f >> 4) | (f >> 21)) & rows
+            let known = false
+            if f == 0 && rows == ROWS {
+                mq_put(mut m, mut t.buf, mut t.cx, 17, if b != 0 { 1 } else { 0 })
+                if b == 0 { continue }
+                let r = b.trailing_zeros()
+                mq_put(mut m, mut t.buf, mut t.cx, 18, if r >= 6 { 1 } else { 0 })
+                mq_put(mut m, mut t.buf, mut t.cx, 18, r & 1)
+                todo = (ROWS << r) & ROWS
+                known = true
+            }
+            while todo != 0 {
+                let r = todo.trailing_zeros()
+                let d = (b >> r) & 1
+                if !known { mq_put(mut m, mut t.buf, mut t.cx, ZERO_CONTEXTS[(t.zc + ((f >> r) & 0x1ff)) & 2047].to_u32(), d) }
+                known = false
+                if d != 0 {
+                    put_sign(mut t, mut m, mut f, at, stride, r, (t.signs[(bp + x) & 1023] >> r) & 1)
+                    if measure { sum += gain_new(t.mag[(y * w + x + (r / 3).to_u64() * w) & 4095], plane) }
+                }
+                todo &= todo - 1
+            }
+            t.flags[at & 4095] = f & ~VISITED
+        }
+        y += 4
+    }
+    t.mq = m
+    sum
+}
+
+@inline(never)
+fn near_plain(mut t: T1Out, plane: u32) { let _ = put_near(mut t, plane, false) }
+@inline(never)
+fn near_measured(mut t: T1Out, plane: u32) -> i32 { put_near(mut t, plane, true) }
+@inline(never)
+fn refine_plain(mut t: T1Out, plane: u32) { let _ = put_refine(mut t, plane, false) }
+@inline(never)
+fn refine_measured(mut t: T1Out, plane: u32) -> i32 { put_refine(mut t, plane, true) }
+@inline(never)
+fn clean_plain(mut t: T1Out, plane: u32) { let _ = put_clean(mut t, plane, false) }
+@inline(never)
+fn clean_measured(mut t: T1Out, plane: u32) -> i32 { put_clean(mut t, plane, true) }
+
+/// Where a block's coefficients are and how to read them.
+@derive(Copy)
+pub struct BlockIn {
+    at: u64,
+    stride: u64,
+    w: u64,
+    h: u64,
+    orient: u32,
+    exact: bool,
+    step: f32,
+    /// What a unit of error in this subband weighs.
+    weight: f64,
+}
+
+/// Codes a block into `t.buf[1..]`.
+@overflow(wrap)
+pub fn encode_block(src: [i32], k: BlockIn, measure: bool, mut t: T1Out) {
+    t.w = k.w
+    t.h = k.h
+    t.passes = 0
+    t.numbps = 0
+    t.len = 0
+    if k.w == 0 || k.h == 0 { return }
+    let columns = ((k.h + 3) / 4) * k.w
+    for i in 0..std.num.min(columns, 1024) { t.signs[i & 1023] = 0 }
+    let all: u32 = 0
+    for y in 0..k.h {
+        let from = k.at + y * k.stride
+        let s = (y / 4) * k.w
+        let r = (y & 3).to_u32() * 3
+        let row = src[from..from + k.w]
+        all |= if k.exact { load_exact_row(row, mut t.mag[y * k.w..(y + 1) * k.w], mut t.signs[s..s + k.w], r) }
+            else { load_smooth_row(row, k.step, mut t.mag[y * k.w..(y + 1) * k.w], mut t.signs[s..s + k.w], r) }
+    }
+    t.numbps = if all == 0 { 0 } else { 32 - all.leading_zeros().to_i32() - FRACTION.to_i32() }
+    if t.numbps <= 0 { return }
+    for i in 0..std.num.min((k.w + 2) * ((k.h + 3) / 4 + 2), 4096) { t.flags[i & 4095] = 0 }
+    t.zc = k.orient << 9
+    reset_contexts(mut t.cx)
+    t.mq = mq_out()
+    t.buf[0] = 0
+    let plane = t.numbps.to_u32() - 1
+    let kind: u32 = 2
+    let n: u64 = 0
+    let total: f64 = 0.0
+    gather_bits(mut t, plane)
+    while true {
+        if measure {
+            let sum = if kind == 0 { near_measured(mut t, plane) } else if kind == 1 { refine_measured(mut t, plane) } else { clean_measured(mut t, plane) }
+            let e = k.weight * (1u64 << plane.to_u64()).to_f64()
+            total += e * (e * sum.to_f64() / 8192.0)
+            t.gains[n & 127] = total
+            t.rates[n & 127] = t.mq.pos + 2
+        } else if kind == 0 { near_plain(mut t, plane) } else if kind == 1 { refine_plain(mut t, plane) } else { clean_plain(mut t, plane) }
+        n += 1
+        kind += 1
+        if kind == 3 {
+            kind = 0
+            if plane == 0 { break }
+            plane -= 1
+            gather_bits(mut t, plane)
+        }
+    }
+    t.passes = n.to_u32()
+    let m = t.mq
+    let len = mq_finish(mut m, mut t.buf)
+    if measure {
+        t.rates[(n - 1) & 127] = len + 3
+        let most = len
+        for j in 0..n {
+            let i = n - 1 - j
+            most = std.num.min(most, t.rates[i & 127])
+            t.rates[i & 127] = most
+        }
+        for i in 0..n { let r = t.rates[i & 127]; if t.buf[r & 32767] == 0xff { t.rates[i & 127] = r - 1 } }
+        t.len = t.rates[(n - 1) & 127]
+        return
+    }
+    t.len = if t.buf[len & 32767] == 0xff { len - 1 } else { len }
+}

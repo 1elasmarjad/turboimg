@@ -28,6 +28,8 @@ pub const MODE_LA: u32 = 4
 pub const MODE_RGB: u32 = 5
 pub const MODE_RGBA: u32 = 6
 pub const MODE_CMYK: u32 = 7
+/// Only the encoder tells it from RGB.
+pub const MODE_YCC: u32 = 8
 
 /// How Pillow reads components of this number and colour space into a mode, or `KIND_NONE`.
 fn kind_for(s: Siz, space: u32, mode: u32) -> u32 {

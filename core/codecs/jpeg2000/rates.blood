@@ -1,0 +1,165 @@
+/// Choosing which passes go in which layer: OpenJPEG's search for the cut that meets a size or a quality.
+///
+/// The order of additions is OpenJPEG's as well, since the results decide where blocks are cut.
+namespace turboimg.j2k
+
+/// A trial: how many passes of a block are kept, and the error the layer removes there.
+@derive(Copy)
+struct Cut {
+    passes: u32,
+    gain: f64,
+}
+
+const TINY: f64 = 2.220446049250313e-16
+
+/// Keeps the passes that remove more error per byte than `limit`.
+@overflow(wrap)
+fn cut_block(rates: [u32], gains: [f64], had: u32, limit: f64) -> Cut {
+    let n = had
+    let rate: u32 = if n == 0 { 0 } else { rates[n - 1] }
+    let gain: f64 = if n == 0 { 0.0 } else { gains[n - 1] }
+    let base = gain
+    for i in had.to_u64()..rates.len() {
+        let dr = rates[i] - rate
+        let dd = gains[i] - gain
+        let take = if dr == 0 { dd != 0.0 } else { limit - dd / dr.to_f64() < TINY }
+        if take { n = i.to_u32() + 1; rate = rates[i]; gain = gains[i] }
+    }
+    Cut { passes: n, gain: if n == had { 0.0 } else { gain - base } }
+}
+
+fn cut_all(c: CodedTile, had: [u32], limit: f64, mut out: [Cut]) needs { std.tasks.Tasks } {
+    let each: u64 = 512
+    std.tasks.par_for_chunks_mut(mut out, each) { g, mut part =>
+        for j in 0..part.len() {
+            let i = g * each + j
+            let k = c.codes[i]
+            let s = c.groups[k.group]
+            let a = k.first.to_u64()
+            let b = a + k.passes.to_u64()
+            part[j] = cut_block(s.rates[a..b], s.gains[a..b], had[i], limit)
+        }
+    }
+}
+
+/// The bytes a layer's packets take together.
+fn layer_size(t: Tile, c: CodedTile, layer: u32, from: [u32], to: [u32], mut h: Heads, mut scrap: Vec<u8>) -> u64 {
+    let total: u64 = 0
+    for comp in 0..t.n {
+        let k = t.comps[comp]
+        for r in 0..k.numres.to_u64() {
+            let s = t.res[k.res + r]
+            for p in 0..s.pw * s.ph {
+                scrap.clear()
+                total += put_head(t, c, s, p, layer, from, to, mut h, mut scrap)
+                total += scrap.len()
+            }
+        }
+    }
+    total
+}
+
+fn copy_heads(a: Heads, mut b: Heads) {
+    let _ = std.slice.copy_from(mut b.nodes, a.nodes.view_of())
+    let _ = std.slice.copy_from(mut b.lenbits, a.lenbits.view_of())
+}
+
+/// The least and greatest error per byte of any pass, and all the error there is to remove.
+fn slope_range(c: CodedTile) -> (f64, f64, f64) {
+    let lo: f64 = 1.7976931348623157e308
+    let hi: f64 = 0.0
+    let all: f64 = 0.0
+    for i in 0..c.codes.len() {
+        let k = c.codes[i]
+        if k.passes == 0 { continue }
+        let s = c.groups[k.group]
+        let rate: u32 = 0
+        let gain: f64 = 0.0
+        for j in k.first..k.first + k.passes {
+            let dr = s.rates[j].to_i32() - rate.to_i32()
+            let dd = s.gains[j] - gain
+            rate = s.rates[j]
+            gain = s.gains[j]
+            if dr == 0 { continue }
+            let slope = dd / dr.to_f64()
+            if slope < lo { lo = slope }
+            if slope > hi { hi = slope }
+        }
+        all += gain
+    }
+    (lo, hi, all)
+}
+
+/// Passes taken from each block up to and with each layer: `layers` lists, one after the other.
+///
+/// `sizes` are the most bytes the layers may reach (0 is no limit), or their quality in dB, for which
+/// `powers` holds 10^(dB / 10). `room` is what the tile may take at all.
+pub fn choose_cuts(p: EncodePlan, t: Tile, c: CodedTile, sizes: [f32; 100], powers: [f64], room: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let n = c.codes.len()
+    let layers = p.tcp.layers.to_u64()
+    let cuts: Vec<u32> = Vec.with_capacity(n * layers)
+    if p.aim == AIM_ALL {
+        for _ in 0..layers { for i in 0..n { cuts.push(c.codes[i].passes) } }
+        return cuts
+    }
+    let (least, greatest, all) = slope_range(c)
+    let worst: f64 = 0.0
+    for i in 0..t.n {
+        let k = t.comps[i]
+        let top = (1u64 << p.siz.comps[i].prec.to_u64()).to_f64() - 1.0
+        worst += top * top * ((k.x1 - k.x0) * (k.y1 - k.y0)).to_f64()
+    }
+    let had: Vec<u32> = Vec.filled(n, 0u32)
+    let now: Vec<u32> = Vec.filled(n, 0u32)
+    let trial: Vec<Cut> = Vec.filled(n, Cut { passes: 0, gain: 0.0 })
+    let heads = first_heads(t, c.codes.view_of())
+    let scratch = first_heads(t, c.codes.view_of())
+    let scrap: Vec<u8> = []
+    let used: u64 = 0
+    let reached: f64 = 0.0
+    for l in 0..layers {
+        let limit: f64 = -1.0
+        if sizes[l] > 0.0 {
+            let lo = least
+            let hi = greatest
+            let most = if p.aim == AIM_RATE { std.num.min(std.f64.ceil(sizes[l].to_f64()).to_u64(), room) } else { room }
+            let goal = if p.aim == AIM_DECIBELS && l < powers.len() { all - worst / powers[l] } else { 0.0 }
+            let good: f64 = 0.0
+            let at: f64 = 0.0
+            let fits = false
+            for i in 0..128 {
+                let next = (lo + hi) / 2.0
+                if std.f64.abs(next - at) <= 0.5e-5 * at { break }
+                at = next
+                cut_all(c, had, at, mut trial)
+                let same = true
+                let gain: f64 = 0.0
+                for j in 0..n {
+                    if now[j] != trial[j].passes { same = false; now[j] = trial[j].passes }
+                    gain += trial[j].gain
+                }
+                if p.aim == AIM_DECIBELS {
+                    if (if l == 0 { gain } else { reached + gain }) < goal { hi = at; good = at } else { lo = at }
+                    continue
+                }
+                if !same || i == 0 {
+                    copy_heads(heads, mut scratch)
+                    let size = used + layer_size(t, c, l.to_u32(), had, now, mut scratch, mut scrap)
+                    fits = size <= most && (p.most == 0 || size <= p.most)
+                }
+                if fits { hi = at; good = at } else { lo = at }
+            }
+            limit = if good == 0.0 { at } else { good }
+        }
+        if limit < 0.0 { for j in 0..n { now[j] = c.codes[j].passes } }
+        else {
+            cut_all(c, had, limit, mut trial)
+            let gain: f64 = 0.0
+            for j in 0..n { now[j] = trial[j].passes; gain += trial[j].gain }
+            reached = if l == 0 { gain } else { reached + gain }
+        }
+        if p.aim == AIM_RATE && l + 1 < layers { used += layer_size(t, c, l.to_u32(), had, now, mut heads, mut scrap) }
+        for j in 0..n { had[j] = now[j]; cuts.push(now[j]) }
+    }
+    cuts
+}

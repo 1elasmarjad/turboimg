@@ -14,3 +14,36 @@ pub fn ti_jpeg2k_decode(src: [u8], boxed: i32, mode: u32, reduce: u32, layers: u
     }
     provide { std.tasks.PoolTasks } { if turboimg.j2k.decode_file(src, q, mut im) { turboimg.OK } else { turboimg.MALFORMED } }
 }
+
+/// Writes an image as a JPEG 2000 file to `out` and its length to `len[0]`; TOO_SMALL when `out` can't hold it.
+///
+/// `opts` lists the save options: offset, tile offset and tile size (across, down), 1 for layers in dB,
+/// resolutions, block size, precinct size, 1 for the irreversible transform, progression, film mode, colour
+/// transform, 1 for signed samples, 1 for PLT markers. `layers` holds the quality layers and `powers`
+/// 10^(layer / 10) for those in dB.
+@export("ti_jpeg2k_encode")
+pub fn ti_jpeg2k_encode(im: [u8], w: u64, h: u64, stride: u64, mode: u32, boxed: i32, opts: [i64], layers: [f32], powers: [f64], comment: [u8], mut out: [u8], mut len: [u64]) -> i32 {
+    if w == 0 || h == 0 || w > 0x7fff_ffff || h > 0x7fff_ffff || opts.len() != 18 || len.len() == 0 { return turboimg.BAD_ARG }
+    if mode > turboimg.j2k.MODE_YCC || mode == turboimg.j2k.MODE_P || mode == turboimg.j2k.MODE_PA { return turboimg.BAD_MODE }
+    let px: u64 = if mode == turboimg.j2k.MODE_L { 1 } else if mode == turboimg.j2k.MODE_I16 { 2 } else { 4 }
+    if stride < w * px || im.len() < stride * h || powers.len() < layers.len() || comment.len() >= 65532 { return turboimg.BAD_ARG }
+    for i in 0..18 { if opts[i] < -0x8000_0000 || opts[i] > 0x7fff_ffff { return turboimg.BAD_ARG } }
+    for i in 0..6 { if opts[i] < 0 { return turboimg.BAD_ARG } }
+    if opts[13] < 0 || opts[13] > 4 || opts[14] < 0 || opts[14] > 3 || opts[15] < 0 || opts[15] > 255 { return turboimg.BAD_ARG }
+    let q = turboimg.j2k.SaveOptions {
+        boxed: boxed != 0, mode: mode, w: w, h: h, stride: stride, offx: opts[0], offy: opts[1], tx: opts[2], ty: opts[3], tw: opts[4], th: opts[5],
+        decibels: opts[6] != 0, numres: opts[7], blockw: opts[8], blockh: opts[9], precw: opts[10], prech: opts[11], smooth: opts[12] != 0,
+        prg: opts[13].to_u32(), cinema: opts[14], mct: opts[15].to_u32(), sgnd: opts[16] != 0, plt: opts[17] != 0,
+    }
+    provide { std.tasks.PoolTasks } {
+        match turboimg.j2k.encode_file(im, q, layers, powers, comment) {
+            .Some(file) => {
+                len[0] = file.len()
+                if file.len() > out.len() { return turboimg.TOO_SMALL }
+                let _ = std.slice.copy_from(mut out[0..file.len()], file.view_of())
+                turboimg.OK
+            }
+            .None => turboimg.MALFORMED,
+        }
+    }
+}

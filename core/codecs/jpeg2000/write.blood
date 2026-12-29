@@ -1,0 +1,150 @@
+/// The markers of a codestream and the boxes of a JP2 file around it.
+namespace turboimg.j2k
+
+fn put_be(mut out: Vec<u8>, v: u32, bytes: u32) {
+    let k = bytes
+    while k > 0 {
+        k -= 1
+        out.push(((v >> (8 * k)) & 0xff).to_u8())
+    }
+}
+
+pub fn set_be32(mut out: Vec<u8>, at: u64, v: u32) {
+    for k in 0..4u64 { out[at + k] = ((v >> (24 - 8 * k).to_u32()) & 0xff).to_u8() }
+}
+
+/// Writes the boxes before the codestream. The length of the last one is filled in at the end; returns its place.
+pub fn put_boxes(p: EncodePlan, mode: u32, mut out: Vec<u8>) -> u64 {
+    let s = p.siz
+    for v in [12u32, 0x6a50_2020, 0x0d0a_870a, 20, 0x6674_7970, 0x6a70_3220, 0, 0x6a70_3220] { put_be(mut out, v, 4) }
+    let alpha = mode == MODE_LA || mode == MODE_RGBA
+    let cdef: u32 = if alpha { 10 + 6 * s.n.to_u32() } else { 0 }
+    put_be(mut out, 8 + 22 + 15 + cdef, 4)
+    put_be(mut out, 0x6a70_3268, 4)
+    put_be(mut out, 22, 4)
+    put_be(mut out, 0x6968_6472, 4)
+    put_be(mut out, s.y1 - s.y0, 4)
+    put_be(mut out, s.x1 - s.x0, 4)
+    put_be(mut out, s.n.to_u32(), 2)
+    put_be(mut out, (s.comps[0].prec - 1) | if s.comps[0].sgnd { 0x80 } else { 0 }, 1)
+    put_be(mut out, 0x07_0000, 3)
+    put_be(mut out, 15, 4)
+    put_be(mut out, 0x636f_6c72, 4)
+    put_be(mut out, 0x01_0000, 3)
+    let space: u32 = if s.n <= 2 { 17 } else if mode == MODE_YCC { 18 } else if mode == MODE_CMYK { 12 } else { 16 }
+    put_be(mut out, space, 4)
+    if alpha {
+        put_be(mut out, cdef, 4)
+        put_be(mut out, 0x6364_6566, 4)
+        put_be(mut out, s.n.to_u32(), 2)
+        for i in 0..s.n.to_u32() {
+            let last = i + 1 == s.n.to_u32()
+            put_be(mut out, i, 2)
+            put_be(mut out, if last { 1 } else { 0 }, 2)
+            put_be(mut out, if last { 0 } else { i + 1 }, 2)
+        }
+    }
+    let at = out.len()
+    put_be(mut out, 0, 4)
+    put_be(mut out, 0x6a70_3263, 4)
+    at
+}
+
+/// Writes the main header. Returns where the TLM entries go, or 0 without a TLM marker.
+pub fn put_main_header(p: EncodePlan, comment: [u8], mut out: Vec<u8>) -> u64 {
+    let s = p.siz
+    let c = p.tcp.comps[0]
+    put_be(mut out, 0xff4f_ff51, 4)
+    put_be(mut out, 38 + 3 * s.n.to_u32(), 2)
+    put_be(mut out, 0, 2)
+    for v in [s.x1, s.y1, s.x0, s.y0, s.tdx, s.tdy, s.tx0, s.ty0] { put_be(mut out, v, 4) }
+    put_be(mut out, s.n.to_u32(), 2)
+    for i in 0..s.n {
+        put_be(mut out, (s.comps[i].prec - 1) | if s.comps[i].sgnd { 0x80 } else { 0 }, 1)
+        put_be(mut out, 0x0101, 2)
+    }
+    put_be(mut out, 0xff52, 2)
+    put_be(mut out, 12 + if (c.csty & CSTY_PRT) != 0 { c.numres } else { 0 }, 2)
+    put_be(mut out, p.tcp.csty, 1)
+    put_be(mut out, p.tcp.prg, 1)
+    put_be(mut out, p.tcp.layers, 2)
+    put_be(mut out, p.tcp.mct, 1)
+    put_be(mut out, c.numres - 1, 1)
+    put_be(mut out, c.cblkw - 2, 1)
+    put_be(mut out, c.cblkh - 2, 1)
+    put_be(mut out, if c.exact { 1 } else { 0 }, 2)
+    if (c.csty & CSTY_PRT) != 0 { for r in 0..c.numres { put_be(mut out, c.prcw[r] | (c.prch[r] << 4), 1) } }
+    let bands = 3 * c.numres - 2
+    put_be(mut out, 0xff5c, 2)
+    put_be(mut out, 3 + if c.exact { bands } else { 2 * bands }, 2)
+    put_be(mut out, c.qntsty | (c.guard << 5), 1)
+    for b in 0..bands {
+        if c.exact { put_be(mut out, c.expn[b].to_u32() << 3, 1) } else { put_be(mut out, (c.expn[b].to_u32() << 11) | c.mant[b].to_u32(), 2) }
+    }
+    let tlm: u64 = 0
+    if p.film {
+        put_be(mut out, 0xff55, 2)
+        put_be(mut out, 4 + 5 * p.parts, 2)
+        put_be(mut out, 0x0050, 2)
+        tlm = out.len()
+        for _ in 0..5 * p.parts { out.push(0) }
+    }
+    put_be(mut out, 0xff64, 2)
+    put_be(mut out, 4 + comment.len().to_u32(), 2)
+    put_be(mut out, 1, 2)
+    out.push_bytes(comment)
+    tlm
+}
+
+/// Starts a tile part: SOT, and POC where the tile has one. Its length is filled in later.
+pub fn put_tile_part(p: EncodePlan, tile: u32, part: u32, mut out: Vec<u8>) {
+    put_be(mut out, 0xff90_000a, 4)
+    put_be(mut out, tile, 2)
+    put_be(mut out, 0, 4)
+    put_be(mut out, part, 1)
+    put_be(mut out, p.parts, 1)
+    if part == 0 && p.tcp.has_poc {
+        put_be(mut out, 0xff5f, 2)
+        put_be(mut out, 2 + 7 * (p.tcp.numpocs.to_u32() + 1), 2)
+        for i in 0..p.tcp.numpocs + 1 {
+            let k = p.tcp.pocs[i]
+            put_be(mut out, k.resno0, 1)
+            put_be(mut out, k.compno0, 1)
+            put_be(mut out, k.layno1, 2)
+            put_be(mut out, k.resno1, 1)
+            put_be(mut out, k.compno1, 1)
+            put_be(mut out, k.prg, 1)
+        }
+    }
+}
+
+/// Writes the lengths of a tile part's packets. False when they need more than 256 markers.
+pub fn put_plt(sizes: [u32], mut out: Vec<u8>) -> bool {
+    let index: u32 = 0
+    let at = out.len() + 2
+    put_be(mut out, 0xff58_0000, 4)
+    put_be(mut out, 0, 1)
+    for i in 0..sizes.len() {
+        let v = sizes[i]
+        let groups: u32 = 1
+        while groups < 5 && (v >> (7 * groups)) != 0 { groups += 1 }
+        if (out.len() - at).to_u32() + groups > 65535 {
+            if index == 255 { return false }
+            index += 1
+            let len = (out.len() - at).to_u32()
+            out[at] = (len >> 8).to_u8()
+            out[at + 1] = (len & 0xff).to_u8()
+            at = out.len() + 2
+            put_be(mut out, 0xff58_0000, 4)
+            put_be(mut out, index, 1)
+        }
+        while groups > 0 {
+            groups -= 1
+            out.push((((v >> (7 * groups)) & 0x7f) | if groups > 0 { 0x80 } else { 0 }).to_u8())
+        }
+    }
+    let len = (out.len() - at).to_u32()
+    out[at] = (len >> 8).to_u8()
+    out[at + 1] = (len & 0xff).to_u8()
+    true
+}

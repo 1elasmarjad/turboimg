@@ -1,0 +1,83 @@
+/// The MQ arithmetic coder, writing side.
+namespace turboimg.j2k
+
+pub const CODE_ROOM: u64 = 32768
+
+/// `pos` is the byte written last. A block's code starts at 1, so that a carry never leaves the buffer.
+@derive(Copy)
+pub struct MqOut {
+    c: u32,
+    a: u32,
+    ct: u32,
+    pos: u32,
+}
+
+pub fn mq_out() -> MqOut { MqOut { c: 0, a: 0x8000, ct: 12, pos: 0 } }
+
+/// Takes a byte out of the code register, passing a carry on to the byte before.
+@inline(always)
+@overflow(wrap)
+fn mq_byte_out(mut m: MqOut, mut buf: [u8; 32768]) {
+    let last = buf[m.pos & 32767]
+    if last != 0xff && (m.c & 0x800_0000) != 0 {
+        last += 1
+        buf[m.pos & 32767] = last
+        m.c &= 0x7ff_ffff
+    }
+    m.pos += 1
+    if last == 0xff {
+        buf[m.pos & 32767] = (m.c >> 20).to_u8()
+        m.c &= 0xf_ffff
+        m.ct = 7
+    } else {
+        buf[m.pos & 32767] = (m.c >> 19).to_u8()
+        m.c &= 0x7_ffff
+        m.ct = 8
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn mq_renorm(mut m: MqOut, mut buf: [u8; 32768]) {
+    let n = m.a.leading_zeros() - 16
+    m.a <<= n
+    while n >= m.ct {
+        m.c <<= m.ct
+        n -= m.ct
+        mq_byte_out(mut m, mut buf)
+    }
+    m.c <<= n
+    m.ct -= n
+}
+
+/// Codes the bit `d` in context `i`.
+@inline(always)
+@overflow(wrap)
+pub fn mq_put(mut m: MqOut, mut buf: [u8; 32768], mut cx: [u32; 32], i: u32, d: u32) {
+    let s = cx[i & 31]
+    let q = s >> 16
+    let a = m.a - q
+    if d == (s & 1) {
+        if (a & 0x8000) != 0 { m.a = a; m.c += q; return }
+        if a < q { m.a = q } else { m.a = a; m.c += q }
+        cx[i & 31] = MQ_STATES[(s >> 1) & 127]
+    } else {
+        if a < q { m.a = a; m.c += q } else { m.a = q }
+        cx[i & 31] = MQ_STATES[(s >> 8) & 127]
+    }
+    mq_renorm(mut m, mut buf)
+}
+
+/// Ends the code word. Returns its length.
+@overflow(wrap)
+pub fn mq_finish(mut m: MqOut, mut buf: [u8; 32768]) -> u32 {
+    let top = m.c + m.a
+    m.c |= 0xffff
+    if m.c >= top { m.c -= 0x8000 }
+    m.c <<= m.ct
+    mq_byte_out(mut m, mut buf)
+    m.c <<= m.ct
+    mq_byte_out(mut m, mut buf)
+    if buf[m.pos & 32767] != 0xff { m.pos += 1 }
+    m.pos - 1
+}
