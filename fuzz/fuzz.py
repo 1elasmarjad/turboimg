@@ -110,7 +110,7 @@ def main():
     ap.add_argument("--seconds", type=float, default=40)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--formats", default="jpg,jpeg,png,gif,webp,bmp,tif,tiff,tga,pcx,ppm,sgi,ico,psd,fli,xbm,msp,im,dds")
+    ap.add_argument("--formats", default="jpg,jpeg,png,gif,webp,bmp,tif,tiff,tga,pcx,ppm,sgi,ico,psd,fli,xbm,msp,im,dds,jp2,j2k")
     ap.add_argument("--worker", type=int)
     ap.add_argument("--replay")
     o = ap.parse_args()
