@@ -35,15 +35,25 @@ pub struct Options {
     ydpi: i32,
     /// 0: a whole file, 1: only the tables, 2: everything but the tables.
     stream: i32,
+    /// What mozjpeg does for smaller files: weigh each value's bits against the error of a smaller one, and
+    /// try many ways to cut the file into scans.
+    trellis: bool,
+    search: bool,
 }
+
+/// Bits of the thirteenth number, which callers may leave out.
+pub const TRELLIS: i32 = 1
+pub const SEARCH: i32 = 2
 
 pub fn options(p: [i32]) -> Options {
     let g = [0i32; 12]
     if p.len() >= 12 { for i in 0..12u64 { g[i] = p[i] } }
+    let extra = if p.len() >= 13 { p[12] } else { 0 }
     Options {
-        space: g[0], sampling: g[1], quality: g[2], tables: g[3], optimize: g[4] != 0 || g[5] != 0, progressive: g[5] != 0,
+        space: g[0], sampling: g[1], quality: g[2], tables: g[3], optimize: g[4] != 0 || g[5] != 0 || extra & TRELLIS != 0, progressive: g[5] != 0,
         smooth: g[6], restart_blocks: g[7].to_u32().to_u64(), restart_rows: std.num.max(0, g[8]).to_u64(),
         xdpi: g[9], ydpi: g[10], stream: g[11],
+        trellis: extra & TRELLIS != 0, search: g[5] != 0 && extra & SEARCH != 0,
     }
 }
 
@@ -81,6 +91,8 @@ pub struct Frame {
     stated: [u32; 4],
     q: [[u16; 64]; 4],
     q_set: [bool; 4],
+    /// Let samples next to white go past it, where nobody sees them ring (mozjpeg's overshoot deringing).
+    dering: bool,
 }
 
 const LUMA: [u8; 64] = [
@@ -107,7 +119,7 @@ pub fn frame(w: u64, h: u64, stride: u64, o: Options, tables: [u16]) -> (i32, Fr
     let none = Plane { id: 0, h: 1, v: 1, tq: 0, th: 0, wb: 0, hb: 0 }
     let f = Frame {
         w, h, stride, space: o.space, smooth: o.smooth, n: 1, max_h: 1, max_v: 1, mcu_w: 0, mcu_h: 0, per: 0,
-        planes: [none; 4], stated: [0x11; 4], q: [[0; 64]; 4], q_set: [false; 4],
+        planes: [none; 4], stated: [0x11; 4], q: [[0; 64]; 4], q_set: [false; 4], dering: false,
     }
     if o.space < IN_GREY || o.space > IN_PAIR || o.sampling > 2 || o.tables < 0 || o.tables > 4 { return (turboimg.BAD_ARG, f) }
     if o.space == IN_RGB_KEEP && o.sampling > 0 { return (turboimg.BAD_ARG, f) }

@@ -1,0 +1,138 @@
+/// mozjpeg's search for the best way to cut a progressive file into scans (`jpeg_search_progression` and
+/// `select_scans`). Brightness and colour are settled apart, each in two steps: how many low bits to leave for
+/// later scans, then whether to split the rest in two, and where. Every candidate is really coded and weighed
+/// with its headers. mozjpeg stops a search when things stop getting better, so the order of the questions
+/// matters and is kept; what is asked at once is only a matter of speed.
+namespace turboimg.jpeg_encode
+
+const SPLITS: [u32; 5] = [2, 8, 5, 12, 18]
+
+/// One side of the search: brightness, or both colours together.
+struct Side {
+    first: u32,
+    last: u32,
+    /// The most bits it may leave for later.
+    most: u32,
+    /// 0: looking for the bits, 1: for the split, 2: done.
+    step: u32,
+    next: u32,
+    low: u32,
+    /// 0: no split, else one more than its place in `SPLITS`.
+    split: u32,
+    best: u64,
+    /// What the scans that add one bit cost, summed up to each level.
+    refine: u64,
+}
+
+fn side(first: u32, last: u32, most: u32) -> Side { Side { first, last, most, step: 0, next: 0, low: 0, split: 0, best: 0, refine: 0 } }
+
+fn add_split(mut plan: Vec<Scan>, c: u32, at: u32, low: u32) {
+    plan.push(Scan { comp: c, from: 1, to: at, high: 0, low })
+    plan.push(Scan { comp: c, from: at + 1, to: 63, high: 0, low })
+}
+
+fn add_refine(mut plan: Vec<Scan>, s: Side, low: u32) {
+    for c in s.first..s.last { plan.push(Scan { comp: c, from: 1, to: 63, high: low + 1, low }) }
+}
+
+fn add_main(mut plan: Vec<Scan>, s: Side, split: u32, low: u32) {
+    for c in s.first..s.last { if split == 0 { plan.push(Scan { comp: c, from: 1, to: 63, high: 0, low }) } else { add_split(mut plan, c, SPLITS[split - 1], low) } }
+}
+
+/// How many candidates a side wants weighed next: the first question of a step takes more than one answer.
+fn wanted_now(s: Side) -> u32 {
+    if s.step == 2 { return 0 }
+    if s.step == 0 { return if s.next == 0 { 2 } else { 1 } }
+    if s.next == 0 { 3 } else { 1 }
+}
+
+/// Adds the scans of candidate `k`.
+fn ask(mut plan: Vec<Scan>, s: Side, k: u32) {
+    if s.step == 0 {
+        if k > 0 { add_refine(mut plan, s, k - 1) }
+        add_main(mut plan, s, 2, k)
+    } else {
+        add_main(mut plan, s, k, s.low)
+    }
+}
+
+/// Takes the weights of candidate `s.next`.
+fn hear(mut s: Side, sizes: [u64]) {
+    let k = s.next
+    let all: u64 = 0
+    for v in sizes { all += v }
+    if s.step == 0 {
+        if k > 0 { for i in 0..(s.last - s.first).to_u64() { s.refine += sizes[i] } }
+        // The refining scans of this level are in `all` already.
+        let now: u64 = 0
+        if k > 0 { for i in 0..(s.last - s.first).to_u64() { now += sizes[i] } }
+        let cost = all - now + s.refine
+        if k == 0 || cost < s.best {
+            s.best = cost
+            s.low = k
+            s.next += 1
+            if s.next <= s.most { return }
+        }
+        s.step = 1
+        s.next = 0
+        return
+    }
+    if k == 0 || all < s.best {
+        s.best = all
+        s.split = k
+    }
+    s.next += 1
+    if (k == 2 && s.split == 0) || (k == 3 && s.split != 2) || (k == 4 && s.split != 4) || k == 5 { s.step = 2 }
+}
+
+/// The best script for these coefficients.
+fn search_scans(f: Frame, o: Options, cut: Cut, coefs: [u32], mut tokens: [u32], mut bits: [u64], mut bytes: [u8], mut need: Need)
+    -> (i32, Vec<Scan>) needs { std.tasks.Tasks, turboimg.asm.Kernels } {
+    let sides = [side(0, 1, 3), side(1, 3, 2)]
+    if f.n == 1 { sides[1].step = 2 }
+    let none: [u8] = []
+    while sides[0].step != 2 || sides[1].step != 2 {
+        let plan: Vec<Scan> = []
+        // Where each candidate's scans start: which side, and how many scans.
+        let asked: Vec<(u32, u64)> = []
+        for i in 0..2u32 {
+            for k in 0..wanted_now(sides[i]) {
+                let before = plan.len()
+                ask(mut plan, sides[i], sides[i].next + k)
+                asked.push((i, plan.len() - before))
+            }
+        }
+        let head = Vec.with_capacity<u8>(4096)
+        let (st, _) = code_scans(none, f, o, cut, coefs, plan.view_of(), mut head, mut tokens, mut bits, mut bytes, mut need)
+        if st != turboimg.OK { return (st, plan) }
+        let sizes = Vec.filled<u64>(plan.len(), 0u64)
+        for s in 0..plan.len() {
+            for p in 0..cut.strips + 1 { sizes[s] += bits[2 + (s * (cut.strips + 1) + p) * 2] }
+        }
+        let at: u64 = 0
+        let steps = [sides[0].step, sides[1].step]
+        for (i, n) in asked {
+            // An answer that ended a step makes the ones after it pointless.
+            if sides[i].step == steps[i] { hear(mut sides[i], sizes[at..at + n]) }
+            at += n
+        }
+    }
+    let plan: Vec<Scan> = [Scan { comp: ALL, from: 0, to: 0, high: 0, low: 0 }]
+    let (y, c) = (sides[0], sides[1])
+    let both = std.num.min(y.low, c.low)
+    add_main(mut plan, y, y.split, y.low)
+    let l = y.low
+    while l > both { l -= 1; add_refine(mut plan, y, l) }
+    if f.n > 1 {
+        add_main(mut plan, c, c.split, c.low)
+        l = c.low
+        while l > both { l -= 1; add_refine(mut plan, c, l) }
+    }
+    l = both
+    while l > 0 {
+        l -= 1
+        add_refine(mut plan, y, l)
+        if f.n > 1 { add_refine(mut plan, c, l) }
+    }
+    (turboimg.OK, plan)
+}

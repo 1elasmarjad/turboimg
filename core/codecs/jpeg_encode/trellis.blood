@@ -1,0 +1,209 @@
+/// Trellis quantisation, as mozjpeg does it: a value may be stored smaller than it is, or not at all, if that
+/// saves more bits than the added error is worth. For each block the cheapest of all the ways to do so is
+/// found, step by step along the zigzag, and for the averages the cheapest path along a row of blocks.
+///
+/// What a bit costs depends on the Huffman tables, and those on the values, so the tables come from a first
+/// round with plain rounding. Sums are single precision and in mozjpeg's order, so that ties fall as there.
+namespace turboimg.jpeg_encode
+
+/// Bits per symbol for one component: 16 for the averages, then 256 for the detail. 0: not in the table.
+@derive(Copy)
+pub struct Costs { bits: [u8; 272] }
+
+/// The bits mozjpeg's own arithmetic puts on an error: 2^14.75 and 2^16.5.
+const LAMBDA: f64 = 27554.493735033473
+const LAMBDA_FLOOR: f64 = 92681.90002368316
+const NEVER: f32 = 1e38
+/// Most values tried for an average.
+const TRIES: u32 = 9
+
+/// What a component's blocks are weighed with, in zigzag order.
+@derive(Copy)
+struct Scales {
+    /// Eight times the quantiser, as the transform's output is too.
+    q: [i32; 64],
+    /// How much an error counts: one over the quantiser squared.
+    w: [f32; 64],
+    order: [u32; 64],
+    bits: [i32; 256],
+}
+
+@overflow(wrap)
+fn scales(q: [u16; 64], c: Costs) -> Scales {
+    let s = Scales { q: [0; 64], w: [0.0; 64], order: [0; 64], bits: [0; 256] }
+    for i in 0..64u32 {
+        let z = zig(i)
+        let v = q[z].to_i32()
+        s.order[i] = z
+        s.q[i] = 8 * v
+        s.w[i] = (1.0f64 / (v * v).to_f64()).to_f32()
+    }
+    for i in 0..256u32 { s.bits[i] = c.bits[16 + i].to_i32() }
+    s
+}
+
+/// How much error a bit is worth in this block. Busy blocks hide more of it.
+@inline(always)
+@overflow(wrap)
+fn lambda_of(v: [i32; 64]) -> f32 {
+    let sum: i64 = 0
+    for i in 1..64u32 { sum += (v[i] * v[i]).to_i64() }
+    // Whole numbers up to 2^24 add up to the same in single precision, whatever the order.
+    let norm = sum.to_f32()
+    if sum >= 1 << 24 {
+        norm = 0.0
+        for i in 1..64u32 { norm += (v[i] * v[i]).to_f32() }
+    }
+    norm = (norm.to_f64() / 63.0f64).to_f32()
+    (LAMBDA / (LAMBDA_FLOOR + norm.to_f64())).to_f32()
+}
+
+/// Picks the detail of one block. `v` is the transform's output; the answer goes to `out` in natural order, with
+/// a bit per zigzag position that isn't zero.
+@overflow(wrap)
+fn choose(v: [i32; 64], s: Scales, lambda: f32, mut out: [i16; 64]) -> u64 {
+    // The error so far if everything were dropped, and what is worth a thought.
+    let size = [0i32; 64]
+    let error = [0f32; 64]
+    for i in 1..64u32 {
+        let x = v[s.order[i] & 63]
+        size[i] = if x < 0 { -x } else { x }
+    }
+    for i in 1..64u32 { error[i] = (size[i] * size[i]).to_f32() * lambda * s.w[i] }
+    let left: u64 = 0
+    for i in 1..64u32 { left |= (if size[i] * 2 >= s.q[i] { 1u64 } else { 0u64 }) << i.to_u64() }
+    if left == 0 { return 0 }
+    for i in 1..64u32 { error[i] += error[i - 1] }
+
+    // Values kept so far: position, cheapest way to get there, the value, and the kept one before it.
+    let at = [0u32; 65]
+    let cost = [0f32; 65]
+    let kept = [0i32; 65]
+    let from = [0u32; 65]
+    let n: u32 = 1
+    let long = s.bits[0xf0]
+    while left != 0 {
+        let i = left.trailing_zeros().to_u32() & 63
+        left &= left - 1
+        let x = size[i]
+        let q = s.q[i]
+        let whole = std.num.min((x + (q >> 1)) / q, 1023)
+        let tries = 32 - whole.to_u32().leading_zeros()
+        let off = [0f32; 16]
+        let value = [0i32; 16]
+        for k in 0..tries {
+            let c = if k + 1 < tries { (2i32 << k.to_i32()) - 1 } else { whole }
+            let d = c * q - x
+            value[k & 15] = c
+            off[k & 15] = (d * d).to_f32() * lambda * s.w[i]
+        }
+        let best = NEVER
+        let before = error[i - 1]
+        for j in 0..n {
+            let base = before - error[at[j & 63] & 63] + cost[j & 63]
+            // Bits only add to this.
+            if base >= best { continue }
+            let run = i - 1 - at[j & 63]
+            let more: i32 = 0
+            if run > 15 {
+                if long == 0 { continue }
+                more = (run >> 4).to_i32() * long
+                run &= 15
+            }
+            for k in 0..tries {
+                let code = s.bits[(run * 16 + k + 1) & 255]
+                if code == 0 { continue }
+                let all = (code + k.to_i32() + 1 + more).to_f32() + off[k & 15] + base
+                if all < best {
+                    best = all
+                    kept[n & 63] = value[k & 15]
+                    from[n & 63] = j
+                }
+            }
+        }
+        at[n & 63] = i
+        cost[n & 63] = best
+        n += 1
+    }
+
+    let stop = s.bits[0].to_f32()
+    let best = error[63] + stop
+    let last: u32 = 0
+    for j in 1..n {
+        let all = cost[j & 63] + error[63] - error[at[j & 63] & 63]
+        if at[j & 63] < 63 { all += stop }
+        if all < best { best = all; last = j }
+    }
+    let mask: u64 = 0
+    while last != 0 {
+        let i = at[last & 63] & 63
+        let z = s.order[i] & 63
+        out[z] = (if v[z] < 0 { -kept[last & 63] } else { kept[last & 63] }).to_i16()
+        mask |= 1u64 << i.to_u64()
+        last = from[last & 63]
+    }
+    mask
+}
+
+/// The averages of one row of blocks: `dc` holds the transform's output and gets the answer. `before` is the
+/// average the first one is compared with.
+@overflow(wrap)
+fn choose_averages(mut dc: [i32], lambda: [f32], quant: u16, c: Costs, before: i32, mut back: [u8]) {
+    let n = dc.len()
+    if n == 0 || lambda.len() < n || back.len() < n * TRIES.to_u64() { return }
+    let q = 8 * quant.to_i32()
+    let w = (1.0f64 / (quant.to_i32() * quant.to_i32()).to_f64()).to_f32()
+    let tries = std.num.min(TRIES, (2 + 60 / quant.to_u32()) | 1)
+    // Bits for a difference that takes so many bits itself.
+    let bits = [0f32; 16]
+    for i in 0..16u32 { bits[i] = (i + c.bits[i].to_u32()).to_f32() }
+    let value = [0i32; 16]
+    let cost = [0f32; 16]
+    let first = [0i32; 16]
+    let next = [0f32; 16]
+    for b in 0..n {
+        let raw = dc[b]
+        let l = lambda[b] * w
+        for k in 0..tries {
+            let v = tried(raw, q, tries, k)
+            let d = v * q - raw
+            let off = (d * d).to_f32() * l
+            first[k & 15] = v
+            let best = NEVER
+            let way: u32 = 0
+            if b == 0 {
+                best = bits[size_of(v - before)] + off
+            } else {
+                for j in 0..tries {
+                    let all = bits[size_of(v - value[j & 15])] + off + cost[j & 15]
+                    if j == 0 || all < best { best = all; way = j }
+                }
+            }
+            next[k & 15] = best
+            back[b * TRIES.to_u64() + k.to_u64()] = way.to_u8()
+        }
+        value = first
+        cost = next
+    }
+    let k: u32 = 0
+    for i in 1..tries { if cost[i & 15] < cost[k & 15] { k = i } }
+    let b = n
+    while b > 0 {
+        b -= 1
+        dc[b] = tried(dc[b], q, tries, k)
+        k = back[b * TRIES.to_u64() + k.to_u64()].to_u32()
+    }
+}
+
+/// The `k`th of the values tried for `raw`: those around it, counted away from zero.
+@inline(always)
+@overflow(wrap)
+fn tried(raw: i32, q: i32, tries: u32, k: u32) -> i32 {
+    let x = if raw < 0 { -raw } else { raw }
+    let v = std.num.clamp((x + (q >> 1)) / q - (tries / 2).to_i32() + k.to_i32(), -1023, 1023)
+    if raw < 0 { -v } else { v }
+}
+
+@inline(always)
+@overflow(wrap)
+fn size_of(d: i32) -> u32 { (32 - (if d < 0 { -d } else { d }).to_u32().leading_zeros()) & 15 }

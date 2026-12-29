@@ -8,6 +8,7 @@ sources at hand. The texts of their licences are in [`licenses/`](licenses).
 | `bindings/python/turboimg/*.py`, `core/ops/` | Pillow 13.0.0. The Python files are Pillow's own, edited where they met its C core | MIT-CMU |
 | `bindings/node/lib/` | sharp 0.35.6. The JavaScript is sharp's own, edited where it met its C++ addon | Apache 2.0 |
 | `core/codecs/jpeg*`, `core/asm/jpeg_*` | libjpeg-turbo and the Independent JPEG Group's library | IJG and modified BSD |
+| `core/codecs/jpeg_encode/{trellis,weigh,dering,search}.blood` | mozjpeg | IJG and modified BSD |
 | `core/codecs/webp/` | libwebp | BSD, with a patent grant |
 | `core/codecs/tiff/` | libtiff | libtiff |
 | `core/codecs/deflate/` (behaviour on damaged data) | zlib | zlib |
@@ -29,4 +30,5 @@ sharp gets its results from libvips, so `core/sharp/` repeats libvips' order of 
 libvips code is included or linked, but whoever wrote this part had read its source, and in places followed it
 closely. Whether that makes `core/sharp/` a derived work under the LGPL is a legal question that nobody has
 answered yet. Until someone does, don't assume that the MIT licence at the top of this repository settles it for
-that folder or for the Node package. The Python package never calls it, although the engine library contains it.
+that folder or for the Node package. `core/sharp/svg/` stands apart: it was written from the SVG and CSS specifications
+and by comparing pictures with the real sharp, and nobody opened librsvg's source for it. The Python package never calls it, although the engine library contains it.

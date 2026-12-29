@@ -315,10 +315,13 @@ pub fn Fonts.face_of(f: Fonts, i: u64) -> view Face from { f } { f.faces[f.open[
 pub fn Face.is_bold(f: Face) -> bool { f.weight >= 600 }
 pub fn Face.leans(f: Face) -> bool { f.italic }
 
-/// Between pictures: let go of loaded files if they add up to too much.
-pub fn Fonts.tidy(mut f: Fonts) {
-    if f.held > MOST_HELD || f.open.len() > 24 { f.drop_files() }
+/// Between texts: let go of loaded files if they add up to too much. Says if it did, since places in the list
+/// of open fonts mean nothing after that.
+pub fn Fonts.tidy(mut f: Fonts) -> bool {
     if f.lacking.len() > 100_000 { f.lacking = [] }
+    if f.held <= MOST_HELD && f.open.len() <= 24 { return false }
+    f.drop_files()
+    true
 }
 
 /// An open font that has character `c`, for when the one asked for doesn't.

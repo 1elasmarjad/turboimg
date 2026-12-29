@@ -92,7 +92,7 @@ fn store_block(blk: [i16], mask: u64, mut out: [u32], at: u64) -> u64 {
     o
 }
 
-/// The positions in block `at` with magnitudes of at least `1 << level`; none for levels over 2.
+/// The positions in block `at` with magnitudes of at least `1 << level`, for levels up to 2.
 @inline(always)
 @overflow(wrap)
 pub fn set_of(part: [u32], at: u64, level: u64) -> u64 {

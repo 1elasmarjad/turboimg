@@ -63,13 +63,27 @@ fn pass(d: [i32; 8], first: bool) -> [i32; 8] {
     ]
 }
 
-/// One block of samples at `src[at..]` to quantised values, with a bit per zigzag position that isn't zero.
+/// One block of samples at `src[at..]`, moved to be around zero.
 @overflow(wrap)
-pub fn fdct_block(src: [u8], at: u64, stride: u64, d: Divider, mut out: [i16]) -> u64 {
+pub fn block_of(src: [u8], at: u64, stride: u64) -> [i32; 64] {
     let v = [0i32; 64]
+    for y in 0..8u32 { for x in 0..8u32 { v[y * 8 + x] = src[at + y.to_u64() * stride + x.to_u64()].to_i32() - 128 } }
+    v
+}
+
+/// One block of samples at `src[at..]` to quantised values, with a bit per zigzag position that isn't zero.
+pub fn fdct_block(src: [u8], at: u64, stride: u64, d: Divider, mut out: [i16]) -> u64 {
+    let v = block_of(src, at, stride)
+    transform(mut v)
+    quantise(v, d, mut out)
+}
+
+/// The transform alone. What comes out is 8 times too large.
+@overflow(wrap)
+pub fn transform(mut v: [i32; 64]) {
     for y in 0..8u32 {
         let r = [0i32; 8]
-        for x in 0..8u32 { r[x] = src[at + y.to_u64() * stride + x.to_u64()].to_i32() - 128 }
+        for x in 0..8u32 { r[x] = v[y * 8 + x] }
         r = pass(r, true)
         for x in 0..8u32 { v[y * 8 + x] = r[x] }
     }
@@ -79,6 +93,10 @@ pub fn fdct_block(src: [u8], at: u64, stride: u64, d: Divider, mut out: [i16]) -
         r = pass(r, false)
         for y in 0..8u32 { v[y * 8 + x] = r[y] }
     }
+}
+
+@overflow(wrap)
+pub fn quantise(v: [i32; 64], d: Divider, mut out: [i16]) -> u64 {
     let mask: u64 = 0
     for k in 0..64u32 {
         let i = turboimg.jpeg.NATURAL[k].to_u32() & 63

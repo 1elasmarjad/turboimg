@@ -39,7 +39,7 @@ pub fn first_need(f: Frame, o: Options, extra: u64, width: u64, level: u32) -> N
     let tokens = strips * (blocks * (if o.progressive { 40 } else { 20 }) + pieces * 20 + 22_000)
     let bits = strips * (blocks * 8 + pieces * 30 + 6000)
     let n = Need { n: [0, 0, bits, bits * 8 + extra + HEADS] }
-    if o.progressive { n.n[0] = store }
+    if o.progressive || o.trellis { n.n[0] = store }
     if o.optimize { n.n[1] = tokens }
     n
 }
@@ -192,8 +192,17 @@ fn book_for(tokens: [u32], len: u64, strips: u64, scans: [Scan], scan: Scan, f: 
         used[t] = dc || ac
     }
     let s: u64 = 0
-    while s + 1 < scans.len() && (scans[s].comp != scan.comp || scans[s].from != scan.from || scans[s].low != scan.low) { s += 1 }
+    while s + 1 < scans.len() && (scans[s].comp != scan.comp || scans[s].from != scan.from || scans[s].to != scan.to || scans[s].high != scan.high || scans[s].low != scan.low) { s += 1 }
     bind(tokens, len, strips, s, used)
+}
+
+/// What `measured` works with: how the image is cut, and the regions of its coefficients.
+@derive(Copy)
+struct Cut {
+    rows: u64,
+    strips: u64,
+    pieces: u64,
+    kept: Store,
 }
 
 /// A file whose Huffman tables are made to measure, in one scan or many.
@@ -204,9 +213,6 @@ fn measured(src: [u8], f: Frame, o: Options, mut head: Vec<u8>, mut store: [u32]
     -> (i32, u64) needs { std.tasks.Tasks, turboimg.asm.Kernels } {
     let rows = strip_rows(f, o, std.tasks.Tasks.width(), 3)
     let strips = (f.mcu_h + rows - 1) / rows
-    let kept = Store { len: store.len() / strips, rows }
-    // Every strip's index is as long as a full one's, so that blocks are found by arithmetic alone.
-    if o.progressive && kept.len < store_head(f, rows) + 71 * f.per { return (turboimg.TOO_SMALL, 0) }
     // Scans over one component have a restart interval of their own.
     let pieces = pieces_in(rows * f.mcu_w, restart_every(o, f.mcu_w))
     if o.progressive {
@@ -215,34 +221,72 @@ fn measured(src: [u8], f: Frame, o: Options, mut head: Vec<u8>, mut store: [u32]
             pieces = std.num.max(pieces, pieces_in(rows * p.v.to_u64() * p.wb, restart_every(o, p.wb)))
         }
     }
-    let plan = if o.progressive { script(f, f.space == IN_RGB || f.space == IN_YCC) } else { Vec.filled<Scan>(1, Scan { comp: ALL, from: 0, to: 63, high: 0, low: 0 }) }
-    let scans = plan.view_of()
-    let n = scans.len()
-    let len = tokens.len() / strips
-    if len > 0xffff_ffff || len < n + 1 + tokens_at(pieces) + 65 * f.per { return (turboimg.TOO_SMALL, 0) }
-    if o.progressive {
-        std.tasks.par_for_chunks_mut(mut store[0..strips * kept.len], kept.len) { i, mut out =>
+    let cut = Cut { rows, strips, pieces, kept: Store { len: store.len() / strips, rows } }
+    let ycc = f.space == IN_RGB || f.space == IN_YCC
+    if o.progressive || o.trellis {
+        // Every strip's index is as long as a full one's, so that blocks are found by arithmetic alone.
+        let len = cut.kept.len
+        if len < store_head(f, rows) + 71 * f.per { return (turboimg.TOO_SMALL, 0) }
+        std.tasks.par_for_chunks_mut(mut store[0..strips * len], len) { i, mut out =>
             store_strip(src, f, i * rows, std.num.min((i + 1) * rows, f.mcu_h), mut out)
         }
-        for i in 0..strips { if store[i * kept.len] != 0 { return (turboimg.TOO_SMALL, 0) } }
+        for i in 0..strips { if store[i * len] != 0 { return (turboimg.TOO_SMALL, 0) } }
+        if o.trellis {
+            let (st, costs) = costs_of(f, o, cut, store, mut tokens)
+            if st != turboimg.OK { return (st, 0) }
+            std.tasks.par_for_chunks_mut(mut store[0..strips * len], len) { i, mut out =>
+                trellis_strip(src, f, costs, i * rows, std.num.min((i + 1) * rows, f.mcu_h), mut out)
+            }
+            for i in 0..strips { if store[i * len] != 0 { return (turboimg.TOO_SMALL, 0) } }
+        }
     }
-    let coefs: [u32] = store
+    let plan = if o.progressive { script(f, ycc) } else { Vec.filled<Scan>(1, Scan { comp: ALL, from: 0, to: 63, high: 0, low: 0 }) }
+    if o.search && (f.n == 1 || (f.n == 3 && ycc)) {
+        let (st, found) = search_scans(f, o, cut, store, mut tokens, mut bits, mut bytes, mut need)
+        if st != turboimg.OK { return (st, 0) }
+        plan = found
+    }
+    code_scans(src, f, o, cut, store, plan.view_of(), mut head, mut tokens, mut bits, mut bytes, mut need)
+}
+
+/// Writes the tokens of `scans`: each strip's region starts with where every scan's are, then says if there was
+/// room for all.
+fn write_tokens(src: [u8], f: Frame, o: Options, cut: Cut, coefs: [u32], scans: [Scan], mut tokens: [u32]) -> i32 needs { std.tasks.Tasks, turboimg.asm.Kernels } {
+    let n = scans.len()
+    let strips = cut.strips
+    let pieces = cut.pieces
+    let len = tokens.len() / strips
+    if len > 0xffff_ffff || len < n + 1 + tokens_at(pieces) + 65 * f.per { return turboimg.TOO_SMALL }
     std.tasks.par_for_chunks_mut(mut tokens[0..strips * len], len) { i, mut out =>
-        let r0 = i * rows
-        let r1 = std.num.min(r0 + rows, f.mcu_h)
+        let r0 = i * cut.rows
+        let r1 = std.num.min(r0 + cut.rows, f.mcu_h)
         let end = out.len()
         let at = n + 1
         out[n] = 0
         for s in 0..n {
             if at + tokens_at(pieces) > end { return }
             out[s] = at.to_u32()
-            at += if o.progressive { scan_strip(coefs, f, kept, o, scans[s], r0, r1, pieces, mut out[at..end]) }
+            at += if o.progressive { scan_strip(coefs, f, cut.kept, o, scans[s], r0, r1, pieces, mut out[at..end]) }
+                else if o.trellis { stored_strip(coefs, f, cut.kept, r0, r1, restart_every(o, f.mcu_w), pieces, mut out[at..end]) }
                 else { token_strip(src, f, r0, r1, restart_every(o, f.mcu_w), pieces, mut out[at..end]) }
             if at > end { return }
         }
         out[n] = 1
     }
-    for i in 0..strips { if tokens[i * len + n] == 0 { return (turboimg.TOO_SMALL, 0) } }
+    for i in 0..strips { if tokens[i * len + n] == 0 { return turboimg.TOO_SMALL } }
+    turboimg.OK
+}
+
+/// Codes `scans` and lists the parts of the file: for each scan its headers, which are added to `head`, and a
+/// part from every strip.
+fn code_scans(src: [u8], f: Frame, o: Options, cut: Cut, coefs: [u32], scans: [Scan], mut head: Vec<u8>, mut tokens: [u32], mut bits: [u64], mut bytes: [u8], mut need: Need)
+    -> (i32, u64) needs { std.tasks.Tasks, turboimg.asm.Kernels } {
+    let strips = cut.strips
+    let pieces = cut.pieces
+    let n = scans.len()
+    let len = tokens.len() / strips
+    let st = write_tokens(src, f, o, cut, coefs, scans, mut tokens)
+    if st != turboimg.OK { return (st, 0) }
     let done: [u32] = tokens
     let books = if alone(f, o) {
         let made = Vec.with_capacity<Book>(n)

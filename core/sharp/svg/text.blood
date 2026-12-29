@@ -121,7 +121,7 @@ pub fn text_words(doc: Doc, node: u32, s: Style, sheets: [Sheet], mut p: Painter
     let out: Vec<Words> = []
     if g.letters.len() == 0 { return out }
     fonts.look()
-    fonts.tidy()
+    if fonts.tidy() { p.chosen = [] }
     let (x, y) = (0.0f64, 0.0f64)
     let at: u64 = 0
     while at < g.letters.len() {

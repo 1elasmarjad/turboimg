@@ -16,13 +16,22 @@ Build it with `tools/dev.sh node-build` on Linux or `tools\windows\build_node.ps
 |---|---|---|
 | JPEG, PNG, WebP, GIF, TIFF, raw pixels, `.v` | yes | yes |
 | Deep Zoom, Zoomify, Google, IIIF (`tile()`) | | yes |
-| AVIF, HEIF, SVG, PDF, JPEG 2000, JPEG XL, `text` input | no | no |
+| SVG, SVGZ | yes | |
+| AVIF, HEIF, PDF, JPEG 2000, JPEG XL, `text` input | no | no |
 
 A format that is missing fails with sharp's usual error, such as "Input file contains unsupported image format".
 
+SVG covers shapes, strokes and dashes, gradients, patterns, clip paths, masks, markers, `use`, `switch`, style sheets, nested
+images, and text with the fonts of the system (TrueType and OpenType, kerning, Arabic joining, text from right to left).
+`density`, `stylesheet` and the size limits work as in sharp. Not covered: `feImage` and the lighting filters, which let the
+picture through unchanged, `textPath`, vertical text, the reordering Indic scripts need, colour emoji and `highBitdepth`.
+Variable fonts are used at their default weight. A drawing never loads files or addresses, and one that would take
+unreasonable work or memory fails with "SVG is too complex to render".
+
 ## Results
 
-Pixels are those of sharp, most of them exactly. JPEG files are the same byte for byte. A result never depends on the
+Pixels are those of sharp, most of them exactly. JPEG files are the same byte for byte, with the
+`mozjpeg` options too. A result never depends on the
 number of threads or on the system. `tests/sharp_oracle.mjs`, `sharp_jpegs.mjs`, `sharp_tiles.mjs` and `sharp_gains.mjs` compare
 the two. What differs:
 
@@ -39,9 +48,6 @@ the two. What differs:
 
 | Option | Here |
 |---|---|
-| `jpeg({ mozjpeg })`, `trellisQuantisation` | The tables, progressive scans and optimised codes, but no trellis: files are 10% to 19% larger, with slightly less loss |
-| `jpeg({ optimiseScans })` | One good set of scans instead of a search: up to 3% larger, more for tiny files |
-| `jpeg({ overshootDeringing })` | No effect |
 | `webp({ minSize })` | No effect: animations never have key frames that could be saved |
 | `sharp.cache()` | Results are never kept. `memory` limits the buffers that finished jobs leave for the next ones, 50 MB unless set |
 | `sharp.simd()` | Only reads back. The engine picks the loops that suit the processor |

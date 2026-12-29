@@ -17,9 +17,18 @@ pub struct JpegHow {
     pub progressive: bool,
     pub half_chroma: bool,
     pub optimise: bool,
+    /// mozjpeg's ways to a smaller file, off unless asked for.
+    pub trellis: bool,
+    pub dering: bool,
+    pub search: bool,
     pub table: u64,
     /// Zeros, or the true size of a picture that comes filled out to whole blocks and as YCbCr.
     pub size: (u64, u64),
+}
+
+/// What a file gets when nothing else is asked for.
+pub fn jpeg_plain(quality: u64) -> JpegHow {
+    JpegHow { quality, progressive: false, half_chroma: quality < 90, optimise: false, trellis: false, dering: false, search: false, table: 0, size: (0, 0) }
 }
 
 pub fn segment(mut out: Vec<u8>, code: u8, lead: [u8], body: [u8]) {
@@ -97,10 +106,12 @@ pub fn jpeg_file(src: [u8], w: u64, h: u64, stride: u64, space: i32, how: JpegHo
     let o = turboimg.jpeg_encode.options([
         space, if colour && how.half_chroma { 2 } else { 0 }, -1, if colour { 2 } else { 1 }, if how.optimise { 1 } else { 0 },
         if how.progressive { 1 } else { 0 }, 0, 0, 0, 0, 0, 0,
+        (if how.trellis { turboimg.jpeg_encode.TRELLIS } else { 0 }) | (if how.search { turboimg.jpeg_encode.SEARCH } else { 0 }),
     ])
     let (ok, f) = turboimg.jpeg_encode.frame(w, h, stride, o, tables.view_of())
     if ok != turboimg.OK { fail Fault { msg: "VipsJpeg: Maximum supported image dimension is 65500 pixels" } }
     for i in 0..f.n { f.planes[i].id = i + 1 }
+    f.dering = how.dering
 
     let out: Vec<u8> = [255, 0xd8]
     if f.n == 4 { segment(mut out, 0xee, [], b"Adobe\0\x64\0\0\0\0\0") }
@@ -196,7 +207,10 @@ pub fn save_jpeg(move im: Img, o: Opts, keep: Keep, mut room: Room) -> Vec<u8> n
         quality: o.int("jpegQuality", 80).to_u64(),
         progressive: o.on("jpegProgressive", false),
         half_chroma: o.text("jpegChromaSubsampling", "4:2:0") != "4:4:4",
-        optimise: o.on("jpegOptimiseCoding", true) || o.on("jpegTrellisQuantisation", false),
+        optimise: o.on("jpegOptimiseCoding", true),
+        trellis: o.on("jpegTrellisQuantisation", false),
+        dering: o.on("jpegOvershootDeringing", false),
+        search: o.on("jpegOptimiseScans", false),
         table: o.int("jpegQuantisationTable", 0).to_u64(),
         size: (0, 0),
     }
