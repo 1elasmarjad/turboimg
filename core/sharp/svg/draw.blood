@@ -51,7 +51,7 @@ pub fn Painter.inner(p: Painter) -> Painter {
 /// A drawing of `pixels` may hold a few layers of that size, however large it is.
 pub fn Painter.for_size(mut p: Painter, pixels: u64) {
     p.fuel = fuel_for(pixels)
-    p.room = 300_000_000 + pixels * 4
+    p.room = 300_000_000 + pixels * 3
 }
 
 /// Make sure of the memory for `n` pictures as large as `z`. With too many at once the drawing is given up.
