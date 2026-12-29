@@ -74,11 +74,14 @@ static void drop_array(PyObject *capsule) {
 
 /* arrow_schema(format, name, metadata, four): with `four`, a list of four such values for each pixel. */
 static PyObject *arrow_schema(PyObject *self, PyObject *args) {
-    const char *format, *name, *metadata;
-    Py_ssize_t size;
+    const char *format, *name;
+    PyObject *about;
     int four;
     (void)self;
-    if (!PyArg_ParseTuple(args, "yyy#p", &format, &name, &metadata, &size, &four)) return NULL;
+    if (!PyArg_ParseTuple(args, "yyOp", &format, &name, &about, &four)) return NULL;
+    const char *metadata = PyBytes_AsString(about); /* "y#" means something else before Python 3.13 */
+    if (!metadata) return NULL;
+    Py_ssize_t size = PyBytes_Size(about);
     ArrowSchema *s = calloc(1, sizeof *s);
     if (!s) return PyErr_NoMemory();
     int ok = four ? fill_schema(s, "+w:4", "", NULL, 0) : fill_schema(s, format, name, metadata, size);

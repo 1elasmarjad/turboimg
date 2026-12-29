@@ -41,6 +41,7 @@ API void *PyType_GetSlot(PyObject *, int);
 API PyObject *PyCFunction_NewEx(PyMethodDef *, PyObject *, PyObject *);
 API PyObject *PyBytes_FromStringAndSize(const char *, Py_ssize_t);
 API char *PyBytes_AsString(PyObject *);
+API Py_ssize_t PyBytes_Size(PyObject *);
 API char *PyByteArray_AsString(PyObject *);
 API int PyArg_ParseTuple(PyObject *, const char *, ...);
 API unsigned long long PyLong_AsUnsignedLongLongMask(PyObject *);
