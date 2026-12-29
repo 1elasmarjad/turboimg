@@ -1,0 +1,54 @@
+/// One light operator between two 32-bit images, the commonest ImageMath program. Computing takes less time
+/// than the trip through the registers of `math_run`, so this goes straight from the inputs to the output.
+namespace turboimg.ops
+
+@inline(always)
+priv fn direct_i(a: [u8], b: [u8], mut out: [u8], f: (simd<i32, 8>, simd<i32, 8>) -> simd<i32, 8>) -> u64 {
+    let n = std.num.min(std.num.min(a.len(), b.len()), out.len())
+    let i: u64 = 0
+    while i + 32 <= n {
+        f(std.simd.i32x8.load(a, i), std.simd.i32x8.load(b, i)).store(mut out, i)
+        i += 32
+    }
+    i
+}
+
+@inline(always)
+priv fn direct_f(a: [u8], b: [u8], mut out: [u8], f: (simd<f32, 8>, simd<f32, 8>) -> simd<f32, 8>) -> u64 {
+    let n = std.num.min(std.num.min(a.len(), b.len()), out.len())
+    let i: u64 = 0
+    while i + 32 <= n {
+        f(std.simd.f32x8.load(a, i), std.simd.f32x8.load(b, i)).store(mut out, i)
+        i += 32
+    }
+    i
+}
+
+/// Input numbers of a program that is no more than such an operator.
+pub fn math_direct_inputs(p: MathProgram) -> Option<(u64, u64)> {
+    if p.code.len() != 3 || p.out_px != 4 { return .None }
+    let (x, y, z) = (p.code[0], p.code[1], p.code[2])
+    if x & 255 != MATH_LOAD32 || y & 255 != MATH_LOAD32 { return .None }
+    let (rx, ry) = ((x >> 8) & 15, (y >> 8) & 15)
+    let (left, right) = ((z >> 16) & 15, (z >> 24) & 15)
+    if rx == ry || left != rx && left != ry || right != rx && right != ry || (z >> 8) & 15 != p.out & 15 { return .None }
+    let op = z & 255
+    let light = op == MATH_ADD || op == MATH_SUB || op == MATH_MUL || op == MATH_ADD + MATH_F32 || op == MATH_SUB + MATH_F32 || op == MATH_MUL + MATH_F32
+    if !light { return .None }
+    let (from_x, from_y) = (((x >> 16) & 255).to_u64(), ((y >> 16) & 255).to_u64())
+    .Some((if left == rx { from_x } else { from_y }, if right == rx { from_x } else { from_y }))
+}
+
+/// Writes whole 32-byte blocks and says how many bytes that was.
+@overflow(wrap)
+pub fn math_direct(op: u32, a: [u8], b: [u8], mut out: [u8]) -> u64 {
+    match op {
+        MATH_ADD => direct_i(a, b, mut out, { x, y => x + y })
+        MATH_SUB => direct_i(a, b, mut out, { x, y => x - y })
+        MATH_MUL => direct_i(a, b, mut out, { x, y => x * y })
+        32 => direct_f(a, b, mut out, { x, y => x + y })
+        33 => direct_f(a, b, mut out, { x, y => x - y })
+        35 => direct_f(a, b, mut out, { x, y => x * y })
+        _ => 0
+    }
+}

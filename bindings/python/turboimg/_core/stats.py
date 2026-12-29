@@ -15,7 +15,7 @@ from ctypes import byref, c_double, c_float, c_int32, c_uint8, c_uint32, c_uint6
 from . import plan as planner
 from .buffers import Buffer
 from .image import FLOAT32, I16, INT32, UINT8, ImagingCore, by_connector
-from .native import check, lib
+from .native import check, connector, lib
 
 
 # -- argument parsing the way `PyArg_ParseTuple` does it ---------------------------------------
@@ -279,6 +279,9 @@ def getcolors(self, maxcolors):
     n = found.value
     if n > maxcolors:
         return None
+    if connector is not None:
+        kind = self.bands if self.type == UINT8 else 6 if self.type == INT32 else 7
+        return quietly(lambda: connector.colors(out.ptr, n, kind), n)
     raw = ctypes.string_at(out.ptr, n * 8)
     counts = memoryview(raw).cast("I")[1::2].tolist()
     if self.type != UINT8:

@@ -1,0 +1,214 @@
+/// `getcolors` for pictures with many colours.
+///
+/// One table for everything misses the cache at every pixel. So the pixels are dealt out to 256 parts by
+/// colour, each part is counted in tables that fit the cache, and only then comes the order: the slot each
+/// colour has in Pillow's hash table. That depends on nothing but the order in which colours first appear,
+/// so placing them needs one bit per slot and no counts.
+namespace turboimg.ops
+
+const PARTS: u64 = 256
+const DEAL_PIXELS: u64 = 65536
+
+/// Pixels sorted by part, each a colour with its index above it. Part `k` is `items[starts[k]..starts[k + 1]]`.
+priv struct Dealt { items: Vec<u64>, starts: [u32; 257] }
+
+@inline(always) @overflow(wrap)
+priv fn part_of_color(c: u32, near: bool) -> u64 {
+    if near { ((c ^ 0xff_ffff) >> 16).to_u64() & 255 } else { ((c * 0x9e3779b1) >> 24).to_u64() }
+}
+
+@overflow(wrap)
+priv fn deal_colors(src: [u8], from: u64, mask: u32, near: bool) -> Dealt {
+    let n = src.len() / 4
+    let ends = [0u32; 256]
+    for i in 0..n { ends[part_of_color(get32(src, i * 4) & mask, near) & 255] += 1 }
+    let d = Dealt { items: Vec.filled<u64>(n, 0), starts: [0u32; 257] }
+    let sum: u32 = 0
+    for k in 0..PARTS {
+        let size = ends[k]
+        ends[k] = sum
+        sum += size
+        d.starts[k + 1] = sum
+    }
+    for i in 0..n {
+        let c = get32(src, i * 4) & mask
+        let k = part_of_color(c, near) & 255
+        let at = ends[k].to_u64()
+        ends[k] = ends[k] + 1
+        d.items[at] = ((from + i) << 32) | c.to_u64()
+    }
+    d
+}
+
+/// The colours of part `k` as `count << 32 | colour`, from 0xffffff down, which is the order of a table
+/// so long that no two of them want the same slot.
+@overflow(wrap)
+priv fn count_near(deals: [Dealt], k: u64) -> Vec<u64> {
+    let total: u64 = 0
+    for d in deals { total += (d.starts[k + 1] - d.starts[k]).to_u64() }
+    if total == 0 { return [] }
+    let counts = Vec.filled<u32>(65536, 0)
+    let seen = [0u64; 1024]
+    let distinct: u64 = 0
+    for d in deals {
+        for v in d.items[d.starts[k].to_u64()..d.starts[k + 1].to_u64()] {
+            let i = (v ^ 0xffff) & 0xffff
+            counts[i] = counts[i] + 1
+            seen[i >> 6] = seen[i >> 6] | (1u64 << (i & 63))
+        }
+    }
+    for w in seen { distinct += w.popcount() }
+    let out: Vec<u64> = Vec.with_capacity(distinct)
+    let high = (k ^ 255) << 16
+    for w in 0..1024u64 {
+        let bits = seen[w]
+        while bits != 0 {
+            let i = (w << 6) | bits.trailing_zeros()
+            bits = bits & (bits - 1)
+            out.push((counts[i].to_u64() << 32) | high | (i ^ 0xffff))
+        }
+    }
+    out
+}
+
+/// The colours of one part as `first index << 32 | colour`, in the order they appear, and their counts.
+priv struct Counted { colors: Vec<u64>, counts: Vec<u32> }
+
+@overflow(wrap)
+priv fn count_part(deals: [Dealt], k: u64) -> Counted {
+    let total: u64 = 0
+    for d in deals { total += (d.starts[k + 1] - d.starts[k]).to_u64() }
+    let r = Counted { colors: [], counts: [] }
+    if total == 0 { return r }
+    let size: u64 = 1024
+    let slots = Vec.filled<u32>(size, 0)
+    for d in deals {
+        for v in d.items[d.starts[k].to_u64()..d.starts[k + 1].to_u64()] {
+            let c = v & 0xffff_ffff
+            let at = color_hash(c.to_u32()) & (size - 1)
+            loop {
+                let s = slots[at].to_u64()
+                if s == 0 {
+                    r.colors.push(v)
+                    r.counts.push(1)
+                    slots[at] = r.colors.len().to_u32()
+                    break
+                }
+                if (r.colors[s - 1] & 0xffff_ffff) == c {
+                    r.counts[s - 1] = r.counts[s - 1] + 1
+                    break
+                }
+                at = (at + 1) & (size - 1)
+            }
+            if r.colors.len() * 2 > size {
+                size *= 4
+                slots = Vec.filled<u32>(size, 0)
+                for i in 0..r.colors.len() {
+                    let to = color_hash((r.colors[i] & 0xffff_ffff).to_u32()) & (size - 1)
+                    while slots[to] != 0 { to = (to + 1) & (size - 1) }
+                    slots[to] = (i + 1).to_u32()
+                }
+            }
+        }
+    }
+    r
+}
+
+/// A set of numbers below a limit that tells how many of them come before a given one.
+priv struct Ranks { bits: Vec<u64>, before: Vec<u32> }
+
+priv fn ranks_of(move bits: Vec<u64>) -> Ranks {
+    let before: Vec<u32> = Vec.with_capacity(bits.len())
+    let sum: u32 = 0
+    for w in bits {
+        before.push(sum)
+        sum += w.popcount().to_u32()
+    }
+    Ranks { bits, before }
+}
+
+@inline(always)
+priv fn rank(r: Ranks, i: u64) -> u64 {
+    let below = (1u64 << (i & 63)) - 1
+    r.before[i >> 6].to_u64() + (r.bits[i >> 6] & below).popcount()
+}
+
+/// Pillow's slot for each of `colors`, which are distinct and in the order they came, and the set of slots.
+@overflow(wrap)
+priv fn seat_colors(colors: [u64], size: u64, poly: u64, mut taken: [u64]) -> Vec<u32> {
+    let mask = size - 1
+    let seats: Vec<u32> = Vec.with_capacity(colors.len())
+    for v in colors {
+        let c = v & 0xffff_ffff
+        let i = (c ^ 0xffff_ffff) & mask
+        let step = (c ^ (c >> 3)) & mask
+        if step == 0 { step = mask }
+        while (taken[i >> 6] >> (i & 63)) & 1 != 0 {
+            i = (i + step) & mask
+            // As in `into_table`: a C `unsigned int` drops the top bit.
+            step = (step << 1) & 0xffff_ffff
+            if step > mask { step = step ^ poly }
+        }
+        taken[i >> 6] = taken[i >> 6] | (1u64 << (i & 63))
+        seats.push(i.to_u32())
+    }
+    seats
+}
+
+/// Pillow starts looking at the inverted colour, so 2^24 slots have a place for every RGB colour.
+priv fn all_apart(mask: u32, size: u64) -> bool { mask == 0xff_ffff && size >= 0x100_0000 }
+
+/// Whether `get_many_colors` can beat one table: not for small pictures, nor when it would have to clear
+/// a bit for each of far more slots than there are pixels. Counts and places must fit 32 bits.
+priv fn suits_parts(pixels: u64, mask: u32, size: u64) -> bool {
+    pixels >= 16384 && pixels < 1 << 32 && (all_apart(mask, size) || size / 512 <= pixels)
+}
+
+/// `get_colors` by parts.
+pub fn get_many_colors(src: [u8], mask: u32, limit: u64, size: u64, mut out: [u64]) -> u64 needs { std.tasks.Tasks } {
+    let n = src.len() / 4
+    let near = all_apart(mask, size)
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at < n {
+        starts.push(at)
+        at += DEAL_PIXELS
+    }
+    let deals = std.tasks.par_map_dynamic(starts.view_of(), 1) { from =>
+        deal_colors(src[from * 4..std.num.min(n, from + DEAL_PIXELS) * 4], from, mask, near)
+    }
+    let parts: Vec<u64> = []
+    for k in 0..PARTS { parts.push(k) }
+    let used: u64 = 0
+    if near {
+        let done = std.tasks.par_map_dynamic(parts.view_of(), 1) { k => count_near(deals, k) }
+        for d in done { used += d.len() }
+        if used > limit { return limit + 1 }
+        let to: u64 = 0
+        for d in done {
+            for i in 0..d.len() { out[to + i] = d[i] }
+            to += d.len()
+        }
+        return used
+    }
+    let done = std.tasks.par_map_dynamic(parts.view_of(), 1) { k => count_part(deals, k) }
+    for d in done { used += d.colors.len() }
+    if used > limit { return limit + 1 }
+    let firsts = Vec.filled<u64>(n / 64 + 1, 0)
+    for d in done {
+        for v in d.colors { firsts[v >> 38] = firsts[v >> 38] | (1u64 << ((v >> 32) & 63)) }
+    }
+    let turn = ranks_of(firsts)
+    let colors = Vec.filled<u64>(used, 0)
+    for d in done {
+        for i in 0..d.colors.len() {
+            let v = d.colors[i]
+            colors[rank(turn, v >> 32)] = (d.counts[i].to_u64() << 32) | (v & 0xffff_ffff)
+        }
+    }
+    let taken = Vec.filled<u64>((size + 63) / 64, 0)
+    let seats = seat_colors(colors, size, table_poly(size), mut taken)
+    let order = ranks_of(taken)
+    for i in 0..used { out[rank(order, seats[i].to_u64())] = colors[i] }
+    used
+}

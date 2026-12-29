@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import array
 import gc
+import random
 
 import numpy as np
 import PIL.Image as RealImage
@@ -135,6 +136,33 @@ def test_putdata(mode):
             attempt(lambda: a.im.putdata(data, *args), lambda: b.im.putdata(data, *args))
             assert whole(a.im) == whole(b.im), (mode, data, args)
             assert whole(kept) == before
+
+
+@pytest.mark.parametrize("mode", ACCESS_MODES)
+def test_putdata_oddities(mode):
+    """Long plain lists with a few items that aren't, which must stop or slow the fast loops at the right place."""
+    rng = random.Random(4)
+    bands = real.new(mode, (1, 1)).bands
+    many = [0, 255, 256, -1, 70000, 2**31, 2**70, -0.0, 1e300, float("nan"), True, np.uint8(4), np.float64(2.5), Intish()]
+    for round_ in range(60):
+        if bands == 1:
+            data = [rng.random() * 300 if mode == "F" and round_ % 3 else rng.randrange(256) for _ in range(35 * 29)]
+        else:
+            data = [tuple(rng.randrange(256) for _ in range(bands)) for _ in range(35 * 29)]
+        for _ in range(rng.choice((0, 1, 2, 40))):
+            at = rng.randrange(len(data))
+            if bands > 1 and not isinstance(data[at], tuple):
+                continue
+            if bands == 1:
+                data[at] = rng.choice(many if rng.random() < 0.95 else ["x", None, (1,)])
+            else:
+                item = list(data[at])
+                item[rng.randrange(len(item))] = rng.choice(many)
+                data[at] = tuple(item) if rng.random() < 0.95 else rng.choice([tuple(item[1:]), item, 5, None])
+        a, b = both(mode, (35, 29), 1)
+        source = tuple(data) if round_ % 4 == 0 else data
+        attempt(lambda: a.im.putdata(source), lambda: b.im.putdata(source))
+        assert whole(a.im) == whole(b.im), (mode, round_)
 
 
 PALETTES = [("RGB", "RGB", 768), ("RGB", "RGB", 30), ("RGB", "BGR", 768), ("RGB", "RGBX", 1024), ("RGBA", "RGBA", 1024),
