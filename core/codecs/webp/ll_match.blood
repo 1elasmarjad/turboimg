@@ -153,6 +153,9 @@ priv fn ll_near(px: [u32], p: u64, w: u64, v: simd<u32, 8>, most: u64, mut len: 
             let j = if k > 0 && m & 8 != 0 { 3u32 } else if k == 0 { 31 - m.leading_zeros() } else { m.trailing_zeros() }
             m &= ~(1u32 << j)
             let d = base[k] - j.to_u64()
+            // One pixel tells whether this can beat what there is.
+            if len >= most { return }
+            if px[p - d + len] != px[p + len] { continue }
             let l = ll_same(px, p - d, p, most)
             if l > len {
                 len = l
@@ -166,17 +169,24 @@ priv fn ll_near(px: [u32], p: u64, w: u64, v: simd<u32, 8>, most: u64, mut len: 
 /// it is longer.
 pub fn ll_find(px: [u32], links: [u32], b: LlBands) -> Vec<u32> needs { std.tasks.Tasks } {
     let out: Vec<u32> = ll_words(b.n * 2)
-    std.tasks.par_for_chunks_mut(mut out[..], b.size * 2) { i, mut found => ll_find_band(px, links, b, i, mut found) }
+    // Smaller pieces than bands: some take ten times as long as others.
+    let rows: u64 = 1
+    while b.w * rows < LL_PIECE && b.size % (b.w * rows * 2) == 0 { rows *= 2 }
+    let piece = b.w * rows
+    std.tasks.par_for_chunks_mut(mut out[..], piece * 2) { i, mut found => ll_find_piece(px, links, b, i * piece, mut found) }
     out
 }
 
+/// Pixels to search in one go, or a few more.
+priv const LL_PIECE: u64 = 8192
+
 @overflow(wrap)
-priv fn ll_find_band(px: [u32], links: [u32], b: LlBands, i: u64, mut found: [u32]) {
-    let from = i * b.size
-    let to = std.num.min(from + b.size, b.n)
+priv fn ll_find_piece(px: [u32], links: [u32], b: LlBands, from: u64, mut found: [u32]) {
+    // Copies end with their band.
+    let to = std.num.min((from / b.size + 1) * b.size, b.n)
     let near: u32 = 0
     let far: u32 = 0
-    for p in from..to {
+    for p in from..from + found.len() / 2 {
         let v = px[p]
         let most = std.num.min(to - p, LL_LONGEST)
         // A long copy one pixel back goes on here; nothing better is likely.

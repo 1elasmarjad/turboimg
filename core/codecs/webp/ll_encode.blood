@@ -11,6 +11,9 @@ pub struct LlHow {
     pub quality: u64,
     /// Keep the colour of see-through pixels.
     pub exact: bool,
+    /// Only green says anything, as in an alpha plane. A colour cache can't help then, and prices settle
+    /// at once.
+    pub plane: bool = false,
 }
 
 /// Steps one core gets through in no time.
@@ -211,7 +214,7 @@ pub fn ll_put_main(mut out: LlBits, px: [u32], w: u64, h: u64, bits: u64, most: 
     let fine = ll_tile_bits(w, h, bits, LL_MOST_TILES)
     let b = ll_plan(w, n, fine, how)
     let links = ll_links(px, b)
-    let (steps, cache) = ll_parse(px, links, near, b, most, if how.method == 0 { 0 } else { 2 })
+    let (steps, cache) = ll_parse(px, links, near, b, if how.plane { 0 } else { most }, if how.method == 0 { 0 } else if how.plane { 1 } else { 2 })
     let all: u64 = 0
     for s in steps { all += s.len() }
     if b.count() > 1 && all < LL_FEW {
@@ -225,7 +228,7 @@ pub fn ll_put_main(mut out: LlBits, px: [u32], w: u64, h: u64, bits: u64, most: 
         ll_put_body(mut out, px, steps, near, b, t, LlGroups { tag: move whole, counts: ll_total(px, steps, near, b, cache), n: 1, row }, cache, how)
         return
     }
-    let g = ll_group(ll_count(px, steps, near, b, t, cache), row, 2, std.num.min(std.num.max(n / 1024, 16), 256))
+    let g = ll_group(ll_count(px, steps, near, b, t, cache), row, 2, std.num.min(std.num.max(n / 1024, 16), if how.plane { 64 } else { 256 }))
     if g.n > 1 && all < LL_FEW {
         // Small files are quickly written both ways, and there the image that names the groups weighs most.
         let one = LlBits {}
