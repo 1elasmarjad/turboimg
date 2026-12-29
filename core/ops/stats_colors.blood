@@ -85,9 +85,14 @@ priv struct ColorTable {
     slots: Vec<u32>
 }
 
-priv fn color_table(size: u64, colors: u64) -> ColorTable {
+priv fn table_poly(size: u64) -> u64 {
     let poly: u64 = 0
     for (n, p) in TABLE_SIZES { if n == size { poly = p } }
+    poly
+}
+
+priv fn color_table(size: u64, colors: u64) -> ColorTable {
+    let poly = table_poly(size)
     if size <= 1024 || size / 4 <= colors {
         return ColorTable { mask: size - 1, poly, entries: Vec.filled<u64>(size, 0), slots: [] }
     }
@@ -147,6 +152,9 @@ pub fn get_colors(src: [u8], mask: u32, limit: u64, size: u64, mut out: [u64]) -
     let head = std.num.min(src.len(), 32768)
     let first = count_colors(src[0..head], mask, limit)
     if first.over { return limit + 1 }
+    // Tables of 16384 colours still fit the cache. A chunk that finds more leaves the picture to the other way.
+    let few = if suits_parts(src.len() / 4, mask, size) { std.num.min(limit, 16384) } else { limit }
+    if first.colors.len() > 2048 && few < limit { return get_many_colors(src, mask, limit, size, mut out) }
     let rest = src[head..]
     let step = turboimg.par.chunk_bytes(4096, (rest.len() + 4095) / 4096, 16, std.tasks.Tasks.width())
     let starts: Vec<u64> = []
@@ -156,11 +164,12 @@ pub fn get_colors(src: [u8], mask: u32, limit: u64, size: u64, mut out: [u64]) -
         at += step
     }
     let sets = std.tasks.par_map_dynamic(starts.view_of(), 1) { from =>
-        count_colors(rest[from..std.num.min(rest.len(), from + step)], mask, limit)
+        count_colors(rest[from..std.num.min(rest.len(), from + step)], mask, few)
     }
     let colors = first.colors.len()
     for set in sets {
-        if set.over { return limit + 1 }
+        if set.over && few == limit { return limit + 1 }
+        if set.over { return get_many_colors(src, mask, limit, size, mut out) }
         colors += set.colors.len()
     }
     let t = color_table(size, colors)
