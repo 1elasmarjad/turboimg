@@ -24,7 +24,7 @@ A format that is missing fails with sharp's usual error, such as "Input file con
 SVG covers shapes, strokes and dashes, gradients, patterns, clip paths, masks, markers, `use`, `switch`, style sheets, nested
 images, and text with the fonts of the system (TrueType and OpenType, kerning, Arabic joining, text from right to left).
 `density`, `stylesheet` and the size limits work as in sharp. Not covered: `feImage` and the lighting filters, which let the
-picture through unchanged, `textPath`, vertical text, the reordering Indic scripts need, colour emoji and `highBitdepth`.
+picture through unchanged, vertical text, the reordering Indic scripts need, colour emoji and `highBitdepth`.
 Variable fonts are used at their default weight. A drawing never loads files or addresses, and one that would take
 unreasonable work or memory fails with "SVG is too complex to render".
 

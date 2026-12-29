@@ -230,6 +230,7 @@ pub fn to_profile(move j: Job, o: Opts, move want: Vec<u8>) -> Job needs { std.t
     let deep = j.im.space.is16()
     // A picture whose own profile is missing or of another kind is taken to be in the one the pipeline
     // works in, or in the one that comes with the engine for its kind.
+    if j.im.fmt == .F32 { j.im = cast(move j.im, if deep { .U16 } else { .U8 }) }
     let from = j.icc_now.clone()
     if !fits(from.view_of(), j.im) { from = if j.deep { icc_p3() } else { icc_srgb() } }
     if !fits(from.view_of(), j.im) { from = usual(j.im.space) }

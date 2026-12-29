@@ -1,0 +1,138 @@
+/// Rows of 8-bit sRGB to 16-bit Lab and back, one plane per band so that eight pixels go at a time.
+///
+/// `convert` in `colour.blood` goes pixel by pixel between any two spaces. These two routes give the
+/// numbers it gives, give or take the last bit of a cube root.
+namespace turboimg.sharp
+
+/// The gamma tables of both ways, with the step from each entry to the next beside it.
+pub struct LabTables { linear: [f32; 256], gamma: [f32; 256], rise: [f32; 256] }
+
+pub fn LabTables.new() -> LabTables {
+    let g = Gamma.new(.Srgb, .Labs)
+    let t = LabTables { linear: [0.0f32; 256], gamma: [0.0f32; 256], rise: [0.0f32; 256] }
+    for i in 0..256u64 {
+        t.linear[i] = g.to_linear[i]
+        t.gamma[i] = g.from_linear[i]
+        t.rise[i] = g.from_linear[i + 1] - g.from_linear[i]
+    }
+    t
+}
+
+/// A cube root good to half a unit in the last place: a guess from the exponent, a step that cubes the
+/// error, and one that measures what is left in 64 bits.
+@inline(always)
+@overflow(wrap)
+priv fn lab_root(t: f32) -> f32 {
+    let g = std.f32.from_bits(std.f32.to_bits(t) / 3 + 0x2a51_37a0)
+    let c = g * g * g
+    let y = g * (c + 2.0 * t) / (2.0 * c + t)
+    let d = y.to_f64()
+    let left = (d * d * d - t.to_f64()).to_f32()
+    y - left / (3.0 * (y * y))
+}
+
+/// `lab_curve` without a branch taken: the straight ends and the cube root between them.
+@inline(always)
+priv fn labs_bend(t: f32) -> f32 {
+    let step: f32 = 1.0 / 16777216.0
+    let root = lab_root(t)
+    let low = 7.787 * t + 16.0 / 116.0
+    let high = 1.0 - 112.0 * step + (100000.0 * t - 99998.0) * (56.0 * step)
+    let up = if t < 0.99999 { root } else { high }
+    if t < 0.008856 { low } else { up }
+}
+
+/// Clip to 16 bits and drop the fraction.
+@inline(always)
+priv fn lab_short(v: f32) -> f32 {
+    let a = if v > -32768.0 { v } else { -32768.0 }
+    (if a < 32767.0 { a } else { 32767.0 }).trunc()
+}
+
+/// The first three of `n` bands, or the first of one or two as grey, to `l`, `a` and `b`.
+pub fn lab_row(src: [u8], n: u64, t: LabTables, mut l: [f32], mut a: [f32], mut b: [f32]) {
+    let w = std.num.min(src.len() / n, std.num.min(l.len(), std.num.min(a.len(), b.len())))
+    let (g, h) = if n > 2 { (1u64, 2u64) } else { (0u64, 0u64) }
+    for x in 0..w {
+        l[x] = t.linear[src[x * n].to_u64()]
+        a[x] = t.linear[src[x * n + g].to_u64()]
+        b[x] = t.linear[src[x * n + h].to_u64()]
+    }
+    lab_from_light(mut l[0..w], mut a[0..w], mut b[0..w])
+}
+
+priv fn lab_from_light(mut l: [f32], mut a: [f32], mut b: [f32]) {
+    let w = l.len()
+    if a.len() != w || b.len() != w { return }
+    for x in 0..w {
+        let (xx, yy, zz) = linear_to_xyz(l[x], a[x], b[x])
+        let p = labs_bend(xx / WHITE_X)
+        let q = labs_bend(yy / WHITE_Y)
+        let r = labs_bend(zz / WHITE_Z)
+        l[x] = lab_short((116.0 * q - 16.0) * 327.67)
+        a[x] = lab_short(500.0 * (p - q) * 256.0)
+        b[x] = lab_short(200.0 * (q - r) * 256.0)
+    }
+}
+
+/// Back again: the planes become the first bands of `out`, and are lost.
+pub fn lab_row_back(mut l: [f32], mut a: [f32], mut b: [f32], t: LabTables, n: u64, mut out: [u8]) {
+    lab_to_light(mut l, mut a, mut b, n < 3)
+    gamma_band(l, t, n, 0, mut out)
+    if n > 2 {
+        gamma_band(a, t, n, 1, mut out)
+        gamma_band(b, t, n, 2, mut out)
+    }
+}
+
+/// Lab to places in the gamma table, for red, green and blue, or for grey in `l` alone.
+priv fn lab_to_light(mut l: [f32], mut a: [f32], mut b: [f32], grey: bool) {
+    let w = l.len()
+    if a.len() != w || b.len() != w { return }
+    for x in 0..w {
+        let (xx, yy, zz) = lab_to_xyz_flat(l[x] / 327.67, a[x] / 256.0, b[x] / 256.0)
+        let (r, g, bb) = xyz_to_linear(xx, yy, zz)
+        l[x] = gamma_place(if grey { luma(r, g, bb) } else { r })
+        a[x] = gamma_place(g)
+        b[x] = gamma_place(bb)
+    }
+}
+
+@inline(always)
+priv fn gamma_place(v: f32) -> f32 {
+    let y = v * 255.0
+    let c = if y > 0.0 { y } else { 0.0 }
+    if c < 255.0 { c } else { 255.0 }
+}
+
+/// `lab_to_xyz` with every branch worked out and one kept.
+@inline(always)
+priv fn lab_to_xyz_flat(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
+    let dark = l < 8.0
+    let y1 = l * WHITE_Y / 903.3
+    let f1 = 7.787 * (y1 / WHITE_Y) + 16.0 / 116.0
+    let f2 = (l + 16.0) / 116.0
+    let y2 = WHITE_Y * f2 * f2 * f2
+    let y = if dark { y1 } else { y2 }
+    let fy = if dark { f1 } else { f2 }
+    let tx = a / 500.0 + fy
+    let x1 = WHITE_X * (tx - 0.13793) / 7.787
+    let x2 = WHITE_X * tx * tx * tx
+    let tz = fy - b / 200.0
+    let z1 = WHITE_Z * (tz - 0.13793) / 7.787
+    let z2 = WHITE_Z * tz * tz * tz
+    (if tx < 0.2069 { x1 } else { x2 }, y, if tz < 0.2069 { z1 } else { z2 })
+}
+
+/// Look places up in the gamma table, blending between entries, and round halves to even: adding 1.5 * 2^23
+/// leaves the whole number in the low bits.
+@overflow(wrap)
+priv fn gamma_band(places: [f32], t: LabTables, n: u64, k: u64, mut out: [u8]) {
+    let w = std.num.min(places.len(), out.len() / n)
+    for x in 0..w {
+        let c = places[x]
+        let i = (c.to_i32() & 255).to_u64()
+        let v = t.gamma[i] + t.rise[i] * (c - i.to_f32())
+        out[x * n + k] = (std.f32.to_bits(v + 12582912.0) & 255).to_u8()
+    }
+}

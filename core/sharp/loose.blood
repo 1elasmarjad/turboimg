@@ -40,8 +40,14 @@ priv const HARMLESS: [str; 26] = [
 
 /// Whether nothing else happens between resizing and encoding, provided the size is then right. Only options that
 /// were changed get here, so anything not known to be harmless counts as work.
-pub fn calm_after(o: Opts) -> bool {
+pub fn calm_after(o: Opts) -> bool { calm_but(o, []) }
+
+/// The same, looking past options that start with one of `done`.
+priv fn calm_but(o: Opts, done: [str]) -> bool {
     for key in o.keys() {
+        let past = false
+        for d in done { if key.starts_with(d) { past = true; break } }
+        if past { continue }
         if key.starts_with("jpeg") || key.starts_with("withMetadata") || key == "pdfBackground" { continue }
         if key == "tint" && o.nums("tint")[0] < 0.0 { continue }
         let known = false
@@ -49,6 +55,16 @@ pub fn calm_after(o: Opts) -> bool {
         if !known { return false }
     }
     true
+}
+
+/// Whether the filter that belongs to `last` may drop its fractions, because no step after it but an 8-bit
+/// encoder would read them. `last` and what comes before it are the options to look past.
+pub fn bytes_after(j: Job, o: Opts, last: [str]) -> bool {
+    if j.premultiplied && j.im.has_alpha() || j.in_p3 || j.in_pcs || j.deep || j.gain.on { return false }
+    if j.im.space != .Srgb && j.im.space != .Rgb { return false }
+    let to = o.text("formatOut", "input")
+    if to != "jpeg" && to != "png" && to != "webp" && to != "raw" { return false }
+    calm_but(o, last)
 }
 
 /// Shrink an 8-bit picture by keeping `hs` of its width and `vs` of its height, loose if it was. `None` if

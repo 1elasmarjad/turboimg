@@ -1,0 +1,153 @@
+/// Sharpening: push the lightness of each pixel away from its blurred self.
+///
+/// The steps are libvips' (to Lab in 16 bits, blur the lightness, bend the difference, back again), and
+/// an 8-bit picture takes them row by row. Only as many rows as the blur is tall are held at a time,
+/// so nothing the size of the picture is made but the result.
+namespace turboimg.sharp
+
+pub struct SharpenArgs { pub sigma: f64, pub m1: f64, pub m2: f64, pub x1: f64, pub y2: f64, pub y3: f64 }
+
+/// Largest total weight whose sums over 16-bit lightness stay exact, and divide exactly, in an f32.
+priv const SHARPEN_EXACT: f64 = 255.0
+
+/// The curve is gentle for small differences (`m1`) and strong for large ones (`m2`).
+pub fn sharpen(move im: Img, a: SharpenArgs) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } {
+    if a.sigma == -1.0 {
+        return convolve(cast(move im, .F32), Mask { w: 3, h: 3, v: [-1.0, -1.0, -1.0, -1.0, 32.0, -1.0, -1.0, -1.0, -1.0], scale: 24.0, offset: 0.0 })
+    }
+    let back: Space = if im.space == .Rgb { .Srgb } else { im.space }
+    let mask = gauss_mask(a.sigma, 0.1, true)
+    let curve = sharpen_curve(a)
+    let table = curve.view_of()
+    if im.is8() && (back == .Srgb || back == .Bw) && im.bands >= back.colours() && mask.scale <= SHARPEN_EXACT {
+        return sharpen_rows(im, back, mask, table)
+    }
+    let labs = convert(move im, .Labs)
+    let w = labs.w
+    let h = labs.h
+    let n = labs.bands
+    let light = take_bands(labs, 0, 1, .Labs)
+    let soft = convolve_both(move light, mask)
+    let s = soft.f.view_of()
+    let step = turboimg.par.chunk_bytes(w * n, h, 8, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut labs.f[..], step) { i, mut band =>
+        let from = i * step / n
+        push_row(s[from..from + band.len() / n], table, n, mut band)
+    }
+    convert(move labs, back)
+}
+
+priv fn sharpen_curve(a: SharpenArgs) -> Vec<f32> {
+    let curve: Vec<f32> = Vec.with_capacity<f32>(65536)
+    for i in 0..65536i64 {
+        let v = (i - 32767).to_f64() / 327.67
+        let y = if v < -a.x1 { (v + a.x1) * a.m2 - a.x1 * a.m1 }
+            else if v < a.x1 { v * a.m1 }
+            else { (v - a.x1) * a.m2 + a.x1 * a.m1 }
+        curve.push(round_even(std.num.clamp(y, -a.y3, a.y2) * 327.67).to_f32())
+    }
+    curve
+}
+
+/// Move the lightness, the first of `n` bands, along the curve by how far it is from `soft`.
+priv fn push_row(soft: [f32], table: [f32], n: u64, mut labs: [f32]) {
+    if table.len() < 65536 { return }
+    for p in 0..std.num.min(labs.len() / n, soft.len()) {
+        let v = labs[p * n]
+        let d = (v - soft[p]).to_i32() + 32768
+        labs[p * n] = std.num.clamp(v + table[std.num.clamp(d, 0, 65535).to_u64()], 0.0, 32767.0)
+    }
+}
+
+/// The weights of a mirrored mask from the middle out, for sums that take both sides at once.
+priv struct HalfMask { v: Vec<f32>, half: f32, scale: f32 }
+
+priv fn sharpen_rows(im: Img, back: Space, mask: Mask, table: [f32]) -> Img needs { std.tasks.Tasks } {
+    let w = im.w
+    let h = im.h
+    let n = im.bands
+    let nc = back.colours()
+    let reach = mask.w / 2
+    let k = HalfMask { v: [], half: (mask.scale / 2.0).floor().to_f32(), scale: mask.scale.to_f32() }
+    for i in 0..reach + 1 { k.v.push(mask.v[reach + i].to_f32()) }
+    let t = LabTables.new()
+    let src = im.b.view_of()
+    let row = w * n
+    let out: Vec<u8> = Vec.filled(row * h, 0)
+    let step = turboimg.par.chunk_bytes(row, h, 12, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        let first = i * step / row
+        let rows = band.len() / row
+        // Row `y` lives at `y % keep`: its Lab values until it is written, its blur while in reach.
+        let keep = 2 * reach + 1
+        let l: Vec<f32> = Vec.filled(keep * w, 0.0)
+        let a: Vec<f32> = Vec.filled(keep * w, 0.0)
+        let b: Vec<f32> = Vec.filled(keep * w, 0.0)
+        let mid: Vec<f32> = Vec.filled(keep * w, 0.0)
+        let soft: Vec<f32> = Vec.filled(w, 0.0)
+        let line: Vec<f32> = Vec.filled(w + 2 * reach, 0.0)
+        let along: Vec<u64> = []
+        for j in 0..keep { along.push(j) }
+        let down = along.clone()
+        let next = first - std.num.min(first, reach)
+        for y in first..first + rows {
+            while next < std.num.min(y + reach + 1, h) {
+                let at = next % keep * w
+                lab_row(src[next * row..(next + 1) * row], n, t, mut l[at..at + w], mut a[at..at + w], mut b[at..at + w])
+                spread_ends(l[at..at + w], reach, mut line[..])
+                blur_light(line.view_of(), along.view_of(), k, mut mid[at..at + w])
+                next += 1
+            }
+            for j in 0..keep {
+                let from = std.num.clamp((y + j).to_i64() - reach.to_i64(), 0, h.to_i64() - 1).to_u64()
+                down[j] = from % keep * w
+            }
+            blur_light(mid.view_of(), down.view_of(), k, mut soft[..])
+            let at = y % keep * w
+            push_row(soft.view_of(), table, 1, mut l[at..at + w])
+            let d = (y - first) * row
+            lab_row_back(mut l[at..at + w], mut a[at..at + w], mut b[at..at + w], t, n, mut band[d..d + row])
+            let own = src[y * row..(y + 1) * row]
+            for e in nc..n {
+                for x in 0..w { band[d + x * n + e] = own[x * n + e] }
+            }
+        }
+    }
+    Img.of_u8(w, h, n, back, move out)
+}
+
+/// A row with `reach` more at each end, like the pixels there.
+priv fn spread_ends(row: [f32], reach: u64, mut line: [f32]) {
+    let w = row.len()
+    let _ = std.slice.copy_from(mut line[reach..reach + w], row)
+    for x in 0..reach {
+        line[x] = row[0]
+        line[reach + w + x] = row[w - 1]
+    }
+}
+
+/// Sums of the runs at `offs`, divided and rounded as whole numbers are: half up.
+priv fn blur_light(src: [f32], offs: [u64], k: HalfMask, mut out: [f32]) {
+    let v = k.v.view_of()
+    let mid = v.len() - 1
+    let len = out.len()
+    if offs.len() != 2 * mid + 1 { return }
+    let half = std.simd.f32x8.splat(k.half)
+    let scale = std.simd.f32x8.splat(k.scale)
+    let x: u64 = 0
+    while x + 8 <= len {
+        let s = half + std.simd.f32x8.load_slice(src, offs[mid] + x) * std.simd.f32x8.splat(v[0])
+        for i in 1..mid + 1 {
+            let pair = std.simd.f32x8.load_slice(src, offs[mid - i] + x) + std.simd.f32x8.load_slice(src, offs[mid + i] + x)
+            s = s + pair * std.simd.f32x8.splat(v[i])
+        }
+        std.simd.i32x8.to_f32(std.simd.f32x8.to_i32(s / scale)).store_slice(mut out, x)
+        x += 8
+    }
+    while x < len {
+        let s = k.half + src[offs[mid] + x] * v[0]
+        for i in 1..mid + 1 { s += (src[offs[mid - i] + x] + src[offs[mid + i] + x]) * v[i] }
+        out[x] = (s / k.scale).floor()
+        x += 1
+    }
+}

@@ -1,0 +1,97 @@
+/// sharp's quick blur and quick sharpening: each pixel against the three by three square around it.
+///
+/// Both divide a small whole number, so an 8-bit picture needs no sums in floats. libvips keeps the
+/// fractions, and so must we if a later step reads them. If none does they are dropped here, which
+/// saves making a picture four times as big.
+namespace turboimg.sharp
+
+/// What to add up: `own` times the pixel, and the whole square added or taken away. Then a division.
+@derive(Copy)
+pub struct Quick { own: i16, minus: bool, scale: u16 }
+
+pub const QUICK_BLUR: Quick = Quick { own: 0, minus: false, scale: 9 }
+/// The usual mask, 32 in the middle and -1 around it, is 33 of the pixel less the square.
+pub const QUICK_SHARPEN: Quick = Quick { own: 33, minus: true, scale: 24 }
+
+pub fn quick(im: Img, q: Quick, whole: bool) -> Img needs { std.tasks.Tasks } {
+    let w = im.w
+    let h = im.h
+    let n = im.bands
+    let row = w * n
+    let src = im.b.view_of()
+    if whole {
+        let out: Vec<u8> = Vec.filled(row * h, 0)
+        let step = turboimg.par.chunk_bytes(row, h, 2, std.tasks.Tasks.width())
+        std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+            let sums: Vec<u16> = Vec.filled(row + 2 * n, 0)
+            let line: Vec<i16> = Vec.filled(row, 0)
+            for y in 0..band.len() / row {
+                quick_row(src, row, n, h, i * step / row + y, q, mut sums[..], mut line[..])
+                quick_bytes(line.view_of(), q.scale, mut band[y * row..(y + 1) * row])
+            }
+        }
+        return Img.of_u8(w, h, n, im.space, move out)
+    }
+    let out: Vec<f32> = Vec.filled(row * h, 0.0)
+    let step = turboimg.par.chunk_bytes(row, h, 4, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        let sums: Vec<u16> = Vec.filled(row + 2 * n, 0)
+        let line: Vec<i16> = Vec.filled(row, 0)
+        let scale = q.scale.to_f32()
+        for y in 0..band.len() / row {
+            quick_row(src, row, n, h, i * step / row + y, q, mut sums[..], mut line[..])
+            quick_parts(line.view_of(), scale, mut band[y * row..(y + 1) * row])
+        }
+    }
+    Img.of_f32(w, h, n, .F32, im.space, move out)
+}
+
+/// The undivided sums of row `y`, edges repeated.
+@overflow(wrap)
+priv fn quick_row(src: [u8], row: u64, n: u64, h: u64, y: u64, q: Quick, mut sums: [u16], mut out: [i16]) {
+    let up = (y - std.num.min(y, 1)) * row
+    let low = std.num.min(y + 1, h - 1) * row
+    let a = src[up..up + row]
+    let b = src[y * row..(y + 1) * row]
+    let c = src[low..low + row]
+    quick_columns(a, b, c, mut sums[n..n + row])
+    for k in 0..n {
+        sums[k] = sums[n + k]
+        sums[n + row + k] = sums[row + k]
+    }
+    let left = sums[0..row]
+    let here = sums[n..n + row]
+    let right = sums[2 * n..2 * n + row]
+    if out.len() != row { return }
+    if q.minus {
+        for x in 0..row { out[x] = b[x].to_i16() * q.own - (left[x] + here[x] + right[x]).to_i16() }
+    } else {
+        for x in 0..row { out[x] = (left[x] + here[x] + right[x]).to_i16() }
+    }
+}
+
+@overflow(wrap)
+priv fn quick_columns(a: [u8], b: [u8], c: [u8], mut sums: [u16]) {
+    let n = sums.len()
+    if a.len() != n || b.len() != n || c.len() != n { return }
+    for x in 0..n { sums[x] = a[x].to_u16() + b[x].to_u16() + c[x].to_u16() }
+}
+
+priv fn quick_parts(line: [i16], scale: f32, mut out: [f32]) {
+    if line.len() != out.len() { return }
+    for x in 0..out.len() { out[x] = line[x].to_f32() / scale }
+}
+
+/// Divide, clip and drop the fraction. The sums stay under 8,200, where multiplying by a rounded-up
+/// reciprocal and keeping the high half gives the exact quotient.
+@overflow(wrap)
+priv fn quick_bytes(line: [i16], scale: u16, mut out: [u8]) {
+    let by = 65536 / scale.to_u32() + 1
+    let n = std.num.min(line.len(), out.len())
+    let s = line[0..n]
+    for x in 0..n {
+        let v = if s[x] > 0 { s[x] } else { 0i16 }
+        let d = (v.to_u32() * by) >> 16
+        out[x] = (if d < 255 { d } else { 255 }).to_u8()
+    }
+}

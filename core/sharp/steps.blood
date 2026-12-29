@@ -49,8 +49,13 @@ pub fn filters(move j: Job, o: Opts, soft: f64, kernel: Option<Opts>, sharp: f64
     if grow > 0 { j.im = morph(move j.im, grow.to_u64(), false) }
     let shrink = o.int("erodeWidth", 0)
     if shrink > 0 { j.im = morph(move j.im, shrink.to_u64(), true) }
-    if soft != 0.0 {
+    let whole8 = j.im.is8()
+    if soft == -1.0 && whole8 {
+        j.im = quick(j.im, QUICK_BLUR, bytes_after(j, o, ["blurSigma", "median", "threshold", "dilate", "erode", "png", "webp"]))
+    } else if soft != 0.0 {
         j.im = blur(move j.im, soft, o.text("precision", "integer"), o.num("minAmpl", 0.2))
+    }
+    if soft != 0.0 {
         if j.gain.on { j.gain.im = blur(move j.gain.im, soft, o.text("precision", "integer"), o.num("minAmpl", 0.2)) }
     }
     if o.on("unflatten", false) { j.im = unflatten(move j.im) }
@@ -73,7 +78,9 @@ pub fn filters(move j: Job, o: Opts, soft: f64, kernel: Option<Opts>, sharp: f64
         no_gain(j.gain.on, "Modulate")?
         j.im = modulate(move j.im, bright, vivid, spin, light)
     }
-    if sharp != 0.0 {
+    if sharp == -1.0 && j.im.is8() {
+        j.im = quick(j.im, QUICK_SHARPEN, bytes_after(j, o, ["sharpen", "blurSigma", "median", "threshold", "dilate", "erode", "png", "webp"]))
+    } else if sharp != 0.0 {
         j.im = sharpen(move j.im, SharpenArgs {
             sigma: sharp,
             m1: o.num("sharpenM1", 1.0),
