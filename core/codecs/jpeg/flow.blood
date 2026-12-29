@@ -76,10 +76,13 @@ const FAILED: u64 = 64
 const JOINS: u64 = 80
 const ALL: u64 = 0xffff_ffff_ffff
 /// Rounds of waiting before a thread goes home, about 100 us. When the machine is busy, the thread being waited
-/// for may itself be waiting for a core.
+/// for may itself be waiting for a core. With much left to paint it naps instead, and sooner: that frees a core,
+/// and whoever stays would otherwise have to do it all.
 const PATIENCE: u64 = 400
+const MUCH: u64 = 4_000_000
+const UNTIL_NAP: u64 = 100
+const NAP_NS: u64 = 20_000
 const PIECE: u64 = 5
-const SQUADS: u64 = 4
 
 /// Everything a thread needs to know. `words_at`, `seams_at` and `dst_at` are addresses.
 struct Job {
@@ -97,6 +100,8 @@ struct Job {
     /// MCU rows per band, and MCUs a row takes.
     step: u64,
     across: u64,
+    /// What painting one band costs.
+    cost: u64,
 }
 
 @inline(always)
@@ -256,6 +261,12 @@ fn work(j: Job, c: Cuts, t: FastTables, b: Board, l: Layers, h: Header, p: Plan,
         // Whoever settles the last part goes on to paint, so leaving is always safe.
         idle += 1
         if idle > PATIENCE { return }
+        if idle > UNTIL_NAP && (j.bands - k) * j.cost >= MUCH {
+            idle = UNTIL_NAP
+            let never = std.sync.WaitFlag.new()
+            let _ = never.wait_timeout(NAP_NS)
+            continue
+        }
         if turboimg.asm.Kernels.rest(8) == 0 { return }
     }
 }
@@ -284,6 +295,7 @@ pub fn run_flow(src: [u8], c: Cuts, t: FastTables, l: Layers, h: Header, p: Plan
     let j = Job {
         src, words, words_at: at, second, stride, dst_at: Inner.spot_bytes(mut dst), dst_len: dst.len(), seams_at: at + (words.len() - tail) * 4, seam,
         parts, bands, step, across: if single { h.comps[one].wb * h.comps[one].v.to_u64() } else { h.mcu_w },
+        cost: paint_cost(h, p) / bands,
     }
     let b = new_board(parts, bands)
     put_piece(b, 0, Piece { start: 0, rec: 0, first: 0, count: 0, base: [0; 4] })

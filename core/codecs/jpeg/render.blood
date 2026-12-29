@@ -178,12 +178,17 @@ fn dense_row(coefs: [i16], h: Header, p: Plan, k: u64, edge: bool, smooth: bool,
     }
 }
 
-/// MCU rows per band: enough bands to share out evenly, few enough that their edges stay cheap. A block costs
-/// about as much as 32 pixels on top of the ones it gives, which is what counts for pictures scaled down.
-pub fn band_rows(h: Header, p: Plan, width: u64) -> u64 {
+/// What painting costs, counted in pixels. A block costs about as much as 32 of them on top of the ones it
+/// gives, which is what counts for pictures scaled down.
+pub fn paint_cost(h: Header, p: Plan) -> u64 {
     let blocks: u64 = 0
     for i in 0..p.n { if p.comps[i].needed { blocks += h.comps[i].wb * h.comps[i].hb } }
-    let work = p.w * p.h + blocks * 32
+    p.w * p.h + blocks * 32
+}
+
+/// MCU rows per band: enough bands to share out evenly, few enough that their edges stay cheap.
+pub fn band_rows(h: Header, p: Plan, width: u64) -> u64 {
+    let work = paint_cost(h, p)
     if width <= 1 || work < 170_000 { return std.num.max(1, h.mcu_h) }
     std.num.max(1, div_up(h.mcu_h, std.num.min(width * 2, work / 57_344 + 1)))
 }
