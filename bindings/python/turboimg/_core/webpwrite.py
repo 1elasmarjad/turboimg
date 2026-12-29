@@ -90,13 +90,19 @@ def has_alpha(chunks) -> bool:
 
 
 class Frame:
-    """A picture's chunks and how to show it."""
+    """A picture's chunks and how to show it. The chunks may still be on their way, as a future."""
 
-    __slots__ = ("x", "y", "width", "height", "chunks", "blend", "clear", "duration")
+    __slots__ = ("x", "y", "width", "height", "_chunks", "blend", "clear", "duration")
 
     def __init__(self, x, y, width, height, chunks, blend=False):
-        self.x, self.y, self.width, self.height, self.chunks = x, y, width, height, chunks
+        self.x, self.y, self.width, self.height, self._chunks = x, y, width, height, chunks
         self.blend, self.clear, self.duration = blend, False, 0
+
+    @property
+    def chunks(self) -> list:
+        if not isinstance(self._chunks, list):
+            self._chunks = self._chunks.result()
+        return self._chunks
 
     @property
     def size(self) -> int:

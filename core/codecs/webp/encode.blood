@@ -79,10 +79,8 @@ pub fn webp_alpha(px: [u8], w: u64, h: u64, quality: i64, method: u64) -> Vec<u8
     }
     let flat: [u8] = plane
     let filter = webp_best_filter(flat, w, h)
-    let tries: Vec<Vec<u8>> = []
-    tries.push([])
-    if filter != 0 { tries.push([]) }
-    for i in 0..tries.len() {
+    let ways = ll_ids(if filter != 0 { 2 } else { 1 })
+    let tries = std.tasks.par_map_dynamic(ways, 1, { i =>
         let green: Vec<u32> = ll_words(w * h + 8)
         let row = std.Vec.zeroed_u8(w)
         for y in 0..h {
@@ -91,8 +89,8 @@ pub fn webp_alpha(px: [u8], w: u64, h: u64, quality: i64, method: u64) -> Vec<u8
         }
         let out = LlBits {}
         ll_encode(mut out, green, w, h, LlHow { method, quality: method * 8, exact: true })
-        tries[i] = out.bytes
-    }
+        out.bytes
+    })
     let levels: u8 = if quality < 100 { 16 } else { 0 }
     let pick = if tries.len() > 1 && tries[1].len() < tries[0].len() { 1u64 } else { 0u64 }
     let out: Vec<u8> = Vec.with_capacity(w * h + 1)
@@ -209,6 +207,13 @@ priv fn webp_levels(px: [u8], n: u64, quality: i64) -> [u8; 256] {
 /// The `VP8 ` payload for RGBA pixels. `alpha` says that some are clear, and `exact` that their colours
 /// matter all the same.
 pub fn webp_lossy(px: [u8], w: u64, h: u64, alpha: bool, exact: bool, how: WebpHow) -> Vec<u8> needs { std.tasks.Tasks } {
+    if w * h <= WEBP_TINY { provide { turboimg.par.LoneTask } { webp_frame(px, w, h, alpha, exact, how) } } else { webp_frame(px, w, h, alpha, exact, how) }
+}
+
+/// Waking other threads takes longer than coding this many pixels.
+priv const WEBP_TINY: u64 = 4096
+
+priv fn webp_frame(px: [u8], w: u64, h: u64, alpha: bool, exact: bool, how: WebpHow) -> Vec<u8> needs { std.tasks.Tasks } {
     turboimg.sharp.write_vp8(px, w, h, 4, turboimg.sharp.VpHow {
         quality: how.quality, effort: how.method, shift: 50.0, smooth: how.smooth, sharpness: 0, segments: 4,
         crisp: false, hush: alpha && !exact,
