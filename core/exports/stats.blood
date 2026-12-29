@@ -100,7 +100,9 @@ priv fn grid(row: u64, h: u64, px: u64, mask: u32, len: u64) -> Option<turboimg.
 pub fn ti_bbox(src: [u8], row: u64, h: u64, px: u64, mask: u32, mut out: [u32]) -> i32 {
     let .Some(g) = grid(row, h, px, mask, src.len()) else { return turboimg.BAD_ARG }
     if out.len() < 4 { return turboimg.BAD_ARG }
-    let b = provide { std.tasks.PoolTasks } { turboimg.ops.bbox(g, src) }
+    let b = provide { std.tasks.PoolTasks } {
+        provide { turboimg.par.UpTo(turboimg.par.light_threads(src.len())) } { turboimg.ops.bbox(g, src) }
+    }
     let hit = b.y1 > 0
     out[0] = if hit { (b.x0 / px).to_u32() } else { 0 }
     out[1] = if hit { b.y0.to_u32() } else { 0 }

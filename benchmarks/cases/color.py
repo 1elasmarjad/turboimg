@@ -99,3 +99,32 @@ for _name, _args in (("median cut", dict(method=0)), ("max coverage", dict(metho
     case("color", f"quantize {_name}")(lambda P, im, a=_args: im.quantize(**a))
 case("color", "quantize RGBA octree", of_mode("RGBA"))(lambda P, im: im.quantize(method=2))
 case("color", "quantize L", of_mode("L"))(lambda P, im: im.quantize())
+
+
+# Several colour steps in a row, which can share one pass over memory.
+@case("color", "chain L, contrast curve")
+def grey_curve(P, im):
+    return im.convert("L").point([min(255, i * 3 // 2) for i in range(256)])
+
+
+@case("color", "chain swap red and blue")
+def swap_bands(P, im):
+    r, g, b = im.split()
+    return P.Image.merge("RGB", (b, g, r))
+
+
+@case("color", "chain split, curve on red, merge")
+def warm(P, im):
+    r, g, b = im.split()
+    return P.Image.merge("RGB", (r.point([min(255, i * 5 // 4) for i in range(256)]), g, b))
+
+
+@case("color", "chain curve, matrix, L")
+def graded(P, im):
+    im = im.point([i * i // 255 for i in range(256)] * 3)
+    return im.convert("RGB", (0.9, 0.1, 0, 0, 0, 1, 0, 0, 0, 0.2, 0.8, 0)).convert("L")
+
+
+@case("color", "chain green, threshold")
+def green_mask(P, im):
+    return im.getchannel("G").point([0] * 128 + [255] * 128)
