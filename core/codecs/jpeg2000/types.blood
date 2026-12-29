@@ -1,0 +1,171 @@
+/// What a JPEG 2000 codestream says about its image, and the constants every stage shares.
+///
+/// This decoder and encoder are ported from OpenJPEG 2.5.4 (BSD-2-Clause, see licenses/openjpeg.txt), because Pillow is
+/// built on it: the same files have to be accepted, and come out as the same pixels.
+namespace turboimg.j2k
+
+/// Code block styles.
+pub const STY_LAZY: u32 = 1
+pub const STY_RESET: u32 = 2
+pub const STY_TERMALL: u32 = 4
+pub const STY_VSC: u32 = 8
+pub const STY_PTERM: u32 = 16
+pub const STY_SEGSYM: u32 = 32
+pub const STY_HT: u32 = 64
+pub const STY_HTMIXED: u32 = 128
+
+/// Coding styles of a tile.
+pub const CSTY_PRT: u32 = 1
+pub const CSTY_SOP: u32 = 2
+pub const CSTY_EPH: u32 = 4
+
+/// Progression orders.
+pub const LRCP: u32 = 0
+pub const RLCP: u32 = 1
+pub const RPCL: u32 = 2
+pub const PCRL: u32 = 3
+pub const CPRL: u32 = 4
+
+/// Colour spaces a JP2 file can name. The first two mean "guess".
+pub const SPACE_UNKNOWN: u32 = 0
+pub const SPACE_SRGB: u32 = 1
+pub const SPACE_GREY: u32 = 2
+pub const SPACE_SYCC: u32 = 3
+pub const SPACE_EYCC: u32 = 4
+pub const SPACE_CMYK: u32 = 5
+
+pub const MAX_RES: u64 = 33
+pub const MAX_BANDS: u64 = 97
+pub const MAX_POCS: u64 = 32
+/// Pillow has no mode with more channels, so a file with more is refused as soon as it says so.
+pub const MAX_COMPS: u64 = 4
+
+@derive(Copy)
+pub struct Comp {
+    prec: u32,
+    sgnd: bool,
+    dx: u32,
+    dy: u32,
+}
+
+/// The image and its tile grid, from the SIZ marker.
+@derive(Copy)
+pub struct Siz {
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    tx0: u32,
+    ty0: u32,
+    tdx: u32,
+    tdy: u32,
+    tw: u32,
+    th: u32,
+    n: u64,
+    comps: [Comp; 4],
+}
+
+/// How one component of a tile is coded.
+@derive(Copy)
+pub struct Tccp {
+    csty: u32,
+    numres: u32,
+    /// Exponents of the code block size.
+    cblkw: u32,
+    cblkh: u32,
+    sty: u32,
+    /// The reversible 5/3 transform, else the irreversible 9/7.
+    exact: bool,
+    qntsty: u32,
+    guard: u32,
+    expn: [i32; 97],
+    mant: [i32; 97],
+    prcw: [u32; 33],
+    prch: [u32; 33],
+    roishift: u32,
+    dc_shift: i32,
+}
+
+/// One progression: the packets it covers and their order.
+@derive(Copy)
+pub struct Poc {
+    resno0: u32,
+    compno0: u32,
+    layno1: u32,
+    resno1: u32,
+    compno1: u32,
+    prg: u32,
+}
+
+/// A custom component transform's array. Nothing applies the matrices, but a bad one ends the file.
+pub struct MctArray {
+    index: u32,
+    elem: u32,
+    data: Vec<u8>,
+}
+
+pub struct MctChain {
+    index: u32,
+    comps: u32,
+    /// Places in the list of arrays, or -1.
+    matrix: i64,
+    offset: i64,
+}
+
+@derive(Copy)
+pub struct Span {
+    at: u64,
+    len: u64,
+}
+
+/// How a tile is coded, and where its data lies in the file.
+pub struct Tcp {
+    csty: u32,
+    prg: u32,
+    layers: u32,
+    layers_to_decode: u32,
+    mct: u32,
+    has_poc: bool,
+    numpocs: u64,
+    pocs: [Poc; 32],
+    comps: [Tccp; 4],
+    arrays: Vec<MctArray>,
+    /// The last entry is a spare that a half-read MCC marker leaves behind.
+    chains: Vec<MctChain>,
+    /// Packed packet headers: the PPT markers, joined into `ppt` when the tile is decoded.
+    has_ppt: bool,
+    ppt_joined: bool,
+    ppt_parts: Vec<Vec<u8>>,
+    ppt: Vec<u8>,
+    part: i32,
+    parts: u32,
+    has_data: bool,
+    data: Vec<Span>,
+}
+
+pub fn new_tcp() -> Tcp {
+    let c = Tccp {
+        csty: 0, numres: 0, cblkw: 0, cblkh: 0, sty: 0, exact: false, qntsty: 0, guard: 0, expn: [0; 97], mant: [0; 97],
+        prcw: [0; 33], prch: [0; 33], roishift: 0, dc_shift: 0,
+    }
+    let p = Poc { resno0: 0, compno0: 0, layno1: 0, resno1: 0, compno1: 0, prg: 0 }
+    Tcp {
+        csty: 0, prg: 0, layers: 0, layers_to_decode: 0, mct: 0, has_poc: false, numpocs: 0, pocs: [p; 32], comps: [c; 4],
+        arrays: [], chains: [MctChain { index: 0, comps: 0, matrix: -1, offset: -1 }], has_ppt: false, ppt_joined: false,
+        ppt_parts: [], ppt: [], part: -1, parts: 0, has_data: false, data: [],
+    }
+}
+
+/// `a / b` rounded up, for values of either sign.
+@inline(always)
+@overflow(wrap)
+pub fn up_div(a: i64, b: i64) -> i64 { if b == 0 { 0 } else { (a + b - 1) / b } }
+
+/// `a / 2^b` rounded up, and down.
+@inline(always)
+@overflow(wrap)
+pub fn up_shift(a: i64, b: u32) -> i64 { let s = b.to_i64(); (a + (1i64 << s) - 1) >> s }
+
+@inline(always)
+@overflow(wrap)
+pub fn down_shift(a: i64, b: u32) -> i64 { a >> b.to_i64() }

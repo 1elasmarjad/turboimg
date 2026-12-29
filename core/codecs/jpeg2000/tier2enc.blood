@@ -1,0 +1,139 @@
+/// Writing packet headers: which blocks a layer adds to, and how many passes and bytes of each.
+namespace turboimg.j2k
+
+/// Writes bits with a stuffed zero after a 0xff byte.
+@derive(Copy)
+struct HeadOut {
+    buf: u32,
+    ct: u32,
+}
+
+@inline(always)
+@overflow(wrap)
+fn put_bit(mut b: HeadOut, mut out: Vec<u8>, d: u32) {
+    if b.ct == 0 { put_head_byte(mut b, mut out) }
+    b.ct -= 1
+    b.buf |= d << b.ct
+}
+
+@overflow(wrap)
+fn put_head_byte(mut b: HeadOut, mut out: Vec<u8>) {
+    b.buf = (b.buf << 8) & 0xffff
+    b.ct = if b.buf == 0xff00 { 7 } else { 8 }
+    out.push((b.buf >> 8).to_u8())
+}
+
+@overflow(wrap)
+fn put_bits(mut b: HeadOut, mut out: Vec<u8>, v: u32, n: u32) {
+    let k = n
+    while k > 0 {
+        k -= 1
+        put_bit(mut b, mut out, if k < 32 { (v >> k) & 1 } else { 0 })
+    }
+}
+
+/// Gives a leaf its value. A node holds the least value below it.
+fn set_leaf(mut nodes: [Node], leaf: u64, value: u32) {
+    let at = leaf.to_u32()
+    while at != NO_NODE && nodes[at].value > value {
+        nodes[at].value = value
+        at = nodes[at].parent
+    }
+}
+
+/// Writes what it takes to know whether the leaf's value is below `limit`.
+fn put_leaf(mut b: HeadOut, mut out: Vec<u8>, mut nodes: [Node], leaf: u64, limit: u32) {
+    let path: [u32; 32] = [0; 32]
+    let n = path_of(nodes, leaf, mut path)
+    let low: u32 = 0
+    while n > 0 {
+        n -= 1
+        let k = nodes[path[n & 31]]
+        if low < k.low { low = k.low }
+        while low < limit {
+            if low >= k.value {
+                if !k.known { put_bit(mut b, mut out, 1); k.known = true }
+                break
+            }
+            put_bit(mut b, mut out, 0)
+            low += 1
+        }
+        k.low = low
+        nodes[path[n & 31]] = k
+    }
+}
+
+/// How far the headers of a tile have got.
+pub struct Heads {
+    nodes: Vec<Node>,
+    lenbits: Vec<u8>,
+}
+
+/// The state before the first layer.
+pub fn first_heads(t: Tile, codes: [BlockCode]) -> Heads {
+    let h = Heads { nodes: Vec.with_capacity(t.nodes.len()), lenbits: Vec.filled(codes.len(), 3u8) }
+    for i in 0..t.nodes.len() { h.nodes.push(t.nodes[i]) }
+    for i in 0..t.bands.len() {
+        let band = t.bands[i]
+        let to = if i + 1 < t.bands.len() { t.bands[i + 1].prec } else { t.precs.len() }
+        for j in band.prec..to {
+            let p = t.precs[j]
+            for k in 0..p.cw * p.ch {
+                let zero = band.numbps.to_i32() - codes[p.block + k].numbps
+                set_leaf(mut h.nodes, (p.imsb + k).to_u64(), std.num.max(zero, 0).to_u32())
+            }
+        }
+    }
+    h
+}
+
+/// The length of a block's code up to its pass `n`.
+@inline(always)
+pub fn code_end(c: CodedTile, k: BlockCode, n: u32) -> u32 {
+    if n == 0 { 0 } else if n >= k.passes { k.len } else { c.groups[k.group].rates[k.first + n - 1] }
+}
+
+/// Writes one packet's header to `out`. The layer takes each block's passes from `from` up to `to`. Returns
+/// how many bytes of code follow.
+pub fn put_head(t: Tile, c: CodedTile, r: Res, prec: u64, layer: u32, from: [u32], to: [u32], mut h: Heads, mut out: Vec<u8>) -> u64 {
+    let b = HeadOut { buf: 0, ct: 8 }
+    let total: u64 = 0
+    put_bit(mut b, mut out, 1)
+    for i in 0..r.bands {
+        let p = t.precs[t.bands[r.band + i].prec + prec]
+        let n = p.cw * p.ch
+        for k in 0..n {
+            let at = p.block + k
+            if from[at] == 0 && to[at] != 0 { set_leaf(mut h.nodes, (p.incl + k).to_u64(), layer) }
+        }
+        for k in 0..n {
+            let at = p.block + k
+            let had = from[at]
+            let adds = to[at] - had
+            if had == 0 { put_leaf(mut b, mut out, mut h.nodes, (p.incl + k).to_u64(), layer + 1) }
+            else { put_bit(mut b, mut out, if adds != 0 { 1 } else { 0 }) }
+            if adds == 0 { continue }
+            if had == 0 { put_leaf(mut b, mut out, mut h.nodes, (p.imsb + k).to_u64(), UNSET) }
+            if adds == 1 { put_bit(mut b, mut out, 0) }
+            else if adds == 2 { put_bits(mut b, mut out, 2, 2) }
+            else if adds <= 5 { put_bits(mut b, mut out, 0xc | (adds - 3), 4) }
+            else if adds <= 36 { put_bits(mut b, mut out, 0x1e0 | (adds - 6), 9) }
+            else { put_bits(mut b, mut out, 0xff80 | (adds - 37), 16) }
+            let q = c.codes[at]
+            let len = code_end(c, q, to[at]) - code_end(c, q, had)
+            let room = h.lenbits[at].to_u32() + log2_down(adds.to_i64())
+            let want = log2_down(len.to_i64()) + 1
+            while room < want {
+                put_bit(mut b, mut out, 1)
+                room += 1
+                h.lenbits[at] += 1
+            }
+            put_bit(mut b, mut out, 0)
+            put_bits(mut b, mut out, len, room)
+            total += len.to_u64()
+        }
+    }
+    put_head_byte(mut b, mut out)
+    if b.ct == 7 { put_head_byte(mut b, mut out) }
+    total
+}

@@ -1,0 +1,195 @@
+/// From a tile's transformed components to Pillow's pixels: the colour transform, the level shift, and
+/// Pillow's own unpackers with their view of how components lie in memory.
+namespace turboimg.j2k
+
+/// One component of a decoded tile. Exact and smooth planes differ in type; only one is filled.
+pub struct Plane {
+    w: u64,
+    h: u64,
+    exact: bool,
+    i: Vec<i32>,
+    f: Vec<f32>,
+}
+
+@overflow(wrap)
+fn mix_exact(mut y: [i32], mut u: [i32], mut v: [i32]) {
+    let n = std.num.min(y.len(), std.num.min(u.len(), v.len()))
+    for k in 0..n {
+        let g = y[k] - ((u[k] + v[k]) >> 2)
+        let r = v[k] + g
+        let b = u[k] + g
+        y[k] = r
+        u[k] = g
+        v[k] = b
+    }
+}
+
+fn mix_smooth(mut y: [f32], mut u: [f32], mut v: [f32]) {
+    let n = std.num.min(y.len(), std.num.min(u.len(), v.len()))
+    for k in 0..n {
+        let r = y[k] + v[k] * 1.402
+        let g = y[k] - u[k] * 0.34413 - v[k] * 0.71414
+        let b = y[k] + u[k] * 1.772
+        y[k] = r
+        u[k] = g
+        v[k] = b
+    }
+}
+
+/// Undoes the colour transform. OpenJPEG picks which one by the first component alone, so a file that mixes
+/// both wavelets has the bits of one kind of number read as the other.
+pub fn mix_planes(exact: bool, mut p: [Plane]) {
+    let kinds: [bool; 3] = [p[0].exact, p[1].exact, p[2].exact]
+    for k in 0..3 { if kinds[k] != exact { recast(mut p[k], exact) } }
+    if exact {
+        let a = std.mem.take(mut p[0].i)
+        let b = std.mem.take(mut p[1].i)
+        mix_exact(mut a, mut b, mut p[2].i)
+        p[0].i = a
+        p[1].i = b
+    } else {
+        let a = std.mem.take(mut p[0].f)
+        let b = std.mem.take(mut p[1].f)
+        mix_smooth(mut a, mut b, mut p[2].f)
+        p[0].f = a
+        p[1].f = b
+    }
+    for k in 0..3 { if kinds[k] != exact { recast(mut p[k], kinds[k]) } }
+}
+
+/// Rereads a plane's bits as the other kind. `exact` keeps saying which kind it really is.
+fn recast(mut p: Plane, exact: bool) {
+    if exact && p.i.len() == 0 {
+        for k in 0..p.f.len() { p.i.push(p.f[k].to_bits().to_i32()) }
+        p.f.clear()
+    } else if !exact && p.f.len() == 0 {
+        for k in 0..p.i.len() { p.f.push(std.f32.from_bits(p.i[k].to_u32())) }
+        p.i.clear()
+    }
+}
+
+/// The range a component's samples may take.
+pub fn sample_range(c: Comp) -> (i32, i32) {
+    if c.sgnd { (0 - (1i32 << (c.prec - 1).to_i32()), ((1u32 << (c.prec - 1)) - 1).to_i32()) }
+    else { (0, ((1u32 << c.prec) - 1).to_i32()) }
+}
+
+/// Adds the level shift and holds samples to their range. Everything is whole numbers afterwards.
+@overflow(wrap)
+pub fn settle_plane(c: Comp, shift: i32, mut p: Plane) {
+    let (lo, hi) = sample_range(c)
+    if p.exact {
+        for k in 0..p.i.len() { p.i[k] = std.num.clamp(p.i[k] + shift, lo, hi) }
+        return
+    }
+    p.i.reserve(p.f.len())
+    for k in 0..p.f.len() {
+        let v = p.f[k]
+        p.i.push(if v > 2147483648.0 { hi } else if v < -2147483648.0 { lo } else {
+            // Adding 1.5 * 2^52 rounds to the nearest whole number, to even ones on a tie.
+            let r = ((v.to_f64() + 6755399441055744.0).to_bits().to_i64() - 0x4338_0000_0000_0000) + shift.to_i64()
+            std.num.clamp(r, lo.to_i64(), hi.to_i64()).to_i32()
+        })
+    }
+    p.f = []
+}
+
+/// Bytes a sample takes in the buffer between OpenJPEG and Pillow.
+pub fn sample_size(prec: u32) -> u64 { let n = ((prec + 7) >> 3).to_u64(); if n == 3 { 4 } else { n } }
+
+fn pack_plane(p: Plane, size: u64, mut out: [u8]) {
+    let n = p.w * p.h
+    for k in 0..std.num.min(n, p.i.len()) {
+        let v = p.i[k].to_u32()
+        for b in 0..size { out[k * size + b] = ((v >> (8 * b).to_u32()) & 255).to_u8() }
+    }
+}
+
+/// How a mode reads the components.
+pub const KIND_L: u32 = 0
+pub const KIND_I16: u32 = 1
+pub const KIND_GREY_RGB: u32 = 2
+pub const KIND_LA: u32 = 3
+pub const KIND_RGB: u32 = 4
+pub const KIND_YCC_RGB: u32 = 5
+pub const KIND_RGBA: u32 = 6
+pub const KIND_YCC_RGBA: u32 = 7
+pub const KIND_NONE: u32 = 99
+
+/// Reads one sample as Pillow does, from its idea of where a component's rows are.
+@inline(always)
+@overflow(wrap)
+fn unpack_sample(d: [u8], at: u64, size: u64, offset: u32, shift: i32) -> u32 {
+    let v: u32 = 0
+    for b in 0..size { v |= d[at + b].to_u32() << (8 * b).to_u32() }
+    if shift < 0 { (v + offset) >> (0 - shift).to_u32() } else { (v + offset) << shift.to_u32() }
+}
+
+/// Where in Pillow's image a tile goes: offset, size and the image's stride.
+@derive(Copy)
+pub struct Place {
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+    stride: u64,
+}
+
+/// Writes a tile the way Pillow does, for any mix of sizes, depths and subsampling.
+@overflow(wrap)
+pub fn unpack_any(s: Siz, planes: [Plane], kind: u32, at: Place, mut im: [u8]) {
+    let bits: u32 = if kind == KIND_I16 { 16 } else { 8 }
+    let total: u64 = 0
+    let area: u64 = 0
+    let base: [u64; 4] = [0; 4]
+    let next: u64 = 0
+    for n in 0..s.n {
+        let c = s.comps[n]
+        base[n] = next
+        next += sample_size(c.prec) * (at.w / c.dx.to_u64()) * (at.h / c.dy.to_u64())
+        total += planes[n].w * planes[n].h * sample_size(c.prec)
+        area += at.w * at.h * sample_size(c.prec)
+    }
+    let d = std.Vec.zeroed_u8(std.num.max(total, area) + 16)
+    let to: u64 = 0
+    for n in 0..s.n {
+        let len = planes[n].w * planes[n].h * sample_size(s.comps[n].prec)
+        pack_plane(planes[n], sample_size(s.comps[n].prec), mut d[to..to + len])
+        to += len
+    }
+    let used: u64 = match kind { KIND_LA => 2, KIND_RGB | KIND_YCC_RGB => 3, KIND_RGBA | KIND_YCC_RGBA => 4, _ => 1 }
+    let size: [u64; 4] = [0; 4]
+    let offset: [u32; 4] = [0; 4]
+    let shift: [i32; 4] = [0; 4]
+    for n in 0..used {
+        let c = s.comps[n]
+        size[n] = sample_size(c.prec)
+        shift[n] = bits.to_i32() - c.prec.to_i32()
+        offset[n] = if c.sgnd { 1u32 << (c.prec - 1) } else { 0 }
+        if shift[n] < 0 { offset[n] += 1u32 << (0 - shift[n] - 1).to_u32() }
+    }
+    let px: u64 = match kind { KIND_L => 1, KIND_I16 => 2, _ => 4 }
+    // The grey unpacker forgets that a colour pixel is four bytes wide when it steps to the tile's column.
+    let left = if kind == KIND_GREY_RGB { at.x } else { at.x * px }
+    for y in 0..at.h {
+        let row = (at.y + y) * at.stride + left
+        for x in 0..at.w {
+            let v: [u32; 4] = [0; 4]
+            for n in 0..used {
+                let c = s.comps[n]
+                let across = at.w / c.dx.to_u64()
+                v[n] = unpack_sample(d.view_of(), base[n] + size[n] * ((y / c.dy.to_u64()) * across + x / c.dx.to_u64()), size[n], offset[n], shift[n])
+            }
+            let o = row + x * px
+            if kind == KIND_L { im[o] = (v[0] & 255).to_u8() }
+            else if kind == KIND_I16 { im[o] = (v[0] & 255).to_u8(); im[o + 1] = ((v[0] >> 8) & 255).to_u8() }
+            else if kind == KIND_GREY_RGB || kind == KIND_LA {
+                for b in 0..3 { im[o + b] = (v[0] & 255).to_u8() }
+                im[o + 3] = if kind == KIND_LA { (v[1] & 255).to_u8() } else { 255 }
+            } else {
+                for b in 0..3 { im[o + b] = (v[b] & 255).to_u8() }
+                im[o + 3] = if used == 4 { (v[3] & 255).to_u8() } else { 255 }
+            }
+        }
+    }
+}

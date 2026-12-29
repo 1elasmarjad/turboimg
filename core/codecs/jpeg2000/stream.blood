@@ -1,0 +1,59 @@
+/// Reading the file the way OpenJPEG's buffered stream does.
+///
+/// The whole file is in memory, so the buffering is only bookkeeping. It matters all the same: Pillow's
+/// skip callback answers with a position where OpenJPEG expects a count, so a skip succeeds only when it
+/// ends inside the buffer, and a box that is skipped must be shorter than what is left of it.
+namespace turboimg.j2k
+
+/// OpenJPEG's buffer.
+const CHUNK: u64 = 1_048_576
+
+@derive(Copy)
+pub struct Stream {
+    pos: u64,
+    /// How far the file has been read into the buffer.
+    filled: u64,
+    ended: bool,
+    /// The file length the caller stated.
+    limit: i64,
+}
+
+/// Moves past `n` bytes and says how many there were, or -1 if there were none left. They are the bytes
+/// just before `s.pos`.
+pub fn take(src: [u8], mut s: Stream, n: u64) -> i64 {
+    let got = s.filled - s.pos
+    if got >= n { s.pos += n; return n.to_i64() }
+    s.pos = s.filled
+    let need = n - got
+    while !s.ended {
+        let have = std.num.min(std.num.max(need, CHUNK), src.len() - s.filled)
+        if have == 0 { s.ended = true; break }
+        s.filled += have
+        if have >= need { s.pos += need; return n.to_i64() }
+        s.pos = s.filled
+        got += have
+        need -= have
+    }
+    if got == 0 { -1 } else { got.to_i64() }
+}
+
+/// Reads a big-endian number of two or four bytes into `out`; false when the file is over.
+pub fn take_u16(src: [u8], mut s: Stream, mut out: u32) -> bool {
+    if take(src, mut s, 2) != 2 { return false }
+    out = be16(src, s.pos - 2)
+    true
+}
+
+pub fn skip(mut s: Stream, n: u64) -> bool {
+    if s.filled - s.pos < n { return false }
+    s.pos += n
+    true
+}
+
+pub fn left(s: Stream) -> i64 { if s.limit == 0 { 0 } else { s.limit - s.pos.to_i64() } }
+
+@inline(always)
+pub fn be16(d: [u8], at: u64) -> u32 { (d[at].to_u32() << 8) | d[at + 1].to_u32() }
+
+@inline(always)
+pub fn be32(d: [u8], at: u64) -> u32 { (be16(d, at) << 16) | be16(d, at + 2) }

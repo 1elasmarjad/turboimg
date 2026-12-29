@@ -1,0 +1,209 @@
+/// Putting an image back together from its subbands, one resolution at a time.
+///
+/// Rows go through the transform one by one: a row is collected from its blocks, filtered across, and then
+/// combined with its neighbours above and below, which are kept in a few row buffers. The low half of a level
+/// comes from the level below in the same way. So the work stays in cache, and any band of rows can be made on
+/// its own thread by starting a few rows early. The order, across before down, matters: both transforms round.
+///
+/// Until it is finished a row keeps its low half in front of its high half, which lets the filters run over
+/// plain arrays.
+namespace turboimg.j2k
+
+/// One step from a resolution to the next.
+@derive(Copy)
+pub struct Level {
+    w: u64,
+    h: u64,
+    /// Size of the low half each way.
+    lw: u64,
+    lh: u64,
+    /// 1 when the first sample is a high one.
+    cx: u64,
+    cy: u64,
+}
+
+pub fn level_of(low: Res, r: Res) -> Level {
+    Level {
+        w: (r.x1 - r.x0).to_u64(), h: (r.y1 - r.y0).to_u64(), lw: (low.x1 - low.x0).to_u64(), lh: (low.y1 - low.y0).to_u64(),
+        cx: (r.x0 & 1).to_u64(), cy: (r.y0 & 1).to_u64(),
+    }
+}
+
+/// `at` held to `0..n`: the signal is mirrored at its ends, and the nearest sample of the other half is the
+/// mirror image.
+@inline(always)
+pub fn held(at: i64, n: u64) -> u64 { std.num.clamp(at, 0, n.to_i64() - 1).to_u64() }
+
+/// c = a - (b0 + b1 + 2) / 4
+@overflow(wrap)
+fn lift_low(b0: [i32], b1: [i32], mut c: [i32]) {
+    let n = std.num.min(c.len(), std.num.min(b0.len(), b1.len()))
+    let p = b0[0..n]
+    let q = b1[0..n]
+    for i in 0..n { c[i] -= (p[i] + q[i] + 2) >> 2 }
+}
+
+/// c = a + (b0 + b1) / 2
+@overflow(wrap)
+fn lift_high(b0: [i32], b1: [i32], mut c: [i32]) {
+    let n = std.num.min(c.len(), std.num.min(b0.len(), b1.len()))
+    let p = b0[0..n]
+    let q = b1[0..n]
+    for i in 0..n { c[i] += (p[i] + q[i]) >> 1 }
+}
+
+/// Filters one row across: `low` and `high` are its halves.
+@overflow(wrap)
+fn across_exact(cx: u64, mut low: [i32], mut high: [i32]) {
+    let sn = low.len()
+    let dn = high.len()
+    if sn == 0 {
+        if dn == 1 { high[0] = (high[0] + ((high[0] >> 31) & 1)) >> 1 }
+        return
+    }
+    if dn == 0 { return }
+    // low[i] lies between high[i - 1 + cx] and high[i + cx].
+    let from = 1 - cx
+    if cx == 0 { low[0] -= (high[0] + high[0] + 2) >> 2 }
+    let whole = std.num.min(sn - from, dn - 1)
+    lift_low(high[0..whole], high[1..1 + whole], mut low[from..from + whole])
+    for i in from + whole..sn { low[i] -= (high[held(i.to_i64() - 1 + cx.to_i64(), dn)] + high[held((i + cx).to_i64(), dn)] + 2) >> 2 }
+    // high[i] lies between low[i - cx] and low[i + 1 - cx].
+    if cx == 1 { high[0] += (low[0] + low[0]) >> 1 }
+    whole = std.num.min(dn - cx, sn - 1)
+    lift_high(low[0..whole], low[1..1 + whole], mut high[cx..cx + whole])
+    for i in cx + whole..dn { high[i] += (low[held(i.to_i64() - cx.to_i64(), sn)] + low[held((i + 1 - cx).to_i64(), sn)]) >> 1 }
+}
+
+/// A row of a level, its low and high halves apart.
+pub struct ExactRow {
+    lo: Vec<i32>,
+    hi: Vec<i32>,
+}
+
+pub fn new_exact_row(v: Level) -> ExactRow { ExactRow { lo: Vec.filled(v.lw, 0i32), hi: Vec.filled(v.w - v.lw, 0i32) } }
+
+/// Rows in progress: two of the high half as read, two of the low half finished.
+pub struct ExactRows {
+    high: [ExactRow; 2],
+    low: [ExactRow; 2],
+    high_at: [i64; 2],
+    low_at: [i64; 2],
+}
+
+pub fn new_exact_rows(v: Level) -> ExactRows {
+    ExactRows { high: [new_exact_row(v), new_exact_row(v)], low: [new_exact_row(v), new_exact_row(v)], high_at: [-1, -1], low_at: [-1, -1] }
+}
+
+/// The transform of a component, ready to give rows of the highest resolution. Each level asks the one below
+/// for its rows as it needs them, so no level is ever stored whole. Rows are asked for from top to bottom.
+/// Entry 0 is unused.
+pub struct ExactRowSource {
+    comp: u64,
+    levels: Vec<Level>,
+    rows: Vec<ExactRows>,
+    /// A row of each level before its halves are woven together.
+    outs: Vec<ExactRow>,
+}
+
+pub fn new_exact_source(comp: u64, levels: [Level]) -> ExactRowSource {
+    let s = ExactRowSource { comp: comp, levels: [], rows: [], outs: [] }
+    for v in levels { s.levels.push(v); s.rows.push(new_exact_rows(v)); s.outs.push(new_exact_row(v)) }
+    s
+}
+
+/// Writes row `y` of resolution `res`.
+pub fn exact_row(g: TileWork, slots: Slots, mut s: ExactRowSource, res: u64, y: u64, mut out: [i32]) {
+    if res == 0 { band_row_exact(g, slots, s.comp, 0, y, mut out); return }
+    let o = ExactRow { lo: std.mem.take(mut s.outs[res].lo), hi: std.mem.take(mut s.outs[res].hi) }
+    halves_exact(g, slots, mut s, res, y, mut o)
+    weave(o.lo.view_of(), o.hi.view_of(), s.levels[res].cx, mut out)
+    s.outs[res] = o
+}
+
+/// Reads row `y` of the low or the high half (counted within that half) and filters it across.
+fn load_exact(g: TileWork, slots: Slots, mut s: ExactRowSource, res: u64, high: bool, y: u64, mut out: ExactRow) {
+    let v = s.levels[res]
+    let b = 3 * (res - 1) + 1
+    if v.lw > 0 {
+        if high { band_row_exact(g, slots, s.comp, b + 1, y, mut out.lo) }
+        else { exact_row(g, slots, mut s, res - 1, y, mut out.lo) }
+    }
+    if v.w > v.lw { band_row_exact(g, slots, s.comp, if high { b + 2 } else { b }, y, mut out.hi) }
+    across_exact(v.cx, mut out.lo, mut out.hi)
+}
+
+fn need_high(g: TileWork, slots: Slots, mut s: ExactRowSource, res: u64, i: u64) {
+    let k = i & 1
+    if s.rows[res].high_at[k] == i.to_i64() { return }
+    let row = ExactRow { lo: std.mem.take(mut s.rows[res].high[k].lo), hi: std.mem.take(mut s.rows[res].high[k].hi) }
+    load_exact(g, slots, mut s, res, true, i, mut row)
+    s.rows[res].high[k] = row
+    s.rows[res].high_at[k] = i.to_i64()
+}
+
+/// Makes finished low row `i`.
+fn need_low(g: TileWork, slots: Slots, mut s: ExactRowSource, res: u64, i: u64) {
+    let k = i & 1
+    if s.rows[res].low_at[k] == i.to_i64() { return }
+    let v = s.levels[res]
+    let dn = v.h - v.lh
+    let row = ExactRow { lo: std.mem.take(mut s.rows[res].low[k].lo), hi: std.mem.take(mut s.rows[res].low[k].hi) }
+    load_exact(g, slots, mut s, res, false, i, mut row)
+    if dn > 0 {
+        let a = held(i.to_i64() - 1 + v.cy.to_i64(), dn)
+        let b = held((i + v.cy).to_i64(), dn)
+        need_high(g, slots, mut s, res, a)
+        need_high(g, slots, mut s, res, b)
+        lift_low(s.rows[res].high[a & 1].lo.view_of(), s.rows[res].high[b & 1].lo.view_of(), mut row.lo)
+        lift_low(s.rows[res].high[a & 1].hi.view_of(), s.rows[res].high[b & 1].hi.view_of(), mut row.hi)
+    }
+    s.rows[res].low[k] = row
+    s.rows[res].low_at[k] = i.to_i64()
+}
+
+fn copy_exact(a: ExactRow, mut b: ExactRow) {
+    let _ = std.slice.copy_from(mut b.lo, a.lo.view_of())
+    let _ = std.slice.copy_from(mut b.hi, a.hi.view_of())
+}
+
+@overflow(wrap)
+fn halve_all(mut a: [i32]) { for x in 0..a.len() { a[x] = (a[x] + ((a[x] >> 31) & 1)) >> 1 } }
+
+/// Makes row `y` of a level, its halves still apart.
+fn halves_exact(g: TileWork, slots: Slots, mut s: ExactRowSource, res: u64, y: u64, mut out: ExactRow) {
+    let v = s.levels[res]
+    let i = y / 2
+    if ((y + v.cy) & 1) == 0 {
+        need_low(g, slots, mut s, res, i)
+        copy_exact(s.rows[res].low[i & 1], mut out)
+        return
+    }
+    if v.lh == 0 {
+        load_exact(g, slots, mut s, res, true, i, mut out)
+        halve_all(mut out.lo)
+        halve_all(mut out.hi)
+        return
+    }
+    let a = held(i.to_i64() - v.cy.to_i64(), v.lh)
+    let b = held((i + 1 - v.cy).to_i64(), v.lh)
+    need_low(g, slots, mut s, res, a)
+    need_low(g, slots, mut s, res, b)
+    need_high(g, slots, mut s, res, i)
+    copy_exact(s.rows[res].high[i & 1], mut out)
+    lift_high(s.rows[res].low[a & 1].lo.view_of(), s.rows[res].low[b & 1].lo.view_of(), mut out.lo)
+    lift_high(s.rows[res].low[a & 1].hi.view_of(), s.rows[res].low[b & 1].hi.view_of(), mut out.hi)
+}
+
+/// Weaves a row's halves together.
+pub fn weave<T: std.Copy>(low: [T], high: [T], cx: u64, mut out: [T]) {
+    let pairs = std.num.min(low.len(), high.len())
+    let n = low.len() + high.len()
+    if cx == 0 {
+        for i in 0..pairs { out[2 * i] = low[i]; out[2 * i + 1] = high[i] }
+        if low.len() > pairs { out[n - 1] = low[pairs] }
+    } else {
+        for i in 0..pairs { out[2 * i] = high[i]; out[2 * i + 1] = low[i] }
+        if high.len() > pairs { out[n - 1] = high[pairs] }
+    }
+}

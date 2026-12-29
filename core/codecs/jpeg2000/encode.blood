@@ -1,0 +1,95 @@
+/// Writing a whole JPEG 2000 file.
+namespace turboimg.j2k
+
+/// A finished tile: all its tile parts, and how long each is.
+pub struct TileCode {
+    bytes: Vec<u8>,
+    parts: Vec<u32>,
+    ok: bool,
+}
+
+/// Writes a tile part's packets after its SOT. False when they don't fit in `room`.
+fn put_packets(p: EncodePlan, mut t: Tile, c: CodedTile, cuts: [u32], poc: Poc, room: u64, mut h: Heads, mut out: Vec<u8>) -> bool {
+    let n = c.codes.len()
+    let none: Vec<u32> = Vec.filled(n, 0u32)
+    let sizes: Vec<u32> = []
+    let body: Vec<u8> = []
+    let head: Vec<u8> = []
+    let run = new_packets(poc)
+    while next_packet(p.siz, mut t, mut run) {
+        let r = t.res[t.comps[run.comp].res + run.res.to_u64()]
+        let l = run.layer.to_u64()
+        let from = if l == 0 { none.view_of() } else { cuts[(l - 1) * n..l * n] }
+        let to = cuts[l * n..(l + 1) * n]
+        head.clear()
+        let len = put_head(t, c, r, run.prec, run.layer, from, to, mut h, mut head) + head.len()
+        if body.len() + len > room { return false }
+        sizes.push(len.to_u32())
+        body.push_bytes(head.view_of())
+        for i in 0..r.bands {
+            let q = t.precs[t.bands[r.band + i].prec + run.prec]
+            for k in q.block..q.block + q.cw * q.ch {
+                if from[k] == to[k] { continue }
+                let b = c.codes[k]
+                let at = b.at.to_u64()
+                body.push_bytes(c.groups[b.group].bytes[at + code_end(c, b, from[k]).to_u64()..at + code_end(c, b, to[k]).to_u64()])
+            }
+        }
+    }
+    if p.plt && !put_plt(sizes.view_of(), mut out) { return false }
+    out.push(0xff)
+    out.push(0x93)
+    out.push_bytes(body.view_of())
+    true
+}
+
+fn encode_tile(im: [u8], p: EncodePlan, q: SaveOptions, tile: u32, powers: [f64], head: u64) -> TileCode needs { std.tasks.Tasks } {
+    let out = TileCode { bytes: [], parts: [], ok: false }
+    let t = new_tile()
+    if !lay_out_tile(p.siz, p.tcp, tile, 0, true, mut t) { return out }
+    let c = code_blocks(im, p, q, t, p.aim != AIM_ALL)
+    let cuts: Vec<u32> = []
+    let heads = first_heads(t, c.codes.view_of())
+    for part in 0..p.parts {
+        let start = out.bytes.len()
+        put_tile_part(p, tile, part, mut out.bytes)
+        // SOD takes two bytes, but OpenJPEG counts four.
+        let taken = out.bytes.len() + 4 + p.plt_room
+        if taken > p.room { return out }
+        let room = p.room - taken
+        if part == 0 { cuts = choose_cuts(p, t, c, tile_rates(p, tile, head), powers, room) }
+        let poc = plain_poc(t, p.tcp)
+        if p.film {
+            let n = p.parts
+            if p.tcp.has_poc { n = p.parts / 2; poc = p.tcp.pocs[(part / n) & 1] }
+            poc.compno0 = part % n
+            poc.compno1 = part % n + 1
+        }
+        if !put_packets(p, mut t, c, cuts, poc, room, mut heads, mut out.bytes) { return out }
+        let len = (out.bytes.len() - start).to_u32()
+        set_be32(mut out.bytes, start + 6, len)
+        out.parts.push(len)
+    }
+    out.ok = true
+    out
+}
+
+/// The file, or None where Pillow reports an error. `im` must hold the image that `q` describes.
+pub fn encode_file(im: [u8], q: SaveOptions, layers: [f32], powers: [f64], comment: [u8]) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+    let p = match plan_encode(q, layers) { .Some(x) => x, .None => return .None }
+    let out: Vec<u8> = []
+    let box_at = if q.boxed { put_boxes(p, q.mode, mut out) } else { 0 }
+    let tlm = put_main_header(p, comment, mut out)
+    let head = out.len()
+    let tiles = p.siz.tw * p.siz.th
+    let list: Vec<u32> = []
+    for i in 0..tiles { list.push(i) }
+    let done = std.tasks.par_map_dynamic(list.view_of(), 1, |i: u32| -> TileCode { encode_tile(im, p, q, i, powers, head) })
+    for i in 0..done.len() { if !done[i].ok { return .None } }
+    for i in 0..done.len() { out.push_bytes(done[i].bytes.view_of()) }
+    if tlm != 0 { for k in 0..done[0].parts.len() { set_be32(mut out, tlm + 5 * k + 1, done[0].parts[k]) } }
+    out.push(0xff)
+    out.push(0xd9)
+    if q.boxed { let len = (out.len() - box_at).to_u32(); set_be32(mut out, box_at, len) }
+    .Some(out)
+}

@@ -1,0 +1,86 @@
+/// The MQ arithmetic coder, writing side.
+namespace turboimg.j2k
+
+pub const CODE_ROOM: u64 = 32768
+
+/// `pos` is the byte written last. A block's code starts at 1, so that a carry never leaves the buffer.
+@derive(Copy)
+pub struct MqOut {
+    c: u32,
+    a: u32,
+    ct: u32,
+    pos: u32,
+}
+
+pub fn mq_out() -> MqOut { MqOut { c: 0, a: 0x8000, ct: 12, pos: 0 } }
+
+/// Takes a byte out of the code register, passing a carry on to the byte before.
+@inline(always)
+@overflow(wrap)
+fn mq_byte_out(mut m: MqOut, mut buf: [u8; 32768]) {
+    let last = buf[m.pos & 32767]
+    if last != 0xff && (m.c & 0x800_0000) != 0 {
+        last += 1
+        buf[m.pos & 32767] = last
+        m.c &= 0x7ff_ffff
+    }
+    m.pos += 1
+    if last == 0xff {
+        buf[m.pos & 32767] = (m.c >> 20).to_u8()
+        m.c &= 0xf_ffff
+        m.ct = 7
+    } else {
+        buf[m.pos & 32767] = (m.c >> 19).to_u8()
+        m.c &= 0x7_ffff
+        m.ct = 8
+    }
+}
+
+/// Codes symbols: the context in the low five bits, the bit in the top one. There is no branch on a symbol,
+/// because nobody can guess them, only one on whether a byte is full.
+@overflow(wrap)
+pub fn mq_run(syms: [u8], mut m0: MqOut, mut buf: [u8; 32768], mut cx: [u64; 32]) {
+    let m = m0
+    let a = m.a.to_u64() << 48
+    for i in 0..syms.len() {
+        let y = syms[i].to_u64()
+        let s = cx[y & 31]
+        let q = s & MQ_TOP
+        let rest = a - q
+        let rare = ((s >> 2) ^ (y >> 7)) & 1
+        // The next state doesn't wait for the shift: contexts repeat, and this is the longest chain.
+        cx[y & 31] = MQ_STEPS[(s + 2 * rare + ((rest >> 63) ^ 1)) & 511]
+        let small: u64 = if rest < q { 1 } else { 0 }
+        let swap = small != rare
+        let wide = if swap { q } else { rest }
+        m.c += (if swap { 0 } else { q >> 48 }).to_u32()
+        let n = wide.leading_zeros()
+        a = wide << n
+        let k = n.to_u32()
+        if k >= m.ct {
+            while k >= m.ct {
+                m.c <<= m.ct
+                k -= m.ct
+                mq_byte_out(mut m, mut buf)
+            }
+        }
+        m.c <<= k
+        m.ct -= k
+    }
+    m.a = (a >> 48).to_u32()
+    m0 = m
+}
+
+/// Ends the code word. Returns its length.
+@overflow(wrap)
+pub fn mq_finish(mut m: MqOut, mut buf: [u8; 32768]) -> u32 {
+    let top = m.c + m.a
+    m.c |= 0xffff
+    if m.c >= top { m.c -= 0x8000 }
+    m.c <<= m.ct
+    mq_byte_out(mut m, mut buf)
+    m.c <<= m.ct
+    mq_byte_out(mut m, mut buf)
+    if buf[m.pos & 32767] != 0xff { m.pos += 1 }
+    m.pos - 1
+}

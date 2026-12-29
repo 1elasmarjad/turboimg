@@ -1,0 +1,194 @@
+/// Decoding a file into a Pillow image, tile by tile.
+///
+/// Every failure looks the same from outside, as it does in Pillow: tiles already finished stay in the
+/// image, and the caller learns that the data is broken.
+namespace turboimg.j2k
+
+/// What the caller asks for.
+@derive(Copy)
+pub struct Request {
+    /// The file is in boxes (JP2), not a bare codestream.
+    boxed: bool,
+    /// One of the `MODE_*` numbers.
+    mode: u32,
+    reduce: u32,
+    layers: u32,
+    /// The file's length as the caller knows it, or -1.
+    length: i64,
+    w: u64,
+    h: u64,
+    stride: u64,
+}
+
+pub const MODE_L: u32 = 0
+pub const MODE_P: u32 = 1
+pub const MODE_PA: u32 = 2
+pub const MODE_I16: u32 = 3
+pub const MODE_LA: u32 = 4
+pub const MODE_RGB: u32 = 5
+pub const MODE_RGBA: u32 = 6
+pub const MODE_CMYK: u32 = 7
+/// Only the encoder tells it from RGB.
+pub const MODE_YCC: u32 = 8
+
+/// How Pillow reads components of this number and colour space into a mode, or `KIND_NONE`.
+fn kind_for(s: Siz, space: u32, mode: u32) -> u32 {
+    let odd: i64 = -1
+    for i in 0..s.n { if odd < 0 && (s.comps[i].dx != 1 || s.comps[i].dy != 1) { odd = i.to_i64() } }
+    let as = space
+    if as == SPACE_UNKNOWN { as = if s.n <= 2 { SPACE_GREY } else if odd == 1 || odd == 2 { SPACE_SYCC } else { SPACE_SRGB } }
+    let grey = as == SPACE_GREY
+    let rgb = as == SPACE_SRGB
+    let ycc = as == SPACE_SYCC
+    let even = odd < 0
+    match mode {
+        MODE_L => if grey && s.n == 1 && even { KIND_L } else { KIND_NONE },
+        MODE_P => if (rgb || as == SPACE_CMYK) && s.n == 1 && even { KIND_L } else { KIND_NONE },
+        MODE_PA => if rgb && s.n == 2 && even { KIND_LA } else { KIND_NONE },
+        MODE_I16 => if grey && s.n == 1 && even { KIND_I16 } else { KIND_NONE },
+        MODE_LA => if grey && s.n == 2 && even { KIND_LA } else { KIND_NONE },
+        MODE_RGB => {
+            if grey && s.n <= 2 && even { KIND_GREY_RGB }
+            else if s.n >= 3 && rgb { KIND_RGB }
+            else if s.n >= 3 && ycc { KIND_YCC_RGB } else { KIND_NONE }
+        },
+        MODE_RGBA => {
+            if grey && s.n == 1 && even { KIND_GREY_RGB }
+            else if grey && s.n == 2 && even { KIND_LA }
+            else if s.n == 3 && rgb { KIND_RGB }
+            else if s.n == 3 && ycc { KIND_YCC_RGB }
+            else if s.n == 4 && (grey || rgb) { KIND_RGBA }
+            else if s.n == 4 && ycc { KIND_YCC_RGBA } else { KIND_NONE }
+        },
+        MODE_CMYK => if as == SPACE_CMYK && s.n == 4 { KIND_RGBA } else { KIND_NONE },
+        _ => KIND_NONE,
+    }
+}
+
+/// Where a tile goes in the image, with Pillow's checks. The image's own corner is not reduced there.
+fn place_tile(s: Siz, tile: u32, q: Request, mut at: Place) -> bool {
+    let (x0, y0, x1, y1) = tile_corners(s, tile)
+    if x1 > 0x7fff_ffff || y1 > 0x7fff_ffff { return false }
+    x0 = up_shift(x0, q.reduce)
+    y0 = up_shift(y0, q.reduce)
+    x1 = up_shift(x1, q.reduce)
+    y1 = up_shift(y1, q.reduce)
+    let left = s.x0.to_i64()
+    let top = s.y0.to_i64()
+    if x0 >= x1 || y0 >= y1 || x0 < left || y0 < top || x1 - left > q.w.to_i64() || y1 - top > q.h.to_i64() { return false }
+    at = Place { x: (x0 - left).to_u64(), y: (y0 - top).to_u64(), w: (x1 - x0).to_u64(), h: (y1 - y0).to_u64(), stride: q.stride }
+    let bytes: u64 = 0
+    for i in 0..s.n { bytes += sample_size(s.comps[i].prec) }
+    at.w * at.h * bytes <= 0xffff_ffff
+}
+
+/// Whether the colour transform can be undone at all: the three components have to match.
+fn mix_fits(t: Tile) -> bool {
+    let a = t.comps[0]
+    let ra = t.res[a.res + a.minres.to_u64() - 1]
+    for i in 1..3 {
+        let b = t.comps[i]
+        if b.minres != a.minres || b.got != a.got { return false }
+        let rb = t.res[b.res + b.minres.to_u64() - 1]
+        if (rb.x1 - rb.x0) * (rb.y1 - rb.y0) != (ra.x1 - ra.x0) * (ra.y1 - ra.y0) { return false }
+    }
+    true
+}
+
+/// Reads the current tile as far as its code blocks, and adds it to the batch.
+fn read_tile(src: [u8], mut s: Stream, mut c: Codec, at: u64, place: Place, mut b: Batch) -> bool {
+    let t = new_tile()
+    if !lay_out_tile(c.siz, c.tcps[at], c.tile, c.reduce, false, mut t) { return false }
+    let g = TileWork {
+        comps: c.tcps[at].comps, mixed: c.tcps[at].mct == 1 && c.siz.n >= 3, place: place, span: c.tcps[at].data[0], joined: [],
+        coded: new_coded(), blocks: [], grids: [], shapes: [],
+    }
+    // A tile in one part is read where it lies; more parts are joined first.
+    let parts = c.tcps[at].data.len()
+    if parts > 1 { for i in 0..parts { let p = c.tcps[at].data[i]; g.joined.push_bytes(src[p.at..p.at + p.len]) } }
+    let d = if parts > 1 { g.joined.view_of() } else { src[g.span.at..g.span.at + g.span.len] }
+    let packed = c.has_ppm || c.tcps[at].has_ppt
+    let head_at = if c.has_ppm { c.ppm_at } else { 0 }
+    let heads = if c.has_ppm { c.ppm.view_of() } else { c.tcps[at].ppt.view_of() }
+    if !read_packets(d, heads, packed, mut head_at, c.siz, c.tcps[at], mut t, mut g.coded) { return false }
+    if c.has_ppm { c.ppm_at = head_at }
+    let old = b.jobs.len()
+    // A tile followed by nonsense never reaches the image.
+    if !list_blocks(g.comps, c.siz.n, mut t, mut b) || (g.mixed && !mix_fits(t)) || !after_tile(src, mut s, mut c) {
+        b.jobs.truncate(old)
+        return false
+    }
+    for i in 0..c.siz.n {
+        g.shapes.push(shape_of(t, i, g.comps[i & 3].exact))
+        g.grids.push(grid_of(t, i, t.comps[i].got.to_u64() + 1))
+        b.samples += g.shapes[i].w * g.shapes[i].h
+    }
+    g.blocks = std.mem.take(mut t.blocks)
+    b.tiles.push(g)
+    true
+}
+
+/// Decodes the tiles of a batch into the image and empties it. False if one can't be; those before it are done.
+fn finish_batch(src: [u8], siz: Siz, kind: u32, mut b: Batch, mut im: [u8]) -> bool needs { std.tasks.Tasks } {
+    let slots = Slots { slot: 0, narrow: false, small: [], wide: [] }
+    let good = decode_blocks(src, b, mut slots)
+    let all = good == b.tiles.len()
+    let from: u64 = 0
+    while from < good {
+        let to = from
+        while to < good && plain_tile(siz, b.tiles[to], kind) { to += 1 }
+        paint_tiles(b.tiles[from..to], slots, siz, kind, mut im)
+        if to < good { paint_by_planes(b.tiles[to], slots, siz, kind, mut im) }
+        from = to + 1
+    }
+    b = new_batch()
+    all
+}
+
+/// Paints a tile whose components differ in size, through planes.
+fn paint_by_planes(g: TileWork, slots: Slots, siz: Siz, kind: u32, mut im: [u8]) needs { std.tasks.Tasks } {
+    let planes: Vec<Plane> = []
+    for i in 0..siz.n { planes.push(make_plane(g, slots, g.shapes[i])) }
+    if g.mixed { mix_planes(g.comps[0].exact, mut planes) }
+    for i in 0..siz.n { settle_plane(siz.comps[i], g.comps[i & 3].dc_shift, mut planes[i]) }
+    let place = g.place
+    unpack_any(siz, planes.view_of(), kind, place, mut im)
+    if kind == KIND_YCC_RGB || kind == KIND_YCC_RGBA {
+        for y in 0..place.h {
+            let a = (place.y + y) * place.stride + place.x * 4
+            let row: Vec<u8> = []
+            row.push_bytes(im[a..a + place.w * 4])
+            turboimg.ops.run_ycc_rgb(row.view_of(), mut im[a..a + place.w * 4])
+        }
+    }
+}
+
+/// Samples to decode at once. More would only take more memory.
+const BATCH_SAMPLES: u64 = 33_554_432
+
+/// Decodes a whole file into `im`.
+pub fn decode_file(src: [u8], q: Request, mut im: [u8]) -> bool needs { std.tasks.Tasks } {
+    let s = Stream { pos: 0, filled: 0, ended: false, limit: if q.length < 0 { 0xffff_ffff } else { q.length } }
+    let boxes = new_boxes()
+    if q.boxed && !(read_boxes(src, mut s, mut boxes) && has_needed_boxes(boxes)) { return false }
+    let c = new_codec(boxes.w, boxes.h, q.reduce, q.layers)
+    if !read_main_header(src, mut s, mut c) { return false }
+    let kind = kind_for(c.siz, if q.boxed { space_of(boxes) } else { SPACE_UNKNOWN }, q.mode)
+    if kind == KIND_NONE { return false }
+    let b = new_batch()
+    while true {
+        let more = false
+        // Tiles before a broken one still have to be finished.
+        if !next_tile(src, mut s, mut c, mut more) { let _ = finish_batch(src, c.siz, kind, mut b, mut im); return false }
+        if !more { break }
+        let place = Place { x: 0, y: 0, w: 0, h: 0, stride: 0 }
+        let at = current_tile(c)
+        if at < 0 || !place_tile(c.siz, c.tile, q, mut place) || !read_tile(src, mut s, mut c, at.to_u64(), place, mut b) {
+            let _ = finish_batch(src, c.siz, kind, mut b, mut im)
+            return false
+        }
+        if b.samples >= BATCH_SAMPLES && !finish_batch(src, c.siz, kind, mut b, mut im) { return false }
+    }
+    if !finish_batch(src, c.siz, kind, mut b, mut im) { return false }
+    !q.boxed || read_boxes(src, mut s, mut boxes)
+}

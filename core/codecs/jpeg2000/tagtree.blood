@@ -1,0 +1,112 @@
+/// Bits of a packet header, and the tag trees that code small numbers over a grid of code blocks.
+namespace turboimg.j2k
+
+/// Reads bits with one stuffed zero after a 0xff byte. Past the end there are only zeros, as in OpenJPEG.
+@derive(Copy)
+pub struct HeadBits {
+    pos: u64,
+    end: u64,
+    buf: u32,
+    ct: u32,
+}
+
+pub fn head_bits(at: u64, len: u64) -> HeadBits { HeadBits { pos: at, end: at + len, buf: 0, ct: 0 } }
+
+@overflow(wrap)
+fn head_byte(d: [u8], mut b: HeadBits) -> bool {
+    b.buf = (b.buf << 8) & 0xffff
+    b.ct = if b.buf == 0xff00 { 7 } else { 8 }
+    if b.pos >= b.end || b.pos >= d.len() { return false }
+    b.buf |= d[b.pos].to_u32()
+    b.pos += 1
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn head_bit(d: [u8], mut b: HeadBits) -> u32 {
+    if b.ct == 0 { let _ = head_byte(d, mut b) }
+    b.ct -= 1
+    (b.buf >> (b.ct & 31)) & 1
+}
+
+@overflow(wrap)
+pub fn head_number(d: [u8], mut b: HeadBits, n: u32) -> u32 {
+    let v: u32 = 0
+    for _ in 0..n { v = (v << 1) | head_bit(d, mut b) }
+    v
+}
+
+/// Steps over the stuffed byte that a header ending in 0xff has.
+pub fn head_align(d: [u8], mut b: HeadBits) -> bool {
+    if (b.buf & 0xff) == 0xff && !head_byte(d, mut b) { return false }
+    b.ct = 0
+    true
+}
+
+@derive(Copy)
+pub struct Node {
+    value: u32,
+    low: u32,
+    /// The parent's place, or `NO_NODE` at the root.
+    parent: u32,
+    known: bool,
+}
+
+pub const NO_NODE: u32 = 0xffff_ffff
+const UNSET: u32 = 999
+
+/// Adds a tree over `w` by `h` leaves to `nodes` and returns where its first leaf is.
+pub fn add_tree(mut nodes: Vec<Node>, w: u64, h: u64) -> u64 {
+    let first = nodes.len()
+    let lw = w
+    let lh = h
+    let base = first
+    while lw * lh > 0 {
+        let up = base + lw * lh
+        let uw = (lw + 1) / 2
+        let root = lw * lh == 1
+        for y in 0..lh {
+            for x in 0..lw {
+                let parent = if root { NO_NODE } else { (up + (y / 2) * uw + x / 2).to_u32() }
+                nodes.push(Node { value: UNSET, low: 0, parent: parent, known: false })
+            }
+        }
+        if root { break }
+        base = up
+        lh = (lh + 1) / 2
+        lw = uw
+    }
+    first
+}
+
+/// The way from a leaf to its root, in `path`; returns its length.
+@inline(always)
+fn path_of(nodes: [Node], leaf: u64, mut path: [u32; 32]) -> u64 {
+    let n: u64 = 0
+    let at = leaf.to_u32()
+    while at != NO_NODE && n < 32 {
+        path[n & 31] = at
+        n += 1
+        at = nodes[at].parent
+    }
+    n
+}
+
+/// True when the leaf's value is below `limit`, reading only the bits that takes.
+pub fn tree_below(d: [u8], mut b: HeadBits, mut nodes: [Node], leaf: u64, limit: u32) -> bool {
+    let path: [u32; 32] = [0; 32]
+    let n = path_of(nodes, leaf, mut path)
+    let low: u32 = 0
+    while n > 0 {
+        n -= 1
+        let k = nodes[path[n & 31]]
+        if low < k.low { low = k.low }
+        while low < limit && low < k.value {
+            if head_bit(d, mut b) != 0 { k.value = low } else { low += 1 }
+        }
+        k.low = low
+        nodes[path[n & 31]] = k
+    }
+    nodes[leaf].value < limit
+}

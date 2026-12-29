@@ -1,0 +1,284 @@
+/// Splitting an image into subbands: the forward wavelet transforms.
+///
+/// One set of functions serves both transforms. Rows are kept as i32; for the irreversible one they hold the
+/// bits of f32 numbers. Each resolution is made straight from the pixels or from the resolution above, row by
+/// row: the steps of the filter that run down the image keep their last four rows, so the work stays in cache
+/// and any band of rows can start on its own thread. Down comes before across, because both transforms round.
+///
+/// A finished row holds its low half and then its high half, and rows stay in the order of the image: even
+/// ones are low, odd ones high (the other way round where a level starts at an odd row).
+namespace turboimg.j2k
+
+/// Where a tile's pixels are and what is done to them first.
+@derive(Copy)
+pub struct Pixels {
+    mode: u32,
+    stride: u64,
+    /// The tile's corner in the image.
+    x: u64,
+    y: u64,
+    sgnd: bool,
+    shift: i32,
+    mix: bool,
+    exact: bool,
+}
+
+/// What a level is made from: pixels, or the rows of the level above, `stride` apart.
+@derive(Copy)
+pub struct LevelIn {
+    top: bool,
+    comp: u64,
+    first: u64,
+    stride: u64,
+}
+
+@inline(always)
+fn float_of(x: i32) -> f32 { std.f32.from_bits(x.to_u32()) }
+
+@inline(always)
+fn bits_of(x: f32) -> i32 { x.to_bits().to_i32() }
+
+@inline(always)
+@overflow(wrap)
+fn sample(b: u8, sgnd: bool, shift: i32) -> i32 { if sgnd { (b.to_i32() ^ 128) - 128 } else { b.to_i32() - shift } }
+
+/// One channel of a row of four-byte pixels.
+@overflow(wrap)
+fn plain_row(row: [u8], at: u64, step: u64, q: Pixels, mut out: [i32]) {
+    let n = out.len()
+    if n == 0 { return }
+    let px = row[at..at + (n - 1) * step + 1]
+    let sgnd = q.sgnd
+    let shift = q.shift
+    if step == 1 { for i in 0..n { out[i] = sample(px[i], sgnd, shift) } }
+    else { for i in 0..n { out[i] = sample(px[4 * i], sgnd, shift) } }
+}
+
+/// One channel of the colour transform.
+@overflow(wrap)
+fn mixed_row(row: [u8], comp: u64, q: Pixels, mut out: [i32]) {
+    let n = out.len()
+    let px = row[0..4 * n]
+    let sgnd = q.sgnd
+    let shift = q.shift
+    if q.exact {
+        if comp == 0 {
+            for i in 0..n {
+                out[i] = (sample(px[4 * i], sgnd, shift) + 2 * sample(px[4 * i + 1], sgnd, shift) + sample(px[4 * i + 2], sgnd, shift)) >> 2
+            }
+        } else {
+            let k: u64 = if comp == 1 { 2 } else { 0 }
+            for i in 0..n { out[i] = sample(px[4 * i + k], sgnd, 0) - sample(px[4 * i + 1], sgnd, 0) }
+        }
+        return
+    }
+    let kr: f32 = if comp == 0 { 0.299 } else if comp == 1 { -0.16875 } else { 0.5 }
+    let kg: f32 = if comp == 0 { 0.587 } else if comp == 1 { -0.331260 } else { -0.41869 }
+    let kb: f32 = if comp == 0 { 0.114 } else if comp == 1 { 0.5 } else { -0.08131 }
+    for i in 0..n {
+        let r = sample(px[4 * i], sgnd, shift).to_f32()
+        let g = sample(px[4 * i + 1], sgnd, shift).to_f32()
+        let b = sample(px[4 * i + 2], sgnd, shift).to_f32()
+        out[i] = bits_of(r * kr + g * kg + b * kb)
+    }
+}
+
+@overflow(wrap)
+fn wide_row(row: [u8], q: Pixels, mut out: [i32]) {
+    let n = out.len()
+    let px = row[0..2 * n]
+    let sgnd = q.sgnd
+    for i in 0..n {
+        let v = px[2 * i].to_i32() | (px[2 * i + 1].to_i32() << 8)
+        out[i] = if sgnd { (v ^ 0x8000) - 0x8000 } else { v - q.shift }
+    }
+}
+
+fn pixel_row(im: [u8], q: Pixels, comp: u64, y: u64, mut out: [i32]) {
+    let row = im[(q.y + y) * q.stride..(q.y + y + 1) * q.stride]
+    // Pillow counts the tile's left edge in bytes here, so tiles after the first of a row start too early.
+    if q.mode == MODE_I16 { wide_row(row[q.x..row.len()], q, mut out) }
+    else if q.mode == MODE_L { plain_row(row, q.x, 1, q, mut out) }
+    else {
+        let from = row[4 * q.x..row.len()]
+        if q.mix && comp < 3 { mixed_row(from, comp, q, mut out); return }
+        plain_row(from, if q.mode == MODE_LA && comp == 1 { 3 } else { comp }, 4, q, mut out)
+    }
+    if !q.exact { for i in 0..out.len() { out[i] = bits_of(out[i].to_f32()) } }
+}
+
+/// One step of a filter over a row: `out` is `c` corrected by its neighbours `a` and `b`.
+///
+/// Step 0 and 1 are the reversible transform's, 2 to 5 the other's.
+@overflow(wrap)
+fn split_step(step: u32, c: [i32], a: [i32], b: [i32], mut out: [i32]) {
+    let n = out.len()
+    let r = c[0..n]
+    let p = a[0..n]
+    let q = b[0..n]
+    if step == 0 { for i in 0..n { out[i] = r[i] - ((p[i] + q[i]) >> 1) }; return }
+    if step == 1 { for i in 0..n { out[i] = r[i] + ((p[i] + q[i] + 2) >> 2) }; return }
+    let k = step_factor(step)
+    for i in 0..n { out[i] = bits_of(float_of(r[i]) + (float_of(p[i]) + float_of(q[i])) * k) }
+}
+
+@inline(always)
+fn step_factor(step: u32) -> f32 {
+    if step == 2 { LIFT_ALPHA } else if step == 3 { LIFT_BETA } else if step == 4 { LIFT_GAMMA } else { LIFT_DELTA }
+}
+
+@overflow(wrap)
+fn lift_here(step: u32, a: [i32], b: [i32], mut c: [i32]) {
+    let n = c.len()
+    let p = a[0..n]
+    let q = b[0..n]
+    if step == 0 { for i in 0..n { c[i] -= (p[i] + q[i]) >> 1 }; return }
+    if step == 1 { for i in 0..n { c[i] += (p[i] + q[i] + 2) >> 2 }; return }
+    let k = step_factor(step)
+    for i in 0..n { c[i] = bits_of(float_of(c[i]) + (float_of(p[i]) + float_of(q[i])) * k) }
+}
+
+/// The same step across a row: `c[i]` lies between `b[i]` and `b[i + 1]`, or one further left with `before`.
+fn lift_across(step: u32, b: [i32], before: bool, mut c: [i32]) {
+    let n = c.len()
+    let last = b.len() - 1
+    let from: u64 = if before { 1 } else { 0 }
+    if before { lift_here(step, b[0..1], b[0..1], mut c[0..1]) }
+    let whole = std.num.min(n - from, last)
+    lift_here(step, b[0..whole], b[1..1 + whole], mut c[from..from + whole])
+    for i in from + whole..n {
+        let p = std.num.min(i - from, last)
+        let q = std.num.min(i - from + 1, last)
+        lift_here(step, b[p..p + 1], b[q..q + 1], mut c[i..i + 1])
+    }
+}
+
+const SCALE_HIGH: f32 = 1.230174105
+const SCALE_LOW: f32 = 0.8128930661159609
+
+/// Rows in progress. Stage 0 has low rows as read, stage 1 high rows after the first step, stage 2 low rows
+/// after the second, and so on.
+pub struct Lifter {
+    rows: Vec<Vec<i32>>,
+    at: [i64; 20],
+    low: Vec<i32>,
+    high: Vec<i32>,
+}
+
+pub fn new_lifter(v: Level) -> Lifter {
+    let l = Lifter { rows: [], at: [-1; 20], low: Vec.filled(v.lw, 0i32), high: Vec.filled(v.w - v.lw, 0i32) }
+    for _ in 0..20 { l.rows.push([]) }
+    l
+}
+
+fn source_row(im: [u8], above: [i32], q: Pixels, s: LevelIn, y: u64, mut out: [i32]) {
+    if s.top { pixel_row(im, q, s.comp, y, mut out) }
+    else { let _ = std.slice.copy_from(mut out, above[s.first + y * s.stride..s.first + y * s.stride + out.len()]) }
+}
+
+/// Makes row `i` of a stage, from those it depends on.
+fn need_split(im: [u8], above: [i32], q: Pixels, s: LevelIn, v: Level, stage: u64, i: u64, mut l: Lifter) {
+    let slot = stage * 4 + (i & 3)
+    if l.at[slot] == i.to_i64() { return }
+    let row = std.mem.take(mut l.rows[slot])
+    if row.len() == 0 { row = Vec.filled(v.w, 0i32) }
+    if stage == 0 { source_row(im, above, q, s, 2 * i + v.cy, mut row) }
+    else {
+        let odd = (stage & 1) == 1
+        let n = if odd { v.lh } else { v.h - v.lh }
+        let first = i.to_i64() - if odd { v.cy.to_i64() } else { 1 - v.cy.to_i64() }
+        let a = held(first, n)
+        let b = held(first + 1, n)
+        need_split(im, above, q, s, v, stage - 1, a, mut l)
+        need_split(im, above, q, s, v, stage - 1, b, mut l)
+        let step = (stage - 1).to_u32() + if q.exact { 0 } else { 2 }
+        let pa = (stage - 1) * 4 + (a & 3)
+        let pb = (stage - 1) * 4 + (b & 3)
+        if stage == 1 {
+            source_row(im, above, q, s, 2 * i + 1 - v.cy, mut row)
+            lift_here(step, l.rows[pa].view_of(), l.rows[pb].view_of(), mut row)
+        } else {
+            need_split(im, above, q, s, v, stage - 2, i, mut l)
+            split_step(step, l.rows[(stage - 2) * 4 + (i & 3)].view_of(), l.rows[pa].view_of(), l.rows[pb].view_of(), mut row)
+        }
+    }
+    l.rows[slot] = row
+    l.at[slot] = i.to_i64()
+}
+
+fn scaled_copy(a: [i32], k: f32, mut out: [i32]) {
+    let n = out.len()
+    let p = a[0..n]
+    for i in 0..n { out[i] = bits_of(float_of(p[i]) * k) }
+}
+
+fn split_row(a: [i32], cx: u64, mut low: [i32], mut high: [i32]) {
+    let n = std.num.min(low.len(), high.len())
+    let p = a[0..2 * n]
+    let lo = low.len()
+    let hi = high.len()
+    if cx == 0 {
+        for i in 0..n { low[i] = p[2 * i] }
+        for i in 0..n { high[i] = p[2 * i + 1] }
+        if lo > n { low[n] = a[2 * n] }
+    } else {
+        for i in 0..n { high[i] = p[2 * i] }
+        for i in 0..n { low[i] = p[2 * i + 1] }
+        if hi > n { high[n] = a[2 * n] }
+    }
+}
+
+/// Filters a row that is done downwards across, and stores its halves. `scale` finishes the way down.
+@overflow(wrap)
+fn finish_row(v: Level, exact: bool, scale: f32, a: [i32], mut low: Vec<i32>, mut high: Vec<i32>, mut out: [i32]) {
+    if v.w == 1 {
+        if exact { out[0] = if v.cx == 1 { a[0] * 2 } else { a[0] } } else { scaled_copy(a, scale, mut out) }
+        return
+    }
+    split_row(a, v.cx, mut low, mut high)
+    let left = v.cx == 0
+    let lw = v.lw
+    if exact {
+        lift_across(0, low, !left, mut high)
+        lift_across(1, high, left, mut low)
+        let _ = std.slice.copy_from(mut out[0..lw], low.view_of())
+        let _ = std.slice.copy_from(mut out[lw..v.w], high.view_of())
+        return
+    }
+    if scale != 1.0 {
+        for i in 0..low.len() { low[i] = bits_of(float_of(low[i]) * scale) }
+        for i in 0..high.len() { high[i] = bits_of(float_of(high[i]) * scale) }
+    }
+    lift_across(2, low, !left, mut high)
+    lift_across(3, high, left, mut low)
+    lift_across(4, low, !left, mut high)
+    lift_across(5, high, left, mut low)
+    scaled_copy(low, SCALE_LOW, mut out[0..lw])
+    scaled_copy(high, SCALE_HIGH, mut out[lw..v.w])
+}
+
+@overflow(wrap)
+fn forward_row(im: [u8], above: [i32], q: Pixels, s: LevelIn, v: Level, y: u64, mut l: Lifter, mut out: [i32]) {
+    let odd = ((y + v.cy) & 1) == 1
+    let stage: u64 = if v.h == 1 { 0 } else if q.exact { if odd { 1 } else { 2 } } else { if odd { 3 } else { 4 } }
+    let slot = stage * 4 + ((y / 2) & 3)
+    if v.h == 1 {
+        if l.rows[0].len() == 0 { l.rows[0] = Vec.filled(v.w, 0i32) }
+        source_row(im, above, q, s, 0, mut l.rows[0])
+        if q.exact && v.cy == 1 { for i in 0..v.w { l.rows[0][i] *= 2 } }
+        slot = 0
+    } else { need_split(im, above, q, s, v, stage, y / 2, mut l) }
+    let scale: f32 = if q.exact || v.h == 1 { 1.0 } else if odd { SCALE_HIGH } else { SCALE_LOW }
+    finish_row(v, q.exact, scale, l.rows[slot].view_of(), mut l.low, mut l.high, mut out)
+}
+
+/// Makes one level: `v.w * v.h` numbers in `out`.
+pub fn forward_level(im: [u8], above: [i32], q: Pixels, s: LevelIn, v: Level, mut out: [i32]) needs { std.tasks.Tasks } {
+    if v.w == 0 || v.h == 0 { return }
+    let rows = turboimg.par.rows_per_chunk(v.w * 4, v.h, if q.exact { 6 } else { 12 }, std.tasks.Tasks.width())
+    if rows < v.h { rows = std.num.max(rows, 24) }
+    std.tasks.par_for_chunks_mut(mut out[0..v.w * v.h], rows * v.w) { i, mut band =>
+        let l = new_lifter(v)
+        for j in 0..band.len() / v.w { forward_row(im, above, q, s, v, i * rows + j, mut l, mut band[j * v.w..(j + 1) * v.w]) }
+    }
+}

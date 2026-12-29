@@ -1,0 +1,340 @@
+/// Decoding all code blocks of a tile on every core, and reading rows of a subband back out of them.
+///
+/// Blocks don't depend on each other, and they are most of the work. Each gets a slot of its own in one long
+/// buffer, so tasks never write to the same place. The wavelet transform then collects a row of a subband
+/// from the blocks it crosses.
+namespace turboimg.j2k
+
+/// A row of blocks in a subband: they share their top and bottom.
+@derive(Copy)
+pub struct BlockRow {
+    y0: u32,
+    y1: u32,
+    first: u32,
+    count: u32,
+}
+
+/// The rows of one subband.
+@derive(Copy)
+pub struct BandRows {
+    at: u64,
+    rows: u64,
+    w: u64,
+    h: u64,
+    step: f32,
+}
+
+pub struct Grid {
+    rows: Vec<BlockRow>,
+    /// Block numbers, left to right in each row.
+    order: Vec<u32>,
+    /// One entry for each band of the component.
+    bands: Vec<BandRows>,
+}
+
+/// Sorts a component's blocks into rows. Precincts split a subband too, so blocks aren't stored that way.
+pub fn grid_of(t: Tile, comp: u64, res: u64) -> Grid {
+    let g = Grid { rows: [], order: [], bands: [] }
+    let c = t.comps[comp]
+    for r in 0..res {
+        let k = t.res[c.res + r]
+        for b in 0..k.bands {
+            let band = t.bands[k.band + b]
+            let at = g.rows.len()
+            // An empty subband has no precincts of its own.
+            let ph = if band.x1 > band.x0 && band.y1 > band.y0 { k.ph } else { 0 }
+            for j in 0..ph {
+                let first = t.precs[band.prec + j * k.pw]
+                for q in 0..first.ch {
+                    let row = BlockRow { y0: 0, y1: 0, first: g.order.len().to_u32(), count: 0 }
+                    for i in 0..k.pw {
+                        let p = t.precs[band.prec + j * k.pw + i]
+                        for m in 0..p.cw {
+                            let n = p.block + q * p.cw + m
+                            let s = t.blocks[n]
+                            if s.w == 0 || s.h == 0 { continue }
+                            row.y0 = s.y
+                            row.y1 = s.y + s.h
+                            row.count += 1
+                            g.order.push(n)
+                        }
+                    }
+                    if row.count > 0 { g.rows.push(row) }
+                }
+            }
+            g.bands.push(BandRows {
+                at: at, rows: g.rows.len() - at, w: (band.x1 - band.x0).to_u64(), h: (band.y1 - band.y0).to_u64(), step: band.step * 0.5,
+            })
+        }
+    }
+    g
+}
+
+/// Decoded blocks. Slots are equal, with a word at the end that says what is in them. Nearly always the values
+/// fit in 16 bits, which halves the memory to go through.
+pub struct Slots {
+    slot: u64,
+    narrow: bool,
+    small: Vec<i16>,
+    wide: Vec<i32>,
+}
+
+const SLOT_EMPTY: i32 = 0
+const SLOT_FULL: i32 = 1
+const SLOT_BAD: i32 = 2
+
+/// Shifts the coefficients of a region of interest back down.
+@overflow(wrap)
+fn lower_region(mut px: [i32], shift: u32) {
+    for i in 0..px.len() {
+        let v = px[i]
+        let m = if v < 0 { 0 - v } else { v }
+        if shift >= 31 { px[i] = 0 }
+        else if m >= (1i32 << shift.to_i32()) { let s = m >> shift.to_i32(); px[i] = if v < 0 { 0 - s } else { s } }
+    }
+}
+
+/// Decodes a high-throughput block into `t.data`.
+@inline(never)
+fn decode_fast(src: [u8], g: TileWork, k: Block, how: Tccp, planes: u32, mut t: T1, mut any: bool) -> bool {
+    let c = g.coded
+    any = false
+    if how.roishift != 0 { return false }
+    if planes == 0 || k.first_chunk == NO_NODE || k.first_seg == NO_NODE { return true }
+    any = true
+    // OpenJPEG reads a lone chunk in place, in a copy of the tile's data. `src` is that copy.
+    let skew: u64 = if c.chunks[k.first_chunk].next == NO_NODE { c.chunks[k.first_chunk].at } else { 0 }
+    t.bytes.code.clear()
+    let q = k.first_chunk
+    while q != NO_NODE {
+        let u = c.chunks[q]
+        t.bytes.code.push_bytes(src[u.at..u.at + u.len.to_u64()])
+        q = u.next
+    }
+    let a = c.segs[k.first_seg]
+    let passes = a.kept
+    let len2: i64 = 0
+    if a.next != NO_NODE { passes += c.segs[a.next].kept; len2 = c.segs[a.next].len.to_i64() }
+    let len1 = if passes > 0 { a.len.to_i64() } else { 0 }
+    if passes < 2 { len2 = 0 }
+    let s = new_ht()
+    decode_ht(t.bytes.code, len1, len2, passes, planes, k.numbps, (how.sty & STY_VSC) != 0, skew, k.w.to_u64(), k.h.to_u64(), mut s, mut t.data)
+}
+
+/// Bit planes to read, with those a region of interest adds. OpenJPEG lets a bad header wrap this around.
+@inline(always)
+@overflow(wrap)
+fn planes_of(k: Block, how: Tccp) -> i32 { (how.roishift + k.numbps).to_i32() }
+
+/// A tile on its way from the file to the image.
+pub struct TileWork {
+    comps: [Tccp; 4],
+    /// The colour transform has to be undone.
+    mixed: bool,
+    place: Place,
+    /// The tile's data: a piece of the file, or parts joined.
+    span: Span,
+    joined: Vec<u8>,
+    coded: Coded,
+    blocks: Vec<Block>,
+    /// For each component, where its blocks are and what it looks like.
+    grids: Vec<Grid>,
+    shapes: Vec<Shape>,
+}
+
+/// A block to decode.
+@derive(Copy)
+struct Job {
+    tile: u32,
+    block: u32,
+    comp: u32,
+    orient: u32,
+    planes: u32,
+}
+
+/// Tiles to decode together. Blocks of all of them go to the threads as one job, so small tiles don't leave
+/// threads waiting.
+pub struct Batch {
+    tiles: Vec<TileWork>,
+    jobs: Vec<Job>,
+    /// The largest block, and the most bit planes one can have.
+    most: u64,
+    deep: i32,
+    /// Samples in all tiles.
+    samples: u64,
+}
+
+pub fn new_batch() -> Batch { Batch { tiles: [], jobs: [], most: 0, deep: 0, samples: 0 } }
+
+/// Lists the blocks that each component's `minres` resolutions need, for the tile that will be added next.
+/// False if OpenJPEG would refuse one.
+pub fn list_blocks(comps: [Tccp; 4], n: u64, mut t: Tile, mut b: Batch) -> bool {
+    for i in 0..n {
+        let c = t.comps[i]
+        let how = comps[i & 3]
+        let fast = (how.sty & STY_HT) != 0
+        if how.roishift != 0 || fast { b.deep = 31 }
+        for r in 0..c.minres.to_u64() {
+            let k = t.res[c.res + r]
+            for m in 0..k.bands {
+                let band = t.bands[k.band + m]
+                for q in band.block0..band.block0 + band.blocks {
+                    let s = t.blocks[q]
+                    if !fast && planes_of(s, how) >= 31 { return false }
+                    if s.first_chunk == NO_NODE || s.w == 0 || s.h == 0 { continue }
+                    b.deep = std.num.max(b.deep, planes_of(s, how))
+                    b.most = std.num.max(b.most, s.w.to_u64() * s.h.to_u64())
+                    b.jobs.push(Job { tile: b.tiles.len().to_u32(), block: q.to_u32(), comp: i.to_u32(), orient: band.orient, planes: band.numbps })
+                    t.blocks[q].at = b.jobs.len()
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Decodes a block into `t.data`. Returns a `SLOT_*` number.
+fn fill_slot(file: [u8], g: TileWork, j: Job, mut t: T1) -> i32 {
+    let how = g.comps[(j.comp & 3).to_u64()]
+    let k = g.blocks[j.block]
+    let src = if g.joined.len() > 0 { g.joined.view_of() } else { file[g.span.at..g.span.at + g.span.len] }
+    let any = false
+    let ok = if (how.sty & STY_HT) != 0 { decode_fast(src, g, k, how, j.planes, mut t, mut any) }
+        else { decode_block(src, g.coded, k, j.orient, how.sty, how.roishift, mut t, mut any) }
+    if ok && any && how.roishift != 0 { lower_region(mut t.data[0..4096], how.roishift) }
+    if !ok { SLOT_BAD } else if any { SLOT_FULL } else { SLOT_EMPTY }
+}
+
+@overflow(wrap)
+fn store_row(a: [i32], mut out: [i16]) {
+    let n = std.num.min(out.len(), (a.len() + 3) / 4)
+    for x in 0..n { out[x] = a[4 * x].to_i16() }
+}
+
+/// Copies a block out of its stripes, row by row.
+@overflow(wrap)
+fn store_narrow(a: [i32; 4096], w: u64, mut out: [i16]) {
+    let p: u64 = 0
+    while p < out.len() {
+        for r in 0..4u64 {
+            let from = p + r * w
+            if from >= out.len() { break }
+            store_row(a[p + r..std.num.min(p + 4 * w, 4096)], mut out[from..from + w])
+        }
+        p += 4 * w
+    }
+}
+
+/// The same with all 32 bits. High-throughput blocks come in rows already.
+fn store_wide(a: [i32; 4096], w: u64, rows: bool, mut out: [i32]) {
+    if rows { let _ = std.slice.copy_from(mut out, a[0..out.len()]); return }
+    for i in 0..out.len() {
+        let y = i / w
+        let x = i % w
+        out[i] = a[((y & ~3u64) * w + 4 * x + (y & 3)) & 4095]
+    }
+}
+
+/// Decodes all blocks of a batch. Returns how many of its tiles are good, counted up to the first bad one.
+pub fn decode_blocks(file: [u8], b: Batch, mut out: Slots) -> u64 needs { std.tasks.Tasks } {
+    let jobs = b.jobs.view_of()
+    let tiles = b.tiles.view_of()
+    let slot = b.most + 1
+    out.slot = slot
+    // Values are doubled, for the half bit below them.
+    out.narrow = b.deep <= 14
+    if jobs.len() == 0 { return tiles.len() }
+    let each = std.num.max(1u64, std.num.min(64u64, jobs.len() / (std.tasks.Tasks.width() * 16)))
+    if jobs.len() < 4 { each = 4 }
+    if out.narrow {
+        out.small = Vec.filled(slot * jobs.len(), 0i16)
+        std.tasks.par_for_chunks_mut(mut out.small, slot * each) { g, mut px =>
+            let t1 = new_t1()
+            for i in 0..px.len() / slot {
+                let j = jobs[g * each + i]
+                let k = tiles[j.tile].blocks[j.block]
+                let got = fill_slot(file, tiles[j.tile], j, mut t1)
+                if got == SLOT_FULL { store_narrow(t1.data, k.w.to_u64(), mut px[i * slot..i * slot + k.w.to_u64() * k.h.to_u64()]) }
+                px[i * slot + slot - 1] = got.to_i16()
+            }
+        }
+        for i in 0..jobs.len() { if out.small[i * slot + slot - 1] == SLOT_BAD.to_i16() { return jobs[i].tile.to_u64() } }
+        return tiles.len()
+    }
+    out.wide = Vec.filled(slot * jobs.len(), 0i32)
+    std.tasks.par_for_chunks_mut(mut out.wide, slot * each) { g, mut px =>
+        let t1 = new_t1()
+        for i in 0..px.len() / slot {
+            let j = jobs[g * each + i]
+            let w = tiles[j.tile]
+            let k = w.blocks[j.block]
+            let got = fill_slot(file, w, j, mut t1)
+            let n = k.w.to_u64() * k.h.to_u64()
+            if got == SLOT_FULL { store_wide(t1.data, k.w.to_u64(), (w.comps[(j.comp & 3).to_u64()].sty & STY_HT) != 0, mut px[i * slot..i * slot + n]) }
+            px[i * slot + slot - 1] = got
+        }
+    }
+    for i in 0..jobs.len() { if out.wide[i * slot + slot - 1] == SLOT_BAD { return jobs[i].tile.to_u64() } }
+    tiles.len()
+}
+
+/// The row of blocks that holds row `y` of a band.
+fn find_block_row(g: Grid, b: BandRows, y: u64) -> BlockRow {
+    let lo = b.at
+    let hi = b.at + b.rows
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if g.rows[mid].y0.to_u64() <= y { lo = mid } else { hi = mid }
+    }
+    g.rows[lo]
+}
+
+/// Row `y` of a component's subband number `band`, as whole numbers.
+pub fn band_row_exact(c: TileWork, s: Slots, comp: u64, band: u64, y: u64, mut out: [i32]) {
+    let g = c.grids[comp]
+    let b = g.bands[band]
+    if b.rows == 0 { for i in 0..out.len() { out[i] = 0 }; return }
+    let r = find_block_row(g, b, y)
+    for i in 0..r.count {
+        let k = c.blocks[g.order[r.first + i]]
+        let x = k.x.to_u64()
+        let w = k.w.to_u64()
+        if k.at == 0 { std.slice.fill(mut out[x..x + w], 0i32); continue }
+        let at = (k.at - 1) * s.slot + (y - r.y0.to_u64()) * w
+        if s.narrow { halve_row16(s.small[at..at + w], mut out[x..x + w]) } else { halve_row(s.wide[at..at + w], mut out[x..x + w]) }
+    }
+}
+
+@overflow(wrap)
+fn halve_row(a: [i32], mut out: [i32]) {
+    for i in 0..std.num.min(a.len(), out.len()) { out[i] = (a[i] + ((a[i] >> 31) & 1)) >> 1 }
+}
+
+@overflow(wrap)
+fn halve_row16(a: [i16], mut out: [i32]) {
+    for i in 0..std.num.min(a.len(), out.len()) { let v = a[i].to_i32(); out[i] = (v + ((v >> 31) & 1)) >> 1 }
+}
+
+/// Row `y` of a component's subband number `band`, scaled by its step size.
+pub fn band_row_scaled(c: TileWork, s: Slots, comp: u64, band: u64, y: u64, mut out: [f32]) {
+    let g = c.grids[comp]
+    let b = g.bands[band]
+    if b.rows == 0 { for i in 0..out.len() { out[i] = 0.0 }; return }
+    let r = find_block_row(g, b, y)
+    for i in 0..r.count {
+        let k = c.blocks[g.order[r.first + i]]
+        let x = k.x.to_u64()
+        let w = k.w.to_u64()
+        if k.at == 0 { std.slice.fill(mut out[x..x + w], 0.0f32); continue }
+        let at = (k.at - 1) * s.slot + (y - r.y0.to_u64()) * w
+        if s.narrow { scale_row16(s.small[at..at + w], b.step, mut out[x..x + w]) } else { scale_row(s.wide[at..at + w], b.step, mut out[x..x + w]) }
+    }
+}
+
+fn scale_row(a: [i32], step: f32, mut out: [f32]) {
+    for i in 0..std.num.min(a.len(), out.len()) { out[i] = a[i].to_f32() * step }
+}
+
+fn scale_row16(a: [i16], step: f32, mut out: [f32]) {
+    for i in 0..std.num.min(a.len(), out.len()) { out[i] = a[i].to_i32().to_f32() * step }
+}

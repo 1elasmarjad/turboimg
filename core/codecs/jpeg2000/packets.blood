@@ -1,0 +1,158 @@
+/// The order packets come in: which layer, resolution, component and precinct is next.
+namespace turboimg.j2k
+
+pub struct Packets {
+    poc: Poc,
+    /// Steps across the reference grid for the orders that go by position.
+    dx: u64,
+    dy: u64,
+    x: u64,
+    y: u64,
+    begun: bool,
+    inside: bool,
+    layer: u32,
+    res: u32,
+    comp: u32,
+    prec: u64,
+}
+
+pub fn new_packets(poc: Poc) -> Packets {
+    Packets { poc: poc, dx: 0, dy: 0, x: 0, y: 0, begun: false, inside: false, layer: 0, res: 0, comp: 0, prec: 0 }
+}
+
+/// The one progression of a tile without POC segments.
+pub fn plain_poc(t: Tile, tcp: Tcp) -> Poc {
+    let top: u32 = 0
+    for i in 0..t.n { top = std.num.max(top, t.comps[i].numres) }
+    Poc { resno0: 0, compno0: 0, layno1: tcp.layers, resno1: top, compno1: t.n.to_u32(), prg: tcp.prg }
+}
+
+/// The smallest precinct steps of components `from` up to `to`; zero when none can be expressed.
+fn find_steps(t: Tile, s: Siz, from: u32, to: u32, mut p: Packets) -> bool {
+    p.dx = 0
+    p.dy = 0
+    for i in from..to {
+        let c = t.comps[i]
+        for r in 0..c.numres {
+            let k = t.res[c.res + r.to_u64()]
+            let up = c.numres - 1 - r
+            let dx = s.comps[i].dx.to_u64() << std.num.min(k.pdx + up, 40u32).to_u64()
+            let dy = s.comps[i].dy.to_u64() << std.num.min(k.pdy + up, 40u32).to_u64()
+            if dx <= 0xffff_ffff && (p.dx == 0 || dx < p.dx) { p.dx = dx }
+            if dy <= 0xffff_ffff && (p.dy == 0 || dy < p.dy) { p.dy = dy }
+        }
+    }
+    p.dx != 0 && p.dy != 0
+}
+
+/// Whether a precinct of the current component and resolution starts at the current position.
+fn precinct_here(t: Tile, s: Siz, mut p: Packets) -> bool {
+    let c = t.comps[p.comp]
+    if p.res >= c.numres { return false }
+    let k = t.res[c.res + p.res.to_u64()]
+    if k.pw == 0 || k.ph == 0 { return false }
+    let level = c.numres - 1 - p.res
+    let dx = s.comps[p.comp].dx.to_u64()
+    let dy = s.comps[p.comp].dy.to_u64()
+    let x0 = k.x0.to_u64()
+    let y0 = k.y0.to_u64()
+    let rx = k.pdx + level
+    let ry = k.pdy + level
+    if p.y % (dy << ry) != 0 && !(p.y == t.y0.to_u64() && (y0 << level) % (1u64 << ry) != 0) { return false }
+    if p.x % (dx << rx) != 0 && !(p.x == t.x0.to_u64() && (x0 << level) % (1u64 << rx) != 0) { return false }
+    let i = ((up_div_u(p.x, dx << level) >> k.pdx) - (x0 >> k.pdx))
+    let j = ((up_div_u(p.y, dy << level) >> k.pdy) - (y0 >> k.pdy))
+    p.prec = i + j * k.pw
+    p.prec < k.pw * k.ph
+}
+
+@inline(always)
+fn up_div_u(a: u64, b: u64) -> u64 { if b == 0 { 0 } else { (a + b - 1) / b } }
+
+/// Steps layer, resolution, component and precinct as LRCP and RLCP do.
+fn step_plain(t: Tile, mut p: Packets) -> bool {
+    let o = p.poc
+    if !p.begun { p.begun = true; p.res = o.resno0; p.comp = o.compno0 } else { p.prec += 1 }
+    while true {
+        if o.prg == LRCP {
+            if p.layer >= o.layno1 { return false }
+            if p.res >= o.resno1 { p.res = o.resno0; p.layer += 1; continue }
+            if p.comp >= o.compno1 { p.comp = o.compno0; p.res += 1; continue }
+        } else {
+            if p.res >= o.resno1 { return false }
+            if p.layer >= o.layno1 { p.layer = 0; p.res += 1; continue }
+            if p.comp >= o.compno1 { p.comp = o.compno0; p.layer += 1; continue }
+        }
+        let c = t.comps[p.comp]
+        if p.res < c.numres {
+            let k = t.res[c.res + p.res.to_u64()]
+            if p.prec < k.pw * k.ph { return true }
+        }
+        p.comp += 1
+        p.prec = 0
+    }
+    false
+}
+
+/// Steps the orders that go by position. The layers of a precinct come together.
+fn step_position(t: Tile, s: Siz, mut p: Packets) -> bool {
+    let o = p.poc
+    let x0 = t.x0.to_u64()
+    let y0 = t.y0.to_u64()
+    if !p.begun {
+        p.begun = true
+        p.res = o.resno0
+        p.comp = o.compno0
+        p.x = x0
+        p.y = y0
+        if o.prg == CPRL {
+            if p.comp >= o.compno1 || !find_steps(t, s, p.comp, p.comp + 1, mut p) { return false }
+        } else if !find_steps(t, s, 0, t.n.to_u32(), mut p) { return false }
+    } else if p.inside {
+        p.layer += 1
+        if p.layer < o.layno1 { return true }
+        p.inside = false
+        if o.prg == RPCL { p.comp += 1 } else { p.res += 1 }
+    }
+    while true {
+        if o.prg == RPCL {
+            if p.res >= o.resno1 { return false }
+            if p.y >= t.y1.to_u64() { p.y = y0; p.res += 1; continue }
+            if p.x >= t.x1.to_u64() { p.x = x0; p.y += p.dy - p.y % p.dy; continue }
+            if p.comp >= o.compno1 { p.comp = o.compno0; p.x += p.dx - p.x % p.dx; continue }
+        } else if o.prg == PCRL {
+            if p.y >= t.y1.to_u64() { return false }
+            if p.x >= t.x1.to_u64() { p.x = x0; p.y += p.dy - p.y % p.dy; continue }
+            if p.comp >= o.compno1 { p.comp = o.compno0; p.x += p.dx - p.x % p.dx; continue }
+            if p.res >= std.num.min(o.resno1, t.comps[p.comp].numres) { p.res = o.resno0; p.comp += 1; continue }
+        } else {
+            if p.comp >= o.compno1 { return false }
+            if p.y >= t.y1.to_u64() {
+                p.y = y0
+                p.comp += 1
+                if p.comp >= o.compno1 || !find_steps(t, s, p.comp, p.comp + 1, mut p) { return false }
+                continue
+            }
+            if p.x >= t.x1.to_u64() { p.x = x0; p.y += p.dy - p.y % p.dy; continue }
+            if p.res >= std.num.min(o.resno1, t.comps[p.comp].numres) { p.res = o.resno0; p.x += p.dx - p.x % p.dx; continue }
+        }
+        if o.layno1 > 0 && precinct_here(t, s, mut p) { p.layer = 0; p.inside = true; return true }
+        if o.prg == RPCL { p.comp += 1 } else { p.res += 1 }
+    }
+    false
+}
+
+/// Moves to the next packet that no earlier progression has taken, and takes it.
+pub fn next_packet(s: Siz, mut t: Tile, mut p: Packets) -> bool {
+    let o = p.poc
+    if o.prg > CPRL || o.compno0.to_u64() >= t.n || o.compno1.to_u64() > t.n { return false }
+    while true {
+        let more = if o.prg <= RLCP { step_plain(t, mut p) } else { step_position(t, s, mut p) }
+        if !more { return false }
+        let at = t.res[t.comps[p.comp].res + p.res.to_u64()].packets + p.prec
+        if p.layer < t.next_layer[at] { continue }
+        t.next_layer[at] = p.layer + 1
+        return true
+    }
+    false
+}
