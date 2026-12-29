@@ -1,4 +1,4 @@
-/// Convolution, Gaussian blur and sharpening.
+/// Convolution and Gaussian blur.
 ///
 /// 8-bit convolution copies libvips' vector path: weights are squeezed to eight bits with a shared
 /// shift, and each pass rounds back to a byte. When the squeeze would be off by more than two, or
@@ -82,53 +82,6 @@ pub fn padded_rows<T: std.Copy>(src: [T], w: u64, h: u64, bands: u64, lo: i64, h
     out
 }
 
-/// Convolve with a mask of any shape, in full. Whole-number pictures stay whole; give it floats to
-/// keep the fractions, as sharp's own `convolve` does.
-pub fn convolve(move im: Img, m: Mask) -> Img needs { std.tasks.Tasks } {
-    let w = im.w
-    let h = im.h
-    let bands = im.bands
-    let row = w * bands
-    let left = m.w / 2
-    let up = (m.h / 2).to_i64()
-    let wide = (w + m.w - 1) * bands
-    let mh = m.h.to_i64()
-    let mw = m.w
-    let right = m.w - 1 - left
-    let fmt = im.fmt
-    let space = im.space
-    let f = floats(move im)
-    let src = f.view_of()
-    let out: Vec<f32> = Vec.filled(row * h, 0.0)
-    let whole = fmt.is_int()
-    let step = turboimg.par.chunk_bytes(row, h, m.v.len() * 4 + 8, std.tasks.Tasks.width())
-    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
-        let lo = (i * step / row).to_i64() - up
-        let rows = band.len() / row
-        let pad = padded_rows(src, w, h, bands, lo, lo + rows.to_i64() + mh - 1, left, right, 0.0f32)
-        let acc: Vec<f64> = Vec.filled(row, 0.0)
-        for y in 0..rows {
-            for x in 0..row { acc[x] = 0.0 }
-            for j in 0..m.v.len() {
-                if m.v[j] == 0.0 { continue }
-                let from = (y + j / mw) * wide + j % mw * bands
-                gather(pad[from..from + row], m.v[j] / m.scale, mut acc[..])
-            }
-            for x in 0..row {
-                let v = acc[x] + m.offset
-                band[y * row + x] = if whole { (v + 0.5).floor().to_f32() } else { v.to_f32() }
-            }
-        }
-    }
-    from_floats(w, h, bands, fmt, space, move out)
-}
-
-@inline
-priv fn gather(s: [f32], w: f64, mut acc: [f64]) {
-    let n = std.num.min(s.len(), acc.len())
-    for i in 0..n { acc[i] = acc[i] + s[i].to_f64() * w }
-}
-
 /// Run a one-row mask along the rows and then down the columns.
 pub fn convolve_both(move im: Img, m: Mask) -> Img needs { std.tasks.Tasks } {
     let w = im.w
@@ -146,6 +99,7 @@ pub fn convolve_both(move im: Img, m: Mask) -> Img needs { std.tasks.Tasks } {
             let ys = q.at.view_of()
             let ws = q.w.view_of()
             let bits = q.bits
+            let fold = folds(ws, bits)
             let out: Vec<u8> = Vec.filled(row * h, 0)
             let step = turboimg.par.chunk_bytes(row, h, ws.len() * 2 + 8, std.tasks.Tasks.width())
             std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
@@ -156,7 +110,10 @@ pub fn convolve_both(move im: Img, m: Mask) -> Img needs { std.tasks.Tasks } {
                 let mid: Vec<u8> = Vec.filled((hi - lo) * row, 0)
                 for y in lo..hi {
                     let pad = padded_rows(src[y * row..(y + 1) * row], w, 1, bands, 0, 1, half, half, 0u8)
-                    sum_rows_shift(pad.view_of(), xs, ws, bits, 0, mut mid[(y - lo) * row..(y - lo + 1) * row])
+                    match fold {
+                        .Some(f) => sum_folded(pad.view_of(), xs, ws, f, bits, mut mid[(y - lo) * row..(y - lo + 1) * row]),
+                        .None => sum_rows_shift(pad.view_of(), xs, ws, bits, 0, mut mid[(y - lo) * row..(y - lo + 1) * row]),
+                    }
                 }
                 let offs: Vec<u64> = Vec.filled(ys.len(), 0)
                 for y in 0..rows {
@@ -164,7 +121,10 @@ pub fn convolve_both(move im: Img, m: Mask) -> Img needs { std.tasks.Tasks } {
                         let line = std.num.clamp((first + y + ys[k]).to_i64() - half.to_i64(), 0, h.to_i64() - 1).to_u64()
                         offs[k] = (line - lo) * row
                     }
-                    sum_rows_shift(mid.view_of(), offs.view_of(), ws, bits, 0, mut band[y * row..(y + 1) * row])
+                    match fold {
+                        .Some(f) => sum_folded(mid.view_of(), offs.view_of(), ws, f, bits, mut band[y * row..(y + 1) * row]),
+                        .None => sum_rows_shift(mid.view_of(), offs.view_of(), ws, bits, 0, mut band[y * row..(y + 1) * row]),
+                    }
                 }
             }
             return Img.of_u8(w, h, bands, im.space, move out)
@@ -178,47 +138,10 @@ pub fn convolve_both(move im: Img, m: Mask) -> Img needs { std.tasks.Tasks } {
 /// leaves fractions, which later steps see.
 pub fn blur(move im: Img, sigma: f64, precision: str, min_ampl: f64) -> Img needs { std.tasks.Tasks } {
     if sigma == -1.0 {
-        return convolve(cast(move im, .F32), Mask { w: 3, h: 3, v: Vec.filled(9, 1.0), scale: 9.0, offset: 0.0 })
+        return convolve_loose(im, Mask { w: 3, h: 3, v: Vec.filled(9, 1.0), scale: 9.0, offset: 0.0 }, false)
     }
     if sigma < 0.2 { return im }
     if precision == "integer" { return convolve_both(move im, gauss_mask(sigma, min_ampl, true)) }
     if precision == "approximate" { return convolve_lines(move im, gauss_mask(sigma, min_ampl, true)) }
     convolve_both(cast(move im, .F32), gauss_mask(sigma, min_ampl, false))
-}
-
-pub struct SharpenArgs { pub sigma: f64, pub m1: f64, pub m2: f64, pub x1: f64, pub y2: f64, pub y3: f64 }
-
-/// Sharpen the lightness only: push each pixel away from its blurred self along a curve that is
-/// gentle for small differences (`m1`) and strong for large ones (`m2`).
-pub fn sharpen(move im: Img, a: SharpenArgs) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } {
-    if a.sigma == -1.0 {
-        return convolve(cast(move im, .F32), Mask { w: 3, h: 3, v: [-1.0, -1.0, -1.0, -1.0, 32.0, -1.0, -1.0, -1.0, -1.0], scale: 24.0, offset: 0.0 })
-    }
-    let back: Space = if im.space == .Rgb { .Srgb } else { im.space }
-    let labs = convert(move im, .Labs)
-    let w = labs.w
-    let h = labs.h
-    let n = labs.bands
-    let light = take_bands(labs, 0, 1, .Labs)
-    let soft = convolve_both(move light, gauss_mask(a.sigma, 0.1, true))
-    let curve: Vec<f32> = Vec.with_capacity<f32>(65536)
-    for i in 0..65536i64 {
-        let v = (i - 32767).to_f64() / 327.67
-        let y = if v < -a.x1 { (v + a.x1) * a.m2 - a.x1 * a.m1 }
-            else if v < a.x1 { v * a.m1 }
-            else { (v - a.x1) * a.m2 + a.x1 * a.m1 }
-        curve.push(round_even(std.num.clamp(y, -a.y3, a.y2) * 327.67).to_f32())
-    }
-    let table = curve.view_of()
-    let s = soft.f.view_of()
-    let step = turboimg.par.chunk_bytes(w * n, h, 8, std.tasks.Tasks.width())
-    std.tasks.par_for_chunks_mut(mut labs.f[..], step) { i, mut band =>
-        let from = i * step / n
-        for p in 0..band.len() / n {
-            let v = band[p * n]
-            let d = (v - s[from + p]).to_i32() + 32768
-            band[p * n] = std.num.clamp(v + table[std.num.clamp(d, 0, 65535).to_u64()], 0.0, 32767.0)
-        }
-    }
-    convert(move labs, back)
 }

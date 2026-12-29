@@ -91,23 +91,26 @@ pub fn to_space(move im: Img, o: Opts) -> Img needs { std.tasks.Tasks, turboimg.
     convert(move im, s)
 }
 
-pub fn extra_input(o: Opts, main: [u8], aux: [u8], table: [u64]) -> (Img, Head) needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } fails { Fault } {
-    let l = look(o, main, aux, table)?
+/// Another input than the first. Its pixels get memory of their own; only the fonts are shared with `with`.
+pub fn extra_input(o: Opts, main: [u8], aux: [u8], table: [u64], mut with: Room) -> (Img, Head) needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner, turboimg.svg.Disk } fails { Fault } {
     let room = Room.new()
+    room.fonts = std.mem.replace(mut with.fonts, turboimg.svg.Fonts.new())
+    let l = look(o, main, aux, table, mut room)?
     let im = tight(load(o, l, 1.0, main, aux, table, mut room)?, mut room)
+    with.fonts = std.mem.replace(mut room.fonts, turboimg.svg.Fonts.new())
     (move im, move l.head)
 }
 
 /// Everything up to the output colour space.
-pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Job needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks, turboimg.geo.Vnni, turboimg.jpeg.Inner } fails { Fault } {
+pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Job needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks, turboimg.geo.Vnni, turboimg.jpeg.Inner, turboimg.svg.Disk } fails { Fault } {
     let began = std.perf.now_ns()
     let input = o.child("input") ?? Opts { d: [] }
     let joined = o.children("join")
-    let l = if joined.len() > 0 { Look { head: Head.new(.Png), page: 0, pages: 1, made: true } } else { look(input, main, aux, table)? }
+    let l = if joined.len() > 0 { Look { head: Head.new(.Png), page: 0, pages: 1, made: true, drawing: .None } } else { look(input, main, aux, table, mut room)? }
     let info = Info.new()
     let ready: Option<Img> = .None
     if joined.len() > 0 {
-        let (im, pages) = join_inputs(joined, input, o, main, aux, table)?
+        let (im, pages) = join_inputs(joined, input, o, main, aux, table, mut room)?
         l.head.w = im.w
         l.head.h = im.h / pages
         l.pages = pages
@@ -133,16 +136,19 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Job 
     let (rw, rh) = if sideways { (th, tw) } else { (tw, th) }
     let cmyk_pipe = o.text("colourspacePipeline", "last")
 
-    // A JPEG or WebP can be decoded at a fraction of its size when nothing needs its full detail.
+    // A JPEG or WebP can be decoded at a fraction of its size when nothing needs its full detail, an SVG at any.
     let shrink: f64 = 1.0
     let early = (tw > 0 || th > 0) && gamma_in == 0.0 && !cut_first && trim_at < 0.0 && cmyk_pipe == "last" && !orient_first && !before && !o.on("keepGainMap", false) && !o.on("withGainMap", false)
-    if early && (l.head.kind == .Jpeg || l.head.kind == .Webp) {
+    if early && (l.head.kind == .Jpeg || l.head.kind == .Webp || l.head.kind == .Svg) {
         let (hs, vs) = fit_shrink(l.head.w, l.head.h, rw, rh, fit, no_grow, no_shrink)
         let s = std.num.min(hs, vs)
         let k = if o.on("fastShrinkOnLoad", true) { 1.0 } else { 2.0 }
         if l.head.kind == .Jpeg {
             shrink = if s >= 8.0 * k { 8.0 } else if s >= 4.0 * k { 4.0 } else if s >= 2.0 * k { 2.0 } else { 1.0 }
             if shrink > 1.0 && s.trunc() == shrink { shrink /= 2.0 }
+        } else if l.head.kind == .Svg {
+            // Drawn anew at any size, there is nothing to lose.
+            shrink = s
         } else if k == 1.0 && s > 1.0 {
             shrink = s
         }
@@ -305,7 +311,7 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Job 
     let fits = (tw <= 0 || j.im.w.to_i64() == tw) && (th <= 0 || j.im.h.to_i64() == th)
     if !fits || !calm_after(o) { j.im = tight(move j.im, mut room) }
     for extra in joins {
-        let (more, _) = extra_input(extra, main, aux, table)?
+        let (more, _) = extra_input(extra, main, aux, table, mut room)?
         let space = Space.parse(o.text("colourspace", "srgb")) ?? .Srgb
         let b = to_space(move more, o)
         if b.w != j.im.w || b.h != j.im.h {
@@ -331,8 +337,8 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Job 
     if late { j.im = ensure_alpha(move j.im, 1.0) }
     on_time(o, began, 75)?
     if layers.len() > 0 { no_gain(kept, "Composite")? }
-    if layers.len() > 0 { j.im = lay(move j.im, layers, o, main, aux, table)? }
-    finish(move j, o, main, aux, table)?
+    if layers.len() > 0 { j.im = lay(move j.im, layers, o, main, aux, table, mut room)? }
+    finish(move j, o, main, aux, table, mut room)?
 }
 
 pub fn cut(move j: Job, x: i64, y: i64, w: i64, h: i64) -> Job needs { std.tasks.Tasks } fails { Fault } {

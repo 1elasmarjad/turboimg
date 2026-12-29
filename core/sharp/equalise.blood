@@ -1,0 +1,121 @@
+/// Local histogram equalisation, after libvips' `hist_local`.
+///
+/// The histogram under the window follows it by adding a column and taking one away. For a high window
+/// that is cheaper with a histogram kept for every column: 256 additions, in registers, however high it is.
+namespace turboimg.sharp
+
+/// From this height on a histogram per column pays.
+priv const TALL: u64 = 24
+
+/// The sources of the output rows and columns, with the border mirrored.
+@derive(Copy)
+priv struct Window { w: u64, bands: u64, ww: u64, wh: u64, area: i64, cap: i32 }
+
+/// Equalise each pixel against the histogram of the window around it. `slope` caps how far one bin
+/// may stretch the contrast; 0 is no cap.
+pub fn clahe(move im: Img, ww: u64, wh: u64, slope: u64) -> Img needs { std.tasks.Tasks } fails { Fault } {
+    if !im.is8() { fail Fault { msg: "hist_local: image must be uchar" } }
+    if ww > im.w || wh > im.h { fail Fault { msg: "hist_local: window too large" } }
+    let (w, h, bands) = (im.w, im.h, im.bands)
+    let row = w * bands
+    let src = im.b.view_of()
+    let xs_v = embed_map(w, (ww / 2).to_i64(), w + ww, .Mirror)
+    let ys_v = embed_map(h, (wh / 2).to_i64(), h + wh, .Mirror)
+    let xs = xs_v.view_of()
+    let ys = ys_v.view_of()
+    let area = (ww * wh).to_i64()
+    // A bin never holds more than the whole window, so that is as good as no cap.
+    let win = Window { w, bands, ww, wh, area, cap: if slope > 0 { std.num.min(slope, 1 << 30).to_i32() } else { std.num.max(area, 1).to_i32() } }
+    let out: Vec<u8> = Vec.filled(row * h, 0)
+    // Every part starts by counting a whole window, so it should be a good deal higher than one.
+    let threads = std.tasks.Tasks.width()
+    let least = std.num.min(h, std.num.max(wh, h / (threads * 3) + 1))
+    let step = std.num.max(turboimg.par.chunk_bytes(row, h, 256, threads), least * row)
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        for k in 0..bands {
+            if wh >= TALL {
+                equalise_tall(src, k, win, xs, ys, i * step / row, mut band)
+            } else {
+                equalise_low(src, k, win, xs, ys, i * step / row, mut band)
+            }
+        }
+    }
+    Img.of_u8(w, h, bands, im.space, move out)
+}
+
+/// The new value of a sample `v`: how much of the window lies at or below it. What the cap cuts off is spread
+/// over all values. Kept to the low byte, as the C store does.
+@inline
+@overflow(wrap)
+priv fn rank_of(hist: [i32; 256], v: u8, win: Window) -> u8 {
+    let cap = win.cap
+    let below: i32 = 0
+    let all: i32 = 0
+    let top = v.to_u32().to_i32()
+    for q in 0..256i32 {
+        let n = std.num.min(hist[(q & 255).to_u64()], cap)
+        all += n
+        below += if q <= top { n } else { 0 }
+    }
+    let over = win.area - all.to_i64()
+    let sum = below.to_i64() + (top.to_i64() + 1) * over / 256
+    (255 * sum / win.area).to_u8()
+}
+
+/// Rows from `first` on of band `k`, for windows of a few rows.
+@overflow(wrap)
+priv fn equalise_low(src: [u8], k: u64, win: Window, xs: [i64], ys: [i64], first: u64, mut band: [u8]) {
+    let (w, bands, ww, wh) = (win.w, win.bands, win.ww, win.wh)
+    let row = w * bands
+    for y in 0..band.len() / row {
+        let oy = first + y
+        let hist: [i32; 256] = [0; 256]
+        for j in 0..wh {
+            let line = ys[oy + j].to_u64() * row
+            for x in 0..ww { hist[src[line + xs[x].to_u64() * bands + k].to_u64()] += 1 }
+        }
+        let centre = ys[oy + wh / 2].to_u64() * row
+        for x in 0..w {
+            band[y * row + x * bands + k] = rank_of(hist, src[centre + xs[x + ww / 2].to_u64() * bands + k], win)
+            for j in 0..wh {
+                let line = ys[oy + j].to_u64() * row
+                hist[src[line + xs[x].to_u64() * bands + k].to_u64()] -= 1
+                hist[src[line + xs[x + ww].to_u64() * bands + k].to_u64()] += 1
+            }
+        }
+    }
+}
+
+/// The same with a histogram for each column of the picture, moved down a row at a time.
+@overflow(wrap)
+priv fn equalise_tall(src: [u8], k: u64, win: Window, xs: [i64], ys: [i64], first: u64, mut band: [u8]) {
+    let (w, bands, ww, wh) = (win.w, win.bands, win.ww, win.wh)
+    let row = w * bands
+    let columns: Vec<i32> = Vec.filled(w * 256, 0)
+    for j in 0..wh { count_row(src[ys[first + j].to_u64() * row..], bands, k, w, 1, mut columns[..]) }
+    for y in 0..band.len() / row {
+        let oy = first + y
+        if y > 0 {
+            count_row(src[ys[oy - 1].to_u64() * row..], bands, k, w, -1, mut columns[..])
+            count_row(src[ys[oy - 1 + wh].to_u64() * row..], bands, k, w, 1, mut columns[..])
+        }
+        let all = columns.view_of()
+        let hist: [i32; 256] = [0; 256]
+        for x in 0..ww {
+            let c = all[xs[x].to_u64() * 256..][0..256]
+            for q in 0..256u64 { hist[q] += c[q] }
+        }
+        let centre = src[ys[oy + wh / 2].to_u64() * row..][0..row]
+        for x in 0..w {
+            band[y * row + x * bands + k] = rank_of(hist, centre[xs[x + ww / 2].to_u64() * bands + k], win)
+            let gone = all[xs[x].to_u64() * 256..][0..256]
+            let new = all[xs[x + ww].to_u64() * 256..][0..256]
+            for q in 0..256u64 { hist[q] += new[q] - gone[q] }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn count_row(line: [u8], bands: u64, k: u64, w: u64, by: i32, mut columns: [i32]) {
+    for x in 0..w { columns[x * 256 + line[x * bands + k].to_u64()] += by }
+}

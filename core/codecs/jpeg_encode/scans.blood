@@ -199,10 +199,25 @@ fn band(scan: Scan) -> u64 { (~0u64 >> (63 - scan.to).to_u64()) & (~0u64 << scan
 @inline(always)
 @overflow(wrap)
 fn wanted(part: [u32], at: u64, scan: Scan, inside: u64) -> (u64, u64) {
-    let now = set_of(part, at, scan.low.to_u64() & 3) & inside
+    let now = (if scan.low < 3 { set_of(part, at, scan.low.to_u64()) } else { eights_of(part, at) }) & inside
     if scan.high == 0 { return (now, 0) }
-    let before = set_of(part, at, scan.high.to_u64() & 3) & inside
+    let before = (if scan.high < 3 { set_of(part, at, scan.high.to_u64()) } else { eights_of(part, at) }) & inside
     (now & ~before, before)
+}
+
+/// The positions with magnitudes of 8 and up. Only mozjpeg's search leaves out three bits, so nobody keeps this set.
+@overflow(wrap)
+fn eights_of(part: [u32], at: u64) -> u64 {
+    let some = set_of(part, at, 0)
+    let left = set_of(part, at, 2)
+    let out: u64 = 0
+    while left != 0 {
+        let k = left.trailing_zeros()
+        left &= left - 1
+        let v = value_at(part, at, some, k)
+        if v >= 8 || v <= -8 { out |= 1u64 << k }
+    }
+    out
 }
 
 /// The value at position `k` of a block whose values that aren't zero are at `some`.

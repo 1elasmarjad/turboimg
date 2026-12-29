@@ -103,6 +103,9 @@ pub fn convert_from(move im: Img, to: Space, own: [u8]) -> Img needs { std.tasks
     if from == .Cmyk || to == .Cmyk {
         if through_ink(im, to, own) is .Some(out) { return move out }
     }
+    if from == .Srgb && to == .Bw && im.is8() { return grey_rows(im) }
+    // Grey keeps its fractions, if it has any, on its way to three equal bands.
+    if from == .Bw && to == .Srgb && (im.is8() || im.fmt == .F32) { return spread_grey(im) }
     let extra = im.bands - nc
     let mc = to.colours()
     let n = im.bands
@@ -327,7 +330,7 @@ priv fn from_hub(hub: Hub, to: Space, g: Gamma, a: f32, b: f32, c: f32) -> (f32,
 }
 
 @inline
-priv fn luma(r: f32, g: f32, b: f32) -> f32 { 0.2126 * r + 0.7152 * g + 0.0722 * b }
+pub fn luma(r: f32, g: f32, b: f32) -> f32 { 0.2126 * r + 0.7152 * g + 0.0722 * b }
 
 @inline
 pub fn linear_to_xyz(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
@@ -338,7 +341,7 @@ pub fn linear_to_xyz(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
 }
 
 @inline
-priv fn xyz_to_linear(xx: f32, yy: f32, zz: f32) -> (f32, f32, f32) {
+pub fn xyz_to_linear(xx: f32, yy: f32, zz: f32) -> (f32, f32, f32) {
     let x = xx / 100.0
     let y = yy / 100.0
     let z = zz / 100.0

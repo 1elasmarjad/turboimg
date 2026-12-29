@@ -1,0 +1,219 @@
+/// Affine maps, rectangles, and the `transform`, `viewBox` and `preserveAspectRatio` attributes.
+namespace turboimg.svg
+
+/// x' = a*x + c*y + e, y' = b*x + d*y + f.
+@derive(Copy)
+pub struct Mat { pub a: f64, pub b: f64, pub c: f64, pub d: f64, pub e: f64, pub f: f64 }
+
+pub const SAME: Mat = Mat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+
+pub fn shift(x: f64, y: f64) -> Mat { Mat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: x, f: y } }
+pub fn stretch(x: f64, y: f64) -> Mat { Mat { a: x, b: 0.0, c: 0.0, d: y, e: 0.0, f: 0.0 } }
+
+/// First `n`, then `m`.
+pub fn Mat.of(m: Mat, n: Mat) -> Mat {
+    Mat {
+        a: m.a * n.a + m.c * n.b,
+        b: m.b * n.a + m.d * n.b,
+        c: m.a * n.c + m.c * n.d,
+        d: m.b * n.c + m.d * n.d,
+        e: m.a * n.e + m.c * n.f + m.e,
+        f: m.b * n.e + m.d * n.f + m.f,
+    }
+}
+
+@inline
+pub fn Mat.x(m: Mat, x: f64, y: f64) -> f64 { m.a * x + m.c * y + m.e }
+@inline
+pub fn Mat.y(m: Mat, x: f64, y: f64) -> f64 { m.b * x + m.d * y + m.f }
+pub fn Mat.det(m: Mat) -> f64 { m.a * m.d - m.b * m.c }
+pub fn Mat.ok(m: Mat) -> bool {
+    let det = m.det()
+    det.is_finite() && det.abs() > 1e-30 && m.e.is_finite() && m.f.is_finite()
+}
+
+pub fn Mat.back(m: Mat) -> Mat {
+    let k = 1.0 / m.det()
+    Mat { a: m.d * k, b: -m.b * k, c: -m.c * k, d: m.a * k, e: (m.c * m.f - m.d * m.e) * k, f: (m.b * m.e - m.a * m.f) * k }
+}
+
+/// How much lengths grow, on average.
+pub fn Mat.scale(m: Mat) -> f64 { m.det().abs().sqrt() }
+
+@derive(Copy)
+pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+pub fn Rect.empty(r: Rect) -> bool { !(r.w > 0.0 && r.h > 0.0) }
+
+/// The box around a box once mapped.
+pub fn Mat.around(m: Mat, r: Rect) -> Rect {
+    let b = Bounds.none()
+    b.add(m.x(r.x, r.y), m.y(r.x, r.y))
+    b.add(m.x(r.x + r.w, r.y), m.y(r.x + r.w, r.y))
+    b.add(m.x(r.x, r.y + r.h), m.y(r.x, r.y + r.h))
+    b.add(m.x(r.x + r.w, r.y + r.h), m.y(r.x + r.w, r.y + r.h))
+    b.rect()
+}
+
+/// A box that grows around points. Unlike an empty `Rect` it can tell a line from nothing at all.
+@derive(Copy)
+pub struct Bounds { pub any: bool, pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64 }
+
+pub fn Bounds.none() -> Bounds { Bounds { any: false, x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 } }
+
+pub fn Bounds.add(mut b: Bounds, x: f64, y: f64) {
+    if !x.is_finite() || !y.is_finite() { return }
+    if !b.any {
+        b = Bounds { any: true, x0: x, y0: y, x1: x, y1: y }
+        return
+    }
+    if x < b.x0 { b.x0 = x }
+    if y < b.y0 { b.y0 = y }
+    if x > b.x1 { b.x1 = x }
+    if y > b.y1 { b.y1 = y }
+}
+
+pub fn Bounds.join(mut b: Bounds, o: Bounds) {
+    if !o.any { return }
+    b.add(o.x0, o.y0)
+    b.add(o.x1, o.y1)
+}
+
+pub fn Bounds.rect(b: Bounds) -> Rect { Rect { x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0 } }
+
+pub fn Bounds.of(r: Rect) -> Bounds { Bounds { any: true, x0: r.x, y0: r.y, x1: r.x + r.w, y1: r.y + r.h } }
+
+pub fn Bounds.mapped(b: Bounds, m: Mat) -> Bounds { if b.any { Bounds.of(m.around(b.rect())) } else { b } }
+
+/// Whole pixels. `x1` and `y1` are just past the end.
+@derive(Copy, Eq)
+pub struct Zone { pub x0: i64, pub y0: i64, pub x1: i64, pub y1: i64 }
+
+pub fn Zone.empty(z: Zone) -> bool { z.x1 <= z.x0 || z.y1 <= z.y0 }
+pub fn Zone.w(z: Zone) -> i64 { z.x1 - z.x0 }
+pub fn Zone.h(z: Zone) -> i64 { z.y1 - z.y0 }
+
+pub fn Zone.meet(a: Zone, b: Zone) -> Zone {
+    let z = Zone { x0: std.num.max(a.x0, b.x0), y0: std.num.max(a.y0, b.y0), x1: std.num.min(a.x1, b.x1), y1: std.num.min(a.y1, b.y1) }
+    if z.empty() { Zone { x0: a.x0, y0: a.y0, x1: a.x0, y1: a.y0 } } else { z }
+}
+
+/// A whole number near `v`, whatever `v` is.
+pub fn clamped(v: f64) -> i64 { if v != v { 0 } else { std.num.min(std.num.max(v, -1.0e9), 1.0e9).to_i64() } }
+
+/// The pixels a box touches.
+pub fn Bounds.zone(b: Bounds) -> Zone {
+    if !b.any { return Zone { x0: 0, y0: 0, x1: 0, y1: 0 } }
+    Zone { x0: clamped((b.x0 + 1e-6).floor()), y0: clamped((b.y0 + 1e-6).floor()), x1: clamped((b.x1 - 1e-6).ceil()), y1: clamped((b.y1 - 1e-6).ceil()) }
+}
+
+priv const RAD: f64 = 0.017453292519943295
+
+/// The name and numbers of one `name(1, 2)`, or nothing if it is malformed.
+priv fn call(d: [u8], mut at: u64) -> Option<(str, Vec<Length>)> {
+    let from = at
+    while at < d.len() && ((d[at] >= 'a' && d[at] <= 'z') || (d[at] >= 'A' && d[at] <= 'Z')) { at += 1 }
+    let name = text_of(d[from..at])
+    skip(d, mut at)
+    if at >= d.len() || d[at] != '(' { return .None }
+    at += 1
+    let v: Vec<Length> = []
+    skip(d, mut at)
+    while at < d.len() && d[at] != ')' {
+        // CSS writes angles with a unit.
+        let .Some(n) = number(d, mut at) else { return .None }
+        let word = at
+        while at < d.len() && d[at] >= 'a' && d[at] <= 'z' { at += 1 }
+        let u = text_of(d[word..at])
+        v.push(px(if u == "rad" { n / RAD } else if u == "turn" { n * 360.0 } else if u == "grad" { n * 0.9 } else { n }))
+        skip_comma(d, mut at)
+    }
+    if at >= d.len() { return .None }
+    at += 1
+    .Some((name, v))
+}
+
+/// Nothing if any part of it is wrong: SVG then ignores the whole attribute.
+pub fn transform(s: str) -> Option<Mat> {
+    let b = std.bytes.of_str(s)
+    let d = b.view_of()
+    let at: u64 = 0
+    let m = SAME
+    skip(d, mut at)
+    if s.trim() == "none" { return .Some(m) }
+    while at < d.len() {
+        let .Some((name, v)) = call(d, mut at) else { return .None }
+        let n = v.len()
+        let k = [0.0f64; 6]
+        if n > 6 { return .None }
+        for i in 0..n { k[i] = v[i].v }
+        if name == "matrix" && n == 6 {
+            m = m.of(Mat { a: k[0], b: k[1], c: k[2], d: k[3], e: k[4], f: k[5] })
+        } else if name == "translate" && (n == 1 || n == 2) {
+            m = m.of(shift(k[0], k[1]))
+        } else if name == "translateX" && n == 1 {
+            m = m.of(shift(k[0], 0.0))
+        } else if name == "translateY" && n == 1 {
+            m = m.of(shift(0.0, k[0]))
+        } else if name == "scale" && (n == 1 || n == 2) {
+            m = m.of(stretch(k[0], if n == 2 { k[1] } else { k[0] }))
+        } else if name == "scaleX" && n == 1 {
+            m = m.of(stretch(k[0], 1.0))
+        } else if name == "scaleY" && n == 1 {
+            m = m.of(stretch(1.0, k[0]))
+        } else if name == "rotate" && (n == 1 || n == 3) {
+            let r = k[0] * RAD
+            m = m.of(shift(k[1], k[2])).of(Mat { a: r.cos(), b: r.sin(), c: -r.sin(), d: r.cos(), e: 0.0, f: 0.0 }).of(shift(-k[1], -k[2]))
+        } else if (name == "skewX" || name == "skewY" || name == "skew") && (n == 1 || (n == 2 && name == "skew")) {
+            let t = (k[0] * RAD).sin() / (k[0] * RAD).cos()
+            let u = (k[1] * RAD).sin() / (k[1] * RAD).cos()
+            m = m.of(if name == "skewY" { Mat { b: t, ..SAME } } else { Mat { c: t, b: u, ..SAME } })
+        } else {
+            return .None
+        }
+        skip_comma(d, mut at)
+    }
+    .Some(m)
+}
+
+pub fn view_box(s: str) -> Option<Rect> {
+    let v = numbers(s)
+    if v.len() != 4 || v[2] < 0.0 || v[3] < 0.0 { return .None }
+    .Some(Rect { x: v[0], y: v[1], w: v[2], h: v[3] })
+}
+
+/// How a picture of one shape sits in a place of another. 0, 0.5 and 1 say where the slack goes.
+@derive(Copy)
+pub struct Aspect { pub stretch: bool, pub x: f64, pub y: f64, pub slice: bool }
+
+pub fn aspect(s: str) -> Aspect {
+    let a = Aspect { stretch: false, x: 0.5, y: 0.5, slice: false }
+    for word in s.split(" ") {
+        let w = word.trim()
+        if w == "none" {
+            a.stretch = true
+        } else if w == "slice" {
+            a.slice = true
+        } else if w.len() == 8 && w.starts_with("x") {
+            let x: str = w[1..4]
+            let y: str = w[5..8]
+            a.x = if x == "Min" { 0.0 } else if x == "Max" { 1.0 } else { 0.5 }
+            a.y = if y == "Min" { 0.0 } else if y == "Max" { 1.0 } else { 0.5 }
+        }
+    }
+    a
+}
+
+/// The map from `from` (a view box) to `to` (its place).
+pub fn Aspect.fit(a: Aspect, from: Rect, to: Rect) -> Mat {
+    let sx = to.w / from.w
+    let sy = to.h / from.h
+    if !a.stretch {
+        let s = if a.slice { std.num.max(sx, sy) } else { std.num.min(sx, sy) }
+        sx = s
+        sy = s
+    }
+    let x = to.x + (to.w - from.w * sx) * (if a.stretch { 0.0 } else { a.x })
+    let y = to.y + (to.h - from.h * sy) * (if a.stretch { 0.0 } else { a.y })
+    shift(x, y).of(stretch(sx, sy)).of(shift(-from.x, -from.y))
+}

@@ -6,14 +6,14 @@ namespace turboimg.sharp
 pub fn save_kept_gain(move im: Img, move g: Gain, o: Opts, keep: Keep, mut room: Room) -> Vec<u8> needs { std.tasks.Tasks, turboimg.sharp.Inks, turboimg.asm.Kernels, turboimg.jpeg_encode.Inner } fails { Fault } {
     let q = o.int("jpegQuality", 80).to_u64()
     // sharp hands on the quality and nothing else, so the picture gets the encoder's other defaults.
-    let base = write_jpeg(for_jpeg(move im), JpegHow { quality: q, progressive: false, half_chroma: q < 90, optimise: false, table: 0, size: (0, 0) }, Keep.none(), mut room)?
+    let base = write_jpeg(for_jpeg(move im), jpeg_plain(q), Keep.none(), mut room)?
     let map = write_jpeg(g.im, JpegHow {
-        quality: q,
-        progressive: false,
         half_chroma: false,
-        optimise: o.on("jpegOptimiseCoding", true) || o.on("jpegTrellisQuantisation", false),
+        optimise: o.on("jpegOptimiseCoding", true),
+        trellis: o.on("jpegTrellisQuantisation", false),
+        dering: o.on("jpegOvershootDeringing", false),
         table: o.int("jpegQuantisationTable", 0).to_u64(),
-        size: (0, 0),
+        ..jpeg_plain(q)
     }, Keep.none(), mut room)?
     let k = Keep.none()
     k.exif = keep.exif.clone()
@@ -249,7 +249,7 @@ pub fn save_new_gain(move im: Img, o: Opts, keep: Keep, mut room: Room) -> Vec<u
         by = if small >= 8 { small / 8 } else { 1 }
     }
     let map = new_map(im, plain.view_of(), by)
-    let how = JpegHow { quality: q, progressive: false, half_chroma: false, optimise: false, table: 0, size: (w, h) }
+    let how = JpegHow { half_chroma: false, size: (w, h), ..jpeg_plain(q) }
     let base = write_jpeg(gain_planes(plain.view_of(), w, h), how, Keep.none(), mut room)?
     how.size = (map.w, map.h)
     let tail = write_jpeg(pad_map(map), how, Keep.none(), mut room)?

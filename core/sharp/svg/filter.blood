@@ -1,0 +1,399 @@
+/// Filters: `filter` elements, and the short forms of CSS such as `blur(2px)`.
+///
+/// Every step works on whole pictures of the same size. Colours are linear light unless the file says sRGB, as
+/// the specification has it. Lighting and `feImage` are left out: such a step hands on what it was given.
+namespace turboimg.svg
+
+/// A picture on its way, and whether its colours are linear.
+priv struct Stage { name: str, im: Canvas, linear: bool }
+
+/// Where a filter works, in pixels, and how its numbers become pixels.
+priv struct Bench { stages: Vec<Stage>, zone: Zone, sx: f64, sy: f64, m: Mat, box: Bounds, boxed: bool, f: Frame }
+
+priv fn copy_of(c: Canvas) -> Canvas {
+    let px: Vec<u32> = Vec.with_capacity<u32>(c.px.len())
+    px.append_copy(c.px)
+    Canvas { zone: c.zone, clip: c.clip, px: move px }
+}
+
+/// Draw an element and send it through its filter.
+pub fn Book.filtered(b: Book, node: u32, s: Style, m: Mat, f: Frame, size: Option<(Option<f64>, Option<f64>)>, box: Bounds, clip: Zone, mut p: Painter, mut fonts: Fonts) -> Canvas needs { Outside } {
+    let words = p.lists.filters[s.filter.to_u64()].clone()
+    // Blur and offset reach past the edge of what is visible, but nothing reaches further than this.
+    let (gw, gh) = (std.num.min(clip.w(), 2000), std.num.min(clip.h(), 2000))
+    let room = Zone { x0: clip.x0 - gw, y0: clip.y0 - gh, x1: clip.x1 + gw, y1: clip.y1 + gh }
+    let layer: Option<Canvas> = .None
+    let at: u64 = 0
+    let d: [u8] = words
+    while at < d.len() {
+        skip(d, mut at)
+        let from = at
+        let deep: u64 = 0
+        while at < d.len() && !(deep == 0 && is_space(d[at])) {
+            if d[at] == '(' { deep += 1 }
+            if d[at] == ')' && deep > 0 { deep -= 1 }
+            at += 1
+        }
+        if at == from { break }
+        let one = text_of(d[from..at])
+        let is_url = one.starts_with("url(")
+        let which = if is_url { match url(one) { .Some((id, _)) => b.doc.find(id), .None => NONE } } else { NONE }
+        if is_url && (which == NONE || b.name(which) != "filter") { continue }
+        let zone = room
+        if is_url { zone = b.region(which, m, f, box, mut p).meet(room) } else if box.any {
+            // Room for the shape and what these can add around it.
+            let q = b.bounds(node, s, m, f, true, size, mut p, mut fonts).zone()
+            let r = clamped((reach(one) * m.scale()).ceil()) + 2
+            zone = Zone { x0: q.x0 - r, y0: q.y0 - r, x1: q.x1 + r, y1: q.y1 + r }.meet(room)
+        }
+        p.spend((zone.w() * zone.h()).to_u64() * 4)
+        let source = Canvas.new(zone)
+        if zone.empty() { return source }
+        match move layer {
+            .Some(l) => source.lay(l, 1.0, .Normal),
+            .None => b.content(node, s, m, f, size, mut source, mut p, mut fonts),
+        }
+        layer = .Some(if is_url { b.run_filter(which, move source, m, f, box, mut p) } else { run_word(one, move source, m, s, mut p) })
+    }
+    match move layer {
+        .Some(l) => l,
+        .None => {
+            let plain = Canvas.new(clip)
+            b.content(node, s, m, f, size, mut plain, mut p, mut fonts)
+            plain
+        },
+    }
+}
+
+priv fn Book.region(b: Book, node: u32, m: Mat, f: Frame, box: Bounds, mut p: Painter) -> Zone {
+    let r = box.rect()
+    let boxed = (b.doc.attr(node, "filterUnits") ?? "") != "userSpaceOnUse"
+    let one = [node]
+    let x = b.part(one[..], "x", pct(-10.0), .X, boxed, f)
+    let y = b.part(one[..], "y", pct(-10.0), .Y, boxed, f)
+    let w = b.part(one[..], "width", pct(120.0), .X, boxed, f)
+    let h = b.part(one[..], "height", pct(120.0), .Y, boxed, f)
+    p.spend(50)
+    let place = if boxed { Rect { x: r.x + x * r.w, y: r.y + y * r.h, w: w * r.w, h: h * r.h } } else { Rect { x, y, w, h } }
+    if place.empty() || (boxed && !box.any) { return Zone { x0: 0, y0: 0, x1: 0, y1: 0 } }
+    Bounds.of(place).mapped(m).zone()
+}
+
+/// How far a CSS filter paints beyond its source, in user units.
+priv fn reach(word: str) -> f64 {
+    let v = args(word)
+    if word.starts_with("blur") && v.len() > 0 { return v[0].v * 3.0 }
+    if word.starts_with("drop-shadow") && v.len() > 1 { return std.num.max(v[0].v.abs(), v[1].v.abs()) + (if v.len() > 2 { v[2].v * 3.0 } else { 0.0 }) }
+    0.0
+}
+
+/// The lengths between the brackets of `name(...)`, without any colour.
+priv fn args(word: str) -> Vec<Length> {
+    let d: [u8] = word
+    let out: Vec<Length> = []
+    let at: u64 = 0
+    while at < d.len() && d[at] != '(' { at += 1 }
+    at += 1
+    let deep: u64 = 0
+    while at < d.len() {
+        let c = d[at]
+        if c == '(' { deep += 1 } else if c == ')' { if deep > 0 { deep -= 1 } } else if deep == 0 && ((c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+') && (is_space(d[at - 1]) || d[at - 1] == '(' || d[at - 1] == ',') {
+            let was = at
+            if length_at(d, mut at) is .Some(l) {
+                out.push(l)
+                continue
+            }
+            // Angles have units a length doesn't.
+            at = was
+            if number(d, mut at) is .Some(n) { out.push(px(n)) }
+        }
+        at += 1
+    }
+    out
+}
+
+/// A CSS filter function. They count in linear light, whatever the element says.
+priv fn run_word(word: str, move im: Canvas, m: Mat, s: Style, mut p: Painter) -> Canvas needs { std.tasks.Tasks } {
+    im.through(to_linear())
+    let out = run_linear(word, move im, m, s, mut p)
+    out.through(to_srgb())
+    out
+}
+
+priv fn run_linear(word: str, move im: Canvas, m: Mat, s: Style, mut p: Painter) -> Canvas needs { std.tasks.Tasks } {
+    let v = args(word)
+    let first = if v.len() > 0 { p.lengths_in(v[0], s) } else { 0.0 }
+    // A share: 0.5 or 50%.
+    let k = if v.len() == 0 { 1.0 } else if v[0].unit == .Pct { v[0].v / 100.0 } else { v[0].v }
+    let sc = m.scale()
+    if word.starts_with("blur") { return blurred(im, first * sc, first * sc) }
+    if word.starts_with("drop-shadow") {
+        if v.len() < 2 { return im }
+        let ink_ = shadow_ink(word, s)
+        let soft = if v.len() > 2 { p.lengths_in(v[2], s) * sc } else { 0.0 }
+        let flat = [ink_.premultiplied(1.0)]
+        swap_colours(mut flat[..], to_linear())
+        return dropped(im, p.lengths_in(v[0], s) * sc, p.lengths_in(v[1], s) * sc, soft, soft, flat[0])
+    }
+    let one = std.num.min(std.num.max(k, 0.0), 1.0)
+    let c = [0.0f64; 20]
+    c[18] = 1.0
+    if word.starts_with("grayscale") { c = saturate(1.0 - one) } else if word.starts_with("saturate") { c = saturate(k) } else if word.starts_with("hue-rotate") { c = hue_turn(if v.len() > 0 { v[0].v } else { 0.0 }) } else if word.starts_with("brightness") {
+        for i in 0..3 { c[i * 6] = k }
+    } else if word.starts_with("contrast") {
+        for i in 0..3 {
+            c[i * 6] = k
+            c[i * 5 + 4] = 0.5 - 0.5 * k
+        }
+    } else if word.starts_with("invert") {
+        for i in 0..3 {
+            c[i * 6] = 1.0 - 2.0 * one
+            c[i * 5 + 4] = one
+        }
+    } else if word.starts_with("opacity") {
+        for i in 0..3 { c[i * 6] = 1.0 }
+        c[18] = one
+    } else if word.starts_with("sepia") {
+        let t = 1.0 - one
+        c = [0.393 + 0.607 * t, 0.769 - 0.769 * t, 0.189 - 0.189 * t, 0.0, 0.0, 0.349 - 0.349 * t, 0.686 + 0.314 * t, 0.168 - 0.168 * t, 0.0, 0.0, 0.272 - 0.272 * t, 0.534 - 0.534 * t, 0.131 + 0.869 * t, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    } else {
+        return im
+    }
+    im.recolour(c)
+    im
+}
+
+priv fn shadow_ink(word: str, s: Style) -> Ink {
+    let d: [u8] = word
+    let from = std.text.find_byte_in(word, 0, d.len(), '(') + 1
+    let inside: str = if from < d.len() { word[from..d.len() - 1] } else { "" }
+    // The colour is the one word that is no length.
+    let at: u64 = 0
+    let q: [u8] = inside
+    while at < q.len() {
+        skip(q, mut at)
+        let start = at
+        let deep: u64 = 0
+        while at < q.len() && !(deep == 0 && is_space(q[at])) {
+            if q[at] == '(' { deep += 1 }
+            if q[at] == ')' && deep > 0 { deep -= 1 }
+            at += 1
+        }
+        let one = text_of(q[start..at])
+        if one.len() > 0 && tone(one) is .Some(t) { return s.flat(t) }
+    }
+    s.color
+}
+
+/// Run every step of a `filter` element.
+priv fn Book.run_filter(b: Book, node: u32, move source: Canvas, m: Mat, f: Frame, box: Bounds, mut p: Painter) -> Canvas needs { std.tasks.Tasks } {
+    let own = b.style_there(node, mut p)
+    let zone = source.zone
+    let area = (zone.w() * zone.h()).to_u64()
+    let q = Bench {
+        stages: [Stage { name: "SourceGraphic", im: move source, linear: false }],
+        zone,
+        sx: (m.a * m.a + m.b * m.b).sqrt(),
+        sy: (m.c * m.c + m.d * m.d).sqrt(),
+        m,
+        box,
+        boxed: (b.doc.attr(node, "primitiveUnits") ?? "") == "objectBoundingBox",
+        f,
+    }
+    let at = b.first(node)
+    let steps: u64 = 0
+    while at != NONE {
+        if b.name(at).starts_with("fe") {
+            p.spend(area * 8)
+            steps += 1
+            // Each step's picture stays, for later ones may ask for it; two more come and go.
+            if p.fuel == 0 || steps > 200 || !p.hold(zone, steps + 2) { break }
+            p.drop(zone, steps + 2)
+            let s = b.style(at, own, mut p)
+            let out = b.run_step(at, s, mut q, mut p)
+            // A step may be told to paint only part of the whole.
+            let part = b.step_zone(at, s, q, p)
+            if part != zone { out.cut_to(part) }
+            q.stages.push(Stage { name: (b.doc.attr(at, "result") ?? "").to_owned(), im: move out, linear: s.linear_filters })
+        }
+        at = b.next(at)
+    }
+    if q.stages.len() == 1 { return Canvas.new(zone) }
+    let last = q.stages[q.stages.len() - 1]
+    let out = copy_of(last.im)
+    if last.linear { out.through(to_srgb()) }
+    out
+}
+
+priv fn Book.step_zone(b: Book, node: u32, s: Style, q: Bench, p: Painter) -> Zone {
+    let any = false
+    for name in ["x", "y", "width", "height"] { if b.doc.attr(node, name).is_some() { any = true } }
+    if !any { return q.zone }
+    let back = if q.m.ok() { Bounds.of(Rect { x: q.zone.x0.to_f64(), y: q.zone.y0.to_f64(), w: q.zone.w().to_f64(), h: q.zone.h().to_f64() }).mapped(q.m.back()).rect() } else { return q.zone }
+    let r = q.box.rect()
+    let get = [back.x, back.y, back.w, back.h]
+    let names = ["x", "y", "width", "height"]
+    for i in 0..4 {
+        if place(b.doc, node, s, p.lists, names[i]) is .Some(l) {
+            let side: Side = if i % 2 == 0 { .X } else { .Y }
+            get[i] = if q.boxed { (if l.unit == .Pct { l.v / 100.0 } else { l.v }) * (if i % 2 == 0 { r.w } else { r.h }) + (if i == 0 { r.x } else if i == 1 { r.y } else { 0.0 }) } else { q.f.px(l, side) }
+        }
+    }
+    Bounds.of(Rect { x: get[0], y: get[1], w: get[2], h: get[3] }).mapped(q.m).zone().meet(q.zone)
+}
+
+priv fn Canvas.cut_to(mut c: Canvas, z: Zone) {
+    let w = c.zone.w().to_u64()
+    for i in 0..c.px.len() {
+        let x = c.zone.x0 + (i % w).to_i64()
+        let y = c.zone.y0 + (i / w).to_i64()
+        if x < z.x0 || x >= z.x1 || y < z.y0 || y >= z.y1 { c.px[i] = 0 }
+    }
+}
+
+/// The picture an input names, in the colours a step works in.
+priv fn Bench.input(q: Bench, name: str, linear: bool) -> Canvas needs { std.tasks.Tasks } {
+    let n = q.stages.len()
+    let pick = n - 1
+    let alpha = name == "SourceAlpha" || name == "BackgroundAlpha"
+    if name == "SourceGraphic" || alpha { pick = 0 } else if name.len() > 0 {
+        let i = n
+        while i > 0 {
+            i -= 1
+            if q.stages[i].name == name {
+                pick = i
+                break
+            }
+        }
+    }
+    let out = copy_of(q.stages[pick].im)
+    if name.starts_with("Background") { for v in mut out.px { v = 0 } }
+    if alpha { for v in mut out.px { v = v & 0xff000000 } } else if q.stages[pick].linear != linear { out.through(if linear { to_linear() } else { to_srgb() }) }
+    out
+}
+
+/// One or two numbers of an attribute.
+priv fn Book.pair(b: Book, node: u32, name: str, fallback: f64) -> (f64, f64) {
+    let .Some(v) = b.doc.attr(node, name) else { return (fallback, fallback) }
+    let all = numbers(v)
+    if all.len() == 0 { return (fallback, fallback) }
+    (all[0], if all.len() > 1 { all[1] } else { all[0] })
+}
+
+priv fn Bench.width(q: Bench, v: f64) -> f64 { v * q.sx * (if q.boxed { q.box.rect().w } else { 1.0 }) }
+priv fn Bench.height(q: Bench, v: f64) -> f64 { v * q.sy * (if q.boxed { q.box.rect().h } else { 1.0 }) }
+
+priv fn Book.run_step(b: Book, node: u32, s: Style, mut q: Bench, mut p: Painter) -> Canvas needs { std.tasks.Tasks } {
+    let name = b.name(node)
+    let linear = s.linear_filters
+    let in1 = b.doc.attr(node, "in") ?? ""
+    if name == "feFlood" {
+        let c = s.flat(s.flood_color).premultiplied(s.flood_opacity)
+        let one = Canvas { px: Vec.filled((q.zone.w() * q.zone.h()).to_u64(), c), zone: q.zone, clip: q.zone }
+        if linear { one.through(to_linear()) }
+        return one
+    }
+    if name == "feMerge" {
+        let out = Canvas.new(q.zone)
+        let at = b.first(node)
+        while at != NONE {
+            if b.name(at) == "feMergeNode" {
+                p.spend(out.px.len())
+                if p.fuel == 0 { return out }
+                out.lay(q.input(b.doc.attr(at, "in") ?? "", linear), 1.0, .Normal)
+            }
+            at = b.next(at)
+        }
+        return out
+    }
+    if name == "feTurbulence" { return b.turbulence(node, q.zone, q.m, mut p) }
+    let im = q.input(in1, linear)
+    if name == "feGaussianBlur" {
+        let (x, y) = b.pair(node, "stdDeviation", 0.0)
+        if x < 0.0 || y < 0.0 { return im }
+        return blurred(im, q.width(x), q.height(y))
+    }
+    if name == "feOffset" {
+        let (dx, _) = b.pair(node, "dx", 0.0)
+        let (dy, _) = b.pair(node, "dy", 0.0)
+        return im.moved(clamped(q.width(dx).round()), clamped(q.height(dy).round()))
+    }
+    if name == "feDropShadow" {
+        let (dx, _) = b.pair(node, "dx", 2.0)
+        let (dy, _) = b.pair(node, "dy", 2.0)
+        let (x, y) = b.pair(node, "stdDeviation", 2.0)
+        let ink_ = [s.flat(s.flood_color).premultiplied(s.flood_opacity)]
+        if linear { swap_colours(mut ink_[..], to_linear()) }
+        return dropped(im, q.width(dx), q.height(dy), q.width(x), q.height(y), ink_[0])
+    }
+    if name == "feBlend" {
+        let under = q.input(b.doc.attr(node, "in2") ?? "", linear)
+        under.lay(im, 1.0, mix_of(b.doc.attr(node, "mode") ?? "normal") ?? .Normal)
+        return under
+    }
+    if name == "feComposite" {
+        let under = q.input(b.doc.attr(node, "in2") ?? "", linear)
+        let k = [0.0f64; 4]
+        for i in 0..4 { k[i] = b.pair(node, ["k1", "k2", "k3", "k4"][i], 0.0).0 }
+        return im.joined(under, b.doc.attr(node, "operator") ?? "over", k)
+    }
+    if name == "feColorMatrix" {
+        im.recolour(matrix_of(b.doc.attr(node, "type") ?? "matrix", b.doc.attr(node, "values")))
+        return im
+    }
+    if name == "feComponentTransfer" {
+        im.through_curves([b.curve(node, "feFuncR"), b.curve(node, "feFuncG"), b.curve(node, "feFuncB"), b.curve(node, "feFuncA")])
+        return im
+    }
+    if name == "feMorphology" {
+        let (x, y) = b.pair(node, "radius", 0.0)
+        let (rx, ry) = (q.width(x), q.height(y))
+        if !(rx >= 0.0 && ry >= 0.0) || (rx < 0.5 && ry < 0.5) { return im }
+        let grow = (b.doc.attr(node, "operator") ?? "") == "dilate"
+        p.spend(im.px.len() * (std.num.min(rx + ry, 1000.0).to_u64() + 1))
+        return im.spread(std.num.min(rx.round(), 500.0).to_u64(), std.num.min(ry.round(), 500.0).to_u64(), grow)
+    }
+    if name == "feTile" {
+        // The part to repeat is that of the step it comes from; without one it is the whole.
+        return im
+    }
+    if name == "feDisplacementMap" {
+        let map = q.input(b.doc.attr(node, "in2") ?? "", linear)
+        let (k, _) = b.pair(node, "scale", 0.0)
+        return im.displaced(map, q.width(k), q.height(k), channel(b.doc.attr(node, "xChannelSelector")), channel(b.doc.attr(node, "yChannelSelector")))
+    }
+    if name == "feConvolveMatrix" { return b.convolve(node, im, mut p) }
+    im
+}
+
+priv fn channel(v: Option<view str>) -> u32 {
+    let c = v ?? "A"
+    if c == "R" { 0 } else if c == "G" { 8 } else if c == "B" { 16 } else { 24 }
+}
+
+/// A `feFunc` element as a table of 256 values.
+priv fn Book.curve(b: Book, node: u32, name: str) -> [u8; 256] {
+    let out = [0u8; 256]
+    let found = NONE
+    let at = b.first(node)
+    while at != NONE {
+        if b.name(at) == name { found = at }
+        at = b.next(at)
+    }
+    let kind: str = if found == NONE { "identity" } else { (b.doc.attr(found, "type") ?? "identity").to_owned() }
+    let list = if found == NONE { [] } else { numbers(b.doc.attr(found, "tableValues") ?? "") }
+    let one = [1.0f64, 0.0, 1.0, 1.0, 0.0]
+    if found != NONE { for i in 0..5 { one[i] = b.pair(found, ["slope", "intercept", "amplitude", "exponent", "offset"][i], one[i]).0 } }
+    for i in 0..256 {
+        let c = i.to_f64() / 255.0
+        let n = list.len()
+        let v = if kind == "table" && n > 0 {
+            if n == 1 { list[0] } else {
+                let k = std.num.min((c * (n - 1).to_f64()).to_u64(), n - 2)
+                list[k] + (c * (n - 1).to_f64() - k.to_f64()) * (list[k + 1] - list[k])
+            }
+        } else if kind == "discrete" && n > 0 { list[std.num.min((c * n.to_f64()).to_u64(), n - 1)] } else if kind == "linear" { one[0] * c + one[1] } else if kind == "gamma" { one[2] * c.pow(one[3]) + one[4] } else { c }
+        out[i] = (std.num.min(std.num.max(v, 0.0), 1.0) * 255.0 + 0.5).to_u8()
+    }
+    out
+}

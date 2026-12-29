@@ -1,0 +1,190 @@
+/// What fills a shape: a colour, a gradient or a pattern, made ready for one canvas.
+namespace turboimg.svg
+
+/// How many elements may pass their attributes on to each other through `href`.
+priv const MAX_CHAIN: u64 = 32
+
+/// An element and those it refers to, nearest first.
+priv fn Book.chain(b: Book, node: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at = node
+    while at != NONE && out.len() < MAX_CHAIN && !out.contains(at) {
+        out.push(at)
+        let .Some(h) = b.doc.href(at) else { break }
+        if !h.starts_with("#") { break }
+        at = b.doc.find(h[1..])
+    }
+    out
+}
+
+priv fn Book.passed(b: Book, chain: [u32], name: str) -> Option<str> {
+    for n in chain { if b.doc.attr(n, name) is .Some(v) { return .Some(v.to_owned()) } }
+    .None
+}
+
+/// A tone as something to fill with.
+priv fn flat(s: Style, t: Tone, opacity: f64) -> Option<Source> { .Some(.Flat(s.flat(t).premultiplied(opacity))) }
+
+/// Nothing if there is nothing to paint. `box` is around the element, in its own units, `zone` around the
+/// pixels to paint. Only a flat colour has the opacity in it already.
+pub fn Book.source(b: Book, paint: Paint, opacity: f64, s: Style, m: Mat, f: Frame, box: Bounds, zone: Zone, mut p: Painter, mut fonts: Fonts) -> Option<Source> needs { Outside } {
+    match paint {
+        .None => .None,
+        .Tone(t) => flat(s, t, opacity),
+        .ContextFill => {
+            let c = p.context.0
+            if c is .ContextFill || c is .ContextStroke { .None } else { b.source(c, opacity, s, m, f, box, zone, mut p, mut fonts) }
+        },
+        .ContextStroke => {
+            let c = p.context.1
+            if c is .ContextFill || c is .ContextStroke { .None } else { b.source(c, opacity, s, m, f, box, zone, mut p, mut fonts) }
+        },
+        .Ref { node, bare, other } => {
+            let name: str = if node == NONE { "" } else { b.name(node).to_owned() }
+            let round = name == "radialGradient"
+            if round || name == "linearGradient" { return b.gradient(node, round, opacity, m, f, box, mut p) }
+            if name == "pattern" {
+                let made = b.pattern(node, m, f, box, mut p, mut fonts)
+                if made is .Some(t) { return .Some(.Tile(move t)) }
+                return if bare { .None } else { flat(s, other, opacity) }
+            }
+            if bare { .None } else { flat(s, other, opacity) }
+        },
+    }
+}
+
+priv fn Book.stops(b: Book, chain: [u32], mut p: Painter) -> Vec<Stop> {
+    let out: Vec<Stop> = []
+    for n in chain {
+        let from: Option<Style> = .None
+        let at = b.first(n)
+        while at != NONE {
+            if b.name(at) == "stop" {
+                let up = from ?? b.style_there(n, mut p)
+                from = .Some(up)
+                let s = b.style(at, up, mut p)
+                let c = s.flat(s.stop_color)
+                let v = if b.doc.attr(at, "offset") is .Some(o) { share(o) ?? 0.0 } else { 0.0 }
+                // Offsets never go back.
+                if out.len() > 0 { v = std.num.max(v, out[out.len() - 1].at.to_f64()) }
+                out.push(Stop { at: v.to_f32(), r: c.r().to_f32(), g: c.g().to_f32(), b: c.b().to_f32(), a: (c.a().to_f64() * s.stop_opacity).to_f32() })
+            }
+            at = b.next(at)
+        }
+        if out.len() > 0 { return out }
+    }
+    out
+}
+
+/// A length of a gradient or pattern, where a plain number is a part of the box if `boxed`.
+pub fn Book.part(b: Book, chain: [u32], name: str, fallback: Length, side: Side, boxed: bool, f: Frame) -> f64 {
+    let l = if b.passed(chain, name) is .Some(v) { length(v) ?? fallback } else { fallback }
+    if boxed { return if l.unit == .Pct { l.v / 100.0 } else { l.v } }
+    f.px(l, side)
+}
+
+priv fn Book.gradient(b: Book, node: u32, round: bool, opacity: f64, m: Mat, f: Frame, box: Bounds, mut p: Painter) -> Option<Source> {
+    let chain = b.chain(node)
+    let list = chain.view_of()
+    let stops = b.stops(list, mut p)
+    let n = stops.len()
+    if n == 0 { return .None }
+    let last = stops[n - 1]
+    let end: Option<Source> = .Some(.Flat(ink(last.r.to_u32(), last.g.to_u32(), last.b.to_u32(), (last.a + 0.5).to_u32()).premultiplied(opacity)))
+    if n == 1 { return end }
+    let boxed = (b.passed(list, "gradientUnits") ?? "") != "userSpaceOnUse"
+    let to = m
+    if boxed {
+        let r = box.rect()
+        if !box.any || !(r.w > 0.0) || !(r.h > 0.0) { return .None }
+        to = to.of(shift(r.x, r.y)).of(stretch(r.w, r.h))
+    }
+    if b.passed(list, "gradientTransform") is .Some(t) { to = to.of(transform(t) ?? SAME) }
+    if !to.ok() { return .None }
+    let how = b.passed(list, "spreadMethod") ?? "pad"
+    let spread: Spread = if how == "reflect" { .Reflect } else if how == "repeat" { .Repeat } else { .Pad }
+    let g = Fade { round, fx: 0.0, fy: 0.0, fr: 0.0, cx: 0.0, cy: 0.0, r: 0.0, spread, stops: move stops, back: to.back() }
+    if round {
+        g.cx = b.part(list, "cx", pct(50.0), .X, boxed, f)
+        g.cy = b.part(list, "cy", pct(50.0), .Y, boxed, f)
+        g.r = b.part(list, "r", pct(50.0), .Both, boxed, f)
+        g.fx = if b.passed(list, "fx").is_some() { b.part(list, "fx", pct(50.0), .X, boxed, f) } else { g.cx }
+        g.fy = if b.passed(list, "fy").is_some() { b.part(list, "fy", pct(50.0), .Y, boxed, f) } else { g.cy }
+        g.fr = std.num.max(b.part(list, "fr", pct(0.0), .Both, boxed, f), 0.0)
+        if !(g.r > 0.0) { return end }
+        // A focus outside of the circle moves to its edge.
+        let (dx, dy) = (g.fx - g.cx, g.fy - g.cy)
+        let far = (dx * dx + dy * dy).sqrt()
+        if far > g.r {
+            g.fx = g.cx + dx * g.r / far
+            g.fy = g.cy + dy * g.r / far
+        }
+    } else {
+        g.fx = b.part(list, "x1", pct(0.0), .X, boxed, f)
+        g.fy = b.part(list, "y1", pct(0.0), .Y, boxed, f)
+        g.cx = b.part(list, "x2", pct(100.0), .X, boxed, f)
+        g.cy = b.part(list, "y2", pct(0.0), .Y, boxed, f)
+        if (g.cx - g.fx).abs() + (g.cy - g.fy).abs() < 1e-12 { return end }
+    }
+    .Some(.Fade(move g))
+}
+
+priv fn Book.pattern(b: Book, node: u32, m: Mat, f: Frame, box: Bounds, mut p: Painter, mut fonts: Fonts) -> Option<Tile> needs { Outside } {
+    if p.uses.contains(node) || p.depth > 300 { return .None }
+    let chain = b.chain(node)
+    let list = chain.view_of()
+    let boxed = (b.passed(list, "patternUnits") ?? "") != "userSpaceOnUse"
+    let x = b.part(list, "x", px(0.0), .X, boxed, f)
+    let y = b.part(list, "y", px(0.0), .Y, boxed, f)
+    let w = b.part(list, "width", px(0.0), .X, boxed, f)
+    let h = b.part(list, "height", px(0.0), .Y, boxed, f)
+    let r = box.rect()
+    if boxed {
+        if !(r.w > 0.0 && r.h > 0.0) { return .None }
+        x = r.x + x * r.w
+        y = r.y + y * r.h
+        w = w * r.w
+        h = h * r.h
+    }
+    if !(w > 0.0 && h > 0.0) { return .None }
+    let to = m.of(if b.passed(list, "patternTransform") is .Some(t) { transform(t) ?? SAME } else { SAME })
+    if !to.ok() { return .None }
+    // One tile, with a whole number of pixels to a side.
+    let sx = (to.a * to.a + to.b * to.b).sqrt()
+    let sy = (to.c * to.c + to.d * to.d).sqrt()
+    let tw = std.num.min(std.num.max((w * sx - 0.001).ceil(), 1.0), 8000.0)
+    let th = std.num.min(std.num.max((h * sy - 0.001).ceil(), 1.0), 8000.0)
+    let whole = Zone { x0: 0, y0: 0, x1: tw.to_i64(), y1: th.to_i64() }
+    if !p.hold(whole, 1) { return .None }
+    let tile = Canvas.new(whole)
+    p.spend((tw * th).to_u64() + 3000)
+    let down = stretch(tw / w, th / h)
+    // What is in it starts from its own corner.
+    let inner = down
+    let frame = f
+    if b.passed(list, "viewBox") is .Some(v) && view_box(v) is .Some(from) {
+        if from.empty() { return .None }
+        inner = down.of(aspect(b.passed(list, "preserveAspectRatio") ?? "").fit(from, Rect { x: 0.0, y: 0.0, w, h }))
+        frame = Frame { w: from.w, h: from.h, ..f }
+    } else if (b.passed(list, "patternContentUnits") ?? "") == "objectBoundingBox" {
+        inner = down.of(stretch(r.w, r.h))
+    }
+    for n in chain {
+        let any = false
+        let at = b.first(n)
+        while at != NONE {
+            if b.name(at).len() > 0 { any = true }
+            at = b.next(at)
+        }
+        if !any { continue }
+        let s = b.style_there(n, mut p)
+        p.uses.push(node)
+        p.depth += 1
+        b.children(n, s, inner, frame, mut tile, mut p, mut fonts)
+        p.depth -= 1
+        p.uses.truncate(p.uses.len() - 1)
+        break
+    }
+    p.drop(whole, 1)
+    .Some(Tile { canvas: move tile, back: down.of(shift(-x, -y)).of(to.back()), again: true, smooth: true })
+}

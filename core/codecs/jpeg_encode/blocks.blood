@@ -42,6 +42,7 @@ pub fn blocks_run(src: [u8], f: Frame, r: u64, m0: u64, count: u64, mut b: Bench
             if r * v + y < p.hb {
                 let from = plane_at(c) + y * 8 * PITCH
                 fdct_row(b.samples[from..from + 7 * PITCH + PITCH], PITCH, real, b.by[c], mut b.coefs[at * 64..(at + ACROSS) * 64], mut b.masks[at..at + ACROSS])
+                if f.dering { dering_row(mut b, c, f.q[p.tq & 3], from, at, real) }
                 for x in real..n { flat(mut b, at + x, b.coefs[(at + x - 1) * 64]) }
             } else {
                 for x in 0..n { flat(mut b, at + x, b.coefs[(at - ACROSS + (x / h) * h + h - 1) * 64]) }

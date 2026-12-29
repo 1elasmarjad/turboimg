@@ -1,0 +1,434 @@
+/// The arithmetic behind the filters: each takes whole pictures and gives one back.
+namespace turboimg.svg
+
+/// Blur by boxes for wide ones, as the SVG specification lays down, or by a true Gaussian for narrow ones.
+pub fn blurred(im: Canvas, x: f64, y: f64) -> Canvas needs { std.tasks.Tasks } {
+    let (w, h) = (im.zone.w().to_u64(), im.zone.h().to_u64())
+    let px: Vec<u32> = Vec.with_capacity<u32>(im.px.len())
+    px.append_copy(im.px)
+    if x > 0.0 { px = blur_rows(px.view_of(), w, h, std.num.min(x, 5000.0)) }
+    if y > 0.0 {
+        let side = turned(px.view_of(), w, h)
+        side = blur_rows(side.view_of(), h, w, std.num.min(y, 5000.0))
+        px = turned(side.view_of(), h, w)
+    }
+    Canvas { zone: im.zone, clip: im.zone, px: move px }
+}
+
+/// Columns become rows.
+priv fn turned(src: [u32], w: u64, h: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let out: Vec<u32> = Vec.filled(src.len(), 0)
+    if src.len() == 0 { return out }
+    let tall = (std.num.max(turboimg.par.chunk_bytes(h * 4, w, 4, std.tasks.Tasks.width()) / (h * 4), 1) + 15) / 16 * 16
+    std.tasks.par_for_chunks_mut(mut out[..], tall * h) { i, mut band =>
+        let rows = band.len() / h
+        let y: u64 = 0
+        // In blocks, so that the cache holds the lines of both sides.
+        while y < h {
+            let to = std.num.min(y + 16, h)
+            for r in 0..rows {
+                let x = i * tall + r
+                for k in y..to { band[r * h + k] = src[k * w + x] }
+            }
+            y = to
+        }
+    }
+    out
+}
+
+priv fn blur_rows(src: [u32], w: u64, h: u64, sigma: f64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let out: Vec<u32> = Vec.filled(src.len(), 0)
+    if src.len() == 0 { return out }
+    let tall = std.num.max(turboimg.par.chunk_bytes(w * 4, h, 40, std.tasks.Tasks.width()) / (w * 4), 1)
+    let boxes = sigma >= 2.0
+    let d = (sigma * 1.8799712059732503 + 0.5).to_u64()
+    let kernel: Vec<f32> = []
+    let r = if boxes { 0u64 } else { std.num.max((sigma * 3.0).ceil().to_u64(), 1) }
+    if !boxes {
+        let sum: f64 = 0.0
+        for i in 0..2 * r + 1 {
+            let t = i.to_f64() - r.to_f64()
+            sum += (-t * t / (2.0 * sigma * sigma)).exp()
+        }
+        for i in 0..2 * r + 1 {
+            let t = i.to_f64() - r.to_f64()
+            kernel.push(((-t * t / (2.0 * sigma * sigma)).exp() / sum).to_f32())
+        }
+    }
+    let k = kernel.view_of()
+    std.tasks.par_for_chunks_mut(mut out[..], tall * w) { i, mut band =>
+        let spare: Vec<u32> = Vec.filled(if boxes { w } else { 0 }, 0)
+        for y in 0..band.len() / w {
+            let from = src[(i * tall + y) * w..(i * tall + y + 1) * w]
+            if boxes {
+                // Three boxes. An even one can't sit in the middle, so two lean to either side and the third is wider.
+                let half = d / 2
+                if d % 2 == 1 {
+                    box_row(from, mut band[y * w..(y + 1) * w], half, half)
+                    box_row(band[y * w..(y + 1) * w], mut spare[..], half, half)
+                    box_row(spare.view_of(), mut band[y * w..(y + 1) * w], half, half)
+                } else {
+                    box_row(from, mut band[y * w..(y + 1) * w], half, half - 1)
+                    box_row(band[y * w..(y + 1) * w], mut spare[..], half - 1, half)
+                    box_row(spare.view_of(), mut band[y * w..(y + 1) * w], half, half)
+                }
+            } else {
+                bell_row(from, mut band[y * w..(y + 1) * w], k, r)
+            }
+        }
+    }
+    out
+}
+
+/// The mean of `left` pixels before, the pixel, and `right` after it. Past the ends everything is clear.
+priv fn box_row(src: [u32], mut dst: [u32], left: u64, right: u64) {
+    let n = src.len()
+    let d = (left + right + 1).to_u32()
+    let half = d / 2
+    // Dividing by multiplying: exact for sums up to 255 * 2^14 or so.
+    let k = (1u64 << 40) / d.to_u64() + 1
+    let sum = [half, half, half, half]
+    for x in 0..std.num.min(right, n) { add_px(mut sum, src[x]) }
+    for x in 0..n {
+        if x + right < n { add_px(mut sum, src[x + right]) }
+        if x > left { take_px(mut sum, src[x - left - 1]) }
+        dst[x] = part(sum[0], k) | (part(sum[1], k) << 8) | (part(sum[2], k) << 16) | (part(sum[3], k) << 24)
+    }
+}
+
+@inline
+priv fn part(v: u32, k: u64) -> u32 { ((v.to_u64() * k) >> 40).to_u32() }
+
+@inline
+priv fn add_px(mut s: [u32; 4], p: u32) {
+    s[0] += p & 255
+    s[1] += (p >> 8) & 255
+    s[2] += (p >> 16) & 255
+    s[3] += p >> 24
+}
+
+@inline
+priv fn take_px(mut s: [u32; 4], p: u32) {
+    s[0] -= p & 255
+    s[1] -= (p >> 8) & 255
+    s[2] -= (p >> 16) & 255
+    s[3] -= p >> 24
+}
+
+priv fn bell_row(src: [u32], mut dst: [u32], k: [f32], r: u64) {
+    let n = src.len()
+    for x in 0..n {
+        let s = [0.5f32; 4]
+        for i in (if x < r { r - x } else { 0u64 })..k.len() {
+            let at = x + i - r
+            if at >= n { break }
+            let p = src[at]
+            if p == 0 { continue }
+            s[0] += (p & 255).to_f32() * k[i]
+            s[1] += ((p >> 8) & 255).to_f32() * k[i]
+            s[2] += ((p >> 16) & 255).to_f32() * k[i]
+            s[3] += (p >> 24).to_f32() * k[i]
+        }
+        dst[x] = s[0].to_u32() | (s[1].to_u32() << 8) | (s[2].to_u32() << 16) | (s[3].to_u32() << 24)
+    }
+}
+
+pub fn Canvas.moved(c: Canvas, dx: i64, dy: i64) -> Canvas {
+    let out = Canvas.new(c.zone)
+    let (w, h) = (c.zone.w(), c.zone.h())
+    if dx.abs() >= w || dy.abs() >= h { return out }
+    for y in std.num.max(dy, 0)..std.num.min(h + dy, h) {
+        for x in std.num.max(dx, 0)..std.num.min(w + dx, w) { out.px[(y * w + x).to_u64()] = c.px[((y - dy) * w + x - dx).to_u64()] }
+    }
+    out
+}
+
+/// The shape's shadow in `ink`, and the picture on top of it.
+pub fn dropped(im: Canvas, dx: f64, dy: f64, x: f64, y: f64, ink: u32) -> Canvas needs { std.tasks.Tasks } {
+    let out = blurred(im, x, y).moved(clamped(dx.round()), clamped(dy.round()))
+    for v in mut out.px { v = fade(ink, v >> 24) }
+    out.lay(im, 1.0, .Normal)
+    out
+}
+
+/// Tables between sRGB and linear light, 8 bits each way.
+pub fn to_linear() -> [u8; 256] {
+    let t = [0u8; 256]
+    for i in 0..256 {
+        let c = i.to_f64() / 255.0
+        t[i] = ((if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).pow(2.4) }) * 255.0 + 0.5).to_u8()
+    }
+    t
+}
+
+pub fn to_srgb() -> [u8; 256] {
+    let t = [0u8; 256]
+    for i in 0..256 {
+        let c = i.to_f64() / 255.0
+        t[i] = ((if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.pow(1.0 / 2.4) - 0.055 }) * 255.0 + 0.5).to_u8()
+    }
+    t
+}
+
+/// A premultiplied channel as it was before.
+@inline
+pub fn whole(v: u32, a: u32) -> u32 { std.num.min((v * 255 + a / 2) / a, 255) }
+
+pub fn swap_colours(mut px: [u32], t: [u8; 256]) {
+    let (was, now) = (0u32, 0u32)
+    for i in 0..px.len() {
+        let p = px[i]
+        // Flat areas are the rule.
+        if p == was {
+            px[i] = now
+            continue
+        }
+        let a = p >> 24
+        let q: u32 = if a == 0 { 0 } else { mul8(t[whole(p & 255, a).to_u64()].to_u32(), a) | (mul8(t[whole((p >> 8) & 255, a).to_u64()].to_u32(), a) << 8) | (mul8(t[whole((p >> 16) & 255, a).to_u64()].to_u32(), a) << 16) | (a << 24) }
+        was = p
+        now = q
+        px[i] = q
+    }
+}
+
+/// Send all colours through a table.
+pub fn Canvas.through(mut c: Canvas, t: [u8; 256]) needs { std.tasks.Tasks } {
+    if c.px.len() == 0 { return }
+    let step = turboimg.par.chunk_bytes(4096, c.px.len() / 1024 + 1, 8, std.tasks.Tasks.width()) / 4
+    std.tasks.par_for_chunks_mut(mut c.px[..], step) { _, mut band => swap_colours(mut band, t) }
+}
+
+pub fn Canvas.through_curves(mut c: Canvas, t: [[u8; 256]; 4]) {
+    for i in 0..c.px.len() {
+        let p = c.px[i]
+        let a = p >> 24
+        let v = [0u32; 3]
+        if a > 0 { v = [whole(p & 255, a), whole((p >> 8) & 255, a), whole((p >> 16) & 255, a)] }
+        let b = t[3][a.to_u64()].to_u32()
+        c.px[i] = mul8(t[0][v[0].to_u64()].to_u32(), b) | (mul8(t[1][v[1].to_u64()].to_u32(), b) << 8) | (mul8(t[2][v[2].to_u64()].to_u32(), b) << 16) | (b << 24)
+    }
+}
+
+pub fn saturate(s: f64) -> [f64; 20] {
+    [
+        0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s, 0.0, 0.0, 0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s, 0.0, 0.0,
+        0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+    ]
+}
+
+pub fn hue_turn(degrees: f64) -> [f64; 20] {
+    let r = degrees * 0.017453292519943295
+    let (c, s) = (r.cos(), r.sin())
+    [
+        0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928, 0.0, 0.0,
+        0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283, 0.0, 0.0,
+        0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+    ]
+}
+
+pub fn matrix_of(kind: str, values: Option<view str>) -> [f64; 20] {
+    let same = saturate(1.0)
+    let v = if values is .Some(t) { numbers(t) } else { [] }
+    if kind == "saturate" { return if v.len() == 1 { saturate(v[0]) } else { same } }
+    if kind == "hueRotate" { return if v.len() == 1 { hue_turn(v[0]) } else { same } }
+    if kind == "luminanceToAlpha" {
+        let m = [0.0f64; 20]
+        m[15] = 0.2125
+        m[16] = 0.7154
+        m[17] = 0.0721
+        return m
+    }
+    if v.len() != 20 { return same }
+    let m = [0.0f64; 20]
+    for i in 0..20 { m[i] = v[i] }
+    m
+}
+
+/// Mix the channels of straight colour by a matrix.
+pub fn Canvas.recolour(mut c: Canvas, m: [f64; 20]) {
+    let k = [0.0f32; 20]
+    for i in 0..20 { k[i] = m[i].to_f32() }
+    let (was, now) = (0u32, 0u32)
+    let known = false
+    for i in 0..c.px.len() {
+        let p = c.px[i]
+        if known && p == was {
+            c.px[i] = now
+            continue
+        }
+        let a = p >> 24
+        let v = [0.0f32, 0.0, 0.0, a.to_f32() / 255.0]
+        if a > 0 { for j in 0..3 { v[j] = whole((p >> (j.to_u32() * 8)) & 255, a).to_f32() / 255.0 } }
+        let o = [0.0f32; 4]
+        for r in 0..4 { o[r] = std.num.min(std.num.max(k[r * 5] * v[0] + k[r * 5 + 1] * v[1] + k[r * 5 + 2] * v[2] + k[r * 5 + 3] * v[3] + k[r * 5 + 4], 0.0), 1.0) }
+        let b = (o[3] * 255.0 + 0.5).to_u32()
+        was = p
+        now = mul8((o[0] * 255.0 + 0.5).to_u32(), b) | (mul8((o[1] * 255.0 + 0.5).to_u32(), b) << 8) | (mul8((o[2] * 255.0 + 0.5).to_u32(), b) << 16) | (b << 24)
+        known = true
+        c.px[i] = now
+    }
+}
+
+/// `feComposite`: Porter and Duff's operators, and the arithmetic one.
+pub fn Canvas.joined(a: Canvas, b: Canvas, how: str, k: [f64; 4]) -> Canvas {
+    let out = Canvas.new(a.zone)
+    let kind: u32 = if how == "in" { 1 } else if how == "out" { 2 } else if how == "atop" { 3 } else if how == "xor" { 4 } else if how == "lighter" { 5 } else if how == "arithmetic" { 6 } else { 0 }
+    let q = [(k[0] / 255.0).to_f32(), k[1].to_f32(), k[2].to_f32(), (k[3] * 255.0).to_f32()]
+    for i in 0..out.px.len() {
+        let (s, d) = (a.px[i], b.px[i])
+        let (sa, da) = (s >> 24, d >> 24)
+        out.px[i] = match kind {
+            1 => fade(s, da),
+            2 => fade(s, 255 - da),
+            3 => add_sat(fade(s, da), fade(d, 255 - sa)),
+            4 => add_sat(fade(s, 255 - da), fade(d, 255 - sa)),
+            5 => add_sat(s, d),
+            6 => {
+                let v = [0u32; 4]
+                for j in 0..4 {
+                    let (x, y) = (((s >> (j.to_u32() * 8)) & 255).to_f32(), ((d >> (j.to_u32() * 8)) & 255).to_f32())
+                    v[j] = std.num.min(std.num.max(q[0] * x * y + q[1] * x + q[2] * y + q[3], 0.0), 255.0).to_u32()
+                }
+                let t = v[3]
+                std.num.min(v[0], t) | (std.num.min(v[1], t) << 8) | (std.num.min(v[2], t) << 16) | (t << 24)
+            },
+            _ => over(s, d),
+        }
+    }
+    out
+}
+
+priv fn add_sat(a: u32, b: u32) -> u32 {
+    let out: u32 = 0
+    for j in 0..4 {
+        let s = j.to_u32() * 8
+        out |= std.num.min(((a >> s) & 255) + ((b >> s) & 255), 255) << s
+    }
+    out
+}
+
+/// The brightest or darkest value of each channel within a box.
+pub fn Canvas.spread(c: Canvas, rx: u64, ry: u64, grow: bool) -> Canvas needs { std.tasks.Tasks } {
+    let (w, h) = (c.zone.w().to_u64(), c.zone.h().to_u64())
+    let across = extreme(c.px.view_of(), w, h, rx, grow)
+    let side = turned(across.view_of(), w, h)
+    let down = extreme(side.view_of(), h, w, ry, grow)
+    Canvas { zone: c.zone, clip: c.zone, px: turned(down.view_of(), h, w) }
+}
+
+priv fn extreme(src: [u32], w: u64, h: u64, r: u64, grow: bool) -> Vec<u32> needs { std.tasks.Tasks } {
+    let out: Vec<u32> = Vec.filled(src.len(), 0)
+    if src.len() == 0 { return out }
+    let tall = std.num.max(turboimg.par.chunk_bytes(w * 4, h, 8 * r + 8, std.tasks.Tasks.width()) / (w * 4), 1)
+    std.tasks.par_for_chunks_mut(mut out[..], tall * w) { i, mut band =>
+        for y in 0..band.len() / w {
+            let row = src[(i * tall + y) * w..(i * tall + y + 1) * w]
+            for x in 0..w {
+                // Beyond the edge there is nothing, which is the least there can be.
+                if !grow && (x < r || x + r >= w) { continue }
+                let best = row[x]
+                for k in (if x < r { 0u64 } else { x - r })..std.num.min(x + r + 1, w) {
+                    let p = row[k]
+                    if p == best { continue }
+                    let v: u32 = 0
+                    for j in 0..4 {
+                        let s = j.to_u32() * 8
+                        let (a, b) = ((best >> s) & 255, (p >> s) & 255)
+                        v |= (if grow { std.num.max(a, b) } else { std.num.min(a, b) }) << s
+                    }
+                    best = v
+                }
+                band[y * w + x] = best
+            }
+        }
+    }
+    out
+}
+
+pub fn Canvas.displaced(c: Canvas, map: Canvas, kx: f64, ky: f64, cx: u32, cy: u32) -> Canvas {
+    let out = Canvas.new(c.zone)
+    let (w, h) = (c.zone.w(), c.zone.h())
+    for y in 0..h {
+        for x in 0..w {
+            let p = map.px[(y * w + x).to_u64()]
+            let a = p >> 24
+            let vx = if cx == 24 { a } else if a == 0 { 0 } else { whole((p >> cx) & 255, a) }
+            let vy = if cy == 24 { a } else if a == 0 { 0 } else { whole((p >> cy) & 255, a) }
+            let sx = (x.to_f64() + kx * (vx.to_f64() / 255.0 - 0.5)).round()
+            let sy = (y.to_f64() + ky * (vy.to_f64() / 255.0 - 0.5)).round()
+            if sx >= 0.0 && sy >= 0.0 && sx < w.to_f64() && sy < h.to_f64() { out.px[(y * w + x).to_u64()] = c.px[(sy.to_i64() * w + sx.to_i64()).to_u64()] }
+        }
+    }
+    out
+}
+
+priv fn Book.first_number(b: Book, node: u32, name: str, d: f64) -> f64 {
+    let v = numbers(b.doc.attr(node, name) ?? "")
+    if v.len() > 0 { v[0] } else { d }
+}
+
+pub fn Book.convolve(b: Book, node: u32, im: Canvas, mut p: Painter) -> Canvas needs { std.tasks.Tasks } {
+    let order = numbers(b.doc.attr(node, "order") ?? "3")
+    let kernel = numbers(b.doc.attr(node, "kernelMatrix") ?? "")
+    if order.len() == 0 || !(order[0] >= 1.0 && order[0] <= 64.0) { return im.moved(0, 0) }
+    let ow = order[0].to_u64()
+    let oh = if order.len() > 1 && order[1] >= 1.0 && order[1] <= 64.0 { order[1].to_u64() } else { ow }
+    if kernel.len() != ow * oh { return im.moved(0, 0) }
+    let sum: f64 = 0.0
+    for v in kernel { sum += v }
+    let div = b.first_number(node, "divisor", 0.0)
+    if div == 0.0 { div = if sum == 0.0 { 1.0 } else { sum } }
+    let bias = b.first_number(node, "bias", 0.0) * 255.0
+    let tx = clamped(b.first_number(node, "targetX", (ow / 2).to_f64()))
+    let ty = clamped(b.first_number(node, "targetY", (oh / 2).to_f64()))
+    let edge = b.doc.attr(node, "edgeMode") ?? "duplicate"
+    let mode: u32 = if edge == "none" { 0 } else if edge == "wrap" { 1 } else { 2 }
+    let keep = (b.doc.attr(node, "preserveAlpha") ?? "") == "true"
+    p.spend(im.px.len() * ow * oh)
+    let out = Canvas.new(im.zone)
+    if p.fuel == 0 || im.px.len() == 0 { return out }
+    let (w, h) = (im.zone.w(), im.zone.h())
+    let src = im.px.view_of()
+    let k = kernel.view_of()
+    let wide = w.to_u64()
+    let tall = std.num.max(turboimg.par.chunk_bytes(wide * 4, h.to_u64(), ow * oh * 8, std.tasks.Tasks.width()) / (wide * 4), 1)
+    std.tasks.par_for_chunks_mut(mut out.px[..], tall * wide) { i, mut band =>
+        for at in 0..band.len() {
+            let x = (at % wide).to_i64()
+            let y = (i * tall + at / wide).to_i64()
+            let s = [0.0f64; 4]
+            for n in 0..k.len() {
+                let sx = x + (n % ow).to_i64() - tx
+                let sy = y + (n / ow).to_i64() - ty
+                if sx < 0 || sy < 0 || sx >= w || sy >= h {
+                    if mode == 0 { continue }
+                    if mode == 1 {
+                        sx = ((sx % w) + w) % w
+                        sy = ((sy % h) + h) % h
+                    } else {
+                        sx = std.num.min(std.num.max(sx, 0), w - 1)
+                        sy = std.num.min(std.num.max(sy, 0), h - 1)
+                    }
+                }
+                let v = src[(sy * w + sx).to_u64()]
+                // The kernel lies turned round by half a circle.
+                let q = k[k.len() - 1 - n]
+                let a = v >> 24
+                for j in 0..4 {
+                    let c = (v >> (j.to_u32() * 8)) & 255
+                    if keep && j < 3 { c = if a > 0 { whole(c, a) } else { 0 } }
+                    s[j] += c.to_f64() * q
+                }
+            }
+            let a0 = src[y.to_u64() * wide + x.to_u64()] >> 24
+            let a = if keep { a0 } else { std.num.min(std.num.max(s[3] / div + bias + 0.5, 0.0), 255.0).to_u32() }
+            let v = a << 24
+            for j in 0..3 {
+                let c = std.num.min(std.num.max(s[j] / div + bias + 0.5, 0.0), 255.0).to_u32()
+                v |= (if keep { mul8(c, a) } else { std.num.min(c, a) }) << (j.to_u32() * 8)
+            }
+            band[at] = v
+        }
+    }
+    out
+}

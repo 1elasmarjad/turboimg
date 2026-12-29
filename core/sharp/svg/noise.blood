@@ -1,0 +1,127 @@
+/// `feTurbulence`: Perlin noise, by the reference program in the SVG specification, whose every pixel is
+/// laid down.
+namespace turboimg.svg
+
+priv const SIZE: u64 = 256
+priv const PERLIN: i64 = 4096
+
+priv struct Lattice { order: Vec<u64>, gx: Vec<f64>, gy: Vec<f64> }
+
+priv fn next_random(seed: i64) -> i64 {
+    let r = 16807 * (seed % 127773) - 2836 * (seed / 127773)
+    if r <= 0 { r + 2147483647 } else { r }
+}
+
+priv fn lattice(seed0: f64) -> Lattice {
+    let seed = std.num.min(std.num.max(seed0, -2.0e9), 2.0e9).trunc().to_i64()
+    if seed <= 0 { seed = -(seed % 2147483646) + 1 }
+    if seed > 2147483646 { seed = 2147483646 }
+    let n = 2 * SIZE + 2
+    let l = Lattice { order: Vec.filled(n, 0), gx: Vec.filled(n * 4, 0.0), gy: Vec.filled(n * 4, 0.0) }
+    for k in 0..4 {
+        for i in 0..SIZE {
+            l.order[i] = i
+            seed = next_random(seed)
+            let x = ((seed % 512) - 256).to_f64() / 256.0
+            seed = next_random(seed)
+            let y = ((seed % 512) - 256).to_f64() / 256.0
+            let s = (x * x + y * y).sqrt()
+            l.gx[k * n + i] = if s > 0.0 { x / s } else { 0.0 }
+            l.gy[k * n + i] = if s > 0.0 { y / s } else { 0.0 }
+        }
+    }
+    let i = SIZE - 1
+    while i > 0 {
+        let k = l.order[i]
+        seed = next_random(seed)
+        let j = (seed % 256).to_u64()
+        l.order[i] = l.order[j]
+        l.order[j] = k
+        i -= 1
+    }
+    for i in 0..SIZE + 2 {
+        l.order[SIZE + i] = l.order[i]
+        for k in 0..4 {
+            l.gx[k * n + SIZE + i] = l.gx[k * n + i]
+            l.gy[k * n + SIZE + i] = l.gy[k * n + i]
+        }
+    }
+    l
+}
+
+@derive(Copy)
+priv struct Stitch { w: i64, h: i64, x: i64, y: i64 }
+
+priv fn Lattice.noise(l: Lattice, k: u64, x: f64, y: f64, st: Option<Stitch>) -> f64 {
+    let t = std.num.min(std.num.max(x + PERLIN.to_f64(), 0.0), 1.0e15)
+    let bx0 = t.to_i64()
+    let bx1 = bx0 + 1
+    let rx0 = t - bx0.to_f64()
+    let rx1 = rx0 - 1.0
+    let u = std.num.min(std.num.max(y + PERLIN.to_f64(), 0.0), 1.0e15)
+    let by0 = u.to_i64()
+    let by1 = by0 + 1
+    let ry0 = u - by0.to_f64()
+    let ry1 = ry0 - 1.0
+    if st is .Some(s) {
+        if bx0 >= s.x { bx0 -= s.w }
+        if bx1 >= s.x { bx1 -= s.w }
+        if by0 >= s.y { by0 -= s.h }
+        if by1 >= s.y { by1 -= s.h }
+    }
+    let (ax, bx, ay, by) = ((bx0 & 255).to_u64(), (bx1 & 255).to_u64(), (by0 & 255).to_u64(), (by1 & 255).to_u64())
+    let i = l.order[ax]
+    let j = l.order[bx]
+    let n = 2 * SIZE + 2
+    let (b00, b10, b01, b11) = (k * n + l.order[i + ay], k * n + l.order[j + ay], k * n + l.order[i + by], k * n + l.order[j + by])
+    let sx = rx0 * rx0 * (3.0 - 2.0 * rx0)
+    let sy = ry0 * ry0 * (3.0 - 2.0 * ry0)
+    let a0 = rx0 * l.gx[b00] + ry0 * l.gy[b00]
+    let a1 = rx1 * l.gx[b10] + ry0 * l.gy[b10]
+    let c0 = rx0 * l.gx[b01] + ry1 * l.gy[b01]
+    let c1 = rx1 * l.gx[b11] + ry1 * l.gy[b11]
+    let a = a0 + sx * (a1 - a0)
+    let c = c0 + sx * (c1 - c0)
+    a + sy * (c - a)
+}
+
+pub fn Book.turbulence(b: Book, node: u32, zone: Zone, m: Mat, mut p: Painter) -> Canvas needs { std.tasks.Tasks } {
+    let read = numbers(b.doc.attr(node, "baseFrequency") ?? "0")
+    let fx = if read.len() > 0 { read[0] } else { 0.0 }
+    let fy = if read.len() > 1 { read[1] } else { fx }
+    let octaves = numbers(b.doc.attr(node, "numOctaves") ?? "1")
+    let count = if octaves.len() > 0 { std.num.min(std.num.max(octaves[0], 0.0), 24.0).to_u64() } else { 1 }
+    let seeds = numbers(b.doc.attr(node, "seed") ?? "0")
+    let fractal = (b.doc.attr(node, "type") ?? "") == "fractalNoise"
+    let out = Canvas.new(zone)
+    p.spend(out.px.len() * count * 40)
+    if fx < 0.0 || fy < 0.0 || p.fuel == 0 || !m.ok() || out.px.len() == 0 { return out }
+    let l = lattice(if seeds.len() > 0 { seeds[0] } else { 0.0 })
+    let back = m.back()
+    let w = zone.w().to_u64()
+    let tall = std.num.max(turboimg.par.chunk_bytes(w * 4, zone.h().to_u64(), 100 * count + 1, std.tasks.Tasks.width()) / (w * 4), 1)
+    std.tasks.par_for_chunks_mut(mut out.px[..], tall * w) { i, mut band =>
+        for at in 0..band.len() {
+            let dx = (zone.x0 + (at % w).to_i64()).to_f64()
+            let dy = (zone.y0 + (i * tall + at / w).to_i64()).to_f64()
+            let (x, y) = (back.x(dx, dy), back.y(dx, dy))
+            let c = [0u32; 4]
+            for k in 0..4 {
+                let (vx, vy) = (x * fx, y * fy)
+                let sum: f64 = 0.0
+                let ratio: f64 = 1.0
+                for _ in 0..count {
+                    let n = l.noise(k, vx, vy, .None)
+                    sum += (if fractal { n } else { n.abs() }) / ratio
+                    vx = vx * 2.0
+                    vy = vy * 2.0
+                    ratio = ratio * 2.0
+                }
+                if fractal { sum = (sum + 1.0) / 2.0 }
+                c[k] = (std.num.min(std.num.max(sum, 0.0), 1.0) * 255.0 + 0.5).to_u32()
+            }
+            band[at] = mul8(c[0], c[3]) | (mul8(c[1], c[3]) << 8) | (mul8(c[2], c[3]) << 16) | (c[3] << 24)
+        }
+    }
+    out
+}

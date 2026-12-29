@@ -127,7 +127,8 @@ const suffixes = {
   png: ['.png'],
   webp: ['.webp'],
   tiff: ['.tif', '.tiff'],
-  gif: ['.gif']
+  gif: ['.gif'],
+  svg: ['.svg', '.svgz', '.svg.gz']
 };
 
 const format = () => {
@@ -140,6 +141,8 @@ const format = () => {
       output: { file: can, buffer: can, stream: can }
     };
   }
+  // Drawings can only be read.
+  formats.svg.output = { file: false, buffer: false, stream: false };
   // libvips' own files are read and written on disk only.
   formats.vips = {
     id: 'vips',

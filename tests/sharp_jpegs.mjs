@@ -24,7 +24,10 @@ const kinds = {
   'full chroma': { channels: 3, chromaSubsampling: '4:4:4' },
   progressive: { channels: 3, progressive: true },
   'fixed tables': { channels: 3, optimiseCoding: false, quality: 95 },
-  grey: { channels: 1, quality: 40 }
+  grey: { channels: 1, quality: 40 },
+  trellis: { channels: 3, trellisQuantisation: true },
+  mozjpeg: { channels: 3, mozjpeg: true },
+  'mozjpeg, grey': { channels: 1, mozjpeg: true, quality: 95 }
 };
 
 let bad = 0;
@@ -82,4 +85,21 @@ for (const [size, resize] of Object.entries(sizes)) {
   bad += wrong.length;
   console.log(`${size.padEnd(14)} ${wrong.length ? `${wrong.length} of ${count} differ: ${wrong.join('; ')}` : `the same in ${count - near} jobs, within one step in ${near}`}`);
 }
+
+// The ways to a smaller file, over whole pictures: every choice of the search for scans comes up here.
+const smaller = {
+  deringing: { overshootDeringing: true }, 'best scans': { optimiseScans: true }, trellis: { trellisQuantisation: true }, 'trellis, progressive': { trellisQuantisation: true, progressive: true },
+  ...Object.fromEntries([30, 50, 80, 95, 100].map((quality) => [`mozjpeg ${quality}`, { mozjpeg: true, quality, chromaSubsampling: quality > 90 ? '4:4:4' : '4:2:0' }]))
+};
+const photos = ['2569067123_aca715a2ee_o.jpg', 'flowers.jpeg', 'testimgl.jpg', 'gamma_dalai_lama_gray.jpg', 'Channel_digital_image_CMYK_color.jpg', 'blackbug.png'];
+const wrong = [];
+for (const [name, options] of Object.entries(smaller)) {
+  for (const file of photos) {
+    const { data, info: { width, height, channels } } = await real(at(file)).resize({ width: 1100, withoutEnlargement: true }).flatten({ background: 'white' }).raw().toBuffer({ resolveWithObject: true });
+    const [a, b] = await Promise.all([ours, real].map((s) => s(data, { raw: { width, height, channels } }).jpeg(options).toBuffer()));
+    if (!a.equals(b)) wrong.push(`${name} of ${file} (${a.length} against ${b.length} bytes)`);
+  }
+}
+bad += wrong.length;
+console.log(`${'small files'.padEnd(14)} ${wrong.length ? `${wrong.length} differ: ${wrong.join('; ')}` : `the same in ${Object.keys(smaller).length * photos.length} jobs`}`);
 process.exitCode = bad ? 1 : 0;

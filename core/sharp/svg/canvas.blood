@@ -1,0 +1,286 @@
+/// Pictures to paint on, and what paints them: flat colours, gradients and tiles.
+///
+/// A pixel is premultiplied, 0xAABBGGRR, 8 bits a channel, as cairo has it. All products are rounded the way
+/// pixman rounds them, so flat areas come out equal to librsvg's.
+namespace turboimg.svg
+
+pub struct Canvas {
+    pub zone: Zone,
+    /// Nothing outside of this gets painted.
+    pub clip: Zone,
+    pub px: Vec<u32>,
+}
+
+pub fn Canvas.new(z: Zone) -> Canvas { Canvas { zone: z, clip: z, px: Vec.filled((z.w() * z.h()).to_u64(), 0) } }
+
+@inline
+pub fn mul8(a: u32, b: u32) -> u32 {
+    let t = a * b + 128
+    (t + (t >> 8)) >> 8
+}
+
+/// All four channels of `p` times `k` of 255.
+@inline
+@overflow(wrap)
+pub fn fade(p: u32, k: u32) -> u32 {
+    let rb = (p & 0xff00ff) * k + 0x800080
+    let ga = ((p >> 8) & 0xff00ff) * k + 0x800080
+    (((rb + ((rb >> 8) & 0xff00ff)) >> 8) & 0xff00ff) | ((ga + ((ga >> 8) & 0xff00ff)) & 0xff00ff00)
+}
+
+@inline
+@overflow(wrap)
+pub fn over(top: u32, under: u32) -> u32 { top + fade(under, 255 - (top >> 24)) }
+
+pub fn Ink.premultiplied(c: Ink, opacity: f64) -> u32 {
+    let a = (c.a().to_f64() * opacity + 0.5).to_u32()
+    mul8(c.r(), a) | (mul8(c.g(), a) << 8) | (mul8(c.b(), a) << 16) | (a << 24)
+}
+
+@derive(Copy, Eq)
+pub enum Spread { Pad, Reflect, Repeat }
+
+@derive(Copy)
+pub struct Stop { pub at: f32, pub r: f32, pub g: f32, pub b: f32, pub a: f32 }
+
+/// A gradient: from circle (fx, fy, fr) to (cx, cy, r) if round, else from (fx, fy) to (cx, cy). `back` maps
+/// pixels to where these are measured.
+pub struct Fade { pub round: bool, pub fx: f64, pub fy: f64, pub fr: f64, pub cx: f64, pub cy: f64, pub r: f64, pub spread: Spread, pub stops: Vec<Stop>, pub back: Mat }
+
+/// A picture to paint with, once or over and over. `back` maps pixels to its own.
+pub struct Tile { pub canvas: Canvas, pub back: Mat, pub again: bool, pub smooth: bool }
+
+pub enum Source { Flat(u32), Fade(Fade), Tile(Tile) }
+
+priv const CLEAR_T: f32 = -1.0e30
+
+priv fn Fade.colour(f: Fade, t0: f32, mut seg: u64) -> u32 {
+    if t0 == CLEAR_T { return 0 }
+    let t = match f.spread {
+        .Pad => t0,
+        .Repeat => t0 - t0.floor(),
+        .Reflect => {
+            let u = (t0 * 0.5 - (t0 * 0.5).floor()) * 2.0
+            if u > 1.0 { 2.0 - u } else { u }
+        },
+    }
+    let n = f.stops.len()
+    let s = f.stops.view_of()
+    let c = if !(t > s[0].at) { s[0] } else if t >= s[n - 1].at { s[n - 1] } else {
+        // The next pixel is most often between the same two stops.
+        if seg + 1 >= n || t < s[seg].at { seg = 0 }
+        while seg + 2 < n && t >= s[seg + 1].at { seg += 1 }
+        let (a, b) = (s[seg], s[seg + 1])
+        let k = (t - a.at) / (b.at - a.at)
+        Stop { at: t, r: a.r + (b.r - a.r) * k, g: a.g + (b.g - a.g) * k, b: a.b + (b.b - a.b) * k, a: a.a + (b.a - a.a) * k }
+    }
+    let k = c.a * (1.0 / 255.0)
+    (c.r * k + 0.5).to_u32() | ((c.g * k + 0.5).to_u32() << 8) | ((c.b * k + 0.5).to_u32() << 16) | ((c.a + 0.5).to_u32() << 24)
+}
+
+priv fn Fade.row(f: Fade, x0: i64, y: i64, mut out: [u32]) {
+    let px = x0.to_f64() + 0.5
+    let py = y.to_f64() + 0.5
+    let gx = f.back.x(px, py)
+    let gy = f.back.y(px, py)
+    let seg: u64 = 0
+    let (dx, dy) = (f.cx - f.fx, f.cy - f.fy)
+    if !f.round {
+        let len = dx * dx + dy * dy
+        let t = ((gx - f.fx) * dx + (gy - f.fy) * dy) / len
+        let step = (f.back.a * dx + f.back.b * dy) / len
+        for i in 0..out.len() { out[i] = f.colour((t + step * i.to_f64()).to_f32(), mut seg) }
+        return
+    }
+    let dr = f.r - f.fr
+    let a = dx * dx + dy * dy - dr * dr
+    for i in 0..out.len() {
+        let x = gx + f.back.a * i.to_f64() - f.fx
+        let y1 = gy + f.back.b * i.to_f64() - f.fy
+        let b = x * dx + y1 * dy + f.fr * dr
+        let c = x * x + y1 * y1 - f.fr * f.fr
+        let t: f64 = 0.0
+        let ok = true
+        if a.abs() < 1e-12 {
+            if b == 0.0 { ok = false } else { t = c / (2.0 * b) }
+            if ok && f.fr + t * dr < 0.0 { ok = false }
+        } else {
+            let disc = b * b - a * c
+            if disc < 0.0 { ok = false } else {
+                let q = disc.sqrt()
+                let (t1, t2) = ((b + q) / a, (b - q) / a)
+                let (big, small) = if t1 > t2 { (t1, t2) } else { (t2, t1) }
+                t = if f.fr + big * dr >= 0.0 { big } else { small }
+                if f.fr + t * dr < 0.0 { ok = false }
+            }
+        }
+        out[i] = f.colour(if ok { t.to_f32() } else { CLEAR_T }, mut seg)
+    }
+}
+
+/// One pixel of a tile. Beyond its edge it starts over, or goes on with the last pixel.
+@inline
+priv fn Tile.at(t: Tile, x0: i64, y0: i64) -> u32 {
+    let z = t.canvas.zone
+    let (w, h) = (z.w(), z.h())
+    let (x, y) = (x0 - z.x0, y0 - z.y0)
+    if x < 0 || y < 0 || x >= w || y >= h {
+        if t.again {
+            x = x % w
+            y = y % h
+            if x < 0 { x += w }
+            if y < 0 { y += h }
+        } else {
+            x = std.num.min(std.num.max(x, 0), w - 1)
+            y = std.num.min(std.num.max(y, 0), h - 1)
+        }
+    }
+    t.canvas.px[(y * w + x).to_u64()]
+}
+
+priv fn mix_two(a: u32, b: u32, k: u32) -> u32 {
+    // `k` of 256 of `b`.
+    let rb = (a & 0xff00ff) * (256 - k) + (b & 0xff00ff) * k + 0x800080
+    let ga = ((a >> 8) & 0xff00ff) * (256 - k) + ((b >> 8) & 0xff00ff) * k + 0x800080
+    ((rb >> 8) & 0xff00ff) | (ga & 0xff00ff00)
+}
+
+priv fn Tile.row(t: Tile, x0: i64, y: i64, mut out: [u32]) {
+    let m = t.back
+    let (px, py) = (x0.to_f64() + 0.5, y.to_f64() + 0.5)
+    let (gx, gy) = (m.x(px, py), m.y(px, py))
+    let near = 1.0e9
+    // Pixels that lie exactly on the tile's need no mixing.
+    let exact = m.a == 1.0 && m.b == 0.0 && (gx - 0.5 - (gx - 0.5).round()).abs() < 1.0 / 512.0 && (gy - 0.5 - (gy - 0.5).round()).abs() < 1.0 / 512.0
+    for i in 0..out.len() {
+        let x = gx + m.a * i.to_f64()
+        let y1 = gy + m.b * i.to_f64()
+        if !(x.abs() < near && y1.abs() < near) {
+            out[i] = 0
+            continue
+        }
+        if exact || !t.smooth {
+            out[i] = t.at(if exact { (x - 0.5).round().to_i64() } else { x.floor().to_i64() }, if exact { (y1 - 0.5).round().to_i64() } else { y1.floor().to_i64() })
+            continue
+        }
+        let fx = ((x - 0.5) * 256.0).round().to_i64()
+        let fy = ((y1 - 0.5) * 256.0).round().to_i64()
+        let (ix, iy) = (fx >> 8, fy >> 8)
+        let kx = (fx & 255).to_u32()
+        let ky = (fy & 255).to_u32()
+        out[i] = mix_two(mix_two(t.at(ix, iy), t.at(ix + 1, iy), kx), mix_two(t.at(ix, iy + 1), t.at(ix + 1, iy + 1), kx), ky)
+    }
+}
+
+/// Lay `colour` on a row, as much of it as `cover` says.
+priv fn flat_row(mut dst: [u32], cover: [u8], colour: u32) {
+    let solid = colour >> 24 == 255
+    let n = std.num.min(dst.len(), cover.len())
+    for i in 0..n {
+        let c = cover[i]
+        if c == 255 && solid { dst[i] = colour } else if c != 0 { dst[i] = over(fade(colour, c.to_u32()), dst[i]) }
+    }
+}
+
+priv fn row_over(mut dst: [u32], cover: [u8], src: [u32], opacity: u32) {
+    let n = std.num.min(dst.len(), std.num.min(src.len(), cover.len()))
+    for i in 0..n {
+        let c = if opacity == 255 { cover[i].to_u32() } else { mul8(cover[i].to_u32(), opacity) }
+        if c != 0 { dst[i] = over(if c == 255 { src[i] } else { fade(src[i], c) }, dst[i]) }
+    }
+}
+
+/// Paint a shape.
+pub fn Canvas.fill(mut c: Canvas, s: Shape, from: Source, opacity: f64) needs { std.tasks.Tasks } {
+    let z = s.zone
+    if z.empty() { return }
+    let w = c.zone.w().to_u64()
+    let left = (z.x0 - c.zone.x0).to_u64()
+    let top = (z.y0 - c.zone.y0).to_u64()
+    let wide = z.w().to_u64()
+    let rows = z.h().to_u64()
+    let share = std.num.min(255, (opacity * 255.0 + 0.5).to_u32())
+    if share == 0 { return }
+    let cost: u64 = match from { .Flat(_) => 3, .Fade(_) => 30, .Tile(_) => 30 }
+    let tall = turboimg.par.chunk_bytes(wide * 4, rows, cost, std.tasks.Tasks.width()) / (wide * 4)
+    std.tasks.par_for_chunks_mut(mut c.px[top * w..(top + rows) * w], std.num.max(tall, 1) * w) { i, mut band =>
+        let y = z.y0 + (i * std.num.max(tall, 1)).to_i64()
+        let scan = s.scanner(y)
+        let row: Vec<u32> = match from { .Flat(_) => [], _ => Vec.filled(wide, 0) }
+        for k in 0..band.len() / w {
+            let (a, b) = scan.row(s)
+            if a >= b { continue }
+            let at = k * w + left
+            match from {
+                .Flat(colour) => flat_row(mut band[at + a..at + b], scan.cover[a..b], colour),
+                .Fade(f) => {
+                    f.row(z.x0 + a.to_i64(), y + k.to_i64(), mut row[0..b - a])
+                    row_over(mut band[at + a..at + b], scan.cover[a..b], row[0..b - a], share)
+                },
+                .Tile(t) => {
+                    t.row(z.x0 + a.to_i64(), y + k.to_i64(), mut row[0..b - a])
+                    row_over(mut band[at + a..at + b], scan.cover[a..b], row[0..b - a], share)
+                },
+            }
+        }
+    }
+}
+
+/// Lay one picture over another.
+pub fn Canvas.lay(mut c: Canvas, top: Canvas, opacity: f64, mix: Mix) needs { std.tasks.Tasks } {
+    let z = top.zone.meet(c.clip)
+    if z.empty() { return }
+    let w = c.zone.w().to_u64()
+    let tw = top.zone.w().to_u64()
+    let share = std.num.min(255, (opacity * 255.0 + 0.5).to_u32())
+    let first = (z.y0 - c.zone.y0).to_u64()
+    let rows = z.h().to_u64()
+    let n = z.w().to_u64()
+    let left = (z.x0 - c.zone.x0).to_u64()
+    let tall = std.num.max(turboimg.par.chunk_bytes(w * 4, rows, if mix == .Normal { 3 } else { 40 }, std.tasks.Tasks.width()) / (w * 4), 1)
+    let src = top.px.view_of()
+    std.tasks.par_for_chunks_mut(mut c.px[first * w..(first + rows) * w], tall * w) { i, mut band =>
+        for k in 0..band.len() / w {
+            let y = z.y0 - top.zone.y0 + (i * tall + k).to_i64()
+            let at = y.to_u64() * tw + (z.x0 - top.zone.x0).to_u64()
+            lay_row(mut band[k * w + left..k * w + left + n], src[at..at + n], share, mix)
+        }
+    }
+}
+
+priv fn lay_row(mut dst: [u32], src: [u32], share: u32, mix: Mix) {
+    for i in 0..std.num.min(dst.len(), src.len()) {
+        let s = if share == 255 { src[i] } else { fade(src[i], share) }
+        if s == 0 { continue }
+        dst[i] = if mix == .Normal || dst[i] >> 24 == 0 { over(s, dst[i]) } else { blend(s, dst[i], mix) }
+    }
+}
+
+/// Keep of each pixel as much as `mask` has alpha there. Where the mask doesn't reach nothing is kept.
+pub fn Canvas.keep(mut c: Canvas, mask: Canvas) needs { std.tasks.Tasks } {
+    let w = c.zone.w().to_u64()
+    if w == 0 || c.px.len() == 0 { return }
+    let mw = mask.zone.w()
+    let src = mask.px.view_of()
+    let tall = std.num.max(turboimg.par.chunk_bytes(w * 4, c.zone.h().to_u64(), 3, std.tasks.Tasks.width()) / (w * 4), 1)
+    let (zone, mz) = (c.zone, mask.zone)
+    std.tasks.par_for_chunks_mut(mut c.px[..], tall * w) { i, mut band =>
+        for k in 0..band.len() / w {
+            let y = zone.y0 + (i * tall + k).to_i64()
+            for x in 0..w {
+                let mx = zone.x0 + x.to_i64() - mz.x0
+                let a = if y >= mz.y0 && y < mz.y1 && mx >= 0 && mx < mw { src[((y - mz.y0) * mw + mx).to_u64()] >> 24 } else { 0 }
+                if a != 255 { band[k * w + x] = fade(band[k * w + x], a) }
+            }
+        }
+    }
+}
+
+/// Turn a picture into a mask: how bright each pixel is becomes its alpha.
+pub fn Canvas.brightness(mut c: Canvas) {
+    for i in 0..c.px.len() {
+        let p = c.px[i]
+        let v = ((p & 255) * 13926 + ((p >> 8) & 255) * 46885 + ((p >> 16) & 255) * 4725 + 32768) >> 16
+        c.px[i] = v << 24
+    }
+}

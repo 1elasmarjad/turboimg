@@ -1,0 +1,95 @@
+/// mozjpeg's overshoot deringing. Next to a hard edge a white area rings: small waves darken it. A decoder cuts
+/// off whatever is brighter than white, so white samples may as well follow a smooth curve above it, which
+/// takes fewer bits and hides the waves.
+namespace turboimg.jpeg_encode
+
+const WHITE: i32 = 127
+const FURTHEST: i32 = 1023
+
+/// Redoes the blocks with some white in them. `at` is the first block's place on the bench, `from` its samples'.
+@overflow(wrap)
+fn dering_row(mut b: Bench, c: u32, q: [u16; 64], from: u64, at: u64, n: u64) {
+    let ones = false
+    for v in q { if v == 1 { ones = true } }
+    for x in 0..n {
+        if white_in(b.samples[from + x * 8..from + x * 8 + 7 * PITCH + 8]) {
+            let v = block_of(b.samples, from + x * 8, PITCH)
+            if overshoot(mut v, q[0].to_i32()) {
+                transform(mut v)
+                b.masks[at + x] = quantise(v, b.by[c], mut b.coefs[(at + x) * 64..(at + x) * 64 + 64])
+            }
+        }
+        // Only a quantiser of 1 leaves values this large, and mozjpeg cuts them here, not when it is off.
+        if ones { for i in (at + x) * 64..(at + x) * 64 + 64 { b.coefs[i] = std.num.clamp(b.coefs[i], -1023i16, 1023i16) } }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn white_in(s: [u8]) -> bool {
+    let any = false
+    for y in 0..8u64 {
+        let row = std.bytes.load_u64_le(s, y * PITCH)
+        // A byte of ones, by the usual trick for a byte of zeros.
+        let gone = ~row
+        any = any || ((gone - 0x0101010101010101) & ~gone & 0x8080808080808080) != 0
+    }
+    any
+}
+
+/// Replaces each run of white samples, taken in zigzag order, by a curve that goes on as the samples around it
+/// were going. Says if it changed anything.
+@overflow(wrap)
+pub fn overshoot(mut v: [i32; 64], quant: i32) -> bool {
+    let sum: i32 = 0
+    let count: i32 = 0
+    for x in v {
+        sum += x
+        if x >= WHITE { count += 1 }
+    }
+    if count == 0 || count == 64 { return false }
+    // The more room the average leaves and the coarser the quantiser, the further up it may go.
+    let top = WHITE + std.num.min(std.num.min(31, 2 * quant), (WHITE * 64 - sum) / count)
+    let n: u32 = 0
+    while n < 64 {
+        if v[zig(n)] < WHITE { n += 1; continue }
+        let start = n
+        n += 1
+        while n < 64 && v[zig(n)] >= WHITE { n += 1 }
+        let end = n
+        let f1 = v[zig(if start >= 1 { start - 1 } else { 0 })]
+        let f2 = v[zig(if start >= 2 { start - 2 } else { 0 })]
+        let l1 = v[zig(if end < 63 { end } else { 63 })]
+        let l2 = v[zig(if end < 62 { end + 1 } else { 63 })]
+        let rise = std.num.max(f1 - f2, WHITE - f1)
+        let fall = std.num.max(l1 - l2, WHITE - l1)
+        if start == 0 { rise = fall }
+        if end == 64 { fall = rise }
+        let length = (end - start).to_i32()
+        let step = 1.0f32 / (length + 1).to_f32()
+        let t = step
+        for i in start..end {
+            v[zig(i)] = std.num.min(over(rise, fall, t, length).ceil().to_i32(), top)
+            t += step
+        }
+        n += 1
+    }
+    true
+}
+
+@inline(always)
+fn zig(i: u32) -> u32 { turboimg.jpeg.NATURAL[i & 127].to_u32() & 63 }
+
+/// The Catmull-Rom curve through `WHITE - rise`, `WHITE`, `WHITE` and `WHITE - fall`, between the middle two.
+@overflow(wrap)
+fn over(rise: i32, fall: i32, t: f32, size: i32) -> f32 {
+    let tan1 = (rise * size).to_f32()
+    let tan2 = (-fall * size).to_f32()
+    let t2 = t * t
+    let t3 = t2 * t
+    let f1 = 2.0f32 * t3 - 3.0f32 * t2 + 1.0f32
+    let f2 = -2.0f32 * t3 + 3.0f32 * t2
+    let f3 = t3 - 2.0f32 * t2 + t
+    let f4 = t3 - t2
+    WHITE.to_f32() * f1 + tan1 * f3 + WHITE.to_f32() * f2 + tan2 * f4
+}

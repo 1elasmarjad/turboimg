@@ -1,0 +1,227 @@
+/// The two rounds of trellis quantisation over a whole image: what each symbol would cost with plain rounding,
+/// then every block again with those costs.
+namespace turboimg.jpeg_encode
+
+/// Counts the symbols of each component as if it had a scan of its own, and makes tables from them. That is
+/// what mozjpeg does, and the tables serve no other purpose.
+fn costs_of(f: Frame, o: Options, cut: Cut, coefs: [u32], mut tokens: [u32]) -> (i32, [Costs; 4]) needs { std.tasks.Tasks, turboimg.asm.Kernels } {
+    let all = [Costs { bits: [0; 272] }; 4]
+    if !o.progressive {
+        let strips = Vec.with_capacity<u64>(cut.strips)
+        for i in 0..cut.strips { strips.push(i) }
+        let parts = std.tasks.par_map(strips.view_of()) { i =>
+            let t = [[0u32; 272]; 4]
+            for c in 0..f.n { t[c] = count_strip(coefs, f, cut.kept, c, i * cut.rows, std.num.min((i + 1) * cut.rows, f.mcu_h)) }
+            t
+        }
+        for c in 0..f.n {
+            let sum = [0u32; 272]
+            for p in parts { for i in 0..272u32 { sum[i] += p[c][i] } }
+            let averages = [0u32; 256]
+            for i in 0..16u32 { averages[i] = sum[i] }
+            let (ok, dc) = best_table(averages)
+            let (fine, ac) = best_table(sum[16..272])
+            if !ok || !fine { return (turboimg.MALFORMED, all) }
+            all[c] = costs(dc, ac)
+        }
+        return (turboimg.OK, all)
+    }
+    let plan = Vec.with_capacity<Scan>(4)
+    for c in 0..f.n { plan.push(Scan { comp: c, from: 1, to: 63, high: 0, low: 0 }) }
+    let none: [u8] = []
+    let st = write_tokens(none, f, o, cut, coefs, plan.view_of(), mut tokens)
+    if st != turboimg.OK { return (st, all) }
+    let len = tokens.len() / cut.strips
+    for c in 0..f.n {
+        // Every symbol counts at least once, so that all of them have a price.
+        let sum = [0u32; 256]
+        for i in 0..16u32 { for j in 0..12u32 { sum[i * 16 + j] = 1 } }
+        let table = f.planes[c].th & 1
+        for u in 0..cut.strips {
+            let at = u * len + tokens[u * len + c.to_u64()].to_u64() + COUNTS_AT + (2 + table).to_u64() * 256
+            for i in 0..256u32 { sum[i] += tokens[at + i.to_u64()] }
+        }
+        let (ok, ac) = best_table(sum)
+        if !ok { return (turboimg.MALFORMED, all) }
+        all[c] = costs(standard(table), ac)
+    }
+    (turboimg.OK, all)
+}
+
+@overflow(wrap)
+fn costs(dc: turboimg.jpeg.HuffSpec, ac: turboimg.jpeg.HuffSpec) -> Costs {
+    let c = Costs { bits: [0; 272] }
+    let (p, q) = (0u32, 0u32)
+    for l in 1..17u32 {
+        for _ in 0..dc.bits[l].to_u32() { c.bits[dc.vals[p & 255].to_u32() & 15] = l.to_u8(); p += 1 }
+        for _ in 0..ac.bits[l].to_u32() { c.bits[16 + ac.vals[q & 255].to_u32()] = l.to_u8(); q += 1 }
+    }
+    c
+}
+
+/// Symbols of component `c` in MCU rows `r0..r1`: 16 for the averages, then 256 for the detail.
+@overflow(wrap)
+fn count_strip(store: [u32], f: Frame, s: Store, c: u32, r0: u64, r1: u64) -> [u32; 272] {
+    let n = [0u32; 272]
+    let p = f.planes[c]
+    let v = p.v.to_u64()
+    let g = finder(f, s, c)
+    let pred: i32 = 0
+    if r0 > 0 {
+        let (base, at) = find_row(g, r0 * v - 1)
+        pred = average(store[base..base + s.len], at + p.wb - 1)
+    }
+    for y in r0 * v..std.num.min(r1 * v, p.hb) {
+        let (base, offsets) = find_row(g, y)
+        let part = store[base..base + s.len]
+        for x in 0..p.wb {
+            let at = part[offsets + x].to_u64()
+            let dc = part[at].to_i32()
+            n[size_of(dc - pred)] += 1
+            pred = dc
+            let left = set_of(part, at, 0)
+            let from = at + VALUES_AT
+            let last: u32 = 0
+            while left != 0 {
+                let k = left.trailing_zeros().to_u32()
+                left &= left - 1
+                let run = k - last - 1
+                last = k
+                while run > 15 { n[16 + 0xf0] += 1; run -= 16 }
+                n[16 + (((run << 4) | size_of(part[from].to_i32())) & 255)] += 1
+                from += 1
+            }
+            if last != 63 { n[16] += 1 }
+        }
+    }
+    n
+}
+
+/// Fills one region with MCU rows `r0..r1`, as `store_strip` does, but with the values worth their bits.
+@overflow(wrap)
+fn trellis_strip(src: [u8], f: Frame, costs: [Costs; 4], r0: u64, r1: u64, mut out: [u32]) needs { turboimg.asm.Kernels } {
+    for i in 0..BLOCKS_AT { out[i] = 0 }
+    let b = new_bench(f)
+    let by = [scales(f.q[0], costs[0]); 4]
+    for c in 1..f.n { by[c] = scales(f.q[f.planes[c].tq & 3], costs[c]) }
+    let row = f.mcu_w * f.per
+    // One MCU row of averages, which wait for the end of the row to be settled.
+    let dc: Vec<i32> = Vec.filled(row, 0)
+    let lambda: Vec<f32> = Vec.filled(row, 0.0f32)
+    let back: Vec<u8> = Vec.filled(f.mcu_w * 2 * TRIES.to_u64(), 0u8)
+    let o = store_head(f, r1 - r0)
+    let nothing = [0i16; 64]
+    for r in r0..r1 {
+        let index = BLOCKS_AT + (r - r0) * row
+        let m0: u64 = 0
+        while m0 < f.mcu_w {
+            let count = std.num.min(RUN, f.mcu_w - m0)
+            sample_run(src, f, r, m0, count, mut b.samples)
+            if o + 71 * f.per * count > out.len() { out[0] = 1; return }
+            for c in 0..f.n {
+                let p = f.planes[c]
+                let h = p.h.to_u64()
+                let v = p.v.to_u64()
+                for y in 0..v {
+                    let slot = blocks_before(f, c) + (y * f.mcu_w + m0) * h
+                    let from = plane_at(c) + y * 8 * PITCH
+                    for x in 0..count * h {
+                        out[index + slot + x] = o.to_u32()
+                        if r * v + y >= p.hb || m0 * h + x >= p.wb {
+                            o = store_block(nothing[..], 0, mut out, o)
+                            continue
+                        }
+                        let t = block_of(b.samples, from + x * 8, PITCH)
+                        if f.dering { let _ = overshoot(mut t, f.q[p.tq & 3][0].to_i32()) }
+                        transform(mut t)
+                        let l = lambda_of(t)
+                        dc[slot + x] = t[0]
+                        lambda[slot + x] = l
+                        let blk = [0i16; 64]
+                        let mask = choose(t, by[c], l, mut blk)
+                        o = store_block(blk[..], mask, mut out, o)
+                    }
+                }
+            }
+            m0 += count
+        }
+        for c in 0..f.n {
+            let p = f.planes[c]
+            let h = p.h.to_u64()
+            let across = f.mcu_w * h
+            let last: i32 = 0
+            for y in 0..p.v.to_u64() {
+                let slot = blocks_before(f, c) + y * across
+                if r * p.v.to_u64() + y < p.hb {
+                    choose_averages(mut dc[slot..slot + p.wb], lambda[slot..slot + p.wb], f.q[p.tq & 3][0], costs[c], last, mut back[..])
+                    last = dc[slot + p.wb - 1]
+                    for x in p.wb..across { dc[slot + x] = last }
+                } else {
+                    for x in 0..across { dc[slot + x] = dc[slot - across + (x / h) * h + h - 1] }
+                }
+            }
+        }
+        for i in 0..row { out[out[index + i].to_u64()] = dc[i].to_u32() }
+    }
+}
+
+/// The tokens of MCU rows `r0..r1` of a one-scan file, from stored coefficients. The twin of `token_strip`.
+@overflow(wrap)
+fn stored_strip(store: [u32], f: Frame, s: Store, r0: u64, r1: u64, every: u64, pieces: u64, mut out: [u32]) -> u64 {
+    let m = r0 * f.mcu_w
+    let fresh = every > 0 && m % every == 0
+    open_tokens(pieces, mut out, fresh && m > 0)
+    let p = token_pen(pieces)
+    let g = [finder(f, s, 0); 4]
+    for c in 0..f.n { g[c] = finder(f, s, c) }
+    let pred = [0i32; 4]
+    if r0 > 0 && !fresh {
+        for c in 0..f.n {
+            let (base, at) = find_row(g[c], r0 * f.planes[c].v.to_u64() - 1)
+            pred[c] = average(store[base..base + s.len], at + g[c].across - 1)
+        }
+    }
+    let to_go = if every > 0 { every - m % every } else { 0xffff_ffff_ffff }
+    for r in r0..r1 {
+        let row = rows_of(f, g, r)
+        let part = store[row.base..row.base + s.len]
+        for i in 0..f.mcu_w {
+            if to_go == 0 { end_tokens(mut p, mut out, true); pred = [0; 4]; to_go = every }
+            to_go -= 1
+            for c in 0..f.n {
+                let q = f.planes[c]
+                let table = q.th & 1
+                for y in 0..q.v { for x in 0..q.h {
+                    let at = part[row.at[c][y & 1] + i * q.h.to_u64() + x.to_u64()].to_u64()
+                    let dc = part[at].to_i32()
+                    let (bits, low) = magnitude(dc - pred[c])
+                    pred[c] = dc
+                    symbol(mut p, mut out, (table << 8) | bits, bits, low)
+                    stored_block(part, at, (2 + table) << 8, mut p, mut out)
+                } }
+            }
+        }
+    }
+    end_tokens(mut p, mut out, false)
+    close_tokens(p, mut out)
+    p.o
+}
+
+@inline(always)
+@overflow(wrap)
+fn stored_block(part: [u32], at: u64, table: u32, mut p: TokenPen, mut out: [u32]) {
+    let left = set_of(part, at, 0)
+    let from = at + VALUES_AT
+    let last: u32 = 0
+    while left != 0 {
+        let k = left.trailing_zeros().to_u32()
+        left &= left - 1
+        let run = k - last - 1
+        last = k
+        while run > 15 { symbol(mut p, mut out, table | 0xf0, 0, 0); run -= 16 }
+        let (bits, low) = magnitude(part[from].to_i32())
+        from += 1
+        symbol(mut p, mut out, table | (run << 4) | bits, bits, low)
+    }
+    if last != 63 { symbol(mut p, mut out, table, 0, 0) }
+}

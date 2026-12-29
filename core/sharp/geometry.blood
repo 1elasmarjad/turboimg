@@ -153,6 +153,7 @@ pub fn flip(im: Img) -> Img needs { std.tasks.Tasks } {
 
 pub fn flop(im: Img) -> Img needs { std.tasks.Tasks } {
     if swift(im) { return turn_fast(im, turboimg.geo.FLIP_LEFT_RIGHT) }
+    if im.is8() && im.bands == 3 { return mirror(im, false) }
     remap(im, reversed(im.w), span_of(0, im.h), [])
 }
 
@@ -170,12 +171,30 @@ priv fn turn_fast(im: Img, op: u32) -> Img needs { std.tasks.Tasks } {
     r
 }
 
+/// A picture of three-byte pixels left to right, and with `over` upside down too.
+priv fn mirror(im: Img, over: bool) -> Img needs { std.tasks.Tasks } {
+    let row = im.w * 3
+    let h = im.h
+    let src = im.b.view_of()
+    let out: Vec<u8> = Vec.filled(row * h, 0)
+    let step = turboimg.par.chunk_bytes(row, h, 1, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        for y in 0..band.len() / row {
+            let at = i * step / row + y
+            let from = (if over { h - 1 - at } else { at }) * row
+            mirror_rgb(src[from..from + row], mut band[y * row..(y + 1) * row])
+        }
+    }
+    Img.of_u8(im.w, h, 3, im.space, move out)
+}
+
 /// Turn clockwise by 90, 180 or 270 degrees.
 pub fn turn(move im: Img, degrees: i64) -> Img needs { std.tasks.Tasks } {
     let d = wrap_index(degrees, 360)
     if d == 0 { return im }
     // Pillow counts its angles the other way round.
     if swift(im) { return turn_fast(im, if d == 90 { turboimg.geo.ROTATE_270 } else if d == 180 { turboimg.geo.ROTATE_180 } else { turboimg.geo.ROTATE_90 }) }
+    if d == 180 && im.is8() && im.bands == 3 { return mirror(im, true) }
     if d == 180 { return remap(im, reversed(im.w), reversed(im.h), []) }
     let w = im.h
     let h = im.w
@@ -189,7 +208,8 @@ pub fn turn(move im: Img, degrees: i64) -> Img needs { std.tasks.Tasks } {
         let out: Vec<u8> = Vec.filled(row * h, 0)
         let step = turboimg.par.chunk_bytes(row, h, 4, std.tasks.Tasks.width())
         std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
-            turn_rows(src, sw, sh, bands, right, i * step / row, mut band)
+            if bands == 3 { turn_rgb(src, sw, sh, right, i * step / row, mut band) }
+            else { turn_rows(src, sw, sh, bands, right, i * step / row, mut band) }
         }
         return Img.of_u8(w, h, bands, im.space, move out)
     }

@@ -151,7 +151,12 @@ priv fn best_match(src: [u8], pos: u64, to: u64, base: u64, cells: [u8], short: 
         let gain = saved - p.len[(len - 3) & 255].to_i32() - p.dist[(dist_symbol(e.stride.to_u32()) & 31).to_u64()].to_i32() - len.to_i32() * p.usual
         if gain > best.gain {
             best = Found { len, dist: e.stride, gain }
-            if len >= e.nice || len == max { return best }
+            if len >= e.nice || len == max {
+                // In a flat area the pixel before does as well as the one above, for fewer bits.
+                let d = (at - near).to_u64()
+                if near != 0 && d <= 8 && std.bytes.load_u32_le(src, pos - d) == v && 4 + same_bytes(src, pos - d + 4, pos + 4, len - 4) == len { best.dist = d }
+                return best
+            }
         }
     }
     if m == 0 { return best }
@@ -205,10 +210,17 @@ priv fn best_match(src: [u8], pos: u64, to: u64, base: u64, cells: [u8], short: 
     Found { len, dist: (at - c).to_u64(), gain: (top >> 8).to_i32() }
 }
 
-/// Puts in everything a part may refer back to.
+/// Puts in what a part may refer back to. The inside of a flat area looks like its end, which is nearer.
 @overflow(wrap)
 priv fn prime(src: [u8], base: u64, from: u64, to: u64, places: Places, ways: u32, mut cells: [u8], mut short: [u32]) {
     let q = base
+    while q + 32 <= from && q + 36 <= to {
+        let here = std.simd.u8x32.load(src, q)
+        if (here == std.simd.u8x32.load(src, q + 4)).bitmask() != ~0u32 && (here == std.simd.u8x32.load(src, q + 3)).bitmask() != ~0u32 {
+            for k in q..q + 32 { insert(mut cells, mut short, std.bytes.load_u32_le(src, k), (k - base).to_u32() + 1, places, ways) }
+        }
+        q += 32
+    }
     while q < from && q + 4 <= to {
         insert(mut cells, mut short, std.bytes.load_u32_le(src, q), (q - base).to_u32() + 1, places, ways)
         q += 1
@@ -247,6 +259,8 @@ pub fn parse_lazy(src: [u8], from: u64, to: u64, p: Prices, e: Effort, mut steps
         // The inside of a run looks like its end. A far match must go in whole: its source will
         // leave the window first.
         if m.len > 16 && m.dist <= 8 { pos = end - 3 }
+        // Where rows are known, the next row finds this stretch by looking up.
+        if e.stride != 0 && m.len > 48 { pos = std.num.max(pos, end - 16) }
         while pos < end {
             if pos + 4 <= to { insert(mut cells, mut short, std.bytes.load_u32_le(src, pos), (pos - base).to_u32() + 1, places, 8) }
             pos += 1

@@ -27,11 +27,14 @@ const SMALL = fixture('Landscape_1.jpg'); // 600x450
 const WEBP = fixture('4.webp');
 const OVER = fixture('alpha-premultiply-1024x768-paper.png');
 const GIF = fixture('rotating-squares.gif');
+const LABEL = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="600" height="120"><defs><linearGradient id="g"><stop stop-color="#024"/><stop offset="1" stop-color="#08a"/></linearGradient></defs><rect width="600" height="120" rx="24" fill="url(#g)" opacity=".8"/><text x="300" y="75" font-family="sans-serif" font-size="42" fill="#fff" text-anchor="middle">A title over a photo</text></svg>');
 
 const cases = {
   'metadata jpeg': (s) => s(JPG).metadata(),
   'metadata png': (s) => s(PNG).metadata(),
   'jpeg to jpeg, 720 wide': (s) => s(JPG).resize(720).jpeg().toBuffer(),
+  'jpeg to mozjpeg, 720 wide': (s) => s(JPG).resize(720).jpeg({ mozjpeg: true }).toBuffer(),
+  'jpeg to mozjpeg, full size': (s) => s(JPG).jpeg({ mozjpeg: true }).toBuffer(),
   'jpeg to jpeg, 200x200': (s) => s(JPG).resize(200, 200).jpeg().toBuffer(),
   'small jpeg to jpeg, 200 wide': (s) => s(SMALL).resize(200).jpeg().toBuffer(),
   'jpeg to webp, 720 wide': (s) => s(JPG).resize(720).webp().toBuffer(),
@@ -46,6 +49,8 @@ const cases = {
   'blur 5, raw out': (s) => s(JPG).blur(5).raw().toBuffer(),
   'sharpen, jpeg out': (s) => s(JPG).resize(1440).sharpen().jpeg().toBuffer(),
   'composite, jpeg out': (s) => s(JPG).resize(1440).composite([{ input: OVER, top: 100, left: 100 }]).jpeg().toBuffer(),
+  'svg text over jpeg, 720 wide': (s) => s(JPG).resize(720).composite([{ input: LABEL, gravity: 'south' }]).jpeg().toBuffer(),
+  'svg to png': (s) => s(LABEL).png().toBuffer(),
   'rotate 90, jpeg out': (s) => s(JPG).rotate(90).resize(720).jpeg().toBuffer(),
   'stats': (s) => s(SMALL).stats(),
 };

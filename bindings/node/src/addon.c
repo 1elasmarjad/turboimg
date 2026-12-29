@@ -27,12 +27,14 @@ typedef int32_t (*take_fn)(uint64_t handle, uint8_t *data, size_t data_len, uint
 typedef uint64_t (*memory_new_fn)(void);
 typedef uint64_t (*memory_trim_fn)(uint64_t memory, uint64_t most);
 typedef int32_t (*memory_drop_fn)(uint64_t memory);
+typedef const char *(*why_fn)(void);
 
 static run_fn engine_run;
 static take_fn engine_take;
 static memory_new_fn engine_memory_new;
 static memory_trim_fn engine_memory_trim;
 static memory_drop_fn engine_memory_drop;
+static why_fn engine_why;
 static char load_error[512];
 
 /* The profile for CMYK pictures without one. A file, mapped once; pages nobody needs are never read. */
@@ -136,6 +138,7 @@ static int load_engine(void) {
   engine_memory_new = (memory_new_fn)(void *)GetProcAddress(lib, "ti_sharp_memory_new");
   engine_memory_trim = (memory_trim_fn)(void *)GetProcAddress(lib, "ti_sharp_memory_trim");
   engine_memory_drop = (memory_drop_fn)(void *)GetProcAddress(lib, "ti_sharp_memory_drop");
+  engine_why = (why_fn)(void *)GetProcAddress(lib, "blood_last_trap_msg");
 #else
   char path[4096];
   Dl_info info;
@@ -158,6 +161,7 @@ static int load_engine(void) {
   engine_memory_new = (memory_new_fn)dlsym(lib, "ti_sharp_memory_new");
   engine_memory_trim = (memory_trim_fn)dlsym(lib, "ti_sharp_memory_trim");
   engine_memory_drop = (memory_drop_fn)dlsym(lib, "ti_sharp_memory_drop");
+  engine_why = (why_fn)dlsym(lib, "blood_last_trap_msg");
 #endif
   if (!engine_run || !engine_take || !engine_memory_new || !engine_memory_trim || !engine_memory_drop) {
     snprintf(load_error, sizeof load_error, "the turboimg library is out of date");
@@ -347,11 +351,13 @@ static void do_job(job_t *job) {
   uint64_t buffers = job->kind == 0 ? borrow_memory() : 0;
   int32_t status = engine_run(job->kind, crowd(), atomic_load(&threads_most), job->opts, job->opts_len, first && first->len ? first->data : nothing, first ? first->len : 0, aux, aux_len, table,
                               job->n_inputs ? job->n_inputs * 3 : 3, inks ? inks : nothing, inks_len, buffers, out, 5);
-  return_memory(buffers);
+  // Asked at once: the next call into the engine forgets it.
+  const char *why = status == 0 && engine_why ? engine_why() : NULL;
   if (status != 1) {
-    snprintf(job->error, sizeof job->error, "The image could not be processed (engine status %d)", (int)status);
-    goto done;
+    snprintf(job->error, sizeof job->error, "The image could not be processed (engine status %d%s%s)", (int)status, why && *why ? ": " : "", why ? why : "");
   }
+  return_memory(buffers);
+  if (status != 1) goto done;
   job->data_len = out[1];
   job->json_len = out[2];
   job->blobs_len = out[3];

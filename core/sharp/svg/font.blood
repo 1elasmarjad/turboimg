@@ -1,0 +1,352 @@
+/// Reads TrueType and OpenType files: which glyph a character has, how wide it is, and its outline.
+///
+/// Font files are data from outside like any other. Every read past the end gives 0, and every loop has a
+/// limit, so a broken file gives a wrong or empty glyph and nothing worse.
+namespace turboimg.svg
+
+pub struct Font {
+    pub d: Vec<u8>,
+    pub units: f64,
+    pub ascent: f64,
+    pub descent: f64,
+    /// Space the font wants between lines.
+    pub gap: f64,
+    pub x_height: f64,
+    pub underline_at: f64,
+    pub underline_size: f64,
+    pub strike_at: f64,
+    pub strike_size: f64,
+    pub glyphs: u64,
+    glyf: u64,
+    loca: u64,
+    long_loca: bool,
+    hmtx: u64,
+    metrics: u64,
+    cmap: u64,
+    symbols: bool,
+    pub cff: Option<Cff>,
+    pub kern: Vec<u64>,
+    pub gpos: Vec<u64>,
+    /// Made heavier or slanted by us, as the family has no such face.
+    pub fat: bool,
+    pub slant: bool,
+}
+
+@inline
+pub fn be16(d: [u8], at: u64) -> u64 { if at + 2 > d.len() { 0 } else { (d[at].to_u64() << 8) | d[at + 1].to_u64() } }
+pub fn be32(d: [u8], at: u64) -> u64 { (be16(d, at) << 16) | be16(d, at + 2) }
+@inline
+pub fn sbe16(d: [u8], at: u64) -> i64 {
+    let v = be16(d, at).to_i64()
+    if v >= 32768 { v - 65536 } else { v }
+}
+
+/// Where font `index` of the file starts: a file may hold several that share tables.
+pub fn font_start(d: [u8], index: u64) -> u64 {
+    if be32(d, 0) != 0x74746366 { return 0 }
+    if index >= be32(d, 8) { return 0 }
+    be32(d, 12 + index * 4)
+}
+
+/// Start and length of a table, both 0 if there is none.
+pub fn table(d: [u8], start: u64, tag: str) -> (u64, u64) {
+    let want = be32(tag, 0)
+    let n = std.num.min(be16(d, start + 4), 256)
+    for i in 0..n {
+        let at = start + 12 + i * 16
+        if be32(d, at) == want {
+            let from = be32(d, at + 8)
+            if from < d.len() { return (from, std.num.min(be32(d, at + 12), d.len() - from)) }
+        }
+    }
+    (0, 0)
+}
+
+pub fn Font.open(move data: Vec<u8>, index: u64) -> Option<Font> {
+    let d = data.view_of()
+    let start = font_start(d, index)
+    let (head, head_len) = table(d, start, "head")
+    let (hhea, _) = table(d, start, "hhea")
+    let (maxp, _) = table(d, start, "maxp")
+    let (glyf, _) = table(d, start, "glyf")
+    let (loca, _) = table(d, start, "loca")
+    let (hmtx, _) = table(d, start, "hmtx")
+    let (cmap, _) = table(d, start, "cmap")
+    let (cff_at, cff_len) = table(d, start, "CFF ")
+    let (os2, os2_len) = table(d, start, "OS/2")
+    let (post, _) = table(d, start, "post")
+    if head_len < 54 || hmtx == 0 || cmap == 0 || be16(d, head + 18) == 0 { return .None }
+    let cff: Option<Cff> = if cff_at > 0 { Cff.open(d[cff_at..cff_at + cff_len], cff_at) } else { .None }
+    if cff.is_none() && (glyf == 0 || loca == 0) { return .None }
+    let (sub, symbols) = pick_cmap(d, cmap)
+    if sub == 0 { return .None }
+    let units = be16(d, head + 18).to_f64()
+    let ascent = sbe16(d, hhea + 4)
+    let descent = -sbe16(d, hhea + 6)
+    if ascent + descent == 0 && os2 > 0 {
+        ascent = sbe16(d, os2 + 68)
+        descent = -sbe16(d, os2 + 70)
+    }
+    let x_height = if os2 > 0 && os2_len >= 90 && be16(d, os2) >= 2 { sbe16(d, os2 + 86).to_f64() } else { units / 2.0 }
+    let (kern_at, kern_len) = table(d, start, "kern")
+    let kern = kern_tables(d, kern_at, kern_len)
+    let (gpos_at, _) = table(d, start, "GPOS")
+    let gpos = kern_lookups(d, gpos_at)
+    let line = if post > 0 { be16(d, post + 10).to_f64() } else { 0.0 }
+    let f = Font {
+        units,
+        ascent: ascent.to_f64() / units,
+        descent: descent.to_f64() / units,
+        gap: sbe16(d, hhea + 8).to_f64() / units,
+        x_height: x_height / units,
+        underline_at: (if post > 0 { -sbe16(d, post + 8).to_f64() / units } else { 0.1 }),
+        underline_size: if line > 0.0 { line / units } else { 0.05 },
+        strike_at: if os2 > 0 { sbe16(d, os2 + 28).to_f64() / units } else { 0.3 },
+        strike_size: if os2 > 0 { sbe16(d, os2 + 26).to_f64() / units } else { 0.05 },
+        glyphs: be16(d, maxp + 4),
+        glyf,
+        loca,
+        long_loca: be16(d, head + 50) != 0,
+        hmtx,
+        metrics: be16(d, hhea + 34),
+        cmap: sub,
+        symbols,
+        cff: move cff,
+        kern,
+        gpos,
+        fat: false,
+        slant: false,
+        d: move data,
+    }
+    .Some(move f)
+}
+
+/// The subtable that knows the most Unicode, and whether it is one of the old symbol kind.
+priv fn pick_cmap(d: [u8], cmap: u64) -> (u64, bool) {
+    let best: u64 = 0
+    let rank: u64 = 0
+    let symbols = false
+    for i in 0..std.num.min(be16(d, cmap + 2), 64) {
+        let at = cmap + 4 + i * 8
+        let (platform, coding) = (be16(d, at), be16(d, at + 2))
+        let sub = cmap + be32(d, at + 4)
+        let form = be16(d, sub)
+        if form != 0 && form != 4 && form != 6 && form != 12 { continue }
+        let r: u64 = if form == 12 { 5 } else if platform == 3 && coding == 1 { 4 } else if platform == 0 { 3 } else if platform == 3 && coding == 0 { 2 } else { 1 }
+        if r > rank {
+            rank = r
+            best = sub
+            symbols = r == 2
+        }
+    }
+    (best, symbols)
+}
+
+/// The glyph of a character, 0 if the font has none.
+pub fn Font.glyph(f: Font, c: u32) -> u32 {
+    let g = f.lookup(c.to_u64())
+    if g == 0 && f.symbols && c < 256 { return f.lookup(0xf000 + c.to_u64()).to_u32() }
+    g.to_u32()
+}
+
+priv fn Font.lookup(f: Font, c: u64) -> u64 {
+    let d = f.d.view_of()
+    let t = f.cmap
+    match be16(d, t) {
+        0 => if c < 256 && t + 6 + c < d.len() { d[t + 6 + c].to_u64() } else { 0 },
+        6 => {
+            let first = be16(d, t + 6)
+            if c >= first && c < first + be16(d, t + 8) { be16(d, t + 10 + (c - first) * 2) } else { 0 }
+        },
+        12 => {
+            let lo: u64 = 0
+            let hi = std.num.min(be32(d, t + 12), d.len() / 12)
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                let g = t + 16 + mid * 12
+                if c < be32(d, g) { hi = mid } else if c > be32(d, g + 4) { lo = mid + 1 } else { return be32(d, g + 8) + c - be32(d, g) }
+            }
+            0
+        },
+        4 => {
+            if c > 0xffff { return 0 }
+            let n = be16(d, t + 6) / 2
+            let ends = t + 14
+            let starts_at = ends + n * 2 + 2
+            let lo: u64 = 0
+            let hi = n
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if be16(d, ends + mid * 2) < c { lo = mid + 1 } else { hi = mid }
+            }
+            if lo >= n || be16(d, starts_at + lo * 2) > c { return 0 }
+            let delta = be16(d, starts_at + n * 2 + lo * 2)
+            let at = starts_at + n * 4 + lo * 2
+            let off = be16(d, at)
+            if off == 0 { return (c + delta) & 0xffff }
+            let g = be16(d, at + off + (c - be16(d, starts_at + lo * 2)) * 2)
+            if g == 0 { 0 } else { (g + delta) & 0xffff }
+        },
+        _ => 0,
+    }
+}
+
+/// How far the next glyph is, in parts of the font size.
+pub fn Font.advance(f: Font, g: u32) -> f64 {
+    if f.metrics == 0 { return 0.0 }
+    let i = std.num.min(g.to_u64(), f.metrics - 1)
+    be16(f.d.view_of(), f.hmtx + i * 4).to_f64() / f.units
+}
+
+/// A glyph's outline in font units, y going up.
+pub fn Font.outline(f: Font, g: u32) -> Path {
+    let p = Path.new()
+    if f.cff is .Some(c) { return c.outline(f.d.view_of(), g.to_u64()) }
+    let left: u64 = 200
+    f.trace(g.to_u64(), SAME, 0, mut left, mut p)
+    p
+}
+
+priv fn Font.trace(f: Font, g: u64, m: Mat, depth: u64, mut left: u64, mut p: Path) {
+    if g >= f.glyphs || depth > 6 || left == 0 { return }
+    left -= 1
+    let d = f.d.view_of()
+    let (from, to) = if f.long_loca { (be32(d, f.loca + g * 4), be32(d, f.loca + g * 4 + 4)) } else { (be16(d, f.loca + g * 2) * 2, be16(d, f.loca + g * 2 + 2) * 2) }
+    if to <= from { return }
+    let at = f.glyf + from
+    let runs = sbe16(d, at)
+    if runs >= 0 {
+        trace_simple(d, at, runs.to_u64(), m, mut p)
+        return
+    }
+    let q = at + 10
+    loop {
+        let flags = be16(d, q)
+        let part = be16(d, q + 2)
+        q += 4
+        let n = SAME
+        if flags & 1 != 0 {
+            n.e = sbe16(d, q).to_f64()
+            n.f = sbe16(d, q + 2).to_f64()
+            q += 4
+        } else {
+            n.e = sbe8(d, q)
+            n.f = sbe8(d, q + 1)
+            q += 2
+        }
+        // Otherwise the numbers name points to line up, which no font in use does.
+        if flags & 2 == 0 {
+            n.e = 0.0
+            n.f = 0.0
+        }
+        if flags & 8 != 0 {
+            n.a = f2dot14(d, q)
+            n.d = n.a
+            q += 2
+        } else if flags & 0x40 != 0 {
+            n.a = f2dot14(d, q)
+            n.d = f2dot14(d, q + 2)
+            q += 4
+        } else if flags & 0x80 != 0 {
+            n.a = f2dot14(d, q)
+            n.b = f2dot14(d, q + 2)
+            n.c = f2dot14(d, q + 4)
+            n.d = f2dot14(d, q + 6)
+            q += 8
+        }
+        f.trace(part, m.of(n), depth + 1, mut left, mut p)
+        if flags & 0x20 == 0 || q >= d.len() || left == 0 { return }
+    }
+}
+
+priv fn sbe8(d: [u8], at: u64) -> f64 {
+    let v = if at < d.len() { d[at].to_i64() } else { 0 }
+    (if v >= 128 { v - 256 } else { v }).to_f64()
+}
+
+priv fn f2dot14(d: [u8], at: u64) -> f64 { sbe16(d, at).to_f64() / 16384.0 }
+
+/// Points on and off the curve, with the ones in between two off-points left out.
+priv fn trace_simple(d: [u8], at: u64, runs: u64, m: Mat, mut p: Path) {
+    if runs == 0 { return }
+    let ends = at + 10
+    let n = be16(d, ends + runs * 2 - 2) + 1
+    let q = ends + runs * 2 + 2 + be16(d, ends + runs * 2)
+    if n > 20000 { return }
+    let flags: Vec<u8> = Vec.with_capacity<u8>(n)
+    while flags.len() < n {
+        if q >= d.len() { return }
+        let b = d[q]
+        q += 1
+        flags.push(b)
+        if b & 8 != 0 {
+            if q >= d.len() { return }
+            for _ in 0..d[q].to_u64() { if flags.len() < n { flags.push(b) } }
+            q += 1
+        }
+    }
+    let xs: Vec<f64> = Vec.with_capacity<f64>(n)
+    let ys: Vec<f64> = Vec.with_capacity<f64>(n)
+    q = deltas(d, q, flags.view_of(), 2, 16, mut xs)
+    let _ = deltas(d, q, flags.view_of(), 4, 32, mut ys)
+    let from: u64 = 0
+    for r in 0..runs {
+        let to = be16(d, ends + r * 2) + 1
+        if to > n || to <= from { return }
+        let count = to - from
+        // Begin on a point of the curve, or between two that aren't.
+        let first: u64 = 0
+        while first < count && flags[from + first] & 1 == 0 { first += 1 }
+        let (x0, y0) = if first < count { (xs[from + first], ys[from + first]) } else { ((xs[from] + xs[to - 1]) / 2.0, (ys[from] + ys[to - 1]) / 2.0) }
+        let skip_first: u64 = if first < count { 1 } else { 0 }
+        if first == count { first = 0 }
+        p.go(m.x(x0, y0), m.y(x0, y0))
+        let (x, y) = (x0, y0)
+        let held = false
+        let (cx, cy) = (0.0f64, 0.0f64)
+        for i in skip_first..count {
+            let k = from + (first + i) % count
+            let (nx, ny) = (xs[k], ys[k])
+            if flags[k] & 1 != 0 {
+                if held { quad_mapped(mut p, m, x, y, cx, cy, nx, ny) } else { p.line(m.x(nx, ny), m.y(nx, ny)) }
+                held = false
+                x = nx
+                y = ny
+            } else {
+                if held {
+                    let (hx, hy) = ((cx + nx) / 2.0, (cy + ny) / 2.0)
+                    quad_mapped(mut p, m, x, y, cx, cy, hx, hy)
+                    x = hx
+                    y = hy
+                }
+                held = true
+                cx = nx
+                cy = ny
+            }
+        }
+        if held { quad_mapped(mut p, m, x, y, cx, cy, x0, y0) }
+        p.close()
+        from = to
+    }
+}
+
+priv fn quad_mapped(mut p: Path, m: Mat, x0: f64, y0: f64, cx: f64, cy: f64, x: f64, y: f64) {
+    p.quad(m.x(x0, y0), m.y(x0, y0), m.x(cx, cy), m.y(cx, cy), m.x(x, y), m.y(x, y))
+}
+
+priv fn deltas(d: [u8], at: u64, flags: [u8], short: u8, same: u8, mut out: Vec<f64>) -> u64 {
+    let q = at
+    let v: i64 = 0
+    for f in flags {
+        if f & short != 0 {
+            let b = if q < d.len() { d[q].to_i64() } else { 0 }
+            v += if f & same != 0 { b } else { -b }
+            q += 1
+        } else if f & same == 0 {
+            v += sbe16(d, q)
+            q += 2
+        }
+        out.push(v.to_f64())
+    }
+    q
+}

@@ -95,6 +95,41 @@ pub fn pixels(d: [u8], h: Head, page: u64, pages: u64, shrink: f64, care: Care, 
             stack(move parts)
         },
         .Vips => vips_pixels(d, h),
+        .Svg => { fail Fault { msg: "an SVG is drawn, not decoded" } },
         .Raw => { fail Fault { msg: "raw pixels need no decoder" } },
     }
+}
+
+/// A picture inside an SVG, ready to be painted with, or nothing if it can't be read. What is there of a file
+/// that ends early is shown.
+pub fn picture_in(d: [u8]) -> Option<turboimg.svg.Canvas> needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } {
+    let .Some(kind) = sniff(d) else { return .None }
+    if kind != .Jpeg && kind != .Png && kind != .Webp && kind != .Gif { return .None }
+    let read = try {
+        let h = head(d, kind)?
+        if h.w * h.h > 100_000_000 || h.space == .Cmyk { return .None }
+        let room = Room.new()
+        Option<Img>.Some(tight(pixels(d, h, 0, 1, 1.0, Care { strict: false }, mut room)?, mut room))
+    } catch { Fault { .. } => .None }
+    let .Some(im) = read else { return .None }
+    if im.bands > 4 { return .None }
+    let im8 = if im.is8() { move im } else { convert_plain(move im) }
+    let z = turboimg.svg.Zone { x0: 0, y0: 0, x1: im8.w.to_i64(), y1: im8.h.to_i64() }
+    let px: Vec<u32> = Vec.with_capacity<u32>(im8.w * im8.h)
+    let b = im8.b.view_of()
+    let n = im8.bands
+    for i in 0..im8.w * im8.h {
+        let p = b[i * n..(i + 1) * n]
+        let a: u32 = if n == 2 || n == 4 { p[n - 1].to_u32() } else { 255 }
+        let (r, g, u) = if n < 3 { (p[0].to_u32(), p[0].to_u32(), p[0].to_u32()) } else { (p[0].to_u32(), p[1].to_u32(), p[2].to_u32()) }
+        px.push(if a == 255 { r | (g << 8) | (u << 16) | 0xff000000 } else { turboimg.svg.mul8(r, a) | (turboimg.svg.mul8(g, a) << 8) | (turboimg.svg.mul8(u, a) << 16) | (a << 24) })
+    }
+    .Some(turboimg.svg.Canvas { zone: z, clip: z, px: move px })
+}
+
+/// 16 bits a sample down to 8.
+priv fn convert_plain(move im: Img) -> Img {
+    let out: Vec<u8> = Vec.with_capacity<u8>(im.f.len())
+    for v in im.f { out.push((v / 256.0).to_u8()) }
+    Img.of_u8(im.w, im.h, im.bands, .Srgb, move out)
 }

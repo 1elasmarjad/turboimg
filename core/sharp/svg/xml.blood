@@ -1,0 +1,454 @@
+/// A small XML reader that keeps the whole document as a tree, which SVG needs: shapes point at gradients
+/// that come later, and style sheets apply to what came before them.
+///
+/// Nothing is ever loaded from outside. Entities declared in the document itself are filled in (Illustrator
+/// writes them), with a limit on how much they may add up to.
+namespace turboimg.svg
+
+pub struct Bad { pub msg: str }
+
+pub const NONE: u32 = 0xffffffff
+/// libxml2's own limit. The painter calls itself once for each level.
+priv const MAX_DEPTH: u64 = 256
+pub const MAX_NODES: u64 = 1_000_000
+
+pub struct Attr { pub name: str, pub value: str }
+
+/// An element, or a run of text if it has no name.
+pub struct Node {
+    pub name: str,
+    pub text: str,
+    pub parent: u32,
+    pub first: u32,
+    pub last: u32,
+    pub next: u32,
+    pub attrs: u64,
+    pub attrs_end: u64,
+}
+
+pub struct Doc { pub nodes: Vec<Node>, pub attrs: Vec<Attr>, pub sheets: Vec<str>, pub ids: Map<str, u32> }
+
+priv struct Entity { name: str, value: str }
+
+priv struct Reader {
+    at: u64,
+    entities: Vec<Entity>,
+    /// Bytes entities may still add.
+    credit: u64,
+}
+
+/// A namespace binding: the prefix, whether it stands for SVG, and how deep it was made.
+priv struct Bound { prefix: str, svg: bool, depth: u64 }
+
+pub fn Doc.attr(d: Doc, node: u32, name: str) -> Option<view str> from { d } {
+    let n = d.nodes[node.to_u64()]
+    for i in n.attrs..n.attrs_end { if d.attrs[i].name == name { return .Some(d.attrs[i].value) } }
+    .None
+}
+
+pub fn Doc.href(d: Doc, node: u32) -> Option<view str> from { d } {
+    if d.attr(node, "href") is .Some(v) { return .Some(v) }
+    d.attr(node, "xlink:href")
+}
+
+/// The node an `url(#id)` or `#id` points at.
+pub fn Doc.find(d: Doc, id: str) -> u32 { d.ids.get_cloned(id) ?? NONE }
+
+pub fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+priv fn is_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == ':' || c >= 128 }
+
+priv fn starts(d: [u8], at: u64, what: str) -> bool {
+    if at + what.len() > d.len() { return false }
+    for i in 0..what.len() { if d[at + i] != what.byte(i) { return false } }
+    true
+}
+
+priv fn find_text(d: [u8], from: u64, what: str) -> Option<u64> {
+    let at = from
+    while at + what.len() <= d.len() {
+        if starts(d, at, what) { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn wrong(d: [u8], at: u64, what: str) -> Bad {
+    let line: u64 = 1
+    let col: u64 = 1
+    for i in 0..std.num.min(at, d.len()) {
+        col += 1
+        if d[i] == '\n' {
+            line += 1
+            col = 1
+        }
+    }
+    Bad { msg: "XML parse error on line $line column $col of data: $what" }
+}
+
+pub fn text_of(d: [u8]) -> str { std.text.from_utf8_slice(d) ?? "" }
+
+priv fn push_char(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 {
+        out.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        out.push_byte((0xc0 | (c >> 6)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    } else if c < 0x10000 {
+        out.push_byte((0xe0 | (c >> 12)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (c >> 18)).to_u8())
+        out.push_byte((0x80 | ((c >> 12) & 63)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    }
+}
+
+priv fn Reader.name(mut r: Reader, d: [u8]) -> str {
+    let from = r.at
+    while r.at < d.len() && is_name(d[r.at]) { r.at += 1 }
+    text_of(d[from..r.at])
+}
+
+priv fn Reader.skip_space(mut r: Reader, d: [u8]) { while r.at < d.len() && is_space(d[r.at]) { r.at += 1 } }
+
+/// `src` with its references filled in, added to `out`. `where_` is its place in the document.
+priv fn Reader.fill(mut r: Reader, d: [u8], where_: u64, src: [u8], mut out: std.bytes.Bytes, depth: u64) fails { Bad } {
+    let at: u64 = 0
+    while at < src.len() {
+        let run = at
+        while at < src.len() && src[at] != '&' { at += 1 }
+        out.push_bytes(src[run..at])
+        if at >= src.len() { return }
+        let end = at + 1
+        while end < src.len() && src[end] != ';' && end - at < 256 { end += 1 }
+        if end >= src.len() || src[end] != ';' || end == at + 1 { fail wrong(d, where_ + at, "a lone & that starts no entity") }
+        let name = src[at + 1..end]
+        at = end + 1
+        if name[0] == '#' {
+            let hex = name.len() > 1 && name[1] == 'x'
+            let code: u32 = 0
+            for i in (if hex { 2u64 } else { 1u64 })..name.len() {
+                let c = name[i]
+                let v = digit_of(c)
+                if v >= (if hex { 16u32 } else { 10u32 }) || code > 0x10ffff { fail wrong(d, where_, "bad character reference") }
+                code = code * (if hex { 16 } else { 10 }) + v
+            }
+            if code == 0 || code > 0x10ffff || (code >= 0xd800 && code < 0xe000) { fail wrong(d, where_, "bad character reference") }
+            push_char(mut out, code)
+            continue
+        }
+        let word = text_of(name)
+        if word == "lt" { out.push_byte('<') } else if word == "gt" { out.push_byte('>') } else if word == "amp" { out.push_byte('&') } else if word == "quot" { out.push_byte('"') } else if word == "apos" { out.push_byte('\'') } else {
+            let found: Option<str> = .None
+            for e in r.entities { if e.name == word { found = .Some(e.value.clone()) } }
+            let .Some(value) = found else { fail wrong(d, where_, "Entity '$word' not defined") }
+            if depth > 16 || value.len() + 8 > r.credit { fail wrong(d, where_, "Maximum entity amplification factor exceeded") }
+            r.credit -= value.len() + 8
+            r.fill(d, where_, std.bytes.of_str(value).view_of(), mut out, depth + 1)?
+        }
+    }
+}
+
+pub fn digit_of(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u32() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u32() + 10 }
+    99
+}
+
+priv fn Reader.filled(mut r: Reader, d: [u8], from: u64, to: u64) -> str fails { Bad } {
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    r.fill(d, from, d[from..to], mut out, 0)?
+    out.to_str() ?? ""
+}
+
+/// Past a `<!DOCTYPE`, noting the entities it declares. Outside ones are never fetched.
+priv fn Reader.doctype(mut r: Reader, d: [u8]) fails { Bad } {
+    let start = r.at
+    let inside = false
+    while r.at < d.len() {
+        let c = d[r.at]
+        if c == '"' || c == '\'' {
+            r.at += 1
+            while r.at < d.len() && d[r.at] != c { r.at += 1 }
+        } else if c == '[' {
+            inside = true
+        } else if c == ']' {
+            inside = false
+        } else if c == '>' && !inside {
+            r.at += 1
+            return
+        } else if inside && starts(d, r.at, "<!--") {
+            let .Some(end) = find_text(d, r.at + 4, "-->") else { break }
+            r.at = end + 2
+        } else if inside && starts(d, r.at, "<!ENTITY") {
+            r.at += 8
+            r.skip_space(d)
+            let name = r.name(d)
+            r.skip_space(d)
+            if name.len() > 0 && r.at < d.len() && (d[r.at] == '"' || d[r.at] == '\'') {
+                let q = d[r.at]
+                let from = r.at + 1
+                r.at = from
+                while r.at < d.len() && d[r.at] != q { r.at += 1 }
+                if r.entities.len() < 1000 { r.entities.push(Entity { name, value: text_of(d[from..std.num.min(r.at, d.len())]) }) }
+            }
+            // Whatever else it says, up to its end.
+            while r.at < d.len() && d[r.at] != '>' { r.at += 1 }
+        }
+        r.at += 1
+    }
+    fail wrong(d, start, "the document type never ends")
+}
+
+/// Latin-1 (and Windows-1252, near enough) as UTF-8.
+priv fn from_latin(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(d.len() + d.len() / 8)
+    for c in d {
+        if c < 128 { out.push(c) } else {
+            out.push(0xc0 | (c >> 6))
+            out.push(0x80 | (c & 63))
+        }
+    }
+    out
+}
+
+priv fn says_latin(d: [u8]) -> bool {
+    if !starts(d, 0, "<?xml") { return false }
+    let .Some(end) = find_text(d[0..std.num.min(d.len(), 200)], 0, "?>") else { return false }
+    let head = text_of(d[0..end]).lower()
+    head.contains("8859-1") || head.contains("windows-125") || head.contains("latin1")
+}
+
+pub fn read_xml(raw: [u8]) -> Doc fails { Bad } {
+    let from: u64 = if starts(raw, 0, "\u{feff}") { 3 } else { 0 }
+    if says_latin(raw[from..]) && !raw.is_valid_utf8() {
+        let wide = from_latin(raw)
+        return read_tree(wide.view_of(), 0, [], false)?
+    }
+    if !raw.is_valid_utf8() { fail wrong(raw, 0, "Input is not proper UTF-8, indicate encoding !") }
+    read_tree(raw, from, [], false)?
+}
+
+/// The rest of a file with the entities that hold whole elements written out. Those are rare, so the reader
+/// only comes here for a file that declares one.
+priv fn Reader.spread(mut r: Reader, d: [u8]) -> Vec<u8> fails { Bad } {
+    let out = std.bytes.Bytes.with_capacity(d.len() - r.at)
+    r.spread_text(d, r.at, d[r.at..], mut out, 0)?
+    let v: Vec<u8> = []
+    v.push_bytes(out.view_of())
+    v
+}
+
+priv fn Reader.spread_text(mut r: Reader, d: [u8], where_: u64, src: [u8], mut out: std.bytes.Bytes, depth: u64) fails { Bad } {
+    let at: u64 = 0
+    while at < src.len() {
+        let run = at
+        while at < src.len() && src[at] != '&' && src[at] != '<' { at += 1 }
+        out.push_bytes(src[run..at])
+        if at >= src.len() { return }
+        run = at
+        if src[at] == '<' {
+            if starts(src, at, "<!--") { at = (find_text(src, at, "-->") ?? src.len() - 1) + 1 } else if starts(src, at, "<![CDATA[") { at = (find_text(src, at, "]]>") ?? src.len() - 1) + 1 } else {
+                let quote: u8 = 0
+                while at < src.len() && (quote != 0 || src[at] != '>') {
+                    if quote == 0 { if src[at] == '"' || src[at] == '\'' { quote = src[at] } } else if src[at] == quote { quote = 0 }
+                    at += 1
+                }
+            }
+            out.push_bytes(src[run..at])
+            continue
+        }
+        let end = at + 1
+        while end < src.len() && is_name(src[end]) { end += 1 }
+        at = std.num.min(end + 1, src.len())
+        let word = text_of(src[run + 1..end])
+        let value: str = ""
+        for e in r.entities { if e.name == word { value = e.value.clone() } }
+        if !value.contains("<") {
+            out.push_bytes(src[run..at])
+            continue
+        }
+        if depth > 16 || value.len() + 8 > r.credit { fail wrong(d, where_, "Maximum entity amplification factor exceeded") }
+        r.credit -= value.len() + 8
+        r.spread_text(d, where_, std.bytes.of_str(value).view_of(), mut out, depth + 1)?
+    }
+}
+
+priv fn read_tree(d: [u8], from: u64, move known: Vec<Entity>, spread: bool) -> Doc fails { Bad } {
+    let doc = Doc { nodes: [], attrs: [], sheets: [], ids: Map.new() }
+    let r = Reader { at: from, entities: move known, credit: std.num.max(1_000_000, d.len() * 5) }
+    let open: Vec<u32> = []
+    let bound: Vec<Bound> = []
+    let hidden: u64 = 0 // elements of other namespaces we are inside of
+    let done = false
+    while r.at < d.len() {
+        if d[r.at] != '<' {
+            let start = r.at
+            while r.at < d.len() && d[r.at] != '<' { r.at += 1 }
+            if open.len() == 0 {
+                for c in d[start..r.at] { if !is_space(c) { fail wrong(d, start, if done { "Extra content at the end of the document" } else { "Start tag expected, '<' not found" }) } }
+                continue
+            }
+            let words = r.filled(d, start, r.at)?
+            if hidden == 0 { add_text(mut doc, open[open.len() - 1], move words) }
+            continue
+        }
+        if starts(d, r.at, "<!--") {
+            let .Some(end) = find_text(d, r.at + 4, "-->") else { fail wrong(d, r.at, "Comment not terminated") }
+            r.at = end + 3
+            continue
+        }
+        if starts(d, r.at, "<![CDATA[") {
+            let .Some(end) = find_text(d, r.at + 9, "]]>") else { fail wrong(d, r.at, "CData section not finished") }
+            if open.len() == 0 { fail wrong(d, r.at, "Start tag expected, '<' not found") }
+            if hidden == 0 { add_text(mut doc, open[open.len() - 1], text_of(d[r.at + 9..end])) }
+            r.at = end + 3
+            continue
+        }
+        if starts(d, r.at, "<?") {
+            let .Some(end) = find_text(d, r.at + 2, "?>") else { fail wrong(d, r.at, "a processing instruction never ends") }
+            r.at = end + 2
+            continue
+        }
+        if starts(d, r.at, "<!DOCTYPE") {
+            r.at += 9
+            r.doctype(d)?
+            let whole = false
+            for e in r.entities { if e.value.contains("<") { whole = true } }
+            if whole && !spread && doc.nodes.len() == 0 {
+                let rest = r.spread(d)?
+                return read_tree(rest.view_of(), 0, move r.entities, true)?
+            }
+            continue
+        }
+        if starts(d, r.at, "</") {
+            let at = r.at
+            r.at += 2
+            let name = r.name(d)
+            r.skip_space(d)
+            if r.at >= d.len() || d[r.at] != '>' { fail wrong(d, r.at, "expected '>'") }
+            r.at += 1
+            if hidden > 0 {
+                hidden -= 1
+                continue
+            }
+            if open.len() == 0 { fail wrong(d, at, "Opening and ending tag mismatch: $name") }
+            let was = open[open.len() - 1].to_u64()
+            if doc.nodes[was].text != name { fail wrong(d, at, "Opening and ending tag mismatch: ${doc.nodes[was].text} and $name") }
+            doc.nodes[was].text = ""
+            while bound.len() > 0 && bound[bound.len() - 1].depth == open.len() { bound.truncate(bound.len() - 1) }
+            open.truncate(open.len() - 1)
+            if open.len() == 0 { done = true }
+            continue
+        }
+        // A start tag.
+        let at = r.at
+        r.at += 1
+        let full = r.name(d)
+        if full.len() == 0 { fail wrong(d, at, "StartTag: invalid element name") }
+        if done { fail wrong(d, at, "Extra content at the end of the document") }
+        let first_attr = doc.attrs.len()
+        let depth = open.len() + 1
+        let closed = false
+        loop {
+            let gap = r.at
+            r.skip_space(d)
+            if r.at >= d.len() { fail wrong(d, at, "Couldn't find end of Start Tag $full") }
+            if d[r.at] == '>' {
+                r.at += 1
+                break
+            }
+            if starts(d, r.at, "/>") {
+                r.at += 2
+                closed = true
+                break
+            }
+            let name = r.name(d)
+            if name.len() == 0 || gap == r.at - name.len() { fail wrong(d, r.at, "attributes construct error") }
+            r.skip_space(d)
+            if r.at >= d.len() || d[r.at] != '=' { fail wrong(d, r.at, "Specification mandates value for attribute $name") }
+            r.at += 1
+            r.skip_space(d)
+            if r.at >= d.len() || (d[r.at] != '"' && d[r.at] != '\'') { fail wrong(d, r.at, "AttValue: \" or ' expected") }
+            let q = d[r.at]
+            let start = r.at + 1
+            r.at = start
+            while r.at < d.len() && d[r.at] != q { r.at += 1 }
+            if r.at >= d.len() { fail wrong(d, start, "AttValue: ' expected") }
+            let value = r.filled(d, start, r.at)?
+            r.at += 1
+            if hidden > 0 { continue }
+            if name == "xmlns" || name.starts_with("xmlns:") {
+                bound.push(Bound { prefix: if name.len() > 6 { name[6..].clone() } else { "" }, svg: value == "http://www.w3.org/2000/svg", depth })
+                continue
+            }
+            for i in first_attr..doc.attrs.len() { if doc.attrs[i].name == name { fail wrong(d, start, "Attribute $name redefined") } }
+            doc.attrs.push(Attr { name, value })
+        }
+        if hidden > 0 {
+            if !closed { hidden += 1 }
+            if hidden > 10000 { fail wrong(d, at, "Excessive depth in document") }
+            continue
+        }
+        let colon = std.text.find_byte_in(full, 0, full.len(), ':')
+        let prefix: str = if colon < full.len() { full[0..colon].clone() } else { "" }
+        let local: str = if colon < full.len() { full[colon + 1..].clone() } else { full.clone() }
+        // Without any declaration the default namespace counts as SVG.
+        let svg = prefix.len() == 0
+        for b in bound { if b.prefix == prefix { svg = b.svg } }
+        if !svg {
+            doc.attrs.truncate(first_attr)
+            while bound.len() > 0 && bound[bound.len() - 1].depth == depth { bound.truncate(bound.len() - 1) }
+            if open.len() == 0 { fail Bad { msg: "XML does not have <svg> root" } }
+            if !closed { hidden = 1 }
+            continue
+        }
+        let parent = if open.len() > 0 { open[open.len() - 1] } else { NONE }
+        if parent == NONE && local != "svg" { fail Bad { msg: "XML does not have <svg> root" } }
+        let me = doc.add(Node { name: local, text: if closed { "" } else { full }, parent, first: NONE, last: NONE, next: NONE, attrs: first_attr, attrs_end: doc.attrs.len() })
+        if doc.nodes.len() > MAX_NODES { fail Bad { msg: "cannot load more than $MAX_NODES XML elements" } }
+        if doc.attr(me, "id") is .Some(id) {
+            let key: str = id.to_owned()
+            if !doc.ids.contains(key) { doc.ids.insert(key, me) }
+        }
+        if closed {
+            while bound.len() > 0 && bound[bound.len() - 1].depth == depth { bound.truncate(bound.len() - 1) }
+            if open.len() == 0 { done = true }
+        } else {
+            open.push(me)
+            if open.len() > MAX_DEPTH { fail wrong(d, at, "Excessive depth in document: $MAX_DEPTH") }
+        }
+    }
+    if open.len() > 0 {
+        let name = doc.nodes[open[open.len() - 1].to_u64()].text.clone()
+        fail wrong(d, d.len(), "Premature end of data in tag $name")
+    }
+    if doc.nodes.len() == 0 { fail wrong(d, 0, "Document is empty") }
+    doc
+}
+
+/// Append a node to the tree under its parent.
+priv fn Doc.add(mut d: Doc, move n: Node) -> u32 {
+    let me = d.nodes.len().to_u32()
+    let parent = n.parent
+    d.nodes.push(move n)
+    if parent != NONE {
+        let p = parent.to_u64()
+        let last = d.nodes[p].last
+        if last == NONE { d.nodes[p].first = me } else { d.nodes[last.to_u64()].next = me }
+        d.nodes[p].last = me
+    }
+    me
+}
+
+priv fn add_text(mut d: Doc, parent: u32, move words: str) {
+    if d.nodes[parent.to_u64()].name == "style" {
+        d.sheets.push(move words)
+        return
+    }
+    let _ = d.add(Node { name: "", text: move words, parent, first: NONE, last: NONE, next: NONE, attrs: 0, attrs_end: 0 })
+}

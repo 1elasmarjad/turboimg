@@ -79,29 +79,36 @@ pub fn webp_alpha(px: [u8], w: u64, h: u64, quality: i64, method: u64) -> Vec<u8
     }
     let flat: [u8] = plane
     let filter = webp_best_filter(flat, w, h)
-    let ways = ll_ids(if filter != 0 { 2 } else { 1 })
-    let tries = std.tasks.par_map_dynamic(ways, 1, { i =>
-        let green: Vec<u32> = ll_words(w * h + 8)
-        let row = std.Vec.zeroed_u8(w)
-        for y in 0..h {
-            webp_filter_row(flat, w, y, if i == 0 { 0 } else { filter }, mut row)
-            for x in 0..w { green[y * w + x] = 0xff00_0000 | (row[x].to_u32() << 8) }
-        }
-        let out = LlBits {}
-        ll_encode(mut out, green, w, h, LlHow { method, quality: method * 8, exact: true })
-        out.bytes
-    })
+    // Which of the two is smaller shows in a quick attempt at each, though that one does repeats less well,
+    // which the plain plane has more of.
+    if filter != 0 {
+        let quick = std.tasks.par_map_dynamic(ll_ids(2), 1, { i => webp_plane(flat, w, h, if i == 0 { 0 } else { filter }, 0, 0).len() })
+        if quick[0] * 85 <= quick[1] * 100 { filter = 0 }
+    }
+    let code = webp_plane(flat, w, h, filter, method, method * 8)
     let levels: u8 = if quality < 100 { 16 } else { 0 }
-    let pick = if tries.len() > 1 && tries[1].len() < tries[0].len() { 1u64 } else { 0u64 }
     let out: Vec<u8> = Vec.with_capacity(w * h + 1)
-    if tries[pick].len() < w * h {
-        out.push(levels | 1 | (if pick == 1 { filter << 2 } else { 0 }))
-        out.push_bytes(tries[pick])
+    if code.len() < w * h {
+        out.push(levels | 1 | (filter << 2))
+        out.push_bytes(code)
     } else {
         out.push(levels)
         out.push_bytes(flat)
     }
     out
+}
+
+/// The plane, filtered, as a lossless image.
+priv fn webp_plane(flat: [u8], w: u64, h: u64, filter: u8, method: u64, quality: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let green: Vec<u32> = ll_words(w * h + 8)
+    let row = std.Vec.zeroed_u8(w)
+    for y in 0..h {
+        webp_filter_row(flat, w, y, filter, mut row)
+        for x in 0..w { green[y * w + x] = 0xff00_0000 | (row[x].to_u32() << 8) }
+    }
+    let out = LlBits {}
+    ll_encode(mut out, green, w, h, LlHow { method, quality, exact: true, plane: true })
+    out.bytes
 }
 
 /// One row of alpha as differences: 0 none, 1 from the left, 2 from above, 3 from the plane through left,

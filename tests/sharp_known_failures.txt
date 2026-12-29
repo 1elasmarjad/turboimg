@@ -17,19 +17,6 @@ avif.js: AVIF with non-zero primary item uses it as default page
 metadata.js: AVIF
 rotate.js: Shrink-on-load with autoOrient
 
-## SVG is not supported
-composite.js: cutout via dest-in
-svg.js: Convert SVG to PNG at default 72DPI
-svg.js: Convert SVG to PNG at 1200DPI
-svg.js: Convert SVG to PNG at DPI larger than 2400
-svg.js: Convert SVG to PNG utilizing scale-on-load
-svg.js: Convert SVG to PNG at 14.4DPI
-svg.js: Convert SVG with embedded images to PNG, respecting dimensions
-svg.js: Converts SVG with truncated embedded PNG
-svg.js: Can apply custom CSS
-svg.js: Fails to render SVG larger than 32767x32767
-svg.js: Fails to render scaled SVG larger than 32767x32767
-
 ## Looks for sharp's own prebuilt packages, which we don't ship
 libvips.js: yarn locator hash > known platform
 

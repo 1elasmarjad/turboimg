@@ -1,5 +1,4 @@
-/// Per-pixel tone and colour changes: lookup tables, linear, matrix, modulate, tint, normalise,
-/// threshold, boolean and noise.
+/// Per-pixel tone and colour changes: lookup tables, linear, matrix, tint, threshold, boolean and noise.
 namespace turboimg.sharp
 
 /// Run every 8-bit sample through a table. With `skip_last`, the alpha band is left alone.
@@ -11,6 +10,25 @@ pub fn apply_table(move im: Img, table: [u8], skip_last: bool) -> Img needs { st
         let _ = i
         for k in 0..band.len() {
             if last == n || k % n != last { band[k] = table[band[k].to_u64()] }
+        }
+    }
+    im
+}
+
+/// The same with a table for each band, one after the other.
+priv fn apply_tables(move im: Img, tables: [u8]) -> Img needs { std.tasks.Tasks } {
+    let n = im.bands
+    if tables.len() < n * 256 { return im }
+    let step = turboimg.par.chunk_bytes(im.w * n, im.h, 2, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut im.b[..], step) { i, mut band =>
+        let _ = i
+        for c in 0..n {
+            let t = tables[c * 256..(c + 1) * 256]
+            let k = c
+            while k < band.len() {
+                band[k] = t[band[k].to_u64()]
+                k += n
+            }
         }
     }
     im
@@ -52,6 +70,14 @@ pub fn negate(move im: Img, alpha: bool) -> Img needs { std.tasks.Tasks } {
     let n = im.bands
     let skip = im.has_alpha() && !alpha
     if im.is8() {
+        if !skip {
+            let step = turboimg.par.chunk_bytes(im.w * n, im.h, 1, std.tasks.Tasks.width())
+            std.tasks.par_for_chunks_mut(mut im.b[..], step) { i, mut band =>
+                let _ = i
+                for k in 0..band.len() { band[k] = band[k] ^ 255 }
+            }
+            return im
+        }
         let table: Vec<u8> = []
         for i in 0..256u64 { table.push((255 - i).to_u8()) }
         return apply_table(move im, table.view_of(), skip)
@@ -78,6 +104,20 @@ pub fn linear(move im: Img, a: [f64], b: [f64], fmt: Fmt) -> Img needs { std.tas
     let w = im.w
     let h = im.h
     let space = im.space
+    if im.is8() && fmt == .U8 && w * h > 256 {
+        // Try every value once, and look the rest up.
+        let ramp: Vec<u8> = Vec.with_capacity<u8>(256 * n)
+        for i in 0..256u64 { for _ in 0..n { ramp.push(i.to_u8()) } }
+        let done = linear(Img.of_u8(256, 1, n, space, move ramp), a, b, fmt)
+        if a.len() == 1 && b.len() == 1 {
+            let one: Vec<u8> = []
+            for i in 0..256u64 { one.push(done.b[i * n]) }
+            return apply_table(move im, one.view_of(), false)
+        }
+        let tables: Vec<u8> = Vec.with_capacity<u8>(256 * n)
+        for c in 0..n { for i in 0..256u64 { tables.push(done.b[i * n + c]) } }
+        return apply_tables(move im, tables.view_of())
+    }
     let f = floats(move im)
     let step = turboimg.par.chunk_bytes(w * n, h, 8, std.tasks.Tasks.width())
     if a.len() == 1 && b.len() == 1 {
@@ -148,17 +188,6 @@ pub fn recomb(move im: Img, m: [f64]) -> Img needs { std.tasks.Tasks, turboimg.s
     Img.of_f32(w, h, n, .F32, space, move f)
 }
 
-/// Change brightness, saturation, hue and lightness in LCh.
-pub fn modulate(move im: Img, brightness: f64, saturation: f64, turn_by: f64, lightness: f64) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } {
-    let back = im.space
-    let has = im.has_alpha()
-    let (colour, alpha) = if has { split_alpha(move im) } else { (move im, blank(0, 0, 1, .U8, .Bw)) }
-    let lch = convert(move colour, .Lch)
-    let moved = linear(move lch, [brightness, saturation, 1.0], [lightness, 0.0, turn_by], .F32)
-    let out = convert(move moved, back)
-    if has { join_bands(move out, move alpha, back) } else { out }
-}
-
 /// Colour a greyscale version of the picture, strongest in the mid tones.
 pub fn tint(move im: Img, rgb: [f64]) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } {
     let back: Space = if im.space == .Rgb { .Srgb } else { im.space }
@@ -194,54 +223,6 @@ pub fn tint(move im: Img, rgb: [f64]) -> Img needs { std.tasks.Tasks, turboimg.s
     }
     let tinted = convert(Img.of_u8(w, h, 3, .Srgb, move out), back)
     if has { join_bands(move tinted, move alpha, back) } else { tinted }
-}
-
-/// Stretch lightness so that the `lower` and `upper` percentiles become black and white.
-pub fn normalise(move im: Img, lower: i64, upper: i64) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } {
-    let back: Space = if im.space == .Rgb { .Srgb } else { im.space }
-    let lab = convert(Img { w: im.w, h: im.h, bands: im.bands, fmt: im.fmt, space: im.space, b: im.b.clone(), f: im.f.clone(), cut_short: false, loose: 0 }, .Lab)
-    let n = lab.bands
-    let count = lab.w * lab.h
-    let hist: [u64; 256] = [0; 256]
-    let low = lab.f[0]
-    let high = lab.f[0]
-    for i in 0..count {
-        let v = lab.f[i * n]
-        if v < low { low = v }
-        if v > high { high = v }
-        hist[trunc_u8(v).to_u64()] += 1
-    }
-    let top = trunc_u8(high).to_u64()
-    let lo = if lower == 0 { low.trunc() } else { percentile(hist, top, count, lower) }
-    let hi = if upper == 100 { high.trunc() } else { percentile(hist, top, count, upper) }
-    if (hi - lo).abs() <= 1.0 { return im }
-    let f = 100.0 / (hi - lo).to_f64()
-    let a = (-(lo.to_f64() * f)).to_f32()
-    let by = f.to_f32()
-    let step = turboimg.par.chunk_bytes(lab.w * n, lab.h, 4, std.tasks.Tasks.width())
-    std.tasks.par_for_chunks_mut(mut lab.f[..], step) { i, mut band =>
-        let _ = i
-        for p in 0..band.len() / n { band[p * n] = band[p * n] * by + a }
-    }
-    let has = im.has_alpha()
-    let out = convert(move lab, back)
-    if !has { return out }
-    let m = out.bands
-    let alpha = take_bands(im, im.bands - 1, 1, .Bw)
-    join_bands(take_bands(out, 0, m - 1, back), move alpha, back)
-}
-
-/// The first bin whose share of the running total passes `percent`. The histogram ends at the
-/// largest value seen, and the running total is scaled to that length, as `vips_percent` does.
-priv fn percentile(hist: [u64; 256], top: u64, count: u64, percent: i64) -> f32 {
-    let sum: u64 = 0
-    let len = top + 1
-    for i in 0..len {
-        sum += hist[i]
-        let scaled = (sum.to_f64() * top.to_f64() / count.to_f64()).trunc()
-        if scaled > percent.to_f64() / 100.0 * len.to_f64() { return i.to_f32() }
-    }
-    len.to_f32()
 }
 
 /// 255 where the sample reaches `level`, 0 elsewhere.

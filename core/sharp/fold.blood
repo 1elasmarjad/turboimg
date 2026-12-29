@@ -1,0 +1,101 @@
+/// Weighted sums of byte rows for masks that read the same both ways, as every Gaussian does.
+///
+/// Bytes that share a weight are added first, so a mask costs half its width. Even and odd bytes sit in
+/// 16-bit lanes of their own, which takes a mask and a shift where unpacking would take shuffles. The sums
+/// are whole numbers, so they equal the plain loop's.
+namespace turboimg.sharp
+
+/// Sums that a 16-bit lane can hold: 255 times this many.
+priv const FOLD_FULL: u32 = 257
+
+/// How to share a mask between two groups of sums: the pairs before `cut` go to the first and those after it
+/// to the second, along with the middle. The pair at `cut` gives `part` of its weight to the first.
+@derive(Copy)
+pub struct Fold { cut: u64, part: u16 }
+
+/// None if two groups can't hold the sums, or if the mask isn't a mirror image of itself.
+pub fn folds(w: [i16], bits: u32) -> Option<Fold> {
+    let n = w.len()
+    if n < 5 || n % 2 == 0 || bits < 2 || bits > 14 { return .None }
+    let all: u32 = 0
+    for i in 0..n {
+        if w[i] < 0 || w[i] != w[n - 1 - i] { return .None }
+        all += w[i].to_u32()
+    }
+    let one: u32 = 0
+    let cut: u64 = 0
+    while cut + 1 < n / 2 && one + 2 * w[cut].to_u32() <= FOLD_FULL {
+        one += 2 * w[cut].to_u32()
+        cut += 1
+    }
+    let part = std.num.min((FOLD_FULL - one) / 2, w[cut].to_u32())
+    let half = 1u32 << (bits - 1)
+    if all - one - 2 * part > FOLD_FULL || all * 255 + half > 131_071 { return .None }
+    .Some(Fold { cut, part: part.to_u16() })
+}
+
+/// One output row: the rows at `offs` weighted by `w`, shared out as `f` says.
+@overflow(wrap)
+pub fn sum_folded(src: [u8], offs: [u64], w: [i16], f: Fold, bits: u32, mut out: [u8]) {
+    let n = std.num.min(offs.len(), w.len())
+    let len = out.len()
+    let mid = n / 2
+    let cut = f.cut
+    if cut >= mid { return }
+    let half = 1u32 << (bits - 1)
+    let low = std.simd.u16x16.splat(255)
+    let by8 = std.simd.u16x16.splat(8)
+    let one = std.simd.u16x16.splat(1)
+    let less = std.simd.u16x16.splat((bits - 1).to_u16())
+    let add = std.simd.u16x16.splat((half / 2).to_u16())
+    let centre = std.simd.u16x16.splat(w[mid].to_u16())
+    let here = std.simd.u16x16.splat(f.part)
+    let there = std.simd.u16x16.splat(w[cut].to_u16() - f.part)
+    let x: u64 = 0
+    while x + 32 <= len {
+        let (a, b) = both(src, offs[cut] + x, offs[n - 1 - cut] + x)
+        let even1 = a * here
+        let odd1 = b * here
+        let even2 = a * there
+        let odd2 = b * there
+        for i in 0..cut {
+            let (a, b) = both(src, offs[i] + x, offs[n - 1 - i] + x)
+            let k = std.simd.u16x16.splat(w[i].to_u16())
+            even1 = even1 + a * k
+            odd1 = odd1 + b * k
+        }
+        for i in cut + 1..mid {
+            let (a, b) = both(src, offs[i] + x, offs[n - 1 - i] + x)
+            let k = std.simd.u16x16.splat(w[i].to_u16())
+            even2 = even2 + a * k
+            odd2 = odd2 + b * k
+        }
+        let c = std.simd.u16x16.load(src, offs[mid] + x)
+        even2 = even2 + (c & low) * centre
+        odd2 = odd2 + (c >> by8) * centre
+        // Half the sum of both groups, rounded down, still fits.
+        let e = ((even1 & even2) + ((even1 ^ even2) >> one) + add) >> less
+        let o = ((odd1 & odd2) + ((odd1 ^ odd2) >> one) + add) >> less
+        e = std.simd.u16x16.select(e > low, low, e)
+        o = std.simd.u16x16.select(o > low, low, o)
+        (e | (o << by8)).store(mut out, x)
+        x += 32
+    }
+    while x < len {
+        let s = half
+        for i in 0..n { s += w[i].to_u32() * src[offs[i] + x].to_u32() }
+        out[x] = std.num.min(s >> bits, 255).to_u8()
+        x += 1
+    }
+}
+
+/// The even and the odd bytes of two runs, added up.
+@inline(always)
+@overflow(wrap)
+priv fn both(src: [u8], p: u64, q: u64) -> (simd<u16, 16>, simd<u16, 16>) {
+    let low = std.simd.u16x16.splat(255)
+    let by8 = std.simd.u16x16.splat(8)
+    let a = std.simd.u16x16.load(src, p)
+    let b = std.simd.u16x16.load(src, q)
+    ((a & low) + (b & low), (a >> by8) + (b >> by8))
+}

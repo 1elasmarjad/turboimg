@@ -49,8 +49,13 @@ pub fn filters(move j: Job, o: Opts, soft: f64, kernel: Option<Opts>, sharp: f64
     if grow > 0 { j.im = morph(move j.im, grow.to_u64(), false) }
     let shrink = o.int("erodeWidth", 0)
     if shrink > 0 { j.im = morph(move j.im, shrink.to_u64(), true) }
-    if soft != 0.0 {
+    let whole8 = j.im.is8()
+    if soft == -1.0 && whole8 {
+        j.im = quick(j.im, QUICK_BLUR, bytes_after(j, o, ["blurSigma", "median", "threshold", "dilate", "erode", "png", "webp"]))
+    } else if soft != 0.0 {
         j.im = blur(move j.im, soft, o.text("precision", "integer"), o.num("minAmpl", 0.2))
+    }
+    if soft != 0.0 {
         if j.gain.on { j.gain.im = blur(move j.gain.im, soft, o.text("precision", "integer"), o.num("minAmpl", 0.2)) }
     }
     if o.on("unflatten", false) { j.im = unflatten(move j.im) }
@@ -60,7 +65,8 @@ pub fn filters(move j: Job, o: Opts, soft: f64, kernel: Option<Opts>, sharp: f64
         let mw = k.int("width", 3).to_u64()
         let mh = k.int("height", 3).to_u64()
         if v.len() != mw * mh || mw == 0 { fail Fault { msg: "VipsImage: memory area too small" } }
-        j.im = convolve(cast(move j.im, .F32), Mask { w: mw, h: mh, v: move v, scale: k.num("scale", 1.0), offset: k.num("offset", 0.0) })
+        let bytes = bytes_after(j, o, ["conv", "unflatten", "blurSigma", "median", "threshold", "dilate", "erode", "png", "webp"])
+        j.im = convolve_loose(j.im, Mask { w: mw, h: mh, v: move v, scale: k.num("scale", 1.0), offset: k.num("offset", 0.0) }, bytes)
     }
     let mix = o.nums("recombMatrix")
     if mix.len() > 0 { no_gain(j.gain.on, "Recomb")? }
@@ -73,7 +79,9 @@ pub fn filters(move j: Job, o: Opts, soft: f64, kernel: Option<Opts>, sharp: f64
         no_gain(j.gain.on, "Modulate")?
         j.im = modulate(move j.im, bright, vivid, spin, light)
     }
-    if sharp != 0.0 {
+    if sharp == -1.0 && j.im.is8() {
+        j.im = quick(j.im, QUICK_SHARPEN, bytes_after(j, o, ["sharpen", "blurSigma", "median", "threshold", "dilate", "erode", "png", "webp"]))
+    } else if sharp != 0.0 {
         j.im = sharpen(move j.im, SharpenArgs {
             sigma: sharp,
             m1: o.num("sharpenM1", 1.0),
@@ -93,14 +101,14 @@ priv fn settle_in(move im: Img, space: Space) -> Img needs { std.tasks.Tasks, tu
 }
 
 /// Composite the overlays on to the picture.
-pub fn lay(move im: Img, layers: Vec<Opts>, o: Opts, main: [u8], aux: [u8], table: [u64]) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks, turboimg.jpeg.Inner } fails { Fault } {
+pub fn lay(move im: Img, layers: Vec<Opts>, o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks, turboimg.jpeg.Inner, turboimg.svg.Disk } fails { Fault } {
     let space = Space.parse(o.text("colourspacePipeline", "last")) ?? .Srgb
     let list: Vec<Layer> = []
     let w = im.w.to_i64()
     let h = im.h.to_i64()
     for c in layers {
         let input = c.child("input") ?? Opts { d: [] }
-        let (top, about) = extra_input(input, main, aux, table)?
+        let (top, about) = extra_input(input, main, aux, table, mut room)?
         if input.on("autoOrient", false) {
             let (by, mirror) = upright(about.orientation)
             if by != 0 { top = turn(move top, by) }
@@ -141,7 +149,7 @@ pub fn lay(move im: Img, layers: Vec<Opts>, o: Opts, main: [u8], aux: [u8], tabl
 }
 
 /// Tone and band work after compositing, and the move to the output colour space.
-pub fn finish(move j: Job, o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks, turboimg.jpeg.Inner } fails { Fault } {
+pub fn finish(move j: Job, o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Job needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks, turboimg.jpeg.Inner, turboimg.svg.Disk } fails { Fault } {
     let lift = o.num("gammaOut", 0.0)
     if lift >= 1.0 && lift <= 3.0 { j.im = gamma(move j.im, lift) }
     let a = o.nums("linearA")
@@ -154,7 +162,7 @@ pub fn finish(move j: Job, o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job 
     if cw != 0 && ch != 0 { j.im = clahe(move j.im, cw.to_u64(), ch.to_u64(), o.int("claheMaxSlope", 3).to_u64())? }
     if o.child("boolean") is .Some(input) {
         no_gain(j.gain.on, "Boolean")?
-        let (b, _) = extra_input(input, main, aux, table)?
+        let (b, _) = extra_input(input, main, aux, table, mut room)?
         j.im = boolean(move j.im, to_space(move b, o), BoolOp.parse(o.text("booleanOp", "and")))?
     }
     if o.has("bandBoolOp") { j.im = bandbool(move j.im, BoolOp.parse(o.text("bandBoolOp", "and"))) }
@@ -197,11 +205,11 @@ priv fn slack(room: u64, side: str) -> u64 {
 }
 
 /// Lay several inputs out in a grid. Returns the sheet and how many pages it holds.
-pub fn join_inputs(list: Vec<Opts>, how: Opts, o: Opts, main: [u8], aux: [u8], table: [u64]) -> (Img, u64) needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks, turboimg.jpeg.Inner } fails { Fault } {
+pub fn join_inputs(list: Vec<Opts>, how: Opts, o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> (Img, u64) needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks, turboimg.jpeg.Inner, turboimg.svg.Disk } fails { Fault } {
     let parts: Vec<Img> = []
     let clear = false
     for one in list {
-        let (im, _) = extra_input(one, main, aux, table)?
+        let (im, _) = extra_input(one, main, aux, table, mut room)?
         let im2 = to_space(move im, o)
         if im2.has_alpha() { clear = true }
         parts.push(move im2)

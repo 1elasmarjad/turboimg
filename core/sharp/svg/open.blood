@@ -1,0 +1,200 @@
+/// The way in: is this an SVG, how large is it, and draw it.
+///
+/// Sizes follow librsvg as sharp uses it: `density` is what an inch is, and also scales the whole by
+/// `density / 72`, so that a picture sized in inches grows twice.
+namespace turboimg.svg
+
+/// `given` is the size it says itself, `boxed` whether it has a view box.
+pub struct Drawing { pub book: Book, pub w: f64, pub h: f64, pub dpi: f64, pub given: (Option<f64>, Option<f64>), pub boxed: bool }
+
+/// Skip what may stand before the first element.
+pub fn is_svg(d: [u8]) -> bool {
+    let at: u64 = if d.len() > 3 && d[0] == 0xef && d[1] == 0xbb && d[2] == 0xbf { 3 } else { 0 }
+    skip(d, mut at)
+    if at >= d.len() || d[at] != '<' { return is_packed(d) }
+    let from = at
+    loop {
+        skip(d, mut at)
+        if at + 4 > d.len() || d[at] != '<' { return false }
+        if d[at + 1] == '?' {
+            while at + 1 < d.len() && !(d[at] == '?' && d[at + 1] == '>' ) { at += 1 }
+            at += 2
+        } else if d[at + 1] == '!' && d[at + 2] == '-' {
+            at += 4
+            while at + 2 < d.len() && !(d[at] == '-' && d[at + 1] == '-' && d[at + 2] == '>') { at += 1 }
+            at += 3
+        } else if d[at + 1] == '!' {
+            let deep: u64 = 0
+            while at < d.len() && !(deep == 0 && d[at] == '>') {
+                if d[at] == '[' { deep += 1 }
+                if d[at] == ']' && deep > 0 { deep -= 1 }
+                at += 1
+            }
+            at += 1
+        } else {
+            break
+        }
+    }
+    if text_of(d[at..at + 4]) == "<svg" { return true }
+    // Something else first, but an <svg> close by: say what is wrong with it rather than not know it.
+    for i in from..std.num.min(d.len(), 1000) { if i + 4 <= d.len() && d[i] == '<' && d[i + 1] == 's' && d[i + 2] == 'v' && d[i + 3] == 'g' { return true } }
+    false
+}
+
+/// The compressed kind, `.svgz`.
+priv fn is_packed(d: [u8]) -> bool {
+    if d.len() < 20 || d[0] != 0x1f || d[1] != 0x8b { return false }
+    let .Some(all) = unpacked(d) else { return false }
+    all.len() > 0 && all[0] != 0x1f && is_svg(all.view_of())
+}
+
+priv const MOST_UNPACKED: u64 = 50_000_000
+
+/// The first member of a gzip file.
+priv fn unpacked(d: [u8]) -> Option<Vec<u8>> {
+    if d.len() < 18 || d[2] != 8 { return .None }
+    let flags = d[3]
+    let at: u64 = 10
+    if flags & 4 != 0 { at += 2 + d[10].to_u64() + d[11].to_u64() * 256 }
+    // A name, then a comment, each up to a zero.
+    for bit in [8u8, 16u8] {
+        if flags & bit != 0 {
+            while at < d.len() && d[at] != 0 { at += 1 }
+            at += 1
+        }
+    }
+    if flags & 2 != 0 { at += 2 }
+    if at >= d.len() { return .None }
+    match (try std.compress.deflate.inflate_raw(d[at..], MOST_UNPACKED)) { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+/// Read a document and work out its size. `sheet` is a style sheet of the caller's, and `inside` how many
+/// other documents this one is in.
+pub fn open_svg(raw: [u8], sheet: str, density: f64, inside: u64, mut fonts: Fonts) -> Drawing needs { Outside } fails { Bad } {
+    if raw.len() > 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+        let .Some(all) = unpacked(raw) else { fail Bad { msg: "Input buffer has bad compressed data" } }
+        return open_plain(all.view_of(), sheet, density, inside, mut fonts)?
+    }
+    open_plain(raw, sheet, density, inside, mut fonts)?
+}
+
+priv fn open_plain(d: [u8], sheet: str, density: f64, inside: u64, mut fonts: Fonts) -> Drawing needs { Outside } fails { Bad } {
+    let doc = read_xml(d)?
+    let theirs = Sheet.new()
+    theirs.read(sheet)
+    theirs.settle()
+    let own = Sheet.new()
+    for s in doc.sheets { own.read(s) }
+    own.settle()
+    let sheets: Vec<Sheet> = []
+    if theirs.rules.len() > 0 { sheets.push(move theirs) }
+    if own.rules.len() > 0 { sheets.push(move own) }
+    let g = Drawing { book: Book { doc: move doc, sheets: move sheets, fit: "" }, w: 0.0, h: 0.0, dpi: density, given: (.None, .None), boxed: false }
+    let p = Painter.new(density, inside, fuel_for(0))
+    let s = g.book.style(0, Style.first(), mut p)
+    let f = Frame { w: 0.0, h: 0.0, dpi: density, em: s.font_size }
+    let view: Option<Rect> = if g.book.doc.attr(0, "viewBox") is .Some(v) { view_box(v) } else { .None }
+    let w = fixed(place(g.book.doc, 0, s, p.lists, "width"), f)
+    let h = fixed(place(g.book.doc, 0, s, p.lists, "height"), f)
+    g.given = (w, h)
+    g.boxed = view.is_some()
+    if w is .Some(a) && h is .Some(b) {
+        g.w = a
+        g.h = b
+    } else if view is .Some(v) && !v.empty() {
+        g.w = w ?? (if h is .Some(b) { b * v.w / v.h } else { v.w })
+        g.h = h ?? (if w is .Some(a) { a * v.h / v.w } else { v.h })
+    } else {
+        // Nothing says how large it is, so it is as large as what it shows.
+        let box = g.book.bounds_in(0, s, SAME, Frame { w: 0.0, h: 0.0, ..f }, true, mut p, mut fonts)
+        if box.any && box.x1 - box.x0 < 1.0e7 && box.y1 - box.y0 < 1.0e7 {
+            g.w = box.x1 - box.x0
+            g.h = box.y1 - box.y0
+        }
+    }
+    g
+}
+
+priv fn fixed(l: Option<Length>, f: Frame) -> Option<f64> {
+    let .Some(v) = l else { return .None }
+    if v.unit == .Pct { return .None }
+    .Some(f.px(v, .X))
+}
+
+/// Pixels to a side when drawn at `scale` of its natural size.
+pub fn Drawing.size(g: Drawing, scale: f64) -> (u64, u64) {
+    let k = scale * g.dpi / 72.0
+    (rounded(g.w * k), rounded(g.h * k))
+}
+
+priv fn rounded(v: f64) -> u64 { if v > 0.0 && v < 1.0e9 { (v + 0.5).floor().to_u64() } else { 0 } }
+
+/// Draw it, `w` by `h` pixels, at `scale` of its natural size.
+pub fn Drawing.draw(g: Drawing, scale: f64, w: u64, h: u64, mut fonts: Fonts) -> Canvas needs { Outside } fails { Bad } {
+    let k = scale * g.dpi / 72.0
+    let p = Painter.new(g.dpi, 0, 0)
+    p.for_size(w * h)
+    let c = g.paint(k, k, w, h, mut p, mut fonts)
+    if p.fuel == 0 { fail Bad { msg: "SVG is too complex to render" } }
+    c
+}
+
+priv fn Drawing.paint(g: Drawing, kx: f64, ky: f64, w: u64, h: u64, mut p: Painter, mut fonts: Fonts) -> Canvas needs { Outside } {
+    let c = Canvas.new(Zone { x0: 0, y0: 0, x1: w.to_i64(), y1: h.to_i64() })
+    let s = g.book.style(0, Style.first(), mut p)
+    if s.shown { g.book.draw_as(0, s, stretch(kx, ky), Frame { w: g.w, h: g.h, dpi: g.dpi, em: 12.0 }, .Some((.Some(g.w), .Some(g.h))), mut c, mut p, mut fonts) }
+    c
+}
+
+priv fn opened_inside(d: [u8], inside: u64, mut fonts: Fonts) -> Option<Drawing> needs { Outside } {
+    try { Option<Drawing>.Some(open_svg(d, "", 72.0, inside + 1, mut fonts)?) } catch { Bad { .. } => .None }
+}
+
+/// The size of an SVG inside another. What it does not say about it is all of the place around it.
+pub fn inside_size(d: [u8], f: Frame, inside: u64, mut fonts: Fonts) -> (f64, f64) needs { Outside } {
+    if inside > 4 { return (0.0, 0.0) }
+    let .Some(g) = opened_inside(d, inside, mut fonts) else { return (0.0, 0.0) }
+    (g.given.0 ?? f.w, g.given.1 ?? f.h)
+}
+
+/// An SVG inside another, in a place of `w` by `h` units that are `sx` by `sy` pixels each. With a view box
+/// it fits that into its place, else it is stretched to it if it says how large it is.
+pub fn draw_inside(d: [u8], w: f64, h: f64, sx: f64, sy: f64, fit: str, mut p: Painter, mut fonts: Fonts) -> Option<Canvas> needs { Outside } {
+    let .Some(g) = opened_inside(d, p.inside, mut fonts) else { return .None }
+    let (iw, ih) = ((w * sx).ceil(), (h * sy).ceil())
+    if !(iw >= 1.0 && ih >= 1.0 && iw * ih < 1.0e8) { return .None }
+    p.spend((iw * ih).to_u64())
+    let stretched = !g.boxed && g.given.0.is_some() && g.given.1.is_some() && g.w > 0.0 && g.h > 0.0
+    if !stretched {
+        g.w = w
+        g.h = h
+    }
+    g.book.fit = fit.clone()
+    let z = Zone { x0: 0, y0: 0, x1: iw.to_i64(), y1: ih.to_i64() }
+    if !p.hold(z, 1) { return .None }
+    let q = p.inner()
+    let c = g.paint(iw / g.w, ih / g.h, iw.to_u64(), ih.to_u64(), mut q, mut fonts)
+    p.fuel = q.fuel
+    p.drop(z, 1)
+    .Some(move c)
+}
+
+/// A finished canvas as straight RGBA bytes.
+pub fn Canvas.bytes(c: Canvas) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out: Vec<u8> = Vec.filled(c.px.len() * 4, 0)
+    let src = c.px.view_of()
+    if src.len() == 0 { return out }
+    let step = turboimg.par.chunk_bytes(4096, src.len() / 1024 + 1, 4, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        for k in 0..band.len() / 4 {
+            let p = src[i * step / 4 + k]
+            let a = p >> 24
+            let v = if a == 255 { p } else if a == 0 { 0 } else { std.num.min((p & 255) * 255 / a, 255) | (std.num.min(((p >> 8) & 255) * 255 / a, 255) << 8) | (std.num.min(((p >> 16) & 255) * 255 / a, 255) << 16) | (a << 24) }
+            band[k * 4] = (v & 255).to_u8()
+            band[k * 4 + 1] = ((v >> 8) & 255).to_u8()
+            band[k * 4 + 2] = ((v >> 16) & 255).to_u8()
+            band[k * 4 + 3] = (v >> 24).to_u8()
+        }
+    }
+    out
+}

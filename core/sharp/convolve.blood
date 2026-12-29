@@ -1,0 +1,159 @@
+/// Convolution with a mask of any shape.
+namespace turboimg.sharp
+
+/// Convolve and keep the fractions, as sharp's own `convolve` does. `bytes` says that nobody will read them.
+pub fn convolve_loose(im: Img, m: Mask, bytes: bool) -> Img needs { std.tasks.Tasks } {
+    if im.is8() && fits_floats(m) { return convolve_bytes(im, m, false, bytes) }
+    convolve(cast(im.clone(), .F32), m)
+}
+
+/// Convolve with a mask of any shape, in full. Whole-number pictures stay whole; give it floats to
+/// keep the fractions, as sharp's own `convolve` does.
+pub fn convolve(move im: Img, m: Mask) -> Img needs { std.tasks.Tasks } {
+    if im.is8() && fits_floats(m) { return convolve_bytes(im, m, true, true) }
+    let w = im.w
+    let h = im.h
+    let bands = im.bands
+    let row = w * bands
+    let left = m.w / 2
+    let up = (m.h / 2).to_i64()
+    let wide = (w + m.w - 1) * bands
+    let mh = m.h.to_i64()
+    let mw = m.w
+    let right = m.w - 1 - left
+    let fmt = im.fmt
+    let space = im.space
+    let f = floats(move im)
+    let src = f.view_of()
+    let out: Vec<f32> = Vec.filled(row * h, 0.0)
+    // Whole numbers are added up first and divided once, rounding halves up; dividing the weights would
+    // lose some of those halves.
+    let whole = fmt.is_int()
+    let half = (m.scale / 2.0).floor()
+    let step = turboimg.par.chunk_bytes(row, h, m.v.len() * 4 + 8, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        let lo = (i * step / row).to_i64() - up
+        let rows = band.len() / row
+        let pad = padded_rows(src, w, h, bands, lo, lo + rows.to_i64() + mh - 1, left, right, 0.0f32)
+        let acc: Vec<f64> = Vec.filled(row, 0.0)
+        for y in 0..rows {
+            for x in 0..row { acc[x] = 0.0 }
+            for j in 0..m.v.len() {
+                if m.v[j] == 0.0 { continue }
+                let from = (y + j / mw) * wide + j % mw * bands
+                gather(pad[from..from + row], if whole { m.v[j] } else { m.v[j] / m.scale }, mut acc[..])
+            }
+            for x in 0..row {
+                band[y * row + x] = if whole { (((acc[x] + half) / m.scale).floor() + m.offset).to_f32() } else { (acc[x] + m.offset).to_f32() }
+            }
+        }
+    }
+    from_floats(w, h, bands, fmt, space, move out)
+}
+
+@inline
+priv fn gather(s: [f32], w: f64, mut acc: [f64]) {
+    let n = std.num.min(s.len(), acc.len())
+    for i in 0..n { acc[i] = acc[i] + s[i].to_f64() * w }
+}
+
+/// Whether every sum of bytes under this mask is a whole number that 32-bit floats hold exactly. A register
+/// takes twice as many of those as of the doubles that other masks need.
+priv fn fits_floats(m: Mask) -> bool {
+    let reach = 0.0
+    for v in m.v {
+        reach += v.abs()
+        if v != v.floor() { return false }
+    }
+    reach * 255.0 < 16_777_216.0
+}
+
+/// The same for bytes, a row at a time, so that only as many rows as the mask is high are ever held as floats.
+/// `whole` rounds each result, and `bytes` makes bytes of them.
+priv fn convolve_bytes(im: Img, m: Mask, whole: bool, bytes: bool) -> Img needs { std.tasks.Tasks } {
+    let (w, h, bands) = (im.w, im.h, im.bands)
+    let src = im.b.view_of()
+    let row = w * bands
+    let step = turboimg.par.chunk_bytes(row, h, m.v.len() + 4, std.tasks.Tasks.width())
+    if bytes {
+        let out: Vec<u8> = Vec.filled(row * h, 0)
+        std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+            let line: Vec<f32> = Vec.filled(row, 0.0)
+            let held = Held.new(m, w, bands)
+            for y in 0..band.len() / row {
+                held.sum(src, h, m, i * step / row + y, mut line[..])
+                finish_sums(whole, m, mut line[..])
+                narrow_row(line.view_of(), mut band[y * row..(y + 1) * row])
+            }
+        }
+        return Img.of_u8(w, h, bands, im.space, move out)
+    }
+    let out: Vec<f32> = Vec.filled(row * h, 0.0)
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        let held = Held.new(m, w, bands)
+        for y in 0..band.len() / row {
+            held.sum(src, h, m, i * step / row + y, mut band[y * row..(y + 1) * row])
+            finish_sums(whole, m, mut band[y * row..(y + 1) * row])
+        }
+    }
+    Img.of_f32(w, h, bands, .F32, im.space, move out)
+}
+
+/// The last few rows under a mask as floats, edges repeated: row `r`, which may lie outside the picture, is in
+/// place `r % rows`.
+priv struct Held { rows: Vec<f32>, which: Vec<i64>, w: u64, bands: u64, wide: u64 }
+
+priv fn Held.new(m: Mask, w: u64, bands: u64) -> Held {
+    let wide = (w + m.w - 1) * bands
+    Held { rows: Vec.filled(wide * m.h, 0.0), which: Vec.filled(m.h, -1_000_000_000), w, bands, wide }
+}
+
+priv fn place_of(r: i64, n: u64) -> u64 { ((r % n.to_i64() + n.to_i64()) % n.to_i64()).to_u64() }
+
+/// The sums of output row `y`.
+priv fn Held.sum(mut b: Held, src: [u8], h: u64, m: Mask, y: u64, mut out: [f32]) {
+    let (bands, wide) = (b.bands, b.wide)
+    let row = b.w * bands
+    let left = m.w / 2 * bands
+    let top = y.to_i64() - (m.h / 2).to_i64()
+    for r in top..top + m.h.to_i64() {
+        let slot = place_of(r, m.h)
+        if b.which[slot] == r { continue }
+        b.which[slot] = r
+        let s = std.num.clamp(r, 0, h.to_i64() - 1).to_u64() * row
+        let at = slot * wide
+        widen_row(src[s..s + row], mut b.rows[at + left..at + left + row])
+        for x in 0..left { b.rows[at + x] = src[s + x % bands].to_f32() }
+        for x in left + row..wide { b.rows[at + x] = src[s + row - bands + (x - left) % bands].to_f32() }
+    }
+    let first = true
+    for j in 0..m.v.len() {
+        if m.v[j] == 0.0 { continue }
+        let slot = place_of(top + (j / m.w).to_i64(), m.h)
+        let from = slot * wide + j % m.w * bands
+        add_weighed(b.rows[from..from + row], m.v[j].to_f32(), first, mut out)
+        first = false
+    }
+    if first { std.slice.fill(mut out, 0.0f32) }
+}
+
+@inline
+priv fn add_weighed(s: [f32], w: f32, first: bool, mut sum: [f32]) {
+    let n = std.num.min(s.len(), sum.len())
+    if first {
+        for i in 0..n { sum[i] = s[i] * w }
+    } else {
+        for i in 0..n { sum[i] = sum[i] + s[i] * w }
+    }
+}
+
+/// Sums into samples.
+priv fn finish_sums(whole: bool, m: Mask, mut sums: [f32]) {
+    let (scale, offset) = (m.scale, m.offset)
+    let half = (scale / 2.0).floor()
+    if whole {
+        for v in mut sums { v = (((v.to_f64() + half) / scale).floor() + offset).to_f32() }
+    } else {
+        for v in mut sums { v = (v.to_f64() / scale + offset).to_f32() }
+    }
+}
