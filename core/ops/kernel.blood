@@ -162,8 +162,8 @@ pub fn convolve(src: [u8], stride: u64, h: u64, px: u64, p: Kernel, mut dst: [u8
     let threads = std.tasks.Tasks.width()
     let picos = if kept is .Some(_) { p.size * 40 } else if whole is .Some(_) { p.size * p.size * 20 } else { p.size * p.size * 40 }
     let rows = filter_rows(stride, h, picos, threads)
-    // Bands that keep sums compute those of `size - 1` extra rows, so thin ones waste work.
-    let rows = if rows < h && (kept is .Some(_) || whole is .None) { std.num.min(h, std.num.max(rows, (h + threads - 1) / threads)) } else { rows }
+    // Bands that keep sums compute those of `size - 1` extra rows. This keeps that to an eighth of the work.
+    let rows = if rows < h && (kept is .Some(_) || whole is .None) { std.num.min(h, std.num.max(rows, (p.size - 1) * 8)) } else { rows }
     std.tasks.par_for_chunks_mut(mut dst[0..stride * h], rows * stride) { i, mut band =>
         let y0 = i * rows
         let y1 = y0 + band.len() / stride
