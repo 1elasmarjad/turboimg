@@ -42,9 +42,10 @@ class ImagingCore(Core):
     __slots__ = () if connector is None else ("__weakref__",)
 
     def force(self) -> None:
-        """Does whatever work has been put off."""
+        """Does whatever work has been put off: a plan, or the clearing of new memory."""
         if self.plan is not None:
             planner.run(self)
+        self.buf.ptr  # noqa: B018
 
     # -- memory ---------------------------------------------------------------
     @property
