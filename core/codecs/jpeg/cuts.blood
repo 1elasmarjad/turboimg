@@ -1,7 +1,11 @@
 /// Reading a baseline scan's shape and cutting it into parts for the crew in `flow.blood`.
 namespace turboimg.jpeg
 
-fn part_size(n: u64, width: u64) -> u64 { std.num.max(6144, std.num.min(65_536, div_up(n, width * 3))) }
+/// Bytes per part, out of `n`. A small picture is one part: it is done before another thread is awake.
+fn part_size(h: Header, n: u64, width: u64) -> u64 {
+    if n < 16_384 && h.blocks <= 4096 { return std.num.max(6144, n) }
+    std.num.max(6144, std.num.min(65_536, div_up(n, width * 3)))
+}
 
 /// MCUs in the image's single scan and the blocks of each.
 pub fn scan_layout(h: Header) -> (u64, Layout) {
@@ -25,7 +29,7 @@ pub fn scan_layout(h: Header) -> (u64, Layout) {
 pub fn scratch_words(h: Header, n: u64, width: u64) -> u64 {
     if h.arith { return 0 }
     let (mcus, lay) = scan_layout(h)
-    let part = part_size(n, width)
+    let part = part_size(h, n, width)
     let parts = div_up(n, part) + 1
     let r = region_for(part + part / 4 + EXTRA, lay.n.to_u64(), mcus)
     if h.restart == 0 { return parts * r.len + flow_words(h) }
@@ -36,7 +40,7 @@ pub fn scratch_words(h: Header, n: u64, width: u64) -> u64 {
 }
 
 /// Cuts between restart markers. False if the markers aren't where they should be.
-fn cut_at_restarts(src: [u8], from: u64, end: u64, n: u64, width: u64, mut c: Cuts) -> bool {
+fn cut_at_restarts(h: Header, src: [u8], from: u64, end: u64, n: u64, width: u64, mut c: Cuts) -> bool {
     let segs = c.marks.len() + 1
     if segs != div_up(c.mcus, c.every) { return false }
     let longest: u64 = 0
@@ -46,7 +50,7 @@ fn cut_at_restarts(src: [u8], from: u64, end: u64, n: u64, width: u64, mut c: Cu
         if s + 1 < segs && src[from + b + 1].to_u64() != 0xd0 + (s & 7) { return false }
         longest = std.num.max(longest, b - a)
     }
-    let part = std.num.max(part_size(n, width), longest)
+    let part = std.num.max(part_size(h, n, width), longest)
     // Whole segments go to the part where they start.
     c.firsts.push(0)
     c.at.push(from)
@@ -79,10 +83,10 @@ pub fn cut_scan(src: [u8], mut h: Header, mut words: [u32], mut t: FastTables, m
     c.every = h.restart.to_u64()
     let width = std.tasks.Tasks.width()
     if c.every != 0 {
-        if !cut_at_restarts(src, from, end, n, width, mut c) { return false }
+        if !cut_at_restarts(h, src, from, end, n, width, mut c) { return false }
     } else {
         if c.marks.len() != 0 { return false }
-        let part = part_size(n, width)
+        let part = part_size(h, n, width)
         // A small rest goes to the part before it.
         let parts = std.num.max(1, div_up((end - from).saturating_sub(part / 4), part))
         // The scan's own start stays put, whatever byte its header ends with.
