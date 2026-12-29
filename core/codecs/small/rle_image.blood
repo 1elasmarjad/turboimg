@@ -44,9 +44,11 @@ priv fn show_band(packed: [u8], c: Canvas, mut band: [u8]) {
     }
 }
 
-/// Finds the packet that holds the first byte of every band, and how far into it that byte is.
+/// Finds the packet that holds the first byte of every band, and how far into it that byte is. The two go
+/// in `marks`, the packet's offset plus one above the low 12 bits, as soon as they are known.
 @overflow(wrap)
-priv fn tga_marks(src: [u8], c: Canvas, depth: u64, rows: u64, bands: u64, mut marks: [u64]) -> bool {
+priv fn tga_marks(src: [u8], c: Canvas, depth: u64, rows: u64, marks: [std.sync.Atomic<u64>]) -> bool {
+    let bands = marks.len()
     let total = c.row * c.h
     let pos: u64 = 0
     let at: u64 = 0
@@ -57,43 +59,48 @@ priv fn tga_marks(src: [u8], c: Canvas, depth: u64, rows: u64, bands: u64, mut m
         if at >= src.len() { return false }
         let head = src[at].to_u64()
         let n = depth * ((head & 0x7f) + 1)
+        // Before anyone is told about a packet: it is all there, and a run stays in its row.
+        let after = at + 1 + if head >= 0x80 { depth } else { n }
+        if after > src.len() || head >= 0x80 && pos + n > row_end { return false }
         while pos + n > next {
             let b = if c.flip { bands - 1 - k } else { k }
-            marks[b * 2] = at
-            marks[b * 2 + 1] = next - pos
+            marks[b].store((at + 1) << 12 | (next - pos), .Release)
             k += 1
             next = if k < bands { band_first(c, rows, if c.flip { bands - 1 - k } else { k }) * c.row } else { std.u64.MAX }
         }
-        if head >= 0x80 {
-            if pos + n > row_end { return false }
-            at += 1 + depth
-        } else {
-            at += 1 + n
-        }
+        at = after
         pos += n
         while pos >= row_end { row_end += c.row }
     }
-    at <= src.len()
+    true
 }
 
 /// Targa pixels of `depth` bytes.
 @overflow(wrap)
 pub fn tga_image(src: [u8], c: Canvas, depth: u64, mut im: [u8]) -> bool needs { std.tasks.Tasks } {
     let rows = band_rows(c, 2, std.tasks.Tasks.width())
-    if rows == 0 { return false }
+    if rows == 0 || src.len() >= 1 << 27 { return false } // a mark must stay below VP8_FAILED
     let bands = (c.h + rows - 1) / rows
-    let marks: Vec<u64> = Vec.filled(bands * 2, 0)
-    if !tga_marks(src, c, depth, rows, bands, mut marks.view_of_mut()) { return false }
-    let spots = marks.view_of()
+    let marks: Vec<std.sync.Atomic<u64>> = Vec.zeroed_atomic_u64(bands)
+    let odd = std.sync.Atomic.new(0u32)
     std.tasks.par_for_chunks_mut(mut im[0..c.line * c.h], rows * c.line) { b, mut band =>
         let want = band.len() / c.line * c.row
+        // The first job finds the packets while the other threads are still waking up.
+        if b == 0 && !tga_marks(src, c, depth, rows, marks) {
+            odd.store(1, .Relaxed)
+            for k in 0..bands { marks[k].store(turboimg.webp.VP8_FAILED, .Release) }
+        }
         let packed: Vec<u8> = Vec.filled(want + SLACK, 0)
-        let at = spots[b * 2]
-        let skip = spots[b * 2 + 1]
+        if !turboimg.webp.vp8_wait(marks[b], 1) { return }
+        let mark = marks[b].load(.Acquire)
+        let at = (mark >> 12) - 1
+        let skip = mark & 4095
         let pos: u64 = 0
-        while pos < want {
+        // A packet that fails later may be in this band.
+        while pos < want && at < src.len() {
             let head = src[at].to_u64()
             let n = depth * ((head & 0x7f) + 1) - skip
+            if at + 1 + depth > src.len() || head < 0x80 && at + 1 + skip + n > src.len() { return }
             let take = std.num.min(n, want - pos)
             if head >= 0x80 {
                 put_pixels(mut packed.view_of_mut(), pos, take, src, at + 1, depth)
@@ -107,7 +114,7 @@ pub fn tga_image(src: [u8], c: Canvas, depth: u64, mut im: [u8]) -> bool needs {
         }
         show_band(packed.view_of(), c, mut band)
     }
-    true
+    odd.load(.Relaxed) == 0
 }
 
 /// What the granules of a file come to. PCX and XBM have no packet heads to hop along, but any place in
