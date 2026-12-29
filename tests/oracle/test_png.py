@@ -350,6 +350,24 @@ def test_strategies_and_dictionary(strategy, dictionary):
             assert packed(RealImage.open(b)) == packed(real)
 
 
+@pytest.mark.parametrize("seed", range(12))
+def test_flat_areas_share_blocks(seed):
+    """Flat stretches leave a part of the stream with few symbols; such parts are written together."""
+    rng = np.random.default_rng(seed)
+    w, h = int(rng.integers(300, 1500)), int(rng.integers(300, 900))
+    px = np.zeros((h, w, 4), np.uint8)
+    for _ in range(int(rng.integers(0, 12))):
+        x, y = int(rng.integers(w)), int(rng.integers(h))
+        px[y:y + int(rng.integers(1, h)), x:x + int(rng.integers(1, w))] = rng.integers(0, 256, 4)
+    if seed % 3:
+        top = int(rng.integers(h))
+        px[top:top + h // 4] = rng.integers(0, 256 if seed % 2 else 3, px[top:top + h // 4].shape)
+    for level in (1, 4, 6, 9):
+        out = io.BytesIO()
+        OurImage.fromarray(px).save(out, "PNG", compress_level=level)
+        assert np.array_equal(np.asarray(RealImage.open(out)), px), level
+
+
 def chunks(data):
     at = 8
     while at < len(data):

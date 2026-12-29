@@ -215,13 +215,8 @@ priv fn parse(src: [u8], from: u64, to: u64, level: i32, stride: u64, mut steps:
     }
 }
 
-/// Compresses `src[from..to]`, which may refer back into `src[..from]`. Returns the bytes written.
-pub fn deflate_part(src: [u8], from: u64, to: u64, level: i32, strategy: i32, stride: u64, last: bool, mut out: [u8]) -> u64 {
-    let w = BitWriter { pos: 0, acc: 0, used: 0 }
-    if level == 0 || from == to {
-        put_stored(src[from..to], last, mut out, mut w)
-        return w.pos
-    }
+/// The steps that spell `src[from..to]`, which may refer back into `src[..from]`.
+priv fn steps_for(src: [u8], from: u64, to: u64, level: i32, strategy: i32, stride: u64) -> Vec<u64> {
     let steps: Vec<u64> = Vec.with_capacity(std.num.max(64, (to - from) / 16))
     if strategy == STRATEGY_HUFFMAN {
         steps.push(step_of(to - from, 0, 1))
@@ -230,16 +225,39 @@ pub fn deflate_part(src: [u8], from: u64, to: u64, level: i32, strategy: i32, st
     } else {
         parse(src, from, to, level, stride, mut steps)
     }
-    put_parse(src, from, steps, last, strategy == STRATEGY_FIXED, mut out, mut w)
+    steps
+}
+
+/// Writes the steps of a part, or of several that follow one another, up to a byte boundary.
+priv fn put_part(src: [u8], from: u64, steps: [u64], fixed_only: bool, last: bool, mut out: [u8]) -> u64 {
+    let w = BitWriter { pos: 0, acc: 0, used: 0 }
+    put_parse(src, from, steps, last, fixed_only, mut out, mut w)
     if last { w.align(mut out) } else { w.sync(mut out) }
     w.pos
 }
 
+/// Parts of fewer symbols than this share their blocks with the parts around them: the codes that head
+/// a block would be a good share of what a drawing or a flat picture takes.
+priv const THIN: u64 = 12_288
+
+/// How many symbols the steps make, or `THIN` if they are at least that many.
+@overflow(wrap)
+priv fn symbols_of(steps: [u64]) -> u64 {
+    if steps.len() >= THIN { return THIN }
+    let n = steps.len()
+    for s in steps { n += step_literals(s) }
+    std.num.min(n, THIN)
+}
+
 /// One part's result.
 pub struct Part {
+    /// Empty if the bytes are with an earlier part.
     pub bytes: Vec<u8>
     pub adler: u32
     pub crc: u32
+    /// For a thin part, what is still to be written.
+    priv steps: Vec<u64>
+    priv symbols: u64
 }
 
 /// How many bytes to give each part. Where the parts begin shows in the output, so this may depend on the
@@ -257,21 +275,73 @@ pub fn deflate_parts(src: [u8], dict: u64, level: i32, strategy: i32, stride: u6
     let size = part_size(n, level)
     let count = std.num.max(1, (n + size / 2) / size)
     let parts: Vec<Part> = Vec.with_capacity(count)
-    for _ in 0..count { parts.push(Part { bytes: [], adler: 1, crc: 0 }) }
-    let slots = parts.view_of_mut()
-    std.tasks.par_for_chunks_mut(mut slots, 1) { i, mut slot =>
+    for _ in 0..count { parts.push(Part { bytes: [], adler: 1, crc: 0, steps: [], symbols: THIN }) }
+    let fixed_only = strategy == STRATEGY_FIXED
+    std.tasks.par_for_chunks_mut(mut parts[..], 1) { i, mut slot =>
         let from = dict + i * size
-        let to = if i + 1 == count { src.len() } else { from + size }
+        let last = i + 1 == count
+        let to = if last { src.len() } else { from + size }
+        slot[0].adler = std.compress.deflate.adler32(src[from..to])
+        let steps: Vec<u64> = []
+        if level != 0 && from != to {
+            steps = steps_for(src, from, to, level, strategy, stride)
+            slot[0].symbols = if count > 1 { symbols_of(steps) } else { THIN }
+            if slot[0].symbols < THIN {
+                slot[0].steps = move steps
+                return
+            }
+        }
         let bytes: Vec<u8> = Vec.with_capacity_u8(bound(to - from))
         let _ = bytes.write_zeroed_u8(bound(to - from)) { mut out =>
-            deflate_part(src, from, to, level, strategy, stride, i + 1 == count, mut out)
+            if steps.len() > 0 { return put_part(src, from, steps, fixed_only, last, mut out) }
+            let w = BitWriter { pos: 0, acc: 0, used: 0 }
+            put_stored(src[from..to], last, mut out, mut w)
+            w.pos
         }
-        slot[0].adler = std.compress.deflate.adler32(src[from..to])
         slot[0].crc = std.hash.crc32(bytes)
         slot[0].bytes = move bytes
     }
+    join_thin(src, dict, size, fixed_only, mut parts)
     parts
 }
+
+/// Writes the thin parts, as many as belong together at a time.
+priv fn join_thin(src: [u8], dict: u64, size: u64, fixed_only: bool, mut parts: Vec<Part>) needs { std.tasks.Tasks } {
+    let count = parts.len()
+    let runs: Vec<Run> = []
+    let i: u64 = 0
+    while i < count {
+        let first = i
+        let symbols: u64 = 0
+        while i < count && parts[i].symbols < THIN && symbols < THIN {
+            symbols += parts[i].symbols
+            i += 1
+        }
+        if i == first { i += 1 } else { runs.push(Run { first, end: i, symbols, bytes: [], crc: 0 }) }
+    }
+    if runs.len() == 0 { return }
+    let all = parts.view_of()
+    std.tasks.par_for_chunks_mut(mut runs[..], 1) { _, mut slot =>
+        let r = slot[0]
+        let steps: Vec<u64> = []
+        for p in all[r.first..r.end] { for s in p.steps { steps.push(s) } }
+        let raw = std.num.min(r.end * size, src.len() - dict) - r.first * size
+        // 48 bits spell the longest symbol there is, and 400 bytes any block's codes.
+        let most = std.num.min(bound(raw), r.symbols * 6 + (r.symbols / ATOM + 2) * 400 + 64)
+        let bytes: Vec<u8> = Vec.with_capacity_u8(most)
+        let _ = bytes.write_zeroed_u8(most) { mut out => put_part(src, dict + r.first * size, steps, fixed_only, r.end == count, mut out) }
+        slot[0].crc = std.hash.crc32(bytes)
+        slot[0].bytes = move bytes
+    }
+    for k in 0..runs.len() {
+        let to = runs[k].first
+        parts[to].crc = runs[k].crc
+        parts[to].bytes = std.mem.replace(mut runs[k].bytes, [])
+    }
+}
+
+/// Thin parts `first..end` and what they were written as.
+priv struct Run { first: u64, end: u64, symbols: u64, bytes: Vec<u8>, crc: u32 }
 
 /// Writes a zlib stream (RFC 1950). With `prefix`, it becomes a PNG chunk: length, prefix, the
 /// stream, CRC-32 of prefix and stream. Returns the bytes written, or 0 when `out` is too small.
