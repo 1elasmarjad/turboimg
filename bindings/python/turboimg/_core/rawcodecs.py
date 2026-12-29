@@ -198,9 +198,11 @@ class BcnDecoder(_DirectDecoder):
     def decode(self, data):
         im = self.im
         ptr, n, keep = address(data)
+        blocks = (self.xsize + 3) // 4 * ((self.ysize + 3) // 4)
+        whole = (self.xsize, self.ysize) == im.size and n >= blocks * (8 if self.n in (1, 4) else 16) and not self.st[4]
         check(lib.ti_bcn_decode(
             ptr, n, self.n, self.signed, self.xoff, self.yoff, self.xsize, self.ysize, self.st, 8,
-            im.wptr(), im.nbytes, im.linesize))
+            im.overwrite() if whole and not self.st[0] else im.wptr(), im.nbytes, im.linesize))
         return self._status()
 
 

@@ -6,8 +6,9 @@ import ctypes
 import mmap
 import os
 
+from .buffers import Buffer
 from .codec import BROKEN, MEMORY, Decoder
-from .native import MALFORMED, UNSUPPORTED, check, lib
+from .native import MALFORMED, OK, UNSUPPORTED, check, lib
 from .pointers import Pinned
 from .raw import find_unpacker
 from .tiffdir import JPEG, NONE, OJPEG, Broken, Directory, NoDirectory
@@ -112,9 +113,20 @@ class LibTiffDecoder(Decoder):
             d.bits, d.spp if d.planar == 1 else 1, predictor, d.swap, reverse, row, d.float, d.fax_options,
             im.pixelsize, *ops, bool(premultiplied), hs, vs, 0)
         pin = Pinned(data)
-        status = lib.ti_tiff_decode(
-            pin.ptr, pin.nbytes, spots, len(spots), plan, 26, levels, 9, im.wptr(), im.linesize * im.ysize, im.linesize)
-        del pin, keep
+
+        def run(to):
+            return lib.ti_tiff_decode(
+                pin.ptr, pin.nbytes, spots, len(spots), plan, 26, levels, 9, to, im.linesize * im.ysize, im.linesize)
+
+        status = 0
+        if planes == 1 and self.op < _BAND:  # every byte gets written, so nothing needs clearing first
+            out = Buffer(im.nbytes)
+            status = run(out.ptr)
+            if status == OK:
+                im.take(out)
+        if status != OK:
+            status = run(im.wptr())
+        del keep
         if status in (MALFORMED, UNSUPPORTED):
             raise Broken
         check(status)

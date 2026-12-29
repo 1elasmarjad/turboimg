@@ -26,19 +26,26 @@ priv fn mix(a: u32, b: u32, i: u32, j: u32) -> u32 {
     r | g << 8 | u << 16
 }
 
-/// The colour half of BC1, BC2 and BC3. With `alpha` the block always has four colours.
+/// The four colours of a block of BC1, BC2 or BC3. With `alpha` the block always has that many.
 @inline
 @overflow(wrap)
-pub fn colour_block(v: u64, alpha: bool) -> [u32; 16] {
+priv fn colours(v: u64, alpha: bool) -> [u32; 4] {
     let c0 = (v & 0xffff).to_u32()
     let c1 = (v >> 16 & 0xffff).to_u32()
     let a = wide(c0)
     let b = wide(c1)
-    let p = if c0 > c1 || alpha {
+    if c0 > c1 || alpha {
         [a | OPAQUE, b | OPAQUE, mix(a, b, 2, 1) | OPAQUE, mix(a, b, 1, 2) | OPAQUE]
     } else {
         [a | OPAQUE, b | OPAQUE, mix(a, b, 1, 1) | OPAQUE, 0]
     }
+}
+
+/// The colour half of BC1, BC2 and BC3.
+@inline
+@overflow(wrap)
+pub fn colour_block(v: u64, alpha: bool) -> [u32; 16] {
+    let p = colours(v, alpha)
     let out = [0u32; 16]
     let bits = v >> 32
     for i in 0..16 {
@@ -48,10 +55,10 @@ pub fn colour_block(v: u64, alpha: bool) -> [u32; 16] {
     out
 }
 
-/// The 8-byte block BC3 uses for alpha, and BC4 and BC5 for each channel, as 16 values.
+/// The eight values of a ramp.
 @inline
 @overflow(wrap)
-pub fn ramp_block(v: u64, signed: bool) -> [u8; 16] {
+priv fn ramp(v: u64, signed: bool) -> [u8; 8] {
     let flip: u32 = if signed { 128 } else { 0 }
     let a0 = (v & 255).to_u32() ^ flip
     let a1 = (v >> 8 & 255).to_u32() ^ flip
@@ -64,6 +71,14 @@ pub fn ramp_block(v: u64, signed: bool) -> [u8; 16] {
         for i in 1u32..5 { p[i + 1] = (((5 - i) * a0 + i * a1) / 5).to_u8() }
         p[7] = 255
     }
+    p
+}
+
+/// The 8-byte block BC3 uses for alpha, and BC4 and BC5 for each channel, as 16 values.
+@inline
+@overflow(wrap)
+pub fn ramp_block(v: u64, signed: bool) -> [u8; 16] {
+    let p = ramp(v, signed)
     let out = [0u8; 16]
     let bits = v >> 16
     for i in 0..16 {
@@ -71,4 +86,66 @@ pub fn ramp_block(v: u64, signed: bool) -> [u8; 16] {
         bits = bits >> 3
     }
     out
+}
+
+/// Two neighbouring blocks of BC1, BC2 or BC3 (`n`), straight into four rows at `at`. Each half of a vector
+/// holds the colours of one block, which a byte shuffle then looks up four at a time.
+@inline
+@overflow(wrap)
+pub fn two_blocks(src: [u8], from: u64, n: u32, mut band: [u8], at: u64, stride: u64) {
+    let size: u64 = if n == 1 { 8 } else { 16 }
+    let c0 = std.bytes.load_u64_le(src, from + size - 8)
+    let c1 = std.bytes.load_u64_le(src, from + size * 2 - 8)
+    let p = colours(c0, n != 1)
+    let q = colours(c1, n != 1)
+    let table = block_bytes32(std.simd.u32x8.from_array([p[0], p[1], p[2], p[3], q[0], q[1], q[2], q[3]]))
+    let i0 = (c0 >> 32).to_u32()
+    let i1 = (c1 >> 32).to_u32()
+    let picks = std.simd.u32x8.from_array([i0, i0 >> 2, i0 >> 4, i0 >> 6, i1, i1 >> 2, i1 >> 4, i1 >> 6])
+    let three = std.simd.u32x8.splat(3)
+    let bytes = std.simd.u32x8.splat(0x0302_0100)
+    if n == 1 {
+        for y in 0u32..4 {
+            let k = (picks >> std.simd.u32x8.splat(y * 8) & three) * std.simd.u32x8.splat(0x0404_0404) + bytes
+            std.simd.u8x32.store(std.simd.u8x32.swizzle(table, block_bytes32(k)), mut band, at + y.to_u64() * stride)
+        }
+        return
+    }
+    let a0 = std.bytes.load_u64_le(src, from)
+    let a1 = std.bytes.load_u64_le(src, from + 16)
+    let solid = std.simd.u32x8.splat(0x00ff_ffff)
+    if n == 2 {
+        for y in 0u32..4 {
+            let k = (picks >> std.simd.u32x8.splat(y * 8) & three) * std.simd.u32x8.splat(0x0404_0404) + bytes
+            let c = turboimg.geo.u8_as_u32(std.simd.u8x32.swizzle(table, block_bytes32(k)))
+            let u = (a0 >> (y * 16).to_u64() & 0xffff).to_u32()
+            let v = (a1 >> (y * 16).to_u64() & 0xffff).to_u32()
+            let a = std.simd.u32x8.from_array([u, u >> 4, u >> 8, u >> 12, v, v >> 4, v >> 8, v >> 12]) & std.simd.u32x8.splat(15)
+            std.simd.u32x8.store(c & solid | a * std.simd.u32x8.splat(0x1100_0000), mut band, at + y.to_u64() * stride)
+        }
+        return
+    }
+    let r0 = ramp(a0, false)
+    let r1 = ramp(a1, false)
+    let ramps = std.simd.u8x32.from_array([
+        r0[0], r0[1], r0[2], r0[3], r0[4], r0[5], r0[6], r0[7], 0, 0, 0, 0, 0, 0, 0, 0,
+        r1[0], r1[1], r1[2], r1[3], r1[4], r1[5], r1[6], r1[7], 0, 0, 0, 0, 0, 0, 0, 0])
+    let shift = std.simd.u32x8.from_array([24, 21, 18, 15, 24, 21, 18, 15])
+    for y in 0u32..4 {
+        let k = (picks >> std.simd.u32x8.splat(y * 8) & three) * std.simd.u32x8.splat(0x0404_0404) + bytes
+        let c = turboimg.geo.u8_as_u32(std.simd.u8x32.swizzle(table, block_bytes32(k)))
+        let u = (a0 >> (16 + y * 12).to_u64() & 0xfff).to_u32()
+        let v = (a1 >> (16 + y * 12).to_u64() & 0xfff).to_u32()
+        // The pick lands in the top byte; the others say "zero".
+        let at_top = std.simd.u32x8.from_array([u, u, u, u, v, v, v, v]) << shift & std.simd.u32x8.splat(0x0700_0000)
+        let a = turboimg.geo.u8_as_u32(std.simd.u8x32.swizzle(ramps, block_bytes32(at_top | std.simd.u32x8.splat(0x0080_8080))))
+        std.simd.u32x8.store(c & solid | a, mut band, at + y.to_u64() * stride)
+    }
+}
+
+@inline(always)
+priv fn block_bytes32(v: simd<u32, 8>) -> simd<u8, 32> {
+    let t = [0u8; 32]
+    v.store(mut t, 0)
+    std.simd.u8x32.load(t, 0)
 }
