@@ -1,8 +1,8 @@
 /// Finding where scan data ends and where its restart markers are, and taking out the stuffed zero bytes.
 namespace turboimg.jpeg
 
-/// Bytes of source each marker-search task covers.
-pub const SEARCH: u64 = 131_072
+/// Bytes of source each marker-search task covers. One thread reads this much sooner than two wake up.
+pub const SEARCH: u64 = 2_097_152
 
 /// Looks for markers whose first byte is in `from..to`. Writes to `out`: the position of the first marker
 /// that isn't a restart (or 0), how many restart markers come before it, then their positions relative to
@@ -13,11 +13,13 @@ fn find_markers(src: [u8], from: u64, to: u64, base: u64, mut out: [u32]) -> boo
     out[0] = 0
     out[1] = 0
     let ff = std.simd.u8x32.splat(0xff)
+    let zero = std.simd.u8x32.splat(0)
     let p = from
     while p < to {
         let mask: u32 = 0
-        if p + 32 <= src.len() {
-            mask = (std.simd.u8x32.load_slice(src, p) == ff).bitmask()
+        if p + 33 <= src.len() {
+            // Stuffed zeros are everywhere and predict badly, so they drop out here and not below.
+            mask = ((std.simd.u8x32.load_slice(src, p) == ff) & (std.simd.u8x32.load_slice(src, p + 1) != zero)).bitmask()
         } else {
             for i in 0..32u32 { if p + i.to_u64() < src.len() && src[p + i.to_u64()] == 0xff { mask |= 1u32 << i } }
         }

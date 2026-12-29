@@ -4,6 +4,7 @@ namespace turboimg.jpeg_encode
 
 /// Division by a quantiser as multiplications, laid out for the kernel: for each row of the block, 16
 /// rounding terms, 16 reciprocals and 16 scales, each being the row's eight twice over.
+@repr(C)
 @derive(Copy)
 pub struct Divider {
     t: [u16; 384],

@@ -1,0 +1,89 @@
+/// A scan with fixed tables, from pixels to finished bytes in one go.
+///
+/// Threads turn strips of MCU rows into bits, each starting at bit 0 of its own region. Whoever finds the
+/// next strip of the file coded appends it, so nobody waits, and by the time the last strip is coded most of
+/// the file is already in place. Appending is one thread's work, but it takes a fiftieth of the time.
+///
+/// Threads write to buffers others are reading elsewhere, which a Blood closure can't express. Those writes
+/// go through `Inner`: this library's own entry points, each handed only the stretch it owns.
+namespace turboimg.jpeg_encode
+
+/// Entry points in `core/exports/jpeg_inner.blood`. Addresses come from `spot`.
+pub shareable extern service Inner {
+    fn spot(@ptr mut bits: [u64]) -> u64 = "ti_jpeg_inner_spot";
+    fn spot_bytes(@ptr mut bytes: [u8]) -> u64 = "ti_jpeg_inner_spot";
+    fn strip(src: [u8], f: Frame, r0: u64, r1: u64, every: u64, t: Codes, pieces: u64, mut b: Bench, out: u64, out_len: u64) -> i32 = "ti_jpeg_inner_strip";
+    fn append(bits: u64, bits_len: u64, padded: u32, end: u64, end_len: u64, out: u64, out_len: u64) -> i32 = "ti_jpeg_inner_append";
+}
+
+const NEXT: u64 = 0
+/// Held while appending, and the strip to append next.
+const BUSY: u64 = 16
+const CURRENT: u64 = 17
+const FAILED: u64 = 32
+/// How many strips have been coded.
+const CODED: u64 = 48
+
+struct Job {
+    src: [u8],
+    bits_at: u64,
+    len: u64,
+    bytes_at: u64,
+    bytes_len: u64,
+    end_at: u64,
+    strips: u64,
+    rows: u64,
+    every: u64,
+    pieces: u64,
+}
+
+/// Appends every coded strip whose turn it is. A thread that finds this taken may leave, since the holder
+/// looks again if anything was coded meanwhile.
+fn append_ready(j: Job, f: Frame, n: Vec<std.sync.Atomic<u64>>, coded: Vec<std.sync.Atomic<u64>>) needs { Inner } {
+    loop {
+        if n[BUSY].swap(1, .SeqCst) != 0 { return }
+        let seen = n[CODED].load(.SeqCst)
+        let i = n[CURRENT].load(.Relaxed)
+        while i < j.strips && coded[i].load(.Acquire) != 0 && n[FAILED].load(.Relaxed) == 0 {
+            // Ones fill up the last byte before a marker: at the end, or where a restart comes next.
+            let next = std.num.min((i + 1) * j.rows, f.mcu_h) * f.mcu_w
+            let padded = i + 1 == j.strips || (j.every > 0 && next % j.every == 0)
+            if Inner.append(j.bits_at + i * j.len * 8, j.len, if padded { 1 } else { 0 }, j.end_at, 4, j.bytes_at, j.bytes_len) != turboimg.OK { n[FAILED].store(1, .Release) }
+            i += 1
+        }
+        n[CURRENT].store(i, .Relaxed)
+        n[BUSY].store(0, .SeqCst)
+        if n[CODED].load(.SeqCst) == seen { return }
+    }
+}
+
+fn work(j: Job, f: Frame, t: Codes, n: Vec<std.sync.Atomic<u64>>, coded: Vec<std.sync.Atomic<u64>>) needs { Inner } {
+    let b = new_bench(f)
+    while n[FAILED].load(.Relaxed) == 0 {
+        let i = n[NEXT].fetch_add(1, .Relaxed)
+        if i >= j.strips { return }
+        let done = Inner.strip(j.src, f, i * j.rows, std.num.min((i + 1) * j.rows, f.mcu_h), j.every, t, j.pieces, mut b, j.bits_at + i * j.len * 8, j.len)
+        if done != turboimg.OK { n[FAILED].store(1, .Release); return }
+        coded[i].store(1, .Release)
+        let _ = n[CODED].fetch_add(1, .SeqCst)
+        append_ready(j, f, n, coded)
+    }
+}
+
+/// Writes the whole scan to `bytes` from `at` on. Returns where it ends, or 0 if a buffer was too small.
+pub fn write_scan(src: [u8], f: Frame, t: Codes, every: u64, rows: u64, at: u64, mut bits: [u64], mut bytes: [u8]) -> u64 needs { std.tasks.Tasks, Inner } {
+    let strips = (f.mcu_h + rows - 1) / rows
+    let pieces = pieces_in(rows * f.mcu_w, every)
+    let len = bits.len() / strips
+    if len < bits_at(pieces) + 32 { return 0 }
+    // Bits left over, how many, restart markers so far, and where the file ends.
+    let end = [0u64, 0, 0, at]
+    let j = Job {
+        src, bits_at: Inner.spot(mut bits), len, bytes_at: Inner.spot_bytes(mut bytes), bytes_len: bytes.len(), end_at: Inner.spot(mut end),
+        strips, rows, every, pieces,
+    }
+    let n: Vec<std.sync.Atomic<u64>> = Vec.zeroed_atomic_u64(64)
+    let coded: Vec<std.sync.Atomic<u64>> = Vec.zeroed_atomic_u64(strips)
+    std.tasks.parallel_for(std.num.min(strips, std.tasks.Tasks.width())) { _ => work(j, f, t, n, coded) }
+    if n[FAILED].load(.Acquire) != 0 { 0 } else { end[3] }
+}

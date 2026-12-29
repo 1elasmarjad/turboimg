@@ -56,7 +56,7 @@ pub fn layers_need(src: [u8], mut h: Header) -> (u64, u64) {
     let jobs = Vec.with_capacity<ScanJob>(12)
     if !list_scans(src, mut h, mut jobs) { return (0, 0) }
     let (a, b, n) = layer_room(h, jobs.view_of())
-    (std.num.max(1, a * n), b * (h.n.to_u64() + 1))
+    (std.num.max(1, a * n) + flow_words(h), b * (h.n.to_u64() + 1))
 }
 
 @inline(always)
@@ -298,10 +298,10 @@ pub fn read_layers(src: [u8], mut h: Header, p: Plan, mut first: [u32], mut seco
 
 /// Fills the ring with MCU row `k`, like `sparse_row`.
 @overflow(wrap)
-pub fn layered_row(first: [u32], second: [u64], l: Layers, h: Header, p: Plan, qs: [[i32; 128]; 4], k: u64, edge: bool, mut bat: Batch, mut planes: [u8]) needs { turboimg.asm.Kernels } {
+pub fn layered_row(first: [u32], second: [u64], l: Layers, h: Header, p: Plan, tabs: [i32; 544], k: u64, mut bat: Batch, mut planes: [u8]) needs { turboimg.asm.Kernels } {
     for c in 0..p.n {
         let pc = p.comps[c]
-        if !pc.needed || (edge && pc.tall != 2) { continue }
+        if !pc.needed { continue }
         let hc = h.comps[c]
         let v = hc.v.to_u64()
         let blocks = hc.wb * hc.hb
@@ -316,18 +316,12 @@ pub fn layered_row(first: [u32], second: [u64], l: Layers, h: Header, p: Plan, q
                 let to = pc.base + ((k & 1) * pc.rows + y * pc.size) * pc.stride + ROW_LEFT + x * pc.size
                 if pc.size == 1 { planes[to] = idct1(dc, pc.q[0]); continue }
                 let set = own[b]
-                if set == 0 && pc.size == 8 { add_flat(dc * pc.q[0], to, pc.stride, mut planes); continue }
-                if pc.size == 8 {
-                    if bat.n >= BATCH { flush(mut bat, mut planes) }
-                    let from = bat.n * 64
-                    bat.n += 1
-                    let seen = gather_block(first, own, l, c, b, blocks, set, qs[c], dc * pc.q[0], mut bat.blks[from..from + 64])
-                    queue_block(seen, from, to, pc.stride, mut bat, mut planes)
-                } else {
-                    let blk = [0i16; 64]
-                    gather_block(first, own, l, c, b, blocks, set, qs[c], dc * pc.q[0], mut blk)
-                    if pc.size == 4 { idct4(blk, ONES, mut planes, to, pc.stride) } else { idct2(blk, ONES, mut planes, to, pc.stride) }
-                }
+                if set == 0 && add_flat(dc * pc.q[0], pc.size, to, pc.stride, mut planes) { continue }
+                if bat.n >= BATCH { flush(mut bat, mut planes) }
+                let from = bat.n * 64
+                bat.n += 1
+                let seen = gather_block(first, own, l, c, b, blocks, set, tabs[c * 128..(c + 1) * 128], dc * pc.q[0], mut bat.blks[from..from + 64])
+                enqueue(mut bat.q, queue_for(pc.size, seen), from, to, pc.stride)
             }
         }
     }
@@ -337,7 +331,7 @@ pub fn layered_row(first: [u32], second: [u64], l: Layers, h: Header, p: Plan, q
 /// Puts one block together, dequantised, in natural order. Returns its positions or-ed together.
 @inline(always)
 @overflow(wrap)
-fn gather_block(first: [u32], own: [u64], l: Layers, c: u32, b: u64, blocks: u64, set: u64, q: [i32; 128], dc: i16, mut blk: [i16]) -> u32 {
+fn gather_block(first: [u32], own: [u64], l: Layers, c: u32, b: u64, blocks: u64, set: u64, q: [i32], dc: i16, mut blk: [i16]) -> u32 {
     if blk.len() < 64 { return 0 }
     let zero = std.simd.i16x16.splat(0)
     zero.store_slice(mut blk, 0)

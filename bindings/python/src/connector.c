@@ -4,7 +4,7 @@
  * shapes and single pixels. Everything works without it, through ctypes.
  *
  *   setup(type of ctypes array types, type of byref(), convert) -> call once; convert(object) gives an address
- *   bind(address, argument_count, returns_u64, release_gil) -> callable taking what ctypes would take
+ *   bind(address, kinds, returns_u64, release_gil) -> callable taking what ctypes would take
  *   capsule(address, im)                           -> a "Pillow Imaging" capsule that keeps `im` alive
  *   PixelAccess(im, readonly, slow_get, slow_set)  -> what `Image.load()` returns
  *   Pixels(address, count, kind, holder)           -> what `iter(image)` returns
@@ -28,8 +28,8 @@ static inline int small_int(PyObject *o, int64_t *out) {
 typedef uint64_t (*Engine)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                            uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                            uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
-enum { MAX_ARGS = 24 };
-struct bound { Engine fn; int count, wide, release; };
+enum { MAX_ARGS = 24, WHOLE = 'i', SINGLE = 'f', DOUBLE = 'd' };
+struct bound { Engine fn; int count, wide, release, floats; char kinds[MAX_ARGS]; };
 static PyObject *array_meta, *ref_type, *convert, *s_obj;
 
 /* A ctypes array is its memory, and byref(x) is x's; we never pass byref() an offset. Pointers and the
@@ -79,21 +79,80 @@ static PyObject *look(PyObject *self, PyObject *view) {
     return t;
 }
 
+static int whole_arg(PyObject *o, uint64_t *out) {
+    if (IS(o, PyLong_Type)) return *out = PyLong_AsUnsignedLongLongMask(o), 1;
+    if (o == &_Py_NoneStruct) return *out = 0, 1;
+    if (IS(o, PyBytes_Type)) return *out = (uint64_t)(uintptr_t)PyBytes_AsString(o), 1;
+    if (IS(o, PyByteArray_Type)) return *out = (uint64_t)(uintptr_t)PyByteArray_AsString(o), 1;
+    return address_of(o, out);
+}
+
+static double as_register(uint64_t bits) {
+    double d;
+    __builtin_memcpy(&d, &bits, 8);
+    return d;
+}
+
+/* The same with floating point among the arguments. A float travels in the low half of its slot. */
+static PyObject *call_mixed(const struct bound *b, PyObject *const *args, Py_ssize_t n) {
+    uint64_t a[MAX_ARGS] = {0}, r;
+    if (n != b->count) return PyErr_SetString(PyExc_TypeError, "wrong number of arguments to an engine function"), NULL;
+    for (Py_ssize_t i = 0; i < n; i++) {
+        if (b->kinds[i] == WHOLE) {
+            if (!whole_arg(args[i], a + i)) return NULL;
+            continue;
+        }
+        double d = PyFloat_AsDouble(args[i]);
+        float f = (float)d;
+        if (d == -1.0 && PyErr_Occurred()) return NULL;
+        if (b->kinds[i] == DOUBLE) __builtin_memcpy(a + i, &d, 8);
+        else __builtin_memcpy(a + i, &f, 4);
+    }
+    void *state = b->release ? PyEval_SaveThread() : NULL;
+#ifdef _WIN32
+    /* The first four arguments sit in the integer or the vector register of their position, the rest on the stack. */
+#define REST a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], a[18], a[19], a[20], a[21], a[22], a[23]
+#define U uint64_t
+#define CASE(m, A, B, C, D, w, x, y, z) \
+    case m: r = ((U (*)(A, B, C, D, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U))(void (*)(void))b->fn)(w, x, y, z, REST); break;
+#define I(i) a[i]
+#define V(i) as_register(a[i])
+#define PAIR(m, A, B, w, x) CASE(m, A, B, U, U, w, x, I(2), I(3)) CASE(m + 4, A, B, double, U, w, x, V(2), I(3)) \
+    CASE(m + 8, A, B, U, double, w, x, I(2), V(3)) CASE(m + 12, A, B, double, double, w, x, V(2), V(3))
+    int where = 0;
+    for (int i = 0; i < 4 && i < b->count; i++) where |= (b->kinds[i] != WHOLE) << i;
+    switch (where) {
+        PAIR(0, U, U, I(0), I(1)) PAIR(1, double, U, V(0), I(1)) PAIR(2, U, double, I(0), V(1)) PAIR(3, double, double, V(0), V(1))
+        default: r = 0;
+    }
+#else
+    /* System V counts each sort by itself: six integers and eight floats go in registers, other integers on the stack. */
+    uint64_t w[MAX_ARGS] = {0};
+    double v[8] = {0};
+    int nw = 0, nv = 0;
+    for (int i = 0; i < b->count; i++)
+        if (b->kinds[i] == WHOLE) w[nw++] = a[i];
+        else v[nv++] = as_register(a[i]);
+    r = ((uint64_t(*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, double, double, double, double, double, double, double, double,
+                      uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                      uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))(void (*)(void))b->fn)(
+        w[0], w[1], w[2], w[3], w[4], w[5], v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], w[6], w[7], w[8], w[9], w[10], w[11], w[12],
+        w[13], w[14], w[15], w[16], w[17], w[18], w[19], w[20], w[21], w[22], w[23]);
+#endif
+    if (b->release) PyEval_RestoreThread(state);
+    return b->wide ? PyLong_FromUnsignedLongLong(r) : PyLong_FromLong((int32_t)r);
+}
+
 static PyObject *call(PyObject *self, PyObject *const *args, Py_ssize_t n) {
     struct bound b = *(struct bound *)PyBytes_AsString(self);
     uint64_t a[MAX_ARGS] = {0};
+    if (b.floats) return call_mixed(&b, args, n);
     if (n != b.count) {
         PyErr_SetString(PyExc_TypeError, "wrong number of arguments to an engine function");
         return NULL;
     }
-    for (Py_ssize_t i = 0; i < n; i++) {
-        PyObject *o = args[i];
-        if (IS(o, PyLong_Type)) a[i] = PyLong_AsUnsignedLongLongMask(o);
-        else if (o == &_Py_NoneStruct) a[i] = 0;
-        else if (IS(o, PyBytes_Type)) a[i] = (uint64_t)PyBytes_AsString(o);
-        else if (IS(o, PyByteArray_Type)) a[i] = (uint64_t)PyByteArray_AsString(o);
-        else if (!address_of(o, a + i)) return NULL;
-    }
+    for (Py_ssize_t i = 0; i < n; i++)
+        if (!whole_arg(args[i], a + i)) return NULL;
     void *state = b.release ? PyEval_SaveThread() : NULL;
     /* Every argument is an integer or a pointer, so each takes one 8-byte slot in both the System V
        and the Windows convention, and the callee ignores the ones it doesn't have. */
@@ -109,9 +168,11 @@ static PyMethodDef call_def = {"engine_call", (PyCFunction)(void *)call, METH_FA
 static PyObject *bind(PyObject *self, PyObject *args) {
     struct bound b = {0};
     unsigned long long address;
+    const char *kinds;
     (void)self;
-    if (!PyArg_ParseTuple(args, "Kiii", &address, &b.count, &b.wide, &b.release)) return NULL;
-    if (!address || b.count < 0 || b.count > MAX_ARGS) {
+    if (!PyArg_ParseTuple(args, "Ksii", &address, &kinds, &b.wide, &b.release)) return NULL;
+    for (; kinds[b.count] && b.count < MAX_ARGS; b.count++) b.floats += (b.kinds[b.count] = kinds[b.count]) != WHOLE;
+    if (!address || kinds[b.count] || b.floats > 8) {
         PyErr_SetString(PyExc_ValueError, "can't bind this engine function");
         return NULL;
     }

@@ -5,6 +5,7 @@ namespace turboimg.jpeg_encode
 const ACROSS: u64 = RUN * 2 + 2
 
 /// Working memory of one task.
+@repr(C)
 pub struct Bench {
     samples: [u8; 36864],
     /// Values in natural order and a bit per zigzag position that isn't zero. Component `c`'s block `x` of
