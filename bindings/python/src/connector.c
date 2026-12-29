@@ -453,6 +453,39 @@ static PyObject *store(PyObject *self, PyObject *args) {
     return PyLong_FromLongLong(i);
 }
 
+/* positions(address of columns, address of counts, width, rows, total) -> [(x, y), ...]: `counts` says how many of the
+ * columns, both u32, belong to each row. The ints are shared: a row's y, and one x for each column. */
+static PyObject *positions(PyObject *self, PyObject *args) {
+    unsigned long long columns, counts;
+    Py_ssize_t w, h, n, i = 0;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "KKnnn", &columns, &counts, &w, &h, &n)) return NULL;
+    const uint32_t *at = (const uint32_t *)(uintptr_t)columns, *count = (const uint32_t *)(uintptr_t)counts;
+    PyObject **xs = PyMem_Malloc((size_t)(w ? w : 1) * sizeof *xs), *all = xs ? PyList_New(n) : NULL;
+    Py_ssize_t made = 0;
+    for (; all && made < w; made++)
+        if (!(xs[made] = PyLong_FromLongLong(made))) drop(&all);
+    for (Py_ssize_t y = 0; all && y < h; y++) {
+        PyObject *row = count[y] ? PyLong_FromLongLong(y) : NULL;
+        if (count[y] && !row) drop(&all);
+        for (uint32_t k = 0; all && k < count[y] && i < n; k++, i++) {
+            PyObject *t = PyTuple_New(2);
+            if (!t) drop(&all);
+            else {
+                PyObject *x = keep(xs[at[i]]);
+                keep(row);
+                if (at_items) ((PyObject **)((char *)t + at_items))[0] = x, ((PyObject **)((char *)t + at_items))[1] = row;
+                else PyTuple_SetItem(t, 0, x), PyTuple_SetItem(t, 1, row);
+                PyList_SetItem(all, i, t);
+            }
+        }
+        if (row) Py_DecRef(row);
+    }
+    while (made > 0) if (xs[--made]) Py_DecRef(xs[made]);
+    PyMem_Free(xs);
+    return all ? all : PyErr_Occurred() ? NULL : PyErr_NoMemory();
+}
+
 /* -- shapes ------------------------------------------------------------------------------------ */
 
 /* Plain coordinates, as x, y doubles: a list or tuple of numbers, or of (x, y) tuples. */
@@ -640,6 +673,7 @@ static PyMethodDef methods[] = {
     {"pool_clear", pool_clear, METH_NOARGS, "Frees all unused pixel memory."},
     {"pool_held", pool_held, METH_NOARGS, "Bytes of unused pixel memory kept for reuse."},
     {"bind", bind, METH_VARARGS, "Makes an engine export callable."},
+    {"positions", positions, METH_VARARGS, "The places of pixels, as a list of (x, y)."},
     {"store", store, METH_VARARGS, "Writes leading plain pixels from a list or tuple; returns how many."},
     {0}};
 static PyModuleDef module = {{{1, 0}, 0, 0, 0}, "_connector", 0, -1, methods, 0, 0, 0, 0};
