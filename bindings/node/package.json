@@ -2,6 +2,12 @@
   "name": "turboimg",
   "description": "Fast image processing for Node.js with the API of sharp, on an engine written in Blood",
   "version": "0.1.0",
+  "keywords": ["image", "image-processing", "sharp", "resize", "thumbnail", "jpeg", "png", "webp", "gif", "tiff", "svg", "simd"],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/1elasmarjad/turboimg.git",
+    "directory": "bindings/node"
+  },
   "sharpVersion": "0.35.6",
   "license": "Apache-2.0",
   "type": "commonjs",

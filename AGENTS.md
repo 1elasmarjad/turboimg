@@ -19,6 +19,7 @@ One image engine in [Blood](https://github.com/anomalyco/blood), with two front 
 | `tests/oracle/` | Our output against the installed Pillow, byte for byte |
 | `tests/run_pillow_suite.py` | Pillow's own tests, with `PIL` aliased to `turboimg` |
 | `benchmarks/cases/<domain>.py` | One `@case` per operation |
+| `benchmarks/chart.py` | Draws `assets/` from the results; rerun it when they change |
 
 Pillow's C is the spec: `~/ti/pillow-src/src` (in WSL). sharp is `~/ti/sharp-src`. Blood's own source, docs and
 `pkg/image` (MIT; fast codecs and a Pillow-exact RGBA resampler to depend on or adapt) are in `~/ti/blood-src`; start with

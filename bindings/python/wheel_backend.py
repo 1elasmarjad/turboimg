@@ -52,6 +52,7 @@ def _metadata() -> tuple[str, str, list]:
     lines = [
         "Metadata-Version: 2.4", f"Name: {project['name']}", f"Version: {project['version']}",
         f"Summary: {project['description']}", f"Requires-Python: {project['requires-python']}",
+        f"Keywords: {','.join(project['keywords'])}", *(f"Project-URL: {k}, {u}" for k, u in project["urls"].items()),
         *(f"Classifier: {c}" for c in project["classifiers"]), *(f"License-File: {p.name}" for p in notices),
         "Description-Content-Type: text/markdown", "",
         (HERE / project["readme"]).read_text("utf-8"),

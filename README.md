@@ -1,14 +1,29 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<img src="assets/icon.svg" width="64" height="64" alt="turboimg logo">
 
-# turboimg
+# turboimg: fast image processing for Python and Node.js
 
-A fast image engine written in [Blood](https://github.com/anomalyco/blood), behind two APIs you already know:
+turboimg is a faster [Pillow](https://github.com/python-pillow/Pillow) for Python and a faster
+[sharp](https://github.com/lovell/sharp) for Node.js. You keep the API you already use and change the import. Underneath
+is one multithreaded SIMD image engine, written in [Blood](https://github.com/anomalyco/blood), that opens, resizes, crops,
+filters, converts and saves JPEG, PNG, WebP, GIF and TIFF.
 
-- **Python:** Pillow's. Change `from PIL import Image` to `from turboimg import Image`.
-- **Node:** sharp's. Change `require("sharp")` to `require("turboimg")`.
+![Bar chart of whole image jobs, turboimg against Pillow 13: PNG to half size to PNG is 55.4 times faster, JPEG to half size to JPEG 14.2 times, JPEG thumbnail 5.6 times, opening WebP 2.7 times](assets/speed.svg)
 
-In Python the results are Pillow 13.0.0's, and that is tested: pixels and most saved files are compared byte for byte
-([exceptions](#known-differences)). Pillow's and sharp's own test suites run against turboimg too.
+- **7.9x faster than Pillow** on average over 439 operations, and 8.4x over 11 whole jobs.
+- **6.7x faster than pyvips** over the same 11 jobs.
+- **6.0x faster than sharp** over 23 jobs run one at a time, 3.8x with eight at once.
+- **Pillow's results.** Pixels and most saved files are compared with Pillow 13.0.0 byte for byte
+  ([exceptions](#known-differences)), and Pillow's and sharp's own test suites run against turboimg.
+
+The averages are geometric means, measured on one 16-core desktop PC. [Benchmarks](#benchmarks) has every table, the slow cases included.
+
+> [!NOTE]
+> turboimg is version 0.1 and isn't on PyPI or npm yet, so for now you [build it from source](#install).
+
+## Python: a faster Pillow
+
+Change `from PIL import Image` to `from turboimg import Image`. The other modules keep their names too: `ImageDraw`,
+`ImageFilter`, `ImageOps`, `ImageEnhance`, `ImageChops` and the rest.
 
 ```python
 from turboimg import Image, ImageFilter
@@ -20,12 +35,33 @@ im.filter(ImageFilter.GaussianBlur(4)).save("small.webp")
 glow(im, radius=20).save("glow.png")      # not in Pillow
 ```
 
+## Node.js: a faster sharp
+
+Change `require("sharp")` to `require("turboimg")`.
+
 ```js
 const sharp = require("turboimg");
 await sharp("photo.jpg").resize(800).webp().toFile("small.webp");
 ```
 
-## How fast
+[`bindings/node/README.md`](bindings/node/README.md) lists the formats it covers and what differs from sharp.
+
+## Install
+
+You need 64-bit Linux or Windows, a CPU with AVX2 (Intel since 2013, AMD since 2015), Python 3.11 or newer or Node.js 20.9 or
+newer, and the [build tools](#build-and-test).
+
+```sh
+git clone https://github.com/1elasmarjad/turboimg
+cd turboimg
+pip install ./bindings/python       # Python
+tools/dev.sh node-build             # Node.js on Linux; on Windows run tools\windows\build_node.ps1
+npm install ./bindings/node         # run this one in your own project, with the path to the checkout
+```
+
+## Benchmarks
+
+### Against Pillow, one operation at a time
 
 Speed against Pillow 13.0.0, measured with `benchmarks/bench.py` on 1920x1080 pictures. A case's speed is Pillow's median
 time divided by turboimg's.
@@ -52,6 +88,8 @@ time divided by turboimg's.
 19 of the 439 cases run at 100x or more, and 11 are slower than Pillow, by a quarter at most. The small gains are
 where little is left to win: copies run at the speed of memory, and calls on tiny images cost about what a Python call costs.
 
+### Against Pillow and pyvips, whole jobs
+
 Whole jobs, from file bytes to file bytes or pixels, against Pillow and pyvips (`benchmarks/vs_vips.py`):
 
 | Job | Pillow ms | pyvips ms | turboimg ms | vs Pillow | vs pyvips |
@@ -67,6 +105,8 @@ Whole jobs, from file bytes to file bytes or pixels, against Pillow and pyvips (
 | jpg → turn → jpg | 8.96 | 11.44 | 1.64 | 5.5x | **7.0x** |
 | jpg → grey → jpg | 7.45 | 8.76 | 1.38 | 5.4x | **6.3x** |
 | jpg → invert → jpg | 9.26 | 8.60 | 1.52 | 6.1x | **5.7x** |
+
+### Against sharp in Node.js
 
 The Node package against sharp 0.35.6 (`benchmarks/sharp_bench.mjs`). "Eight at once" compares jobs per second with eight
 running side by side, as on a server. The gain is usually smaller there, because the jobs already share the cores:
@@ -100,22 +140,6 @@ running side by side, as on a server. The gain is usually smaller there, because
 All of it was measured on one PC (Core i7-13700K, Ubuntu under WSL 2) that also ran a few light background programs.
 Fewer cores mean smaller gains. The raw figures are in [`benchmarks/results`](benchmarks/results).
 
-## Build and test
-
-You need [Blood](https://github.com/anomalyco/blood) 0.0.26 and Clang 18 or newer.
-
-```sh
-tools/dev.sh build            # Linux: the engine and the Python package, in place
-tools/dev.sh node-build       # Linux: also the Node package
-tools/dev.sh oracle           # compares turboimg with the installed Pillow, byte for byte
-tools/dev.sh pillow           # Pillow's own tests; PILLOW_SRC names a checkout of Pillow 13.0.0
-tools/dev.sh sharp            # sharp's own tests; SHARP_SRC names a checkout of sharp 0.35.6
-tools/dev.sh bench benchmarks/bench.py -k resize
-```
-
-On Windows, `tools\windows\build.ps1` and `tools\windows\build_node.ps1` need Blood and LLVM, but no Visual Studio.
-`pip wheel ./bindings/python` makes a wheel. `AGENTS.md` explains how the code is laid out and how to work on it.
-
 ## Known differences
 
 - **Saved files:** PNG, ICO, WebP and deflate-compressed TIFF files hold other bytes than Pillow's, because the compressors are
@@ -131,6 +155,40 @@ On Windows, `tools\windows\build.ps1` and `tools\windows\build_node.ps1` need Bl
 - **Damaged files:** a corrupt LZMA strip in a TIFF is an error here, where Pillow sometimes accepts it.
 - **The CPU** needs AVX2, so Intel from 2013 and AMD from 2015 on.
 - On Windows, Pillow itself differs from its Linux version in a few places. turboimg gives the Linux result everywhere.
+
+## Questions
+
+**Is turboimg a drop-in replacement for Pillow?** For most code, yes: the Python layer is Pillow 13's own, on another engine.
+Of Pillow's test suite, 5,914 tests pass on Linux and three fail, two of them because they look for the name "PIL".
+
+**Is it a drop-in replacement for sharp?** For JPEG, PNG, WebP, GIF, TIFF and SVG input, mostly: 1,846 of sharp's tests pass and
+16 fail, nearly all because AVIF and HEIF aren't supported.
+
+**Why is it faster than Pillow?** It uses all cores and AVX2 instructions, has its own codecs, and skips work whose result
+nobody reads. Pillow runs most operations on one thread.
+
+**Does it use the GPU?** No, only the CPU.
+
+**Does it run on macOS or ARM?** Not yet. It needs an x86-64 CPU with AVX2, and only Linux and Windows are tested.
+
+**When does it not help?** Very small images, plain copies and crops, and drawing small text run at about Pillow's speed.
+A server that already keeps every core busy gains less than the one-at-a-time numbers.
+
+## Build and test
+
+You need [Blood](https://github.com/anomalyco/blood) 0.0.26 and Clang 18 or newer.
+
+```sh
+tools/dev.sh build            # Linux: the engine and the Python package, in place
+tools/dev.sh node-build       # Linux: also the Node package
+tools/dev.sh oracle           # compares turboimg with the installed Pillow, byte for byte
+tools/dev.sh pillow           # Pillow's own tests; PILLOW_SRC names a checkout of Pillow 13.0.0
+tools/dev.sh sharp            # sharp's own tests; SHARP_SRC names a checkout of sharp 0.35.6
+tools/dev.sh bench benchmarks/bench.py -k resize
+```
+
+On Windows, `tools\windows\build.ps1` and `tools\windows\build_node.ps1` need Blood and LLVM, but no Visual Studio.
+`pip wheel ./bindings/python` makes a wheel. `AGENTS.md` explains how the code is laid out and how to work on it.
 
 ## Licence
 
