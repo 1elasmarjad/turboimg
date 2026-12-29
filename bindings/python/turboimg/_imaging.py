@@ -16,4 +16,8 @@ engine_abi = lib.ti_abi_version()
 _module = sys.modules[__name__]
 for _domain in (image, access, raw, convert, stats, geometry, filters, draw, jpeg, zipcodec, gif, rawcodecs, tiffdecode, tiffencode):
     _domain.install(image.ImagingCore, _module)
+if sys.platform == "win32":
+    from ._core import win32
+
+    win32.install(image.ImagingCore, _module)
 del _domain, _module

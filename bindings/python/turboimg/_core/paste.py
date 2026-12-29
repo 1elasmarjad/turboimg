@@ -6,8 +6,8 @@ from operator import index
 from . import plan as planner
 from .access import getink
 from .buffers import Buffer
-from .image import I16, MODES, UINT8, ImagingCore
-from .native import check, lib
+from .image import I16, MODES, UINT8, ImagingCore, by_connector
+from .native import check, connector, lib
 
 # Kinds from `core/ops/blend.blood`.
 _COPY, _BITS, _L, _ALPHA, _PREMULTIPLIED, _L_OVER_ALPHA = range(6)
@@ -372,4 +372,8 @@ def merge(mode: str, *bands) -> ImagingCore:
 def install(cls, module) -> None:
     for f in (paste, crop, expand, offset, getband, split, putband, fillband, setalpha):
         setattr(cls, f.__name__, f)
+    by_connector("crop", "paste")
     module.fill, module.merge = fill, merge
+    if connector is not None:
+        connector.small(cls, fill)
+        module.fill = connector.fill

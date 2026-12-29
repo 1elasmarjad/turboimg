@@ -43,8 +43,8 @@ python tools\genabi.py build\turboimg.h bindings\python\turboimg\_abi.py binding
 Copy-Item -Force $Out bindings\python\turboimg\turboimg.dll
 
 # The connector uses only Python's stable ABI, so its import library can be written from the source.
-$source = Get-Content -Raw bindings\python\src\connector.c
-$data = "PyTuple_Type", "PyLong_Type", "PyBytes_Type", "PyByteArray_Type", "PyFloat_Type", "PyList_Type", "_Py_NoneStruct", "PyExc_TypeError", "PyExc_ValueError"
+$source = Get-Content -Raw bindings\python\src\python_abi.h
+$data = "PyTuple_Type", "PyLong_Type", "PyBytes_Type", "PyByteArray_Type", "PyFloat_Type", "PyList_Type", "_Py_NoneStruct", "PyExc_TypeError", "PyExc_ValueError", "PyExc_MemoryError", "PyExc_AttributeError"
 $calls = [regex]::Matches($source, '(?m)^API [^;(]*?(\w+)\(') | ForEach-Object { $_.Groups[1].Value }
 Set-Content -Encoding ascii "$libs\python3.def" (@("LIBRARY python3.dll", "EXPORTS") + ($data | ForEach-Object { "$_ DATA" }) + $calls)
 & llvm-dlltool -m i386:x86-64 -d "$libs\python3.def" -l "$libs\python3.lib"
