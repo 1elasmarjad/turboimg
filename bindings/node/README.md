@@ -1,0 +1,66 @@
+# turboimg for Node.js
+
+sharp's API on the turboimg engine. sharp's own JavaScript is kept, so its [documentation](https://sharp.pixelplumbing.com)
+applies as it is; only the native addon is different. It follows sharp 0.35.6 with libvips 8.18.8.
+
+```js
+const sharp = require("turboimg");
+await sharp("photo.jpg").resize(800).webp().toFile("small.webp");
+```
+
+Build it with `tools/dev.sh node-build` on Linux or `tools\windows\build_node.ps1` on Windows.
+
+## Formats
+
+| | Reads | Writes |
+|---|---|---|
+| JPEG, PNG, WebP, GIF, TIFF, raw pixels, `.v` | yes | yes |
+| Deep Zoom, Zoomify, Google, IIIF (`tile()`) | | yes |
+| AVIF, HEIF, SVG, PDF, JPEG 2000, JPEG XL, `text` input | no | no |
+
+A format that is missing fails with sharp's usual error, such as "Input file contains unsupported image format".
+
+## Results
+
+Pixels are those of sharp, most of them exactly. JPEG files are the same byte for byte. A result never depends on the
+number of threads or on the system. `tests/sharp_oracle.mjs`, `sharp_jpegs.mjs`, `sharp_tiles.mjs` and `sharp_gains.mjs` compare
+the two. What differs:
+
+- **Off by one.** `normalise`, `modulate`, CLAHE and 16-bit pipelines round a few samples in a million the other way.
+- **PNG, WebP, GIF and TIFF files** hold the same pixels where the format is lossless, but other bytes. Palettes come from another
+  algorithm than libimagequant and lose about 2 dB more. Lossless WebP files are 8% to 90% larger, lossy ones the same size.
+- **CMYK without a profile**, taken through `pipelineColourspace` of `lab`, `xyz` or `scrgb`, is converted; sharp hands on the ink
+  values as if they were light.
+- **`resize` with `kernel: "nearest"`** followed by a filter can differ in one column, where a sample lies between two pixels.
+- **Gain maps** are applied before a turn or crop that comes ahead of the resize. Apple's variant is read as a plain picture.
+- **Deep Zoom**: `vips-properties.xml` leaves out the date and fields about the loader. A ZIP over 4 GB is refused.
+
+## Options that do less than in sharp
+
+| Option | Here |
+|---|---|
+| `jpeg({ mozjpeg })`, `trellisQuantisation` | The tables, progressive scans and optimised codes, but no trellis: files are 10% to 19% larger, with slightly less loss |
+| `jpeg({ optimiseScans })` | One good set of scans instead of a search: up to 3% larger, more for tiny files |
+| `jpeg({ overshootDeringing })` | No effect |
+| `webp({ minSize })` | No effect: animations never have key frames that could be saved |
+| `sharp.cache()` | Results are never kept. `memory` limits the buffers that finished jobs leave for the next ones, 50 MB unless set |
+| `sharp.simd()` | Only reads back. The engine picks the loops that suit the processor |
+
+`sharp.concurrency()` limits the threads of one job, as in sharp. Jobs that run at the same time share the processor.
+
+## Speed
+
+Milliseconds for one job after another, and how many times as many jobs a second with eight in flight. Best of three rounds
+against sharp 0.35.6 on an i7-13700K (`tools/dev.sh node-bench --rounds 3`), other work running on the machine.
+
+| Job | sharp | turboimg | | Eight at once |
+|---|---|---|---|---|
+| JPEG to JPEG, 2725 to 720 wide | 15.0 | 2.1 | 7.3x | 3.8x |
+| Small JPEG to JPEG, 600 to 200 wide | 3.2 | 0.6 | 5.3x | 10.1x |
+| JPEG to JPEG, full size | 34.5 | 4.7 | 7.4x | 4.4x |
+| JPEG to WebP, 720 wide | 43.3 | 8.0 | 5.4x | 3.3x |
+| JPEG to PNG, 720 wide | 20.4 | 4.5 | 4.6x | 2.2x |
+| PNG to PNG, 2048 to 720 wide | 30.1 | 9.7 | 3.1x | 1.5x |
+| WebP to JPEG, 1024 to 320 wide | 11.5 | 7.5 | 1.5x | 1.6x |
+| Blur, JPEG out | 36.6 | 7.6 | 4.8x | 2.5x |
+| Composite, JPEG out | 79.8 | 10.1 | 7.9x | 4.1x |

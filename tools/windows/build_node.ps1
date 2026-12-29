@@ -14,7 +14,7 @@ if (-not (Test-Path "$Headers\node_api.h")) {
     New-Item -ItemType Directory -Force "$root\build\node-dist", $Headers | Out-Null
     & "$env:SystemRoot\System32\tar.exe" -xzf $file -C "$root\build\node-dist" --strip-components 1
     if ($LASTEXITCODE) { throw "could not unpack Node's headers" }
-    Copy-Item "$root\build\node-dist\include\node\*node_api*.h" $Headers
+    Copy-Item "$root\build\node-dist\include\node\*_api*.h" $Headers
 }
 # The addon calls the program that loads it, so its import library names node.exe and what the source uses.
 $source = Get-Content -Raw bindings\node\src\addon.c
