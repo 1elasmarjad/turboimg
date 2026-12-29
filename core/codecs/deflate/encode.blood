@@ -242,9 +242,10 @@ pub struct Part {
     pub crc: u32
 }
 
-/// How many bytes to give each part.
-priv fn part_size(n: u64, level: i32, width: u64) -> u64 {
-    std.num.clamp(n / (width * 2) + 1, if level < 8 { 49_152 } else { 98_304 }, 524_288)
+/// How many bytes to give each part. Where the parts begin shows in the output, so this may depend on the
+/// input alone, never on the number of threads. 48 parts keep 24 threads busy.
+priv fn part_size(n: u64, level: i32) -> u64 {
+    std.num.clamp(n / 48 + 1, if level < 8 { 49_152 } else { 98_304 }, 524_288)
 }
 
 /// The bytes a whole stream of `n` input bytes can never outgrow, frame included.
@@ -253,7 +254,7 @@ pub fn whole_bound(n: u64) -> u64 { bound(n) + (n / 49_152 + 1) * 700 + 128 }
 /// Compresses `src[dict..]` with `src[..dict]` as the preset dictionary.
 pub fn deflate_parts(src: [u8], dict: u64, level: i32, strategy: i32, stride: u64) -> Vec<Part> needs { std.tasks.Tasks } {
     let n = src.len() - dict
-    let size = part_size(n, level, std.tasks.Tasks.width())
+    let size = part_size(n, level)
     let count = std.num.max(1, (n + size / 2) / size)
     let parts: Vec<Part> = Vec.with_capacity(count)
     for _ in 0..count { parts.push(Part { bytes: [], adler: 1, crc: 0 }) }
@@ -302,7 +303,7 @@ pub fn write_zlib(src: [u8], dict: u64, level: i32, strategy: i32, stride: u64, 
     let crc = if framed { std.hash.crc32(out[4..at]) } else { 0 }
     let adler: u32 = 1
     let left = src.len() - dict
-    let part = part_size(left, level, std.tasks.Tasks.width())
+    let part = part_size(left, level)
     for i in 0..parts.len() {
         let len = parts[i].bytes.len()
         let raw = if i + 1 == parts.len() { left - i * part } else { part }

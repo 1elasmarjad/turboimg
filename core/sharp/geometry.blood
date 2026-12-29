@@ -146,13 +146,36 @@ pub fn embed(im: Img, x: i64, y: i64, w: u64, h: u64, how: Extend, ink: [f32]) -
     remap(im, embed_map(im.w, x, w, how), embed_map(im.h, y, h, how), ink)
 }
 
-pub fn flip(im: Img) -> Img needs { std.tasks.Tasks } { remap(im, span_of(0, im.w), reversed(im.h), []) }
-pub fn flop(im: Img) -> Img needs { std.tasks.Tasks } { remap(im, reversed(im.w), span_of(0, im.h), []) }
+pub fn flip(im: Img) -> Img needs { std.tasks.Tasks } {
+    if swift(im) { return turn_fast(im, turboimg.geo.FLIP_TOP_BOTTOM) }
+    remap(im, span_of(0, im.w), reversed(im.h), [])
+}
+
+pub fn flop(im: Img) -> Img needs { std.tasks.Tasks } {
+    if swift(im) { return turn_fast(im, turboimg.geo.FLIP_LEFT_RIGHT) }
+    remap(im, reversed(im.w), span_of(0, im.h), [])
+}
+
+/// Whether Pillow's side of the engine can turn it: its loops move pixels of 1, 2 or 4 bytes.
+priv fn swift(im: Img) -> bool { im.is8() && im.w * im.h > 0 && (im.loose > 0 || im.bands == 1 || im.bands == 2 || im.bands == 4) }
+
+priv fn turn_fast(im: Img, op: u32) -> Img needs { std.tasks.Tasks } {
+    let px = if im.loose > 0 { 4 } else { im.bands }
+    let line = if im.loose > 0 { im.loose } else { im.w * px }
+    let out: Vec<u8> = Vec.filled(im.w * im.h * px, 0)
+    turboimg.geo.transpose(im.b.view_of(), line, im.w, im.h, px, op, mut out[..])
+    let (w, h) = if turboimg.geo.turns(op) { (im.h, im.w) } else { (im.w, im.h) }
+    let r = Img.of_u8(w, h, im.bands, im.space, move out)
+    if im.loose > 0 { r.loose = w * 4 }
+    r
+}
 
 /// Turn clockwise by 90, 180 or 270 degrees.
 pub fn turn(move im: Img, degrees: i64) -> Img needs { std.tasks.Tasks } {
     let d = wrap_index(degrees, 360)
     if d == 0 { return im }
+    // Pillow counts its angles the other way round.
+    if swift(im) { return turn_fast(im, if d == 90 { turboimg.geo.ROTATE_270 } else if d == 180 { turboimg.geo.ROTATE_180 } else { turboimg.geo.ROTATE_90 }) }
     if d == 180 { return remap(im, reversed(im.w), reversed(im.h), []) }
     let w = im.h
     let h = im.w

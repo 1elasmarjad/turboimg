@@ -111,7 +111,7 @@ priv fn look_data(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Look fails { 
     Look { head: move h, page, pages: n, made: false }
 }
 
-pub fn load(o: Opts, l: Look, shrink: f64, main: [u8], aux: [u8], table: [u64]) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } fails { Fault } {
+pub fn load(o: Opts, l: Look, shrink: f64, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } fails { Fault } {
     let w = l.head.w
     let h = l.height()
     let bands = l.head.bands
@@ -137,7 +137,7 @@ pub fn load(o: Opts, l: Look, shrink: f64, main: [u8], aux: [u8], table: [u64]) 
     if l.head.odd_tag > 0 && o.text("failOn", "warning") == "warning" {
         fail Fault { msg: "Warning treated as error due to failOn setting\n${odd_tag_note(l.head.odd_tag)}" }
     }
-    pixels(d, l.head, l.page, l.pages, shrink, Care { strict: o.text("failOn", "warning") != "none" })?
+    pixels(d, l.head, l.page, l.pages, shrink, Care { strict: o.text("failOn", "warning") != "none" }, mut room)?
 }
 
 pub fn raw_pixels(d: [u8], w: u64, h: u64, bands: u64, fmt: Fmt, space: Space) -> Img needs { std.tasks.Tasks } {

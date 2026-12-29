@@ -1,0 +1,307 @@
+/// Tile pyramids: Deep Zoom, Zoomify, Google Maps and IIIF, laid out the way libvips does it.
+/// Each floor of a pyramid is half the size of the one above it, cut into square tiles.
+namespace turboimg.sharp
+
+@derive(Copy, Eq)
+priv enum DzPlan { Dz, Zoomify, Google, Iiif, Iiif3 }
+
+/// A rectangle inside a floor.
+@derive(Copy)
+priv struct DzArea { x: u64, y: u64, w: u64, h: u64 }
+
+/// One floor: its size, the part that holds picture and not background, and its number (0 is the smallest).
+@derive(Copy)
+priv struct DzFloor { w: u64, h: u64, real: DzArea, n: u64 }
+
+priv struct DzHow { plan: DzPlan, size: u64, overlap: u64, margin: u64, step: u64, limit: u64, blank: i64, ink: Vec<f64>, format: str, ext: str }
+
+/// One tile after its turn: empty data means it was blank and is left out.
+priv struct DzTile { data: Vec<u8>, bad: str }
+
+/// Tiles are written side by side, and the ink profile can't be shared there. None needs it: a CMYK
+/// picture is converted before it is cut.
+priv layer DzNoInks: turboimg.sharp.Inks {
+    fn press() -> Vec<u8> { [] }
+}
+
+priv fn dz_plan(name: str) -> DzPlan {
+    match name { "zoomify" => .Zoomify, "google" => .Google, "iiif" => .Iiif, "iiif3" => .Iiif3, _ => .Dz }
+}
+
+priv fn dz_how(o: Opts, bands: u64) -> DzHow fails { Fault } {
+    let plan = dz_plan(o.text("tileLayout", "dz"))
+    let size = std.num.max(o.int("tileSize", 256), 1).to_u64()
+    let overlap = std.num.max(o.int("tileOverlap", 0), 0).to_u64()
+    let deep = plan == .Dz
+    if !deep && overlap >= size { fail Fault { msg: "dzsave: overlap too large" } }
+    // Deep Zoom goes down to a single pixel; the others stop when everything fits in one tile.
+    let limit = match o.text("tileDepth", "last") {
+        "one" => 0u64,
+        "onetile" => size,
+        "onepixel" => if plan == .Google { size } else { 1u64 },
+        _ => if deep { 1u64 } else { size },
+    }
+    let format = o.text("tileFormat", "last")
+    if format != "png" && format != "webp" { format = "jpeg" }
+    let ext = if format != "jpeg" { ".$format" } else if deep { ".jpeg" } else { ".jpg" }
+    let given = o.nums("tileBackground")
+    let ink: Vec<f64> = []
+    for k in 0..bands {
+        let from = if bands < 3 && k == 1 { 3u64 } else { k }
+        ink.push(if from < given.len() { given[from] } else { 255.0 })
+    }
+    DzHow { plan, size, overlap, margin: if deep { overlap } else { 0 }, step: if deep { size } else { size - overlap }, limit, blank: o.int("tileSkipBlanks", -1), ink: move ink, format: move format, ext: move ext }
+}
+
+/// The floors from the full picture down.
+priv fn dz_floors(w: u64, h: u64, real: DzArea, limit: u64) -> Vec<DzFloor> {
+    let out: Vec<DzFloor> = [DzFloor { w, h, real, n: 0 }]
+    if limit > 0 {
+        let f = DzFloor { w, h, real, n: 0 }
+        while f.w > limit || f.h > limit {
+            let r = f.real
+            f = DzFloor { w: (f.w + 1) / 2, h: (f.h + 1) / 2, real: DzArea { x: (r.x + 1) / 2, y: (r.y + 1) / 2, w: (r.w + 1) / 2, h: (r.h + 1) / 2 }, n: 0 }
+            out.push(f)
+        }
+    }
+    let n = out.len()
+    for i in 0..n { out[i].n = n - 1 - i }
+    out
+}
+
+/// One row of the floor below: the mean of each 2 x 2 block. A missing last column repeats its neighbour.
+priv fn dz_mean8(a: [u8], b: [u8], w: u64, bands: u64, mut out: [u8]) {
+    for x in 0..out.len() / bands {
+        let p = 2 * x * bands
+        let q = std.num.min(2 * x + 1, w - 1) * bands
+        for k in 0..bands {
+            let sum = a[p + k].to_u32() + a[q + k].to_u32() + b[p + k].to_u32() + b[q + k].to_u32()
+            out[x * bands + k] = ((sum + 2) >> 2).to_u8()
+        }
+    }
+}
+
+/// The same with transparency: every pixel counts as much as it is opaque.
+priv fn dz_alpha<T: std.Copy>(a: [T], b: [T], w: u64, bands: u64, mut out: [T], up: |T| -> f64, down: |f64| -> T) {
+    let last = bands - 1
+    for x in 0..out.len() / bands {
+        let p = 2 * x * bands
+        let q = std.num.min(2 * x + 1, w - 1) * bands
+        let a1 = up(a[p + last])
+        let a2 = up(a[q + last])
+        let a3 = up(b[p + last])
+        let a4 = up(b[q + last])
+        let mean = (a1 + a2 + a3 + a4) / 4.0
+        for k in 0..last {
+            let sum = a1 * up(a[p + k]) + a2 * up(a[q + k]) + a3 * up(b[p + k]) + a4 * up(b[q + k])
+            out[x * bands + k] = down(if mean == 0.0 { 0.0 } else { sum / (4.0 * mean) })
+        }
+        out[x * bands + last] = down(mean)
+    }
+}
+
+priv fn dz_mean(a: [f32], b: [f32], w: u64, bands: u64, whole: bool, mut out: [f32]) {
+    for x in 0..out.len() / bands {
+        let p = 2 * x * bands
+        let q = std.num.min(2 * x + 1, w - 1) * bands
+        for k in 0..bands {
+            let sum = a[p + k].to_f64() + a[q + k].to_f64() + b[p + k].to_f64() + b[q + k].to_f64()
+            out[x * bands + k] = (if whole { ((sum + 2.0) / 4.0).floor() } else { sum / 4.0 }).to_f32()
+        }
+    }
+}
+
+priv fn dz_half(im: Img) -> Img needs { std.tasks.Tasks } {
+    let w = (im.w + 1) / 2
+    let h = (im.h + 1) / 2
+    let bands = im.bands
+    let clear = im.has_alpha()
+    let row = w * bands
+    let from = im.w * bands
+    let (iw, ih) = (im.w, im.h)
+    let whole = im.fmt.is_int()
+    if im.is8() {
+        let src = im.b.view_of()
+        let out: Vec<u8> = Vec.filled(row * h, 0)
+        let step = turboimg.par.chunk_bytes(row, h, 4, std.tasks.Tasks.width())
+        std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+            for y in 0..band.len() / row {
+                let y0 = (i * step / row + y) * 2
+                let y1 = std.num.min(y0 + 1, ih - 1)
+                let a = src[y0 * from..(y0 + 1) * from]
+                let b = src[y1 * from..(y1 + 1) * from]
+                if clear {
+                    dz_alpha(a, b, iw, bands, mut band[y * row..(y + 1) * row], { v => v.to_f64() }, { v => v.to_u8() })
+                } else {
+                    dz_mean8(a, b, iw, bands, mut band[y * row..(y + 1) * row])
+                }
+            }
+        }
+        return Img.of_u8(w, h, bands, im.space, move out)
+    }
+    let src = im.f.view_of()
+    let out: Vec<f32> = Vec.filled(row * h, 0.0)
+    let step = turboimg.par.chunk_bytes(row, h, 8, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        for y in 0..band.len() / row {
+            let y0 = (i * step / row + y) * 2
+            let y1 = std.num.min(y0 + 1, ih - 1)
+            let a = src[y0 * from..(y0 + 1) * from]
+            let b = src[y1 * from..(y1 + 1) * from]
+            if clear {
+                dz_alpha(a, b, iw, bands, mut band[y * row..(y + 1) * row], { v => v.to_f64() }, { v => (if whole { v.trunc() } else { v }).to_f32() })
+            } else {
+                dz_mean(a, b, iw, bands, whole, mut band[y * row..(y + 1) * row])
+            }
+        }
+    }
+    Img.of_f32(w, h, bands, im.fmt, im.space, move out)
+}
+
+/// Whether a tile is the background colour all over, give or take `most` in every byte.
+priv fn dz_blank(im: Img, ink: [f64], most: i64) -> bool {
+    let bands = im.bands
+    if im.is8() {
+        for i in 0..im.b.len() {
+            if (im.b[i].to_i64() - ink[i % bands].to_i64()).abs() > most { return false }
+        }
+        return true
+    }
+    for i in 0..im.f.len() {
+        let a = im.f[i].to_i64()
+        let b = ink[i % bands].to_i64()
+        if ((a & 255) - (b & 255)).abs() > most || ((a >> 8) - (b >> 8)).abs() > most { return false }
+    }
+    true
+}
+
+priv fn dz_tile_name(how: DzHow, floors: [DzFloor], at: u64, tx: u64, ty: u64, before: u64, across: u64) -> str {
+    let f = floors[at]
+    let ext = how.ext.clone()
+    match how.plan {
+        .Dz => "${f.n}/${tx}_$ty$ext",
+        .Zoomify => {
+            let group = (before + ty * across + tx) / 256
+            "TileGroup$group/${f.n}-$tx-$ty$ext"
+        },
+        .Google => "${f.n}/$ty/$tx$ext",
+        .Iiif | .Iiif3 => {
+            // Named by the place each tile covers in the full picture.
+            let full = floors[0]
+            let span = how.size << at
+            let x = tx * span
+            let y = ty * span
+            let w = std.num.min(span, full.w - std.num.min(x, full.w))
+            let h = std.num.min(span, full.h - std.num.min(y, full.h))
+            let place = if x == 0 && y == 0 && w == full.w && h == full.h { "full" } else { "$x,$y,$w,$h" }
+            let tw = std.num.min(how.size, f.w - std.num.min(tx * how.size, f.w))
+            let th = std.num.min(how.size, f.h - std.num.min(ty * how.size, f.h))
+            let size = if how.plan == .Iiif3 { "$tw,$th" } else { "$tw," }
+            "$place/$size/0/default$ext"
+        },
+    }
+}
+
+priv fn dz_encode(move im: Img, how: DzHow, o: Opts, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks, turboimg.sharp.Inks, turboimg.asm.Kernels, turboimg.jpeg_encode.Inner } fails { Fault } {
+    if how.format == "webp" { return save_webp(move im, o, keep)? }
+    if how.format == "jpeg" { return save_jpeg(move im, o, keep, mut Room.new())? }
+    // Palettes and low bit depths are not offered for tiles.
+    let png = PngHow { level: o.int("pngCompressionLevel", 6).to_i32(), adaptive: o.on("pngAdaptiveFiltering", false), interlace: o.on("pngProgressive", false), palette: false, bits: 8, quality: 100.0, effort: 7, dither: 1.0 }
+    let deep = im.space.is16()
+    write_png(settle_for(move im, deep, 4), png, keep)
+}
+
+priv fn dz_tile(move im: Img, how: DzHow, o: Opts, keep: Keep) -> DzTile needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg_encode.Inner } {
+    if how.blank >= 0 && dz_blank(im, how.ink.view_of(), how.blank) { return DzTile { data: [], bad: "" } }
+    provide { DzNoInks } {
+        try { DzTile { data: dz_encode(move im, how, o, keep)?, bad: "" } } catch {
+            turboimg.sharp.Fault { msg } => DzTile { data: [], bad: msg.clone() },
+        }
+    }
+}
+
+/// Google's maps want whole tiles on every floor, so the picture grows until the smallest floor is one.
+priv fn dz_grow(move im: Img, how: DzHow, centre: bool) -> (Img, DzArea) needs { std.tasks.Tasks } {
+    let area = DzArea { x: 0, y: 0, w: im.w, h: im.h }
+    let floors = dz_floors(im.w, im.h, area, how.limit)
+    let top = floors[floors.len() - 1]
+    let up = floors.len() - 1
+    let w = ((top.w + how.step - 1) / how.step * how.step + how.overlap) << up
+    let h = ((top.h + how.step - 1) / how.step * how.step + how.overlap) << up
+    if centre {
+        area.x = (w - im.w) / 2
+        area.y = (h - im.h) / 2
+    }
+    let ink: Vec<f32> = []
+    for v in how.ink { ink.push(v.to_f32()) }
+    (embed(im, area.x.to_i64(), area.y.to_i64(), w, h, .Background, ink.view_of()), area)
+}
+
+/// Cut a picture into its pyramid. `name` is what the files are called after.
+pub fn deep_zoom(move im: Img, o: Opts, keep: Keep, name: str) -> Vec<Packed> needs { std.tasks.Tasks, turboimg.sharp.Inks, turboimg.asm.Kernels, turboimg.jpeg_encode.Inner } fails { Fault } {
+    im = turn(move im, o.int("tileAngle", 0))
+    let how = dz_how(o, im.bands)?
+    if im.space == .Cmyk && how.format != "jpeg" { im = convert(move im, .Srgb) }
+    let real = DzArea { x: 0, y: 0, w: im.w, h: im.h }
+    if how.plan == .Google {
+        let (grown, area) = dz_grow(move im, how, o.on("tileCentre", false))
+        im = move grown
+        real = area
+    }
+    let floors = dz_floors(im.w, im.h, real, how.limit)
+    let root = if how.plan == .Dz { "${name}_files" } else { name.clone() }
+    let files: Vec<Packed> = []
+    let counted: u64 = 0
+    for at in 0..floors.len() {
+        if at > 0 { im = dz_half(im) }
+        let f = floors[at]
+        let across = (f.w + how.step - 1) / how.step
+        let down = (f.h + how.step - 1) / how.step
+        let before: u64 = 0
+        for g in floors[at + 1..] { before += ((g.w + how.step - 1) / how.step) * ((g.h + how.step - 1) / how.step) }
+        let jobs: Vec<(u64, u64)> = []
+        for ty in 0..down {
+            for tx in 0..across {
+                let x = tx * how.step
+                let y = ty * how.step
+                if x < f.real.x + f.real.w && x + how.size > f.real.x && y < f.real.y + f.real.h && y + how.size > f.real.y { jobs.push((tx, ty)) }
+            }
+        }
+        if jobs.len() == 0 { continue }
+        let tiles = std.tasks.par_map_dynamic(jobs.view_of(), 1, { job =>
+            let x0 = (job.0 * how.step).saturating_sub(how.margin)
+            let y0 = (job.1 * how.step).saturating_sub(how.margin)
+            let x1 = std.num.min(job.0 * how.step + how.size + how.margin, im.w)
+            let y1 = std.num.min(job.1 * how.step + how.size + how.margin, im.h)
+            let tile = remap(im, span_of(x0.to_i64(), x1 - x0), span_of(y0.to_i64(), y1 - y0), [])
+            dz_tile(move tile, how, o, keep)
+        })
+        for i in 0..jobs.len() {
+            if tiles[i].bad.len() > 0 { fail Fault { msg: tiles[i].bad.clone() } }
+            if tiles[i].data.len() == 0 { continue }
+            counted += 1
+            let part = dz_tile_name(how, floors.view_of(), at, jobs[i].0, jobs[i].1, before, across)
+            files.push(Packed { name: "$root/$part", data: std.mem.replace(mut tiles[i].data, []) })
+        }
+    }
+    let top = floors[0]
+    match how.plan {
+        .Dz => files.push(Packed.text("$name.dzi", dzi_text(how.ext, how.overlap, how.size, top.w, top.h))),
+        .Zoomify => files.push(Packed.text("$root/ImageProperties.xml", zoomify_text(top.w, top.h, counted, how.size))),
+        .Google => {
+            let blank: Vec<u8> = []
+            for _i in 0..how.size * how.size { for v in how.ink { blank.push(trunc_u8(v.to_f32())) } }
+            let bands = how.ink.len()
+            let plain = PngHow { level: 6, adaptive: false, interlace: false, palette: false, bits: 8, quality: 100.0, effort: 7, dither: 1.0 }
+            let png = write_png(Img.of_u8(how.size, how.size, bands, if bands < 3 { .Bw } else { .Srgb }, move blank), plain, Keep.none())
+            files.push(Packed { name: "$root/blank.png", data: move png })
+        },
+        .Iiif | .Iiif3 => {
+            let id = o.text("tileId", "https://example.com/iiif")
+            files.push(Packed.text("$root/info.json", iiif_text(how.plan == .Iiif3, "$id/$name", how.ext, floors.len(), how.size, top.w, top.h)))
+        },
+    }
+    let place = if how.plan == .Dz { "$root/" } else { "" }
+    files.push(Packed.text("${place}vips-properties.xml", properties_text(top.w, top.h, how.ink.len(), keep.xres, keep.yres)))
+    files
+}

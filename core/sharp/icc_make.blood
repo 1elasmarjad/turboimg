@@ -1,5 +1,9 @@
-/// The two profiles that come with the engine, and moving pictures between profiles as sharp does.
+/// The profiles that come with the engine, and moving pictures between profiles as sharp does.
 namespace turboimg.sharp
+
+/// The stand-in for CMYK pictures that say nothing about their inks. It is too big to build into the
+/// engine, so the caller hands it over; without it ink is taken for a plain mask over white paper.
+pub service Inks { fn press() -> Vec<u8>; }
 
 priv const SRGB_D50: [f64; 9] = [0.43603515625, 0.385101318359375, 0.14306640625, 0.222442626953125, 0.7169342041015625, 0.0606231689453125, 0.0139007568359375, 0.097076416015625, 0.71392822265625]
 priv const P3_D50: [f64; 9] = [0.5151214599609375, 0.2919769287109375, 0.1571044921875, 0.2411956787109375, 0.6922454833984375, 0.066558837890625, 0.0, 0.0418243408203125, 0.7830810546875]
@@ -28,8 +32,8 @@ priv fn numbers(kind: [u8], v: Vec<f64>) -> Vec<u8> {
     out
 }
 
-/// A display profile with sRGB's tone curve and the given primaries.
-priv fn profile_of(name: str, m: [f64; 9], chad: [f64; 9]) -> Vec<u8> {
+/// A display profile with sRGB's tone curve and the given primaries. Grey has the curve alone.
+priv fn profile_of(name: str, kind: str, m: [f64; 9], chad: [f64; 9]) -> Vec<u8> {
     let turn: Vec<f64> = []
     for v in chad { turn.push(v) }
     let tone: Vec<f64> = []
@@ -39,12 +43,16 @@ priv fn profile_of(name: str, m: [f64; 9], chad: [f64; 9]) -> Vec<u8> {
         numbers(b"XYZ \0\0\0\0", [m[0], m[3], m[6]]), numbers(b"XYZ \0\0\0\0", [m[1], m[4], m[7]]), numbers(b"XYZ \0\0\0\0", [m[2], m[5], m[8]]),
         numbers(b"para\0\0\0\0\0\x03\0\0", tone),
     ]
-    let tags: [(str, u64); 10] = [
-        ("desc", 0u64), ("cprt", 1u64), ("wtpt", 2u64), ("chad", 3u64), ("rXYZ", 4u64), ("gXYZ", 5u64), ("bXYZ", 6u64), ("rTRC", 7u64), ("gTRC", 7u64), ("bTRC", 7u64),
-    ]
+    let tags: Vec<(str, u64)> = [("desc", 0u64), ("cprt", 1u64), ("wtpt", 2u64), ("chad", 3u64)]
+    if kind == "GRAY" {
+        tags.push(("kTRC", 4u64))
+        parts = [parts[0].clone(), parts[1].clone(), parts[2].clone(), parts[3].clone(), parts[7].clone()]
+    } else {
+        tags = [("desc", 0u64), ("cprt", 1u64), ("wtpt", 2u64), ("chad", 3u64), ("rXYZ", 4u64), ("gXYZ", 5u64), ("bXYZ", 6u64), ("rTRC", 7u64), ("gTRC", 7u64), ("bTRC", 7u64)]
+    }
     let table: Vec<u8> = []
-    wr32(mut table, 10, true)
-    let start: u64 = 132 + 10 * 12
+    wr32(mut table, tags.len(), true)
+    let start: u64 = 132 + tags.len() * 12
     let at: Vec<u64> = []
     let body: Vec<u8> = []
     for p in parts {
@@ -58,7 +66,9 @@ priv fn profile_of(name: str, m: [f64; 9], chad: [f64; 9]) -> Vec<u8> {
     }
     let out: Vec<u8> = []
     wr32(mut out, start + body.len(), true)
-    out.push_bytes(b"\0\0\0\0\x04\x20\0\0mntrRGB XYZ \x07\xe6\0\x01\0\x01\0\0\0\0\0\0acsp")
+    out.push_bytes(b"\0\0\0\0\x04\x20\0\0mntr")
+    out.push_bytes(std.bytes.of_str(kind).view_of())
+    out.push_bytes(b"XYZ \x07\xe6\0\x01\0\x01\0\0\0\0\0\0acsp")
     while out.len() < 68 { out.push(0) }
     fixed(mut out, 0.9642)
     fixed(mut out, 1.0)
@@ -69,90 +79,182 @@ priv fn profile_of(name: str, m: [f64; 9], chad: [f64; 9]) -> Vec<u8> {
     out
 }
 
-pub fn icc_srgb() -> Vec<u8> { profile_of("sRGB", SRGB_D50, SRGB_CHAD) }
-pub fn icc_p3() -> Vec<u8> { profile_of("sP3C", P3_D50, P3_CHAD) }
+pub fn icc_srgb() -> Vec<u8> { profile_of("sRGB", "RGB ", SRGB_D50, SRGB_CHAD) }
+pub fn icc_p3() -> Vec<u8> { profile_of("sP3C", "RGB ", P3_D50, P3_CHAD) }
+
+/// Grey with sRGB's curve.
+pub fn icc_grey() -> Vec<u8> { profile_of("sGry", "GRAY", SRGB_D50, SRGB_CHAD) }
 
 priv fn empty_profile() -> Profile { Profile { m: [0.0; 9], curves: [], grey: false } }
 
 /// True when a profile describes pictures with these colour bands.
-priv fn fits(p: Profile, im: Img) -> bool { im.space.colours() == (if p.grey { 1 } else { 3 }) && im.bands >= im.space.colours() }
+priv fn fits(d: [u8], im: Img) -> bool { icc_bands(d) == im.space.colours() && im.bands >= im.space.colours() }
+
+/// The profile a picture is taken to be in when nothing better is known.
+priv fn usual(s: Space) -> Vec<u8> needs { Inks } {
+    match s.colours() {
+        1 => icc_grey(),
+        4 => Inks.press(),
+        _ => icc_srgb(),
+    }
+}
+
+/// The space a profile's own pictures are in, 8 or 16 bits deep.
+priv fn space_of(d: [u8], deep: bool) -> Space {
+    match icc_bands(d) {
+        1 => if deep { .Grey16 } else { .Bw },
+        4 => .Cmyk,
+        _ => if deep { .Rgb16 } else { .Srgb },
+    }
+}
+
+/// The way from one device to another: two matrices, or a chain with tables.
+priv enum Route { Plain(Profile, Profile), Chain(Link, Space) }
+
+/// Finds the way with the perceptual intent. None when either profile makes no sense.
+priv fn route(from: [u8], to: [u8], deep: bool) -> Option<Route> {
+    if icc_read(from) is .Some(p) {
+        if icc_read(to) is .Some(q) {
+            if !q.grey { return .Some(.Plain(move p, move q)) }
+        }
+    }
+    let .Some(l) = icc_link(from, .Device, to, .Device, 0) else { return .None }
+    .Some(.Chain(move l, space_of(to, deep)))
+}
+
+priv fn Route.take(move r: Route, move im: Img, deep: bool) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } {
+    match move r {
+        .Plain(p, q) => icc_map(move im, move p, .Device, move q, deep),
+        .Chain(l, space) => icc_send(im, l, space, deep),
+    }
+}
 
 /// Leave the embedded profile behind before any other work. Colour ends up in sRGB, in P3 for 16-bit
 /// pictures, or in the space profiles meet in when the pipeline works there.
-pub fn enter(move j: Job, pipe: Space) -> Job needs { std.tasks.Tasks } {
+pub fn enter(move j: Job, pipe: Space) -> Job needs { std.tasks.Tasks, turboimg.sharp.Inks } {
     let deep = j.im.space == .Rgb16
     let lab = pipe == .Lab || pipe == .Labs || pipe == .Lch
     let xyz = pipe == .ScRgb || pipe == .Xyz || pipe == .Yxy
-    let mine = icc_read(j.icc_now.view_of())
-    let .Some(p) = mine else {
-        if icc_bands(j.icc_now.view_of()) == 0 { j.info.warn("Invalid embedded profile") }
+    // One of another kind is passed over for the usual one.
+    if icc_bands(j.icc_now.view_of()) != 0 && !fits(j.icc_now.view_of(), j.im) { j.icc_now = usual(j.im.space) }
+    let now = j.icc_now.view_of()
+    if icc_bands(now) == 0 {
+        j.info.warn("Invalid embedded profile")
         return j
     }
-    if !fits(p, j.im) || (j.im.fmt != .U8 && j.im.fmt != .U16) { return j }
+    if !fits(now, j.im) || (j.im.fmt != .U8 && j.im.fmt != .U16) { return j }
     if lab || xyz {
-        j.im = icc_map(move j.im, move p, if lab { .Lab } else { .Xyz }, empty_profile(), true)
+        let end: End = if lab { .Lab } else { .Xyz }
+        let to: Space = if lab { .Lab } else { .Xyz }
+        if icc_read(now) is .Some(p) {
+            j.im = icc_map(move j.im, move p, end, empty_profile(), true)
+        } else {
+            let .Some(l) = icc_link(now, .Device, [], end, 0) else {
+                j.info.warn("Invalid embedded profile")
+                return j
+            }
+            j.im = icc_send(j.im, l, to, true)
+        }
         j.in_pcs = true
         return j
     }
-    j.icc_now = if deep { icc_p3() } else { icc_srgb() }
-    let .Some(q) = icc_read(j.icc_now.view_of()) else { return j }
-    j.im = icc_map(move j.im, move p, .Device, move q, deep)
+    let next = if deep { icc_p3() } else { icc_srgb() }
+    let .Some(way) = route(now, next.view_of(), deep) else {
+        j.info.warn("Invalid embedded profile")
+        return j
+    }
+    j.im = (move way).take(move j.im, deep)
+    j.icc_now = move next
     j.in_p3 = deep
     j
 }
 
+/// Ink without a usable profile becomes sRGB.
+pub fn from_ink(move j: Job) -> Job needs { std.tasks.Tasks, Inks } {
+    let ink = Inks.press()
+    if route(ink.view_of(), icc_srgb().view_of(), false) is .Some(way) {
+        j.im = (move way).take(cast(move j.im, .U8), false)
+        return j
+    }
+    j.im = convert(move j.im, .Srgb)
+    j
+}
+
 /// The profile `withIccProfile` names, or empty.
-pub fn chosen(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Vec<u8> {
+pub fn chosen(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Vec<u8> needs { Inks } {
     match o.text("withIccProfile", "") {
         "" => [],
         "srgb" => icc_srgb(),
         "p3" => icc_p3(),
-        "cmyk" => [],
+        "cmyk" => Inks.press(),
         _ => copy_bytes(input_bytes(o.int("iccSlot", 0).to_u64(), main, aux, table)),
     }
 }
 
 /// Back from the meeting space to a real device, before the output colour space can clip.
-pub fn leave_pcs(move j: Job, want: [u8], deep: bool) -> Job needs { std.tasks.Tasks } {
+pub fn leave_pcs(move j: Job, want: [u8], deep: bool) -> Job needs { std.tasks.Tasks, Inks } {
     if !j.in_pcs { return j }
-    j.icc_now = if want.len() > 0 { copy_bytes(want) } else if deep && j.deep { icc_p3() } else { icc_srgb() }
-    let .Some(p) = icc_read(j.icc_now.view_of()) else {
+    let next = if want.len() > 0 { copy_bytes(want) } else if deep && j.deep { icc_p3() } else { icc_srgb() }
+    if icc_read(next.view_of()) is .Some(p) {
+        if !p.grey {
+            j.im = icc_leave(convert(move j.im, .Xyz), move p, false)
+            j.icc_now = move next
+            return j
+        }
+    }
+    let .Some(l) = icc_link([], .Xyz, next.view_of(), .Device, 0) else {
         j.info.warn("Invalid profile")
         return j
     }
-    if p.grey { return j }
-    j.im = icc_leave(convert(move j.im, .Xyz), move p, false)
+    j.im = icc_send_xyz(convert(move j.im, .Xyz), l, space_of(next.view_of(), false), false)
+    j.icc_now = move next
     j
 }
 
 /// 16-bit work happens in P3, but 8-bit answers are sRGB.
-pub fn from_p3(move j: Job) -> Job needs { std.tasks.Tasks } {
-    let .Some(p) = icc_read(icc_p3().view_of()) else { return j }
-    let .Some(q) = icc_read(icc_srgb().view_of()) else { return j }
-    if !fits(p, j.im) { return j }
-    j.im = icc_map(move j.im, move p, .Device, move q, true)
+pub fn from_p3(move j: Job) -> Job needs { std.tasks.Tasks, turboimg.sharp.Inks } {
+    let from = icc_p3()
+    if !fits(from.view_of(), j.im) { return j }
+    let .Some(way) = route(from.view_of(), icc_srgb().view_of(), true) else { return j }
+    j.im = (move way).take(move j.im, true)
     j
 }
 
 /// Convert to the profile the caller asked for, at the very end.
-pub fn to_profile(move j: Job, o: Opts, move want: Vec<u8>) -> Job needs { std.tasks.Tasks } {
-    let name = o.text("withIccProfile", "")
-    if name.len() == 0 { return j }
-    if name == "cmyk" {
+pub fn to_profile(move j: Job, o: Opts, move want: Vec<u8>) -> Job needs { std.tasks.Tasks, Inks } {
+    if o.text("withIccProfile", "").len() == 0 { return j }
+    if want.len() == 0 && j.im.space != .Cmyk {
         j.im = convert(move j.im, .Cmyk)
         return j
     }
     let deep = j.im.space.is16()
-    // A picture with no profile of its own is taken to be in the one the pipeline works in.
-    let from = icc_read(j.icc_now.view_of())
-    if from is .None { from = icc_read((if j.deep { icc_p3() } else { icc_srgb() }).view_of()) }
-    let .Some(p) = move from else { return j }
-    let .Some(q) = icc_read(want.view_of()) else {
+    // A picture whose own profile is missing or of another kind is taken to be in the one the pipeline
+    // works in, or in the one that comes with the engine for its kind.
+    let from = j.icc_now.clone()
+    if !fits(from.view_of(), j.im) { from = if j.deep { icc_p3() } else { icc_srgb() } }
+    if !fits(from.view_of(), j.im) { from = usual(j.im.space) }
+    if !fits(from.view_of(), j.im) || (j.im.fmt != .U8 && j.im.fmt != .U16) { return j }
+    let .Some(way) = route(from.view_of(), want.view_of(), deep) else {
         j.info.warn("Invalid profile")
         return j
     }
-    if !fits(p, j.im) || q.grey || (j.im.fmt != .U8 && j.im.fmt != .U16) { return j }
-    j.im = icc_map(move j.im, move p, .Device, move q, deep)
+    j.im = (move way).take(move j.im, deep)
     j.icc_now = move want
     j
+}
+
+/// Ink to light or back, by way of XYZ. Going to light, `own` is the picture's profile if it has one;
+/// otherwise the profile that comes with the engine is used, and without that there is no answer. These
+/// use the relative intent, unlike everything else here.
+pub fn through_ink(im: Img, to: Space, own: [u8]) -> Option<Img> needs { std.tasks.Tasks, Inks } {
+    let ink = Inks.press()
+    if ink.len() == 0 { return .None }
+    if to != .Cmyk {
+        if im.bands < 4 { return .None }
+        if icc_bands(own) == 4 { ink = copy_bytes(own) }
+        let .Some(l) = icc_link(ink.view_of(), .Device, [], .Xyz, 1) else { return .None }
+        return .Some(convert(icc_send(cast(im.clone(), .U8), l, .Xyz, true), to))
+    }
+    let .Some(l) = icc_link([], .Xyz, ink.view_of(), .Device, 1) else { return .None }
+    .Some(icc_send_xyz(convert(im.clone(), .Xyz), l, .Cmyk, false))
 }

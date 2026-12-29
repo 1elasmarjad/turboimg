@@ -5,6 +5,8 @@
 // 6 list of objects (u32 length, then each as u32 length and entries). Options that still have their
 // default value are left out; the engine knows the same defaults.
 
+import { basename } from 'node:path';
+
 const defaults = {
   topOffsetPre: -1, leftOffsetPre: -1, widthPre: -1, heightPre: -1,
   topOffsetPost: -1, leftOffsetPost: -1, widthPost: -1, heightPost: -1,
@@ -132,6 +134,13 @@ export default (options) => {
   const inputs = [];
   const { withExif, withIccProfile } = options;
   object(options, inputs);
+  // Tiles have many options that nobody else needs.
+  if (options.formatOut === 'dz' || /\.(dzi|zip|szi)$/i.test(options.fileOut)) {
+    for (const key in options) {
+      if (/^tile[A-Z]/.test(key) && options[key] !== '') entry(key, options[key], inputs);
+    }
+    if (options.fileOut) entry('tileName', basename(options.fileOut), inputs);
+  }
   if (withExif) {
     const tags = [];
     for (const [key, text] of Object.entries(withExif)) {

@@ -24,6 +24,8 @@ pub struct Img {
     pub f: Vec<f32>,
     /// The file ended before the picture did, and the caller said to go on.
     pub cut_short: bool,
+    /// Bytes from row to row if the pixels are loose (`loose.blood`), else 0.
+    pub loose: u64,
 }
 
 pub fn Fmt.nick(f: Fmt) -> str {
@@ -130,11 +132,11 @@ pub fn Space.max_alpha(s: Space) -> f32 {
 }
 
 pub fn Img.of_u8(w: u64, h: u64, bands: u64, space: Space, move b: Vec<u8>) -> Img {
-    Img { w, h, bands, fmt: .U8, space, b: move b, f: [], cut_short: false }
+    Img { w, h, bands, fmt: .U8, space, b: move b, f: [], cut_short: false, loose: 0 }
 }
 
 pub fn Img.of_f32(w: u64, h: u64, bands: u64, fmt: Fmt, space: Space, move f: Vec<f32>) -> Img {
-    Img { w, h, bands, fmt, space, b: [], f: move f, cut_short: false }
+    Img { w, h, bands, fmt, space, b: [], f: move f, cut_short: false, loose: 0 }
 }
 
 pub fn Img.stride(im: Img) -> u64 { im.w * im.bands }

@@ -1,0 +1,196 @@
+/// Moves whole pictures through a conversion between table profiles.
+///
+/// Running the chain for every pixel would be slow, so Little CMS samples it on a grid (17 steps an
+/// axis for four inks, 33 for less) and reads that. Its rounding is part of the picture, so the same
+/// is done here. Only pictures of floats go through the chain itself.
+namespace turboimg.sharp
+
+/// A conversion sampled, with the curves that go in front of it for 8-bit RGB.
+priv struct Sampled { grid: Lattice, first: Vec<u16> }
+
+priv fn node(i: u64, n: u64) -> u64 { sat16(i.to_f64() * 65535.0 / (n - 1).to_f64()) }
+
+/// Sample `l`, through `back` first when there are curves to undo.
+priv fn icc_sample(l: Link, back: Vec<Unlight>) -> Lattice needs { std.tasks.Tasks } {
+    let n: u64 = if l.ins == 4 { 17 } else { 33 }
+    let count: u64 = 1
+    for _ in 0..l.ins { count *= n }
+    let outs = l.outs
+    let t: Vec<u16> = Vec.filled(count * outs, 0)
+    let step = n * n * outs
+    std.tasks.par_for_chunks_mut(mut t[..], step) { i, mut part =>
+        for k in 0..part.len() / outs {
+            let at = i * n * n + k
+            let v = [0.0f32; 4]
+            for c in 0..l.ins {
+                let j = l.ins - 1 - c
+                v[j] = (node(at % n, n).to_f64() / 65535.0).to_f32()
+                at /= n
+                if back.len() > 0 { v[j] = back[j].encoded(v[j].to_f64()).to_f32() }
+            }
+            let o = l.of(v)
+            for c in 0..outs { part[k * outs + c] = sat16(o[c].to_f64() * 65535.0).to_u16() }
+        }
+    }
+    Lattice { n: [n; 4], ins: l.ins, outs, t: move t, soft: false }
+}
+
+/// Paper white must stay paper white, so its node is set by hand. `white` is the output's.
+priv fn keep_white(mut g: Lattice, white: [u16; 4]) {
+    let at = if g.ins == 4 { 0 } else { g.t.len() - g.outs }
+    for c in 0..g.outs {
+        let a = g.t[at + c].to_i64()
+        let b = white[c].to_i64()
+        if (a - b).abs() > 0xf000 { return }
+        if a != b { break }
+    }
+    for c in 0..g.outs { g.t[at + c] = white[c] }
+}
+
+/// Straighten the first and last fiftieth of a curve so that it surely reaches both ends.
+priv fn square_ends(mut t: Vec<u16>) {
+    let n = t.len()
+    let near = (n.to_f64() * 0.02 + 0.5).floor().to_u64()
+    let far = n - near - 1
+    let falls = t[0] > t[n - 1]
+    let start: f64 = if falls { 65535.0 } else { 0.0 }
+    let stop: f64 = 65535.0 - start
+    let run = near.to_f64()
+    let v = t[near].to_f64()
+    let slope = (v - start) / run
+    for i in 0..near { t[i] = sat16(i.to_f64() * slope + (v - slope * run)).to_u16() }
+    let w = t[far].to_f64()
+    let slope2 = (stop - w) / run
+    for i in far..n { t[i] = sat16(i.to_f64() * slope2 + (w - slope2 * far.to_f64())).to_u16() }
+}
+
+priv fn steady(t: [u16]) -> bool {
+    let n = t.len()
+    let falls = t[0] > t[n - 1]
+    let last = t[if falls { 0 } else { n - 1 }].to_i64()
+    for k in 1..n {
+        let v = t[if falls { k } else { n - 1 - k }].to_i64()
+        if v - last > 2 { return false }
+        last = v
+    }
+    true
+}
+
+/// For 8-bit RGB to RGB the grid is spent better: the curve greys follow goes in front, and the grid
+/// holds only what is left. Not possible when greys turn back or stay flat.
+priv fn straighten(l: Link) -> Option<Sampled> needs { std.tasks.Tasks } {
+    if l.last_flat { return .None }
+    let curves: Vec<Vec<u16>> = [[], [], []]
+    for i in 0..4096u64 {
+        let v = (i.to_f64() / 4095.0).to_f32()
+        let o = l.of([v, v, v, 0.0])
+        for c in 0..3 { curves[c].push(sat16(o[c].to_f64() * 65535.0).to_u16()) }
+    }
+    let first: Vec<u16> = Vec.filled(768, 0)
+    let back: Vec<Unlight> = []
+    for c in 0..3 {
+        square_ends(mut curves[c])
+        let t = curves[c].view_of()
+        if !steady(t) || flat_ends(t) { return .None }
+        for i in 0..256 { first[c * 256 + i] = between(t, i * 257).to_u16() }
+        back.push(Curve { kind: 0, p: [1.0f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], table: curves[c].clone() }.back())
+    }
+    .Some(Sampled { grid: icc_sample(l, back), first: move first })
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn to_byte(v: u16) -> u8 { ((v.to_u64() * 65281 + 8388608) >> 24).to_u8() }
+
+/// Convert the colour bands of `im`; the rest follow along, scaled to the new space's opaque value.
+/// `to` is Xyz, Lab, or a device's own space, 8 or 16 bits deep.
+pub fn icc_send(im: Img, l: Link, to: Space, deep: bool) -> Img needs { std.tasks.Tasks } {
+    let nc = l.ins
+    let n = im.bands
+    let mc = l.outs
+    let m = mc + n - nc
+    let w = im.w
+    let h = im.h
+    let small = im.is8()
+    let pcs = to == .Xyz || to == .Lab
+    let straight: Option<Sampled> = if small && !deep && nc == 3 && mc == 3 && !pcs { straighten(l) } else { .None }
+    let s = match move straight {
+        .Some(one) => move one,
+        .None => {
+            let none: Vec<Unlight> = []
+            Sampled { grid: icc_sample(l, none), first: [] }
+        },
+    }
+    if to != .Xyz { keep_white(mut s.grid, if to == .Lab { [65535, 32896, 32896, 0] } else if mc == 4 { [0; 4] } else { [65535; 4] }) }
+    let front = move s.first
+    let first = front.view_of()
+    let led = first.len() > 0
+    let g = move s.grid
+    let t = g.t.view_of()
+    let alpha = to.max_alpha() / im.space.max_alpha()
+    let step = turboimg.par.chunk_bytes(w * m, h, 32, std.tasks.Tasks.width())
+    let bytes = im.b.view_of()
+    let wide = im.f.view_of()
+    if small && !deep && !pcs {
+        let out: Vec<u8> = Vec.filled(w * h * m, 0)
+        std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+            let src = bytes[i * step / m * n..i * step / m * n + band.len() / m * n]
+            for q in 0..band.len() / m {
+                let v = [0u64; 4]
+                for c in 0..nc {
+                    let b = src[q * n + c].to_u64()
+                    v[c] = if led { first[c * 256 + b].to_u64() } else { b * 257 }
+                }
+                let o = g.at(t, v)
+                for c in 0..mc { band[q * m + c] = to_byte(o[c]) }
+                for c in nc..n { band[q * m + mc + c - nc] = src[q * n + c] }
+            }
+        }
+        return Img.of_u8(w, h, m, to, move out)
+    }
+    let out: Vec<f32> = Vec.filled(w * h * m, 0.0)
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        for q in 0..band.len() / m {
+            let p = (i * step / m + q) * n
+            let v = [0u64; 4]
+            for c in 0..nc { v[c] = if small { bytes[p + c].to_u64() * 257 } else { std.num.clamp(wide[p + c], 0.0, 65535.0).to_u64() } }
+            let o = g.at(t, v)
+            let d = q * m
+            if pcs { icc_meet(o, to == .Lab, mut band[d..d + 3]) }
+            else { for c in 0..mc { band[d + c] = (if deep { o[c].to_u64() } else { to_byte(o[c]).to_u64() }).to_f32() } }
+            for c in nc..n { band[d + mc + c - nc] = (if small { bytes[p + c].to_f32() } else { wide[p + c] }) * alpha }
+        }
+    }
+    if !pcs && !deep { return Img.of_u8(w, h, m, to, narrow(out.view_of())) }
+    Img.of_f32(w, h, m, if pcs { .F32 } else { .U16 }, to, move out)
+}
+
+/// From XYZ under D65, as floats, to a device.
+pub fn icc_send_xyz(move im: Img, l: Link, to: Space, deep: bool) -> Img needs { std.tasks.Tasks } {
+    let w = im.w
+    let h = im.h
+    let n = im.bands
+    let mc = l.outs
+    let m = mc + n - 3
+    let alpha = to.max_alpha() / im.space.max_alpha()
+    let f = floats(move im)
+    let src = f.view_of()
+    let out: Vec<f32> = Vec.filled(w * h * m, 0.0)
+    let step = turboimg.par.chunk_bytes(w * m, h, 256, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        for q in 0..band.len() / m {
+            let p = (i * step / m + q) * n
+            let x = icc_d50(src[p], src[p + 1], src[p + 2])
+            let v = [0.0f32; 4]
+            for c in 0..3 { v[c] = (x[c].to_f64() / XYZ_TOP).to_f32() }
+            let o = l.of(v)
+            for c in 0..mc {
+                let k = sat16(o[c].to_f64() * 65535.0).to_u16()
+                band[q * m + c] = (if deep { k.to_u64() } else { to_byte(k).to_u64() }).to_f32()
+            }
+            for c in 3..n { band[q * m + mc + c - 3] = src[p + c] * alpha }
+        }
+    }
+    if !deep { return Img.of_u8(w, h, m, to, narrow(out.view_of())) }
+    Img.of_f32(w, h, m, .U16, to, move out)
+}

@@ -155,15 +155,22 @@ pub fn Exif.set_int(mut e: Exif, dir: u64, id: u64, v: u64) {
 }
 
 pub fn Exif.set_ratio(mut e: Exif, dir: u64, id: u64, v: f64) {
+    let (n, m) = thousandths(v)
     if e.ratio(dir, id) is .Some(old) {
-        if (old - v).abs() < 0.0001 { return }
+        if (old - v).abs() <= 0.0001 { return }
+    } else if (v - 72.0).abs() <= 0.0001 {
+        // libexif's own first value, which stays if it is right.
+        n = 72
+        m = 1
     }
-    let (n, m) = fraction(v)
     let d: Vec<u8> = []
     wr32(mut d, n, e.big)
     wr32(mut d, m, e.big)
     e.set(dir, id, T_RATIO, 1, move d)
 }
+
+/// How libvips writes a number that has to be a fraction.
+priv fn thousandths(v: f64) -> (u64, u64) { (std.num.clamp(v * 1000.0, 0.0, 4294967295.0).to_u64(), 1000) }
 
 /// A small fraction close to `v`.
 pub fn fraction(v: f64) -> (u64, u64) {
@@ -259,7 +266,7 @@ priv fn text_fraction(s: str) -> (u64, u64) {
     for i in 0..s.len() {
         if s.byte(i) == '/' { cut = i }
     }
-    if cut == 0 { return fraction(text_number(s) ?? 0.0) }
+    if cut == 0 { return thousandths(text_number(s) ?? 0.0) }
     let n = text_number(s) ?? 0.0
     let m = text_number(std.text.from_utf8_slice(std.bytes.of_str(s).view_of()[cut + 1..]) ?? "1") ?? 1.0
     (std.num.max(n, 0.0).to_u64(), std.num.max(m, 0.0).to_u64())

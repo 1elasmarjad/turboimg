@@ -37,7 +37,7 @@ jobs:
       - run: tools/dev.sh py -m pytest -q tests/test_expected.py
       - run: tools/dev.sh pillow -n 4 --timeout 120
       - run: tools/dev.sh py fuzz/fuzz.py --seconds 40
-      - run: tools/dev.sh node-build && tools/dev.sh sharp
+      - run: tools/dev.sh node-build && tools/dev.sh sharp && tools/dev.sh node tests/sharp_threads.mjs
   windows:
     runs-on: windows-2025
     steps:
