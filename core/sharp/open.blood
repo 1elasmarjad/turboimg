@@ -111,7 +111,7 @@ priv fn look_data(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Look fails { 
     Look { head: move h, page, pages: n, made: false }
 }
 
-pub fn load(o: Opts, l: Look, shrink: f64, main: [u8], aux: [u8], table: [u64]) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
+pub fn load(o: Opts, l: Look, shrink: f64, main: [u8], aux: [u8], table: [u64]) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } fails { Fault } {
     let w = l.head.w
     let h = l.height()
     let bands = l.head.bands

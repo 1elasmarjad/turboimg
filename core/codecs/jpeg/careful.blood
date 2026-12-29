@@ -101,8 +101,8 @@ fn resync(src: [u8], mut h: Header) -> i32 {
     turboimg.OK
 }
 
-fn restart(src: [u8], mut h: Header, mut b: Bits, mut c: Carry) -> i32 {
-    b.left = 0
+/// Goes past the restart marker that is due, or whatever takes its place.
+fn pass_restart(src: [u8], mut h: Header) -> i32 {
     if h.marker == 0 {
         let st = next_marker(src, mut h)
         if st != turboimg.OK { return st }
@@ -112,6 +112,13 @@ fn restart(src: [u8], mut h: Header, mut b: Bits, mut c: Carry) -> i32 {
         if st != turboimg.OK { return st }
     }
     h.next_restart = (h.next_restart + 1) & 7
+    turboimg.OK
+}
+
+fn restart(src: [u8], mut h: Header, mut b: Bits, mut c: Carry) -> i32 {
+    b.left = 0
+    let st = pass_restart(src, mut h)
+    if st != turboimg.OK { return st }
     c.pred = [0; 4]
     c.eobrun = 0
     c.togo = h.restart
@@ -286,8 +293,8 @@ pub fn careful_scan(src: [u8], mut h: Header, mut coefs: [i16]) -> i32 {
     let units: u64 = 0
     for i in 0..h.scan_n { let cp = h.comps[h.scan[i]]; units += if single { 1u64 } else { (cp.h * cp.v).to_u64() } }
     let ghosts = !h.progressive && h.restart == 0 && has_padding(src, h.pos)
-    for my in 0..down { h.full = my; for mx in 0..across {
-        if !b.dry { h.good = my / tall }
+    for my in 0..down { h.full = my / tall; for mx in 0..across {
+        if !b.dry { h.good = h.full }
         if h.restart != 0 && c.togo == 0 {
             let st = restart(src, mut h, mut b, mut c)
             if st != turboimg.OK { return st }
@@ -336,7 +343,7 @@ pub fn careful_image(src: [u8], mut h: Header, mut coefs: [i16]) -> i32 {
     loop {
         let st = start_scan(mut h)
         if st != turboimg.OK { return st }
-        st = careful_scan(src, mut h, mut coefs)
+        st = if h.arith { arith_scan(src, mut h, mut coefs) } else { careful_scan(src, mut h, mut coefs) }
         if st != turboimg.OK { return st }
         if !h.many { h.full = h.mcu_h }
         st = read_markers(src, mut h)

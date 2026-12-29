@@ -23,6 +23,7 @@ pub fn scan_layout(h: Header) -> (u64, Layout) {
 
 /// Words of scratch the parallel decoder wants for `n` bytes of file after the scan header.
 pub fn scratch_words(h: Header, n: u64, width: u64) -> u64 {
+    if h.arith { return 0 }
     let (mcus, lay) = scan_layout(h)
     let part = part_size(n, width)
     let parts = div_up(n, part) + 1

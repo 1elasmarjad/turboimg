@@ -9,6 +9,7 @@ pub fn decode_image(src: [u8], space: u32, out: u32, scale: u32, fancy: bool, w:
     if st != turboimg.OK { return (st, 0) }
     if h.lossless { return decode_lossless(src, mut h, space, out, w, rows, stride, mut coefs, mut dst) }
     if words.len() > 0 {
+        if h.arith { return (turboimg.TOO_SMALL, 0) }
         let t = new_tables()
         let c = no_cuts()
         let l = no_layers()
