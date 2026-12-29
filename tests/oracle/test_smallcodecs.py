@@ -121,6 +121,13 @@ def test_tga_well_formed(bpp):
     same("tga_rle_decoder", (mode, raw, -1, bpp * 8), mode, (w, h), data, chunks=(1 << 30, 65536, 1000))
 
 
+def test_tga_with_one_bit_a_pixel():
+    """Pillow counts bytes per pixel, so runs and literals are both empty here."""
+    rng = random.Random(4)
+    same("tga_rle_decoder", ("1", "1", 1, 1), "1", (200, 32), noise(rng, 900))
+    same("tga_rle_decoder", ("1", "1", 1, 1), "1", (3000, 900), noise(rng, 9000))
+
+
 @pytest.mark.parametrize("size", SIZES)
 def test_xbm(size):
     rng = random.Random(1)

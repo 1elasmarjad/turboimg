@@ -129,7 +129,7 @@ def main():
         worker(o.worker, o.seconds, formats)
         return 0
     base = [sys.executable, os.path.abspath(__file__), "--seconds", str(o.seconds), "--formats", o.formats]
-    procs = [(s, subprocess.Popen([*base, "--worker", str(s)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True))
+    procs = [(s, subprocess.Popen([*base, "--worker", str(s)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"))
              for s in range(o.seed * 1000, o.seed * 1000 + o.workers)]
     total, bad = collections.Counter(), 0
     for s, p in procs:
