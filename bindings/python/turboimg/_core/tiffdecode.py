@@ -93,6 +93,8 @@ class LibTiffDecoder(Decoder):
         n = d.across * d.down
         offsets, counts = d.offsets[:n * planes], d.counts[:n * planes]
         compression = d.compression
+        if not all(counts) or compression in (2, 3, 4, 32771) and d.bits != 1:
+            raise Broken  # an empty strip, or grey levels in a fax
         reverse = d.fill_order == 2
         if compression not in _ENGINE:
             joined, offsets, counts = undo_foreign(d, view, offsets, counts, row, planes)

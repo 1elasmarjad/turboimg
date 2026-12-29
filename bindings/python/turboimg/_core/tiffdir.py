@@ -9,6 +9,9 @@ _SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12
 _CODES = {1: "B", 3: "H", 4: "I", 6: "b", 8: "h", 9: "i", 11: "f", 12: "d", 13: "I", 16: "Q", 17: "q", 18: "Q"}
 # Entries libtiff needs before anything else. A damaged one is fatal; damage elsewhere is skipped.
 _VITAL = (256, 257, 259, 277, 278, 284, 322, 323, 338)
+# Of those, the ones that must be a single whole number. 32997 and 32998 are image and tile depth.
+_SINGLE = (256, 257, 278, 284, 322, 323, 32997, 32998)
+_WHOLE = (1, 3, 4, 6, 7, 8, 9, 16, 17)
 _PER_SAMPLE = (258, 339)  # one value a sample; the rest must have exactly one
 _COLOR_CHANNELS = {0: 1, 1: 1, 2: 3, 3: 1, 4: 1, 5: 4, 6: 3, 8: 3, 9: 3, 10: 3, 32803: 1, 32844: 1, 32845: 3}
 
@@ -83,18 +86,18 @@ class Directory:
             raise Broken
         if limit is not None:
             count = min(count, limit)
-        raw = self._bytes(kind, count, count if clip else found[1], value)
+        raw = self._bytes(kind, count, found[1], value, clip)
         nums = struct.unpack(f"{self.order}{count * 2 if kind in (5, 10) else count}{code[-1]}", raw)
         if kind in (5, 10):
             return tuple(a / b if b else 0.0 for a, b in zip(nums[::2], nums[1::2]))
         return nums
 
-    def _bytes(self, kind, count, full, value):
+    def _bytes(self, kind, count, full, value, clip=False):
         size = _SIZES[kind] * full
         if size <= len(value):
             return value[:_SIZES[kind] * count]
         at, = struct.unpack(self.order + ("Q" if self.big else "I"), value)
-        if at + size > len(self.data):
+        if at + (_SIZES[kind] * count if clip else size) > len(self.data):
             raise Broken
         return self.data[at:at + _SIZES[kind] * count]
 
@@ -122,6 +125,12 @@ class Directory:
 
     def _fields(self) -> None:
         one = self._one
+        for tag in _SINGLE:
+            found = self.entries.get(tag)
+            if found and (found[0] not in _WHOLE or found[1] != 1):
+                raise Broken
+        if 284 in self.entries and one(284, 0) not in (1, 2):
+            raise Broken
         self.width, self.height = one(256, 0), one(257, 0)
         self.compression = one(259, NONE)
         self.spp = one(277, 1) or 1
@@ -212,6 +221,8 @@ class Directory:
                 raise Broken
             guess = True
         else:
+            if (self.entries[spot][1] > 4) != (self.entries[size][1] > 4):
+                raise Broken  # libtiff reads short lists whole and long ones in parts, and can't mix the two
             counts = self.counts = self._padded(size, n)
             if n == 1 and not self.tiled:
                 at, have = self.offsets[0], counts[0]
@@ -222,6 +233,8 @@ class Directory:
             if plain:
                 self.counts = (self.scanline(self.cw) * self.ch,) * n
             else:
+                if any(kind and kind not in _SIZES for kind, _, _ in self.entries.values()):
+                    raise Broken  # libtiff can't tell what is left for the strips
                 space = max(file - self.header, 0) // (self.spp if self.planar == 2 else 1)
                 self.counts = tuple(min(space, max(file - at, 0)) for at in self.offsets)
 

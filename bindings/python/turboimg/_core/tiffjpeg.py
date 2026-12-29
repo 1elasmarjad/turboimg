@@ -65,13 +65,13 @@ def decode_stream(src: bytes, space: int, out: int, w: int, rows: int, stride: i
         try:
             at = _address(m)
             status = lib.ti_jpeg_decode(
-                src, len(src), space, out, 1, fancy, 1, w, rows, stride,
+                src, len(src), space, out, 1, fancy, 2, w, rows, stride,
                 at, words, at + words * 4, layers, at, coefs, ptr, room)
         finally:
             _scratch.give(m)
         if status != TOO_SMALL:
             break
-    if status == MALFORMED:  # libjpeg gives up on the strip, and so does libtiff
+    if status == MALFORMED:  # libjpeg gave up before the last row, and so does libtiff
         raise Broken
     if status != TRUNCATED:
         check(status)
@@ -151,7 +151,7 @@ def decode_jpeg(codec, d, planes, ops):
         for at, n in zip(d.offsets, d.counts):  # libtiff takes the sampling from the first strip there is
             if n and at + n <= len(view):
                 seen = frame(whole_file(tables, bytes(view[at:at + n])))
-                if seen:
+                if seen and seen[3]:
                     first[0] = seen[3][0]
                 break
     jobs = [(p, y, x) for p in range(planes) for y in range(d.down) for x in range(d.across)]
