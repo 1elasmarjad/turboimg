@@ -27,7 +27,7 @@ priv fn vp8l_add8(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> { wl_to_px(w
 /// `sum(|l - c|) - sum(|t - c|) <= 0` picks the top pixel, else the left one.
 @inline(always)
 @overflow(wrap)
-priv fn vp8l_select(l: u32, t: u32, c: u32) -> u32 {
+pub fn vp8l_select(l: u32, t: u32, c: u32) -> u32 {
     let d: i32 = 0
     for k in 0..4u32 {
         let s = k * 8

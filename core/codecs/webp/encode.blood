@@ -1,8 +1,8 @@
 /// Writing pictures: the chunks' contents only. Python puts the container around them.
 ///
 /// Lossy frames come from `core/sharp/vp8_write.blood`, which sharp's front end uses as well, and
-/// lossless ones from Blood's own encoder. Both decode to the right pixels, but neither writes the same
-/// bytes as libwebp.
+/// lossless ones from `ll_encode.blood`. Both decode to the right pixels, but neither writes the same bytes
+/// as libwebp.
 namespace turboimg.webp
 
 /// How a picture is to be written.
@@ -47,26 +47,30 @@ pub fn webp_any_clear(px: [u8]) -> bool {
     false
 }
 
-/// The `VP8L` payload for RGBA pixels, or None if they can't be encoded.
-pub fn webp_lossless(move px: Vec<u8>, w: u64, h: u64) -> Option<Vec<u8>> {
-    let pic = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move px }
-    let file = try { image.webp_encode(pic)? } catch { _ => { return .None } }
-    let at: u64 = 12
-    while at + 8 <= file.len() {
-        let n = std.bytes.load_u32_le(file, at + 4).to_u64()
-        if file[at..at + 4] == b"VP8L" {
-            let out: Vec<u8> = Vec.with_capacity(n)
-            out.push_bytes(file[at + 8..at + 8 + n])
-            return .Some(out)
+/// The `VP8L` payload for RGBA pixels.
+@overflow(wrap)
+pub fn webp_lossless(px: [u8], w: u64, h: u64, how: LlHow) -> Vec<u8> needs { std.tasks.Tasks } {
+    let n = w * h
+    let argb: Vec<u32> = ll_words(n + 8)
+    std.tasks.par_for_chunks_mut(mut argb[0..n], 65536) { i, mut band =>
+        for k in 0..band.len() {
+            let v = std.bytes.load_u32_le(px, (i * 65536 + k) * 4)
+            band[k] = (v & 0xff00_ff00) | (v & 255) << 16 | (v >> 16 & 255)
         }
-        at += 8 + n + (n & 1)
     }
-    .None
+    let out = LlBits {}
+    ll_put(mut out, 0x2f, 8)
+    ll_put(mut out, w - 1, 14)
+    ll_put(mut out, h - 1, 14)
+    ll_put(mut out, if webp_any_clear(px[0..n * 4]) { 1 } else { 0 }, 1)
+    ll_put(mut out, 0, 3)
+    ll_encode(mut out, argb, w, h, how)
+    out.bytes
 }
 
 /// The `ALPH` payload: alpha as the green of a lossless picture without its header. It is tried as it is
 /// and as differences from its neighbours, and stored plainly if neither is smaller than that.
-pub fn webp_alpha(px: [u8], w: u64, h: u64, quality: i64) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+pub fn webp_alpha(px: [u8], w: u64, h: u64, quality: i64, method: u64) -> Vec<u8> needs { std.tasks.Tasks } {
     let table = webp_levels(px, w * h, quality)
     let plane = std.Vec.zeroed_u8(w * h)
     let step = turboimg.par.chunk_bytes(w, h, 4, std.tasks.Tasks.width())
@@ -78,27 +82,28 @@ pub fn webp_alpha(px: [u8], w: u64, h: u64, quality: i64) -> Option<Vec<u8>> nee
     let tries: Vec<Vec<u8>> = []
     tries.push([])
     if filter != 0 { tries.push([]) }
-    std.tasks.par_for_chunks_mut(mut tries[..], 1) { i, mut slot =>
-        let green = std.Vec.zeroed_u8(w * h * 4)
+    for i in 0..tries.len() {
+        let green: Vec<u32> = ll_words(w * h + 8)
         let row = std.Vec.zeroed_u8(w)
         for y in 0..h {
             webp_filter_row(flat, w, y, if i == 0 { 0 } else { filter }, mut row)
-            for x in 0..w { std.bytes.store_u32_le_slice(mut green, (y * w + x) * 4, 0xff00_0000 | (row[x].to_u32() << 8)) }
+            for x in 0..w { green[y * w + x] = 0xff00_0000 | (row[x].to_u32() << 8) }
         }
-        slot[0] = webp_lossless(move green, w, h) ?? []
+        let out = LlBits {}
+        ll_encode(mut out, green, w, h, LlHow { method, quality: method * 8, exact: true })
+        tries[i] = out.bytes
     }
     let levels: u8 = if quality < 100 { 16 } else { 0 }
-    let pick = if tries.len() > 1 && tries[1].len() > 0 && tries[1].len() < tries[0].len() { 1u64 } else { 0u64 }
-    if tries[pick].len() == 0 { return .None }
+    let pick = if tries.len() > 1 && tries[1].len() < tries[0].len() { 1u64 } else { 0u64 }
     let out: Vec<u8> = Vec.with_capacity(w * h + 1)
-    if tries[pick].len() < w * h + 5 {
+    if tries[pick].len() < w * h {
         out.push(levels | 1 | (if pick == 1 { filter << 2 } else { 0 }))
-        out.push_bytes(tries[pick][5..])
+        out.push_bytes(tries[pick])
     } else {
         out.push(levels)
         out.push_bytes(flat)
     }
-    .Some(out)
+    out
 }
 
 /// One row of alpha as differences: 0 none, 1 from the left, 2 from above, 3 from the plane through left,

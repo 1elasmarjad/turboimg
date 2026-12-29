@@ -1,0 +1,309 @@
+/// The lossless WebP encoder: which transforms to use, and the image written after them.
+///
+/// The stages and most of the choices are libwebp's. The work is laid out so that all cores share it:
+/// tiles, bands of rows and groups never wait for the one before.
+namespace turboimg.webp
+
+@derive(Copy)
+pub struct LlHow {
+    /// 0 to 6, and 0 to 100; both trade time for size.
+    pub method: u64,
+    pub quality: u64,
+    /// Keep the colour of see-through pixels.
+    pub exact: bool,
+}
+
+priv const LL_MOST_TILES: u64 = 2600
+
+/// Tiles no smaller than asked for, and not too many of them.
+@overflow(wrap)
+priv fn ll_tile_bits(w: u64, h: u64, bits: u64) -> u64 {
+    let b = std.num.min(std.num.max(bits, 2), 9)
+    while b < 9 {
+        let t = ll_tiles(w, h, b)
+        if t.across * t.down <= LL_MOST_TILES { break }
+        b += 1
+    }
+    b
+}
+
+/// Merges tiles for as long as every four neighbours agree. Returns the new image and its tile bits.
+@overflow(wrap)
+priv fn ll_coarsen(move img: Vec<u32>, w: u64, h: u64, bits: u64) -> (Vec<u32>, u64) {
+    let b = bits
+    let now: Vec<u32> = move img
+    while b < 9 {
+        let t = ll_tiles(w, h, b)
+        if t.across * t.down <= 1 { break }
+        let half = ll_tiles(w, h, b + 1)
+        let same = true
+        for y in 0..t.down {
+            for x in 0..t.across {
+                if now[y * t.across + x] != now[(y & ~1) * t.across + (x & ~1)] {
+                    same = false
+                    break
+                }
+            }
+            if !same { break }
+        }
+        if !same { break }
+        let next: Vec<u32> = Vec.with_capacity(half.across * half.down)
+        for y in 0..half.down { for x in 0..half.across { next.push(now[y * 2 * t.across + x * 2]) } }
+        now = move next
+        b += 1
+    }
+    (now, b)
+}
+
+/// How to divide and search an image of `w` by `n / w` pixels with tiles `1 << bits` high.
+@overflow(wrap)
+priv fn ll_plan(w: u64, n: u64, bits: u64, how: LlHow) -> LlBands needs { std.tasks.Tasks } {
+    let want = std.num.min(std.num.max(n / (std.tasks.Tasks.width() * 2), 32768), 1 << 19)
+    let tall = w << bits
+    let size = std.num.min((want + tall - 1) / tall * tall, (n + tall - 1) / tall * tall)
+    let hash: u32 = 8
+    while hash < 18 && 1u64 << hash < std.num.min(size, n) { hash += 1 }
+    let q = how.quality
+    let rows = if q > 75 { LL_FAR } else if q > 50 { w * 256 } else if q > 25 { w * 64 } else { w * 16 }
+    LlBands { w, n, size, depth: (8 + q * q / 128).to_u32(), window: std.num.min(rows, LL_FAR), bits: hash }
+}
+
+/// One histogram for the whole image.
+@overflow(wrap)
+priv fn ll_total(px: [u32], steps: Vec<Vec<u32>>, near: [u8; 128], b: LlBands, cache: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let ids = ll_ids(steps.len())
+    let parts = std.tasks.par_map_dynamic(ids, 1, { i => ll_count_part(px, steps[i], near, b, cache, i) })
+    let sum: Vec<u32> = ll_words(ll_green_room(cache) + LL_REST)
+    for p in parts { for k in 0..sum.len() { sum[k] += p[k] } }
+    sum
+}
+
+/// Turns literals into cache entries where the cache has the colour.
+@overflow(wrap)
+priv fn ll_use_cache(mut steps: Vec<Vec<u32>>, hits: [u8], b: LlBands) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut steps[..], 1) { i, mut one =>
+        let p = i * b.size
+        let list = one[0].view_of_mut()
+        for k in 0..list.len() {
+            let s = list[k]
+            if s == 0 && hits[p] != 0 { list[k] = 1 }
+            p += if s >> 20 == 0 { 1 } else { (s >> 20).to_u64() }
+        }
+    }
+}
+
+/// The size of cache that makes this parse cheapest; 0 for none.
+@overflow(wrap)
+priv fn ll_cache_bits(px: [u32], steps: Vec<Vec<u32>>, near: [u8; 128], b: LlBands, most: u64) -> u64 needs { std.tasks.Tasks } {
+    if most == 0 { return 0 }
+    let ids = ll_ids(most + 1)
+    let costs = std.tasks.par_map_dynamic(ids, 1, { bits =>
+        let room = ll_green_room(bits)
+        let h: Vec<u32> = ll_words(room + LL_REST)
+        let cache = [0u32; 1024]
+        let p: u64 = 0
+        for list in steps {
+            for s in list {
+                if s >> 20 == 0 {
+                    let v = px[p]
+                    let e = if bits == 0 { 0u64 } else { ll_slot(v, bits) & 1023 }
+                    if bits != 0 && cache[e] == v {
+                        h[LL_GREEN + e] += 1
+                    } else {
+                        cache[e] = v
+                        h[(v >> 8 & 255).to_u64()] += 1
+                        h[room + (v >> 16 & 255).to_u64()] += 1
+                        h[room + 256 + (v & 255).to_u64()] += 1
+                        h[room + 512 + (v >> 24).to_u64()] += 1
+                    }
+                    p += 1
+                } else {
+                    let len = (s >> 20).to_u64()
+                    h[LL_LENGTHS + ll_prefix(len).0] += 1
+                    if bits != 0 { for v in px[p..p + len] { cache[ll_slot(v, bits) & 1023] = v } }
+                    p += len
+                }
+            }
+        }
+        ll_group_price(h, room + LL_REST, 0, 0)
+    })
+    let best: u64 = 0
+    for k in 1..most + 1 { if costs[k] < costs[best] { best = k } }
+    best
+}
+
+/// The steps for the pixels, chosen in `rounds` passes at the prices of the pass before.
+priv fn ll_parse(px: [u32], links: [u32], near: [u8; 128], b: LlBands, most: u64, rounds: u64) -> (Vec<Vec<u32>>, u64) needs { std.tasks.Tasks } {
+    let found = ll_find(px, links, b)
+    let steps = ll_greedy(px, found, b)
+    let cache = ll_cache_bits(px, steps, near, b, most)
+    let hits: Vec<u8> = if cache == 0 { Vec.new() } else { ll_hits(px, b, cache) }
+    if cache != 0 { ll_use_cache(mut steps, hits, b) }
+    for _ in 0..rounds {
+        let p = ll_prices(ll_total(px, steps, near, b, cache), ll_green_room(cache))
+        steps = ll_cheapest(px, found, hits, cache, p, near, b)
+    }
+    (steps, cache)
+}
+
+/// An image that only serves the main one: no cache, one group of codes.
+pub fn ll_put_small(mut out: LlBits, img: [u32], w: u64, h: u64, how: LlHow) needs { std.tasks.Tasks } {
+    let near = ll_near_codes()
+    let px: Vec<u32> = Vec.with_capacity(w * h + 8)
+    for v in img[0..w * h] { px.push(v) }
+    for _ in 0..8u64 { px.push(0) }
+    let b = LlBands { w, n: w * h, size: w * h, depth: 64, window: LL_FAR, bits: 10 }
+    let (steps, _) = ll_parse(px, ll_links(px, b), near, b, 0, if how.method == 0 { 0 } else { 2 })
+    let g = LlGroups { tag: ll_words(1), counts: ll_total(px, steps, near, b, 0), n: 1, row: ll_green_room(0) + LL_REST }
+    ll_put(mut out, 0, 1)
+    let codes = ll_put_groups(mut out, mut g, LL_GREEN)
+    ll_put_pixels(mut out, px, steps, near, b, ll_tiles(w, h, 9), g.tag, codes, 0)
+}
+
+/// The main image: pixels with their transforms done. `px` has room for eight more.
+@overflow(wrap)
+pub fn ll_put_main(mut out: LlBits, px: [u32], w: u64, h: u64, bits: u64, most: u64, how: LlHow) needs { std.tasks.Tasks } {
+    let near = ll_near_codes()
+    let n = w * h
+    let fine = ll_tile_bits(w, h, bits)
+    let b = ll_plan(w, n, fine, how)
+    let links = ll_links(px, b)
+    let (steps, cache) = ll_parse(px, links, near, b, most, if how.method == 0 { 0 } else { 2 })
+    let row = ll_green_room(cache) + LL_REST
+    let t = ll_tiles(w, h, fine)
+    let g = if how.method == 0 { LlGroups { tag: ll_words(1), counts: ll_total(px, steps, near, b, cache), n: 1, row } }
+        else { ll_group(ll_count(px, steps, near, b, t, cache), row, 2, 256) }
+    if g.n == 1 { g.tag = ll_words(1) }
+    ll_put(mut out, if cache > 0 { 1 } else { 0 }, 1)
+    if cache > 0 { ll_put(mut out, cache, 4) }
+    if g.n > 1 {
+        let img: Vec<u32> = Vec.with_capacity(g.tag.len())
+        for v in g.tag { img.push(0xff00_0000 | (v << 8)) }
+        let (small, coarse) = ll_coarsen(move img, w, h, fine)
+        let s = ll_tiles(w, h, coarse)
+        ll_put(mut out, 1, 1)
+        ll_put(mut out, coarse - 2, 3)
+        ll_put_small(mut out, small, s.across, s.down, how)
+    } else { ll_put(mut out, 0, 1) }
+    let symbols = LL_GREEN + if cache > 0 { 1u64 << cache } else { 0 }
+    let codes = ll_put_groups(mut out, mut g, symbols)
+    ll_put_pixels(mut out, px, steps, near, b, t, g.tag, codes, cache)
+}
+
+/// What to do to the pixels before coding them.
+@derive(Copy)
+pub struct LlPlan { palette: bool = false, green: bool = false, predict: bool = false, tint: bool = false }
+
+/// Guesses the cheapest plan from histograms of some of the rows, as libwebp does.
+@overflow(wrap)
+priv fn ll_guess_plan(px: [u32], w: u64, h: u64, colors: u64, bits: u64) -> LlPlan {
+    // Alpha, red, green and blue as they are, and as differences from the left; red and blue less green; hashes.
+    let c: Vec<u32> = ll_words(13 * 256)
+    let step = std.num.max(w * h / 300000, 1)
+    let last = px[0]
+    let y: u64 = 0
+    while y < h {
+        for x in 0..w {
+            let i = y * w + x
+            let v = px[i]
+            let d = ll_minus(v, last)
+            last = v
+            if d == 0 || (y > 0 && v == px[i - w]) { continue }
+            let g = v >> 8 & 255
+            let e = d >> 8 & 255
+            c[(v >> 24).to_u64()] += 1
+            c[256 + (v >> 16 & 255).to_u64()] += 1
+            c[512 + g.to_u64()] += 1
+            c[768 + (v & 255).to_u64()] += 1
+            c[1024 + (d >> 24).to_u64()] += 1
+            c[1280 + (d >> 16 & 255).to_u64()] += 1
+            c[1536 + e.to_u64()] += 1
+            c[1792 + (d & 255).to_u64()] += 1
+            c[2048 + ((v >> 16) - g & 255).to_u64()] += 1
+            c[2304 + (v - g & 255).to_u64()] += 1
+            c[2560 + ((d >> 16) - e & 255).to_u64()] += 1
+            c[2816 + (d - e & 255).to_u64()] += 1
+            c[3072 + ((v + (v >> 19)) * 0x39c5_fba7 >> 24).to_u64()] += 1
+        }
+        y += step
+    }
+    for k in [1024u64, 1280, 1536, 1792, 2560, 2816] { c[k] += 1 }
+    let e = [0f32; 13]
+    for k in 0..13u64 { e[k] = ll_entropy(c, k * 256, [], 0, 256) * step.to_f32() }
+    let t = ll_tiles(w, h, bits)
+    let tiles = (t.across * t.down).to_f32()
+    let costs = [
+        e[0] + e[1] + e[2] + e[3],
+        e[4] + e[5] + e[6] + e[7] + tiles * 3.8073549,
+        e[0] + e[2] + e[8] + e[9],
+        e[4] + e[6] + e[10] + e[11] + tiles * 4.5849625,
+        if colors == 0 { std.f32.MAX } else { e[12] + colors.to_f32() * 8.0 },
+    ]
+    let pick: u64 = 0
+    for k in 1..5u64 { if costs[k] < costs[pick] { pick = k } }
+    if colors > 0 && colors <= 16 { pick = 4 }
+    // With red and blue always the same there is nothing to take from them.
+    let (r, u) = if pick == 0 { (256u64, 768u64) } else if pick == 1 { (1280u64, 1792u64) } else if pick == 2 { (2048u64, 2304u64) } else { (2560u64, 2816u64) }
+    let plain = true
+    for k in 1..256u64 { if c[r + k] != 0 || c[u + k] != 0 { plain = false } }
+    LlPlan { palette: pick == 4, green: pick == 2 || pick == 3, predict: pick == 1 || pick == 3, tint: (pick == 1 || pick == 3) && !plain }
+}
+
+/// Writes the transforms of a plan, and the image after them.
+@overflow(wrap)
+priv fn ll_put_plan(mut out: LlBits, src: [u32], w: u64, h: u64, colors: [u32], plan: LlPlan, most: u64, how: LlHow) needs { std.tasks.Tasks } {
+    let histo = std.num.max((if plan.palette { 9u64 } else { 7 }).saturating_sub(how.method), 2)
+    let px: Vec<u32> = Vec.new()
+    let wide = w
+    if plan.palette {
+        let c: Vec<u32> = Vec.with_capacity(colors.len())
+        for v in colors { c.push(v) }
+        if how.method > 0 { ll_order_colors(mut c[..]) }
+        let pack = ll_packing(c.len())
+        px = ll_indexes(src, w, h, c, pack)
+        wide = (w + (1 << pack) - 1) >> pack
+        ll_put(mut out, 1 | 3 << 1, 3)
+        ll_put(mut out, c.len() - 1, 8)
+        ll_put_small(mut out, ll_color_steps(c), c.len(), 1, how)
+    } else {
+        px = ll_words(w * h + 8)
+        std.tasks.par_for_chunks_mut(mut px[0..w * h], 1 << 18) { i, mut part =>
+            for k in 0..part.len() { part[k] = src[(i << 18) + k] }
+        }
+    }
+    if plan.green {
+        ll_put(mut out, 1 | 2 << 1, 3)
+        ll_minus_green(mut px[0..wide * h])
+    }
+    let tb = ll_tile_bits(wide, h, std.num.min(histo, if how.method < 4 { 6 } else if how.method > 4 { 4 } else { 5 }))
+    let t = ll_tiles(wide, h, tb)
+    if plan.predict {
+        let clear = !how.exact && !plan.palette && ll_any_clear(px[0..wide * h])
+        let modes: Vec<u32> = if how.method == 0 { Vec.filled(t.across * t.down, 0xff00_0b00) } else { ll_choose_modes(px, wide, h, t, clear) }
+        px = if clear { ll_predict_clear(mut px[..], wide, h, modes, t) } else { ll_predict(px, wide, h, modes, t) }
+        let (img, b) = ll_coarsen(move modes, wide, h, tb)
+        let s = ll_tiles(wide, h, b)
+        ll_put(mut out, 1, 3)
+        ll_put(mut out, b - 2, 3)
+        ll_put_small(mut out, img, s.across, s.down, how)
+    }
+    if plan.tint && how.method > 0 {
+        let tints = ll_choose_tints(px, wide, h, t, how.quality)
+        ll_untint(mut px[0..wide * h], wide, tints, t)
+        let (img, b) = ll_coarsen(move tints, wide, h, tb)
+        let s = ll_tiles(wide, h, b)
+        ll_put(mut out, 1 | 1 << 1, 3)
+        ll_put(mut out, b - 2, 3)
+        ll_put_small(mut out, img, s.across, s.down, how)
+    }
+    ll_put(mut out, 0, 1)
+    ll_put_main(mut out, px, wide, h, histo, most, how)
+}
+
+/// A whole lossless image after its header. `px` is `A << 24 | R << 16 | G << 8 | B` with eight spare.
+pub fn ll_encode(mut out: LlBits, px: [u32], w: u64, h: u64, how: LlHow) needs { std.tasks.Tasks } {
+    let colors = ll_colors(px[0..w * h])
+    let plan = ll_guess_plan(px, w, h, colors.len(), 5)
+    ll_put_plan(mut out, px, w, h, colors, plan, 10, how)
+    ll_close(mut out)
+}

@@ -53,7 +53,7 @@ def encode(ptr: int, w: int, h: int, alpha: int, how: tuple, smooth: int = 60) -
     while True:
         out = Buffer(room)
         if lossless:
-            r = lib.ti_webp_lossless_encode(ptr, n, w, h, alpha, exact, out.unread(), room, sizes, 1)
+            r = lib.ti_webp_lossless_encode(ptr, n, w, h, alpha, exact, quality, method, out.unread(), room, sizes, 1)
         else:
             r = lib.ti_webp_lossy_encode(
                 ptr, n, w, h, alpha, exact, quality, alpha_quality, method, smooth, out.unread(), room, sizes, 2)

@@ -1,0 +1,196 @@
+/// Finding repeats for WebP's lossless format, in bands of rows that all cores work on at once.
+///
+/// Each band links its pixels into chains by hash and keeps the table those chains start from. A search
+/// that runs off the end of its own band's chain goes on in the table of the band above, so matches
+/// reach as far back as they would in one pass over the image.
+namespace turboimg.webp
+
+/// How the pixels are divided, and how hard to search.
+@derive(Copy)
+pub struct LlBands {
+    pub w: u64
+    pub n: u64
+    /// Pixels in a band; the last may have fewer.
+    pub size: u64
+    /// Places a search looks at, and how far back they may be.
+    pub depth: u32
+    pub window: u64
+    pub bits: u32
+}
+
+@inline
+@overflow(wrap)
+pub fn LlBands.count(b: LlBands) -> u64 { (b.n + b.size - 1) / b.size }
+
+pub const LL_FAR: u64 = (1 << 20) - 120
+/// A copy is `length << 20 | distance`. One less than the format allows, so that it fits.
+pub const LL_LONGEST: u64 = 4095
+pub const LL_DIST_MASK: u32 = 0xf_ffff
+
+@inline(always)
+@overflow(wrap)
+priv fn ll_hash(a: u32, b: u32, bits: u32) -> u64 {
+    (((a.to_u64() | (b.to_u64() << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> (64 - bits))
+}
+
+/// For each band its table, then a link per pixel. Both hold positions plus one. Inside a run of one
+/// colour, pixels are linked by how much of the run is left, so that runs match from their start.
+@overflow(wrap)
+pub fn ll_links(px: [u32], b: LlBands) -> Vec<u32> needs { std.tasks.Tasks } {
+    let table = 1u64 << b.bits
+    let block = table + b.size
+    let out: Vec<u32> = ll_words(block * b.count())
+    std.tasks.par_for_chunks_mut(mut out[..], block) { i, mut room => ll_link_band(px, b, i, mut room) }
+    out
+}
+
+@overflow(wrap)
+priv fn ll_link_band(px: [u32], b: LlBands, i: u64, mut room: [u32]) {
+    let table = 1u64 << b.bits
+    let from = i * b.size
+    let to = std.num.min(from + b.size, b.n)
+    let left: u32 = 0
+    let next: u32 = 0
+    // Backwards, to know the runs; `room` first takes the hashes.
+    let p = to
+    while p > from {
+        p -= 1
+        let v = px[p]
+        if p + 1 < to && v == next { left += 1 } else { left = 0 }
+        let key = if left > 0 { std.num.min(left, 4096) } else if p + 1 < b.n { px[p + 1] ^ 0x8000_0000 } else { 0 }
+        room[table + p - from] = ll_hash(v, key, b.bits).to_u32()
+        next = v
+    }
+    for p in from..to {
+        let at = table + p - from
+        let h = room[at].to_u64()
+        room[at] = room[h]
+        room[h] = p.to_u32() + 1
+    }
+}
+
+/// How many pixels from `a` equal those from `b`, up to `most`.
+@inline(always)
+@overflow(wrap)
+priv fn ll_same(px: [u32], a: u64, b: u64, most: u64) -> u64 {
+    let k: u64 = 0
+    while k + 8 <= most {
+        let m = (std.simd.u32x8.load_slice(px, a + k) == std.simd.u32x8.load_slice(px, b + k)).bitmask()
+        if m != 255 { return k + (~m).trailing_zeros().to_u64() }
+        k += 8
+    }
+    while k < most && px[a + k] == px[b + k] { k += 1 }
+    k
+}
+
+/// Near places worth a look for every pixel, cheapest code first: columns back and rows up.
+priv const LL_PLACES: [(i64, i64); 14] = [(0, 1), (1, 0), (1, 1), (-1, 1), (0, 2), (2, 0), (1, 2), (-1, 2), (2, 1), (-2, 1), (0, 3), (3, 0), (0, 4), (4, 0)]
+
+/// Two copies per pixel, or 0: the longest from a place with a cheap code, and one from farther away if
+/// it is longer.
+pub fn ll_find(px: [u32], links: [u32], b: LlBands) -> Vec<u32> needs { std.tasks.Tasks } {
+    let out: Vec<u32> = ll_words(b.n * 2)
+    std.tasks.par_for_chunks_mut(mut out[..], b.size * 2) { i, mut found => ll_find_band(px, links, b, i, mut found) }
+    out
+}
+
+@overflow(wrap)
+priv fn ll_find_band(px: [u32], links: [u32], b: LlBands, i: u64, mut found: [u32]) {
+    let table = 1u64 << b.bits
+    let block = table + b.size
+    let from = i * b.size
+    let to = std.num.min(from + b.size, b.n)
+    let places = [0u64; 14]
+    let many: u64 = 0
+    for p in LL_PLACES {
+        let d = p.1 * b.w.to_i64() + p.0
+        if d < 1 { continue }
+        let known = false
+        for k in 0..many { if places[k] == d.to_u64() { known = true } }
+        if !known && many < 14 {
+            places[many] = d.to_u64()
+            many += 1
+        }
+    }
+    let near: u32 = 0
+    let far: u32 = 0
+    for p in from..to {
+        let v = px[p]
+        let most = std.num.min(to - p, LL_LONGEST)
+        // A long copy one pixel back goes on here; nothing better is likely.
+        let len: u64 = 0
+        let dist: u64 = 0
+        if near >> 20 > 32 {
+            len = (near >> 20).to_u64() - 1
+            dist = (near & LL_DIST_MASK).to_u64()
+            if len == LL_LONGEST - 1 { len = ll_same(px, p - dist, p, most) }
+        } else {
+            for k in 0..many {
+                let d = places[k]
+                if d <= p && px[p - d] == v {
+                    let l = ll_same(px, p - d, p, most)
+                    if l > len {
+                        len = l
+                        dist = d
+                    }
+                }
+            }
+        }
+        near = ((len << 20) | dist).to_u32()
+        let flen: u64 = 0
+        let fdist: u64 = 0
+        if far >> 20 > 32 {
+            flen = (far >> 20).to_u64() - 1
+            fdist = (far & LL_DIST_MASK).to_u64()
+            if flen == LL_LONGEST - 1 { flen = ll_same(px, p - fdist, p, most) }
+        }
+        let best = std.num.max(len, flen)
+        if best < 128 && best < most {
+            let band = i
+            let at = links[band * block + table + p - from]
+            let h: u64 = 0
+            let hashed = false
+            let left = b.depth
+            loop {
+                if at == 0 {
+                    if band == 0 { break }
+                    if !hashed {
+                        h = ll_hash_at(px, p, to, b)
+                        hashed = true
+                    }
+                    band -= 1
+                    if (band + 1) * b.size + b.window < p { break }
+                    at = links[band * block + h]
+                    continue
+                }
+                let c = at.to_u64() - 1
+                if p - c > b.window || left == 0 { break }
+                left -= 1
+                if px[c + best] == px[p + best] && px[c] == v {
+                    let l = ll_same(px, c, p, most)
+                    if l > best {
+                        best = l
+                        flen = l
+                        fdist = p - c
+                        if best >= 128 || best == most { break }
+                    }
+                }
+                at = links[band * block + table + c - band * b.size]
+            }
+        }
+        far = if flen > len { ((flen << 20) | fdist).to_u32() } else { 0 }
+        found[(p - from) * 2] = near
+        found[(p - from) * 2 + 1] = far
+    }
+}
+
+/// The hash `ll_link_band` gave this pixel.
+@inline(never)
+@overflow(wrap)
+priv fn ll_hash_at(px: [u32], p: u64, to: u64, b: LlBands) -> u64 {
+    let v = px[p]
+    let left: u64 = 0
+    while p + left + 1 < to && px[p + left + 1] == v && left < 4096 { left += 1 }
+    let key = if left > 0 { left.to_u32() } else if p + 1 < b.n { px[p + 1] ^ 0x8000_0000 } else { 0 }
+    ll_hash(v, key, b.bits)
+}
