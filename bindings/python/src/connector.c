@@ -623,7 +623,7 @@ static PyMethodDef methods[] = {
     {"access", access, METH_VARARGS, "Hands over the slow ways to read and write a pixel."},
     {"arrow_schema", arrow_schema, METH_VARARGS, NULL}, {"arrow_array", arrow_array, METH_VARARGS, NULL},
     {"arrow_look", arrow_look, METH_VARARGS, NULL}, {"small", small, METH_VARARGS, "Hands over the class of images and Python's `fill`."},
-    {"fill", FAST(fill_image)},
+    {"fill", FAST(fill_image)}, {"merge", FAST(merge_images)},
     {"watch", watch, METH_O, "Whether new images report themselves to the allocator's statistics."},
     {"pool_clear", pool_clear, METH_NOARGS, "Frees all unused pixel memory."},
     {"pool_held", pool_held, METH_NOARGS, "Bytes of unused pixel memory kept for reuse."},
