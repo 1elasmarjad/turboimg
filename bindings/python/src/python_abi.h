@@ -41,6 +41,7 @@ API void *PyType_GetSlot(PyObject *, int);
 API PyObject *PyCFunction_NewEx(PyMethodDef *, PyObject *, PyObject *);
 API PyObject *PyBytes_FromStringAndSize(const char *, Py_ssize_t);
 API char *PyBytes_AsString(PyObject *);
+API Py_ssize_t PyBytes_Size(PyObject *);
 API char *PyByteArray_AsString(PyObject *);
 API int PyArg_ParseTuple(PyObject *, const char *, ...);
 API unsigned long long PyLong_AsUnsignedLongLongMask(PyObject *);
@@ -70,6 +71,9 @@ API void PyErr_SetString(PyObject *, const char *);
 API int PyObject_AsReadBuffer(PyObject *, const void **, Py_ssize_t *);
 API int PyObject_AsWriteBuffer(PyObject *, void **, Py_ssize_t *); /* kept for the stable ABI */
 API PyObject *PyCapsule_New(void *, const char *, void (*)(PyObject *));
+API void *PyCapsule_GetPointer(PyObject *, const char *);
+API int PyGILState_Ensure(void);
+API void PyGILState_Release(int);
 API int PyCapsule_SetContext(PyObject *, void *);
 API void *PyCapsule_GetContext(PyObject *);
 API int PyArg_ParseTupleAndKeywords(PyObject *, PyObject *, const char *, char **, ...);

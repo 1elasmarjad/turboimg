@@ -1,24 +1,23 @@
 /* Connects Node to the turboimg engine. It moves bytes: inputs are JavaScript buffers or files,
    the options are one blob, and the answer is a buffer or a file. It knows nothing about images. */
 #define _GNU_SOURCE
-#include <errno.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#ifdef _WIN32
+#include "win.h"
+#else
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#include <node_api.h>
-
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+
+#include <node_api.h>
 
 typedef int32_t (*run_fn)(uint32_t kind, uint32_t crowd, uint32_t threads, const uint8_t *opts, size_t opts_len, const uint8_t *main, size_t main_len,
                           const uint8_t *aux, size_t aux_len, const uint64_t *table, size_t table_len, const uint8_t *inks, size_t inks_len, uint64_t memory,
@@ -73,6 +72,7 @@ static void return_memory(uint64_t m) {
   atomic_fetch_sub(&kept, size);
   engine_memory_drop(m);
 }
+
 /* Threads one job may use, or 0 for all of them. */
 static atomic_uint threads_most;
 

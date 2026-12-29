@@ -97,6 +97,10 @@ def encoded(fmt, **opts):
 
 def finish(result):
     """Makes lazy results do their work, so both sides are timed to finished pixels."""
+    if isinstance(result, (tuple, list)):
+        for r in result:
+            finish(r)
+        return result
     force = getattr(getattr(result, "_im", None), "force", None)
     if force:
         force()

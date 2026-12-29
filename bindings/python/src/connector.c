@@ -205,6 +205,7 @@ static PyObject *capsule(PyObject *self, PyObject *args) {
 #include "images.h"
 #include "small.h"
 #include "read.h"
+#include "arrow.h"
 
 typedef struct {
     PyObject head;
@@ -620,7 +621,8 @@ static PyMethodDef methods[] = {
     {"capsule", capsule, METH_VARARGS, "Wraps an image's C struct for Pillow's own C extensions."},
     {"images", images, METH_VARARGS, "Hands over what images need from Python: see images.h."},
     {"access", access, METH_VARARGS, "Hands over the slow ways to read and write a pixel."},
-    {"small", small, METH_VARARGS, "Hands over the class of images and Python's `fill`."},
+    {"arrow_schema", arrow_schema, METH_VARARGS, NULL}, {"arrow_array", arrow_array, METH_VARARGS, NULL},
+    {"arrow_look", arrow_look, METH_VARARGS, NULL}, {"small", small, METH_VARARGS, "Hands over the class of images and Python's `fill`."},
     {"fill", FAST(fill_image)},
     {"watch", watch, METH_O, "Whether new images report themselves to the allocator's statistics."},
     {"pool_clear", pool_clear, METH_NOARGS, "Frees all unused pixel memory."},
