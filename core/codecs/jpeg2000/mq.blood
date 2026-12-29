@@ -1,0 +1,135 @@
+/// The MQ arithmetic decoder, and the plain bits some passes use instead.
+///
+/// The code register is 64 bits wide with its 16 active bits on top, so several bytes are loaded at once. One
+/// case needs care: the byte after 0xff can carry one bit upward, and OpenJPEG adds it only when all earlier
+/// bits are used up. Loading stops there, so that even damaged data decodes to the same pixels.
+namespace turboimg.j2k
+
+@derive(Copy)
+pub struct Mq {
+    c: u64,
+    a: u32,
+    /// Bits loaded below the active ones.
+    ct: u32,
+    /// The byte loaded last.
+    pos: u64,
+}
+
+@derive(Copy)
+struct MqFill {
+    c: u64,
+    ct: u32,
+    pos: u64,
+}
+
+/// Loads bytes after `pos` below the `ct` bits that are left.
+@inline(never)
+@overflow(wrap)
+fn mq_fill(d: [u8], c0: u64, ct0: u32, pos0: u64) -> MqFill {
+    let c = c0
+    let ct = ct0
+    let pos = pos0
+    while ct <= 40 {
+        if pos + 1 >= d.len() { ct += 8; c += 0xffu64 << (48 - ct); continue }
+        let next = d[pos + 1].to_u64()
+        if d[pos] == 0xff {
+            if next > 0x8f { ct += 8; c += 0xffu64 << (48 - ct); continue }
+            if next >= 0x80 && ct != 0 { break }
+            ct += 7
+        } else { ct += 8 }
+        c += next << (48 - ct)
+        pos += 1
+    }
+    MqFill { c: c, ct: ct, pos: pos }
+}
+
+/// Starts on the code word that begins at `at`. `d` ends with two bytes of 0xff after it.
+@overflow(wrap)
+pub fn mq_start(d: [u8], at: u64) -> Mq {
+    let f = mq_fill(d, d[at].to_u64() << 48, 0, at)
+    Mq { c: f.c << 7, a: 0x8000, ct: f.ct - 7, pos: f.pos }
+}
+
+/// Decodes a symbol, made for contexts where the likelier one usually comes.
+@inline(always)
+@overflow(wrap)
+pub fn mq_skewed(d: [u8], mut m: Mq, mut cx: [u32; 32], i: u32) -> u32 {
+    let s = cx[i & 31]
+    let q = s >> 16
+    let a = m.a - q
+    let below = (m.c >> 48).to_u32() < q
+    if !below && (a & 0x8000) != 0 {
+        m.c -= q.to_u64() << 48
+        m.a = a
+        return s & 1
+    }
+    let flip = below != (a < q)
+    let next = if flip { (s >> 8) & 127 } else { (s >> 1) & 127 }
+    cx[i & 31] = MQ_STATES[next & 127]
+    if below { m.a = q } else { m.c -= q.to_u64() << 48; m.a = a }
+    let n = m.a.leading_zeros() - 16
+    m.a <<= n
+    mq_shift(d, mut m, n)
+    if flip { (s & 1) ^ 1 } else { s & 1 }
+}
+
+/// Decodes a symbol without a branch on it, for contexts that are close to even.
+@inline(always)
+@overflow(wrap)
+pub fn mq_even(d: [u8], mut m: Mq, mut cx: [u32; 32], i: u32) -> u32 {
+    let s = cx[i & 31]
+    let q = s >> 16
+    let a = m.a - q
+    let below = (m.c >> 48).to_u32() < q
+    let flip = below != (a < q)
+    let kept = m.c - (q.to_u64() << 48)
+    m.c = if below { m.c } else { kept }
+    let wide = if below { q } else { a }
+    let next = if flip { (s >> 8) & 127 } else { (s >> 1) & 127 }
+    let fresh = MQ_STATES[next & 127]
+    let n = wide.leading_zeros() - 16
+    cx[i & 31] = if n == 0 { s } else { fresh }
+    m.a = wide << n
+    mq_shift(d, mut m, n)
+    if flip && n != 0 { (s & 1) ^ 1 } else { s & 1 }
+}
+
+@inline(always)
+@overflow(wrap)
+fn mq_shift(d: [u8], mut m: Mq, by: u32) {
+    let n = by
+    while n > m.ct {
+        let f = mq_fill(d, m.c << m.ct, 0, m.pos)
+        n -= m.ct
+        m.c = f.c
+        m.ct = f.ct
+        m.pos = f.pos
+    }
+    m.c <<= n
+    m.ct -= n
+}
+
+/// Bits a coder wrote as they are, with a stuffed zero after 0xff.
+@derive(Copy)
+pub struct Raw {
+    c: u32,
+    ct: u32,
+    pos: u64,
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn raw_bit(d: [u8], mut r: Raw) -> u32 {
+    if r.ct == 0 {
+        let v = if r.pos < d.len() { d[r.pos].to_u32() } else { 0xffu32 }
+        r.ct = 8
+        if r.c == 0xff && v > 0x8f { r.c = 0xff }
+        else {
+            if r.c == 0xff { r.ct = 7 }
+            r.c = v
+            r.pos += 1
+        }
+    }
+    r.ct -= 1
+    (r.c >> (r.ct & 31)) & 1
+}

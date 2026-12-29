@@ -1,0 +1,189 @@
+/// Decoding a file into a Pillow image, tile by tile.
+///
+/// Every failure looks the same from outside, as it does in Pillow: tiles already finished stay in the
+/// image, and the caller learns that the data is broken.
+namespace turboimg.j2k
+
+/// What the caller asks for.
+@derive(Copy)
+pub struct Request {
+    /// The file is in boxes (JP2), not a bare codestream.
+    boxed: bool,
+    /// One of the `MODE_*` numbers.
+    mode: u32,
+    reduce: u32,
+    layers: u32,
+    /// The file's length as the caller knows it, or -1.
+    length: i64,
+    w: u64,
+    h: u64,
+    stride: u64,
+}
+
+pub const MODE_L: u32 = 0
+pub const MODE_P: u32 = 1
+pub const MODE_PA: u32 = 2
+pub const MODE_I16: u32 = 3
+pub const MODE_LA: u32 = 4
+pub const MODE_RGB: u32 = 5
+pub const MODE_RGBA: u32 = 6
+pub const MODE_CMYK: u32 = 7
+
+/// How Pillow reads components of this number and colour space into a mode, or `KIND_NONE`.
+fn kind_for(s: Siz, space: u32, mode: u32) -> u32 {
+    let odd: i64 = -1
+    for i in 0..s.n { if odd < 0 && (s.comps[i].dx != 1 || s.comps[i].dy != 1) { odd = i.to_i64() } }
+    let as = space
+    if as == SPACE_UNKNOWN { as = if s.n <= 2 { SPACE_GREY } else if odd == 1 || odd == 2 { SPACE_SYCC } else { SPACE_SRGB } }
+    let grey = as == SPACE_GREY
+    let rgb = as == SPACE_SRGB
+    let ycc = as == SPACE_SYCC
+    let even = odd < 0
+    match mode {
+        MODE_L => if grey && s.n == 1 && even { KIND_L } else { KIND_NONE },
+        MODE_P => if (rgb || as == SPACE_CMYK) && s.n == 1 && even { KIND_L } else { KIND_NONE },
+        MODE_PA => if rgb && s.n == 2 && even { KIND_LA } else { KIND_NONE },
+        MODE_I16 => if grey && s.n == 1 && even { KIND_I16 } else { KIND_NONE },
+        MODE_LA => if grey && s.n == 2 && even { KIND_LA } else { KIND_NONE },
+        MODE_RGB => {
+            if grey && s.n <= 2 && even { KIND_GREY_RGB }
+            else if s.n >= 3 && rgb { KIND_RGB }
+            else if s.n >= 3 && ycc { KIND_YCC_RGB } else { KIND_NONE }
+        },
+        MODE_RGBA => {
+            if grey && s.n == 1 && even { KIND_GREY_RGB }
+            else if grey && s.n == 2 && even { KIND_LA }
+            else if s.n == 3 && rgb { KIND_RGB }
+            else if s.n == 3 && ycc { KIND_YCC_RGB }
+            else if s.n == 4 && (grey || rgb) { KIND_RGBA }
+            else if s.n == 4 && ycc { KIND_YCC_RGBA } else { KIND_NONE }
+        },
+        MODE_CMYK => if as == SPACE_CMYK && s.n == 4 { KIND_RGBA } else { KIND_NONE },
+        _ => KIND_NONE,
+    }
+}
+
+/// Where a tile goes in the image, with Pillow's checks. The image's own corner is not reduced there.
+fn place_tile(s: Siz, tile: u32, q: Request, mut at: Place) -> bool {
+    let (x0, y0, x1, y1) = tile_corners(s, tile)
+    if x1 > 0x7fff_ffff || y1 > 0x7fff_ffff { return false }
+    x0 = up_shift(x0, q.reduce)
+    y0 = up_shift(y0, q.reduce)
+    x1 = up_shift(x1, q.reduce)
+    y1 = up_shift(y1, q.reduce)
+    let left = s.x0.to_i64()
+    let top = s.y0.to_i64()
+    if x0 >= x1 || y0 >= y1 || x0 < left || y0 < top || x1 - left > q.w.to_i64() || y1 - top > q.h.to_i64() { return false }
+    at = Place { x: (x0 - left).to_u64(), y: (y0 - top).to_u64(), w: (x1 - x0).to_u64(), h: (y1 - y0).to_u64(), stride: q.stride }
+    let bytes: u64 = 0
+    for i in 0..s.n { bytes += sample_size(s.comps[i].prec) }
+    at.w * at.h * bytes <= 0xffff_ffff
+}
+
+/// Turns one component's blocks into samples at the highest resolution there is data for.
+fn make_plane(src: [u8], coded: Coded, tcp: Tcp, mut t: Tile, i: u64, mut p: Plane) -> bool needs { std.tasks.Tasks } {
+    let c = t.comps[i]
+    let slots = Slots { slot: 0, px: [] }
+    if !decode_blocks(src, coded, tcp, mut t, i, c.minres.to_u64(), mut slots) { return false }
+    let top = c.got.to_u64()
+    let g = Coefficients { grid: grid_of(t, i, top + 1), slots: slots }
+    let r0 = t.res[c.res]
+    let w0 = (r0.x1 - r0.x0).to_u64()
+    let h0 = (r0.y1 - r0.y0).to_u64()
+    let r = t.res[c.res + top]
+    p.w = (r.x1 - r.x0).to_u64()
+    p.h = (r.y1 - r.y0).to_u64()
+    p.exact = tcp.comps[i].exact
+    let blocks = t.blocks.view_of()
+    if p.exact {
+        p.i = Vec.filled(w0 * h0, 0i32)
+        if w0 > 0 { for y in 0..h0 { band_row_exact(g.grid, blocks, g.slots, g.grid.bands[0], y, mut p.i[y * w0..(y + 1) * w0]) } }
+        for k in 1..top + 1 {
+            let v = level_of(t.res[c.res + k - 1], t.res[c.res + k])
+            let next = Vec.filled(v.w * v.h, 0i32)
+            make_level_exact(g, blocks, p.i.view_of(), v, k, mut next)
+            p.i = next
+        }
+    } else {
+        p.f = Vec.filled(w0 * h0, 0.0f32)
+        if w0 > 0 { for y in 0..h0 { band_row_scaled(g.grid, blocks, g.slots, g.grid.bands[0], y, mut p.f[y * w0..(y + 1) * w0]) } }
+        for k in 1..top + 1 {
+            let v = level_of(t.res[c.res + k - 1], t.res[c.res + k])
+            let next = Vec.filled(v.w * v.h, 0.0f32)
+            make_level_smooth(g, blocks, p.f.view_of(), v, k, mut next)
+            p.f = next
+        }
+    }
+    true
+}
+
+/// Whether the colour transform can be undone at all: the three components have to match.
+fn mix_fits(t: Tile) -> bool {
+    let a = t.comps[0]
+    let ra = t.res[a.res + a.minres.to_u64() - 1]
+    for i in 1..3 {
+        let b = t.comps[i]
+        if b.minres != a.minres || b.got != a.got { return false }
+        let rb = t.res[b.res + b.minres.to_u64() - 1]
+        if (rb.x1 - rb.x0) * (rb.y1 - rb.y0) != (ra.x1 - ra.x0) * (ra.y1 - ra.y0) { return false }
+    }
+    true
+}
+
+/// Decodes the current tile into planes of samples.
+fn decode_tile(src: [u8], mut c: Codec, at: u64, mut planes: Vec<Plane>) -> bool needs { std.tasks.Tasks } {
+    let t = new_tile()
+    if !lay_out_tile(c.siz, c.tcps[at], c.tile, c.reduce, false, mut t) { return false }
+    // A tile in one part is read where it lies; more parts are joined first.
+    let joined: Vec<u8> = []
+    let parts = c.tcps[at].data.view_of()
+    if parts.len() > 1 { for i in 0..parts.len() { joined.push_bytes(src[parts[i].at..parts[i].at + parts[i].len]) } }
+    let d = if parts.len() > 1 { joined.view_of() } else { src[parts[0].at..parts[0].at + parts[0].len] }
+    let coded = new_coded()
+    let packed = c.has_ppm || c.tcps[at].has_ppt
+    let head_at = if c.has_ppm { c.ppm_at } else { 0 }
+    let heads = if c.has_ppm { c.ppm.view_of() } else { c.tcps[at].ppt.view_of() }
+    if !read_packets(d, heads, packed, mut head_at, c.siz, c.tcps[at], mut t, mut coded) { return false }
+    if c.has_ppm { c.ppm_at = head_at }
+    for i in 0..c.siz.n {
+        planes.push(Plane { w: 0, h: 0, exact: true, i: [], f: [] })
+        if !make_plane(d, coded, c.tcps[at], mut t, i, mut planes[i]) { return false }
+    }
+    if c.tcps[at].mct == 1 && c.siz.n >= 3 {
+        if !mix_fits(t) { return false }
+        mix_planes(c.tcps[at].comps[0].exact, mut planes)
+    }
+    for i in 0..c.siz.n { settle_plane(c.siz.comps[i], c.tcps[at].comps[i].dc_shift, mut planes[i]) }
+    true
+}
+
+/// Decodes a whole file into `im`.
+pub fn decode_file(src: [u8], q: Request, mut im: [u8]) -> bool needs { std.tasks.Tasks } {
+    let s = Stream { pos: 0, filled: 0, ended: false, limit: if q.length < 0 { 0xffff_ffff } else { q.length } }
+    let boxes = new_boxes()
+    if q.boxed && !(read_boxes(src, mut s, mut boxes) && has_needed_boxes(boxes)) { return false }
+    let c = new_codec(boxes.w, boxes.h, q.reduce, q.layers)
+    if !read_main_header(src, mut s, mut c) { return false }
+    let kind = kind_for(c.siz, if q.boxed { space_of(boxes) } else { SPACE_UNKNOWN }, q.mode)
+    if kind == KIND_NONE { return false }
+    while true {
+        let more = false
+        if !next_tile(src, mut s, mut c, mut more) { return false }
+        if !more { break }
+        let place = Place { x: 0, y: 0, w: 0, h: 0, stride: 0 }
+        let at = current_tile(c)
+        if at < 0 || !place_tile(c.siz, c.tile, q, mut place) { return false }
+        let planes: Vec<Plane> = []
+        if !decode_tile(src, mut c, at.to_u64(), mut planes) || !after_tile(src, mut s, mut c) { return false }
+        unpack_any(c.siz, planes.view_of(), kind, place, mut im)
+        if kind == KIND_YCC_RGB || kind == KIND_YCC_RGBA {
+            for y in 0..place.h {
+                let a = (place.y + y) * place.stride + place.x * 4
+                let row: Vec<u8> = []
+                row.push_bytes(im[a..a + place.w * 4])
+                turboimg.ops.run_ycc_rgb(row.view_of(), mut im[a..a + place.w * 4])
+            }
+        }
+    }
+    !q.boxed || read_boxes(src, mut s, mut boxes)
+}

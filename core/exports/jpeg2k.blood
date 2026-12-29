@@ -1,0 +1,16 @@
+/// JPEG 2000 entry points.
+namespace turboimg.exports
+
+/// Decodes a file into `im`, `h` rows of `stride` bytes. `boxed` is 1 for JP2, 0 for a bare codestream;
+/// `mode` is one of `turboimg.j2k.MODE_*`; `length` is the file's length as the reader found it, or -1.
+/// Tiles decoded before an error stay in `im`.
+@export("ti_jpeg2k_decode")
+pub fn ti_jpeg2k_decode(src: [u8], boxed: i32, mode: u32, reduce: u32, layers: u32, length: i64, mut im: [u8], w: u64, h: u64, stride: u64) -> i32 {
+    if w == 0 || h == 0 || w > 0x7fff_ffff || h > 0x7fff_ffff || mode > turboimg.j2k.MODE_CMYK || reduce > 31 { return turboimg.BAD_ARG }
+    let px: u64 = if mode <= turboimg.j2k.MODE_P { 1 } else if mode == turboimg.j2k.MODE_I16 { 2 } else { 4 }
+    if stride < w * px || im.len() < stride * h { return turboimg.BAD_ARG }
+    let q = turboimg.j2k.Request {
+        boxed: boxed != 0, mode: mode, reduce: reduce, layers: layers, length: length, w: w, h: h, stride: stride,
+    }
+    provide { std.tasks.PoolTasks } { if turboimg.j2k.decode_file(src, q, mut im) { turboimg.OK } else { turboimg.MALFORMED } }
+}

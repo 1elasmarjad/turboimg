@@ -1,0 +1,226 @@
+/// How a tile divides: resolutions, subbands, precincts and code blocks, in flat lists.
+namespace turboimg.j2k
+
+@derive(Copy)
+pub struct Block {
+    /// Position within its subband.
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    numbps: u32,
+    lenbits: u32,
+    /// Segments whose passes have been counted, and the last of them.
+    numsegs: u32,
+    first_seg: u32,
+    last_seg: u32,
+    first_chunk: u32,
+    last_chunk: u32,
+    /// Where its coefficients go, once blocks are decoded.
+    at: u64,
+}
+
+@derive(Copy)
+pub struct Precinct {
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    cw: u32,
+    ch: u32,
+    block: u32,
+    incl: u32,
+    imsb: u32,
+}
+
+@derive(Copy)
+pub struct Band {
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    /// 0 low, 1 high across, 2 high down, 3 both.
+    orient: u32,
+    numbps: u32,
+    step: f32,
+    /// Its first precinct.
+    prec: u64,
+    /// Its blocks lie together: the first one and how many there are.
+    block0: u64,
+    blocks: u64,
+}
+
+@derive(Copy)
+pub struct Res {
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    pdx: u32,
+    pdy: u32,
+    pw: u64,
+    ph: u64,
+    band: u64,
+    bands: u64,
+    /// Where this resolution's precincts start in `Tile.next_layer`.
+    packets: u64,
+}
+
+@derive(Copy)
+pub struct TileComp {
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    res: u64,
+    numres: u32,
+    /// Resolutions to decode: all of them less the reduction.
+    minres: u32,
+    /// The highest resolution any packet was decoded for.
+    got: u32,
+}
+
+pub struct Tile {
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    n: u64,
+    comps: [TileComp; 4],
+    res: Vec<Res>,
+    bands: Vec<Band>,
+    precs: Vec<Precinct>,
+    blocks: Vec<Block>,
+    nodes: Vec<Node>,
+    /// For each precinct of each resolution, the first layer no packet was read for.
+    next_layer: Vec<u32>,
+}
+
+/// A tile's corners on the reference grid.
+pub fn tile_corners(s: Siz, tile: u32) -> (i64, i64, i64, i64) {
+    let p = (tile % s.tw).to_i64()
+    let q = (tile / s.tw).to_i64()
+    let x0 = s.tx0.to_i64() + p * s.tdx.to_i64()
+    let y0 = s.ty0.to_i64() + q * s.tdy.to_i64()
+    (
+        std.num.max(x0, s.x0.to_i64()), std.num.max(y0, s.y0.to_i64()),
+        std.num.min(std.num.min(x0 + s.tdx.to_i64(), 0xffff_ffff), s.x1.to_i64()),
+        std.num.min(std.num.min(y0 + s.tdy.to_i64(), 0xffff_ffff), s.y1.to_i64()),
+    )
+}
+
+/// 2^e, for the step sizes. The exponent stays far inside what an f64 can hold.
+fn two_to(e: i32) -> f64 { std.f64.from_bits((1023 + e).to_u64() << 52) }
+
+pub fn step_size(prec: u32, gain: u32, expn: i32, mant: i32) -> f32 {
+    ((1.0 + mant.to_f64() / 2048.0) * two_to(prec.to_i32() + gain.to_i32() - expn)).to_f32()
+}
+
+fn add_precinct(mut t: Tile, p: Precinct, band: Band, bw: u32, bh: u32) {
+    let q = p
+    let tx = down_shift(p.x0, bw)
+    let ty = down_shift(p.y0, bh)
+    q.cw = (up_shift(p.x1, bw) - tx).to_u32()
+    q.ch = (up_shift(p.y1, bh) - ty).to_u32()
+    q.block = t.blocks.len().to_u32()
+    q.incl = add_tree(mut t.nodes, q.cw.to_u64(), q.ch.to_u64()).to_u32()
+    q.imsb = add_tree(mut t.nodes, q.cw.to_u64(), q.ch.to_u64()).to_u32()
+    for j in 0..q.ch.to_i64() {
+        let y0 = std.num.max(down_up(ty + j, bh), p.y0)
+        let y1 = std.num.min(down_up(ty + j + 1, bh), p.y1)
+        for i in 0..q.cw.to_i64() {
+            let x0 = std.num.max(down_up(tx + i, bw), p.x0)
+            let x1 = std.num.min(down_up(tx + i + 1, bw), p.x1)
+            t.blocks.push(Block {
+                x: (x0 - band.x0).to_u32(), y: (y0 - band.y0).to_u32(), w: (x1 - x0).to_u32(), h: (y1 - y0).to_u32(),
+                numbps: 0, lenbits: 0, numsegs: 0, first_seg: NO_NODE, last_seg: NO_NODE, first_chunk: NO_NODE,
+                last_chunk: NO_NODE, at: 0,
+            })
+        }
+    }
+    t.precs.push(q)
+}
+
+@inline(always)
+fn down_up(a: i64, b: u32) -> i64 { a << b.to_i64() }
+
+/// Lays out one resolution of a component; `level` counts down to 0 at full size.
+fn add_res(mut t: Tile, tc: TileComp, c: Tccp, prec: u32, r: u64, level: u32, encoding: bool) -> bool {
+    let res = Res {
+        x0: up_shift(tc.x0, level), y0: up_shift(tc.y0, level), x1: up_shift(tc.x1, level), y1: up_shift(tc.y1, level),
+        pdx: c.prcw[r], pdy: c.prch[r], pw: 0, ph: 0, band: t.bands.len(), bands: if r == 0 { 1 } else { 3 },
+        packets: t.next_layer.len(),
+    }
+    let px = down_up(down_shift(res.x0, res.pdx), res.pdx)
+    let py = down_up(down_shift(res.y0, res.pdy), res.pdy)
+    let ex = down_up(up_shift(res.x1, res.pdx), res.pdx)
+    let ey = down_up(up_shift(res.y1, res.pdy), res.pdy)
+    if ex > 0x7fff_ffff || ey > 0x7fff_ffff { return false }
+    if res.x0 != res.x1 { res.pw = ((ex - px) >> res.pdx.to_i64()).to_u64() }
+    if res.y0 != res.y1 { res.ph = ((ey - py) >> res.pdy.to_i64()).to_u64() }
+    let count = res.pw * res.ph
+    if count > 0x400_0000 { return false }
+    for _ in 0..count { t.next_layer.push(0) }
+    let half: u32 = if r == 0 { 0 } else { 1 }
+    let gw = res.pdx - half
+    let gh = res.pdy - half
+    let bw = std.num.min(c.cblkw, gw)
+    let bh = std.num.min(c.cblkh, gh)
+    for b in 0..res.bands {
+        let orient: u32 = if r == 0 { 0 } else { b.to_u32() + 1 }
+        let ox = (orient & 1).to_i64() << level.to_i64()
+        let oy = (orient >> 1).to_i64() << level.to_i64()
+        let gain: u32 = if orient == 0 || (!encoding && !c.exact) { 0 } else if orient == 3 { 2 } else { 1 }
+        let s = if r == 0 { 0u64 } else { 3 * (r - 1) + 1 + b }
+        let band = Band {
+            x0: up_shift(tc.x0 - ox, level + half), y0: up_shift(tc.y0 - oy, level + half),
+            x1: up_shift(tc.x1 - ox, level + half), y1: up_shift(tc.y1 - oy, level + half),
+            orient: orient, numbps: (c.expn[s] + c.guard.to_i32() - 1).to_u32(), step: step_size(prec, gain, c.expn[s], c.mant[s]),
+            prec: t.precs.len(), block0: t.blocks.len(), blocks: 0,
+        }
+        let empty = band.x0 == band.x1 || band.y0 == band.y1
+        for k in 0..count {
+            let x = up_shift(px, half) + down_up((k % res.pw).to_i64(), gw)
+            let y = up_shift(py, half) + down_up((k / res.pw).to_i64(), gh)
+            let p = Precinct {
+                x0: std.num.max(x, band.x0), y0: std.num.max(y, band.y0), x1: std.num.min(x + down_up(1, gw), band.x1),
+                y1: std.num.min(y + down_up(1, gh), band.y1), cw: 0, ch: 0, block: 0, incl: 0, imsb: 0,
+            }
+            if empty { t.precs.push(p) } else { add_precinct(mut t, p, band, bw, bh) }
+        }
+        band.blocks = t.blocks.len() - band.block0
+        t.bands.push(band)
+    }
+    t.res.push(res)
+    true
+}
+
+/// Lays a tile out. False where OpenJPEG refuses the tile.
+pub fn lay_out_tile(s: Siz, tcp: Tcp, tile: u32, reduce: u32, encoding: bool, mut t: Tile) -> bool {
+    let (x0, y0, x1, y1) = tile_corners(s, tile)
+    if x1 <= x0 || y1 <= y0 || x1 > 0x7fff_ffff || y1 > 0x7fff_ffff { return false }
+    t.x0 = x0
+    t.y0 = y0
+    t.x1 = x1
+    t.y1 = y1
+    t.n = s.n
+    for i in 0..s.n {
+        let c = tcp.comps[i]
+        let k = s.comps[i]
+        if c.numres == 0 { return false }
+        let dx = k.dx.to_i64()
+        let dy = k.dy.to_i64()
+        let tc = TileComp {
+            x0: up_div(x0, dx), y0: up_div(y0, dy), x1: up_div(x1, dx), y1: up_div(y1, dy), res: t.res.len(),
+            numres: c.numres, minres: if c.numres < reduce { 1 } else { c.numres - reduce }, got: 0,
+        }
+        t.comps[i] = tc
+        for r in 0..c.numres { if !add_res(mut t, tc, c, k.prec, r.to_u64(), c.numres - 1 - r, encoding) { return false } }
+    }
+    true
+}
+
+pub fn new_tile() -> Tile {
+    let c = TileComp { x0: 0, y0: 0, x1: 0, y1: 0, res: 0, numres: 0, minres: 0, got: 0 }
+    Tile { x0: 0, y0: 0, x1: 0, y1: 0, n: 0, comps: [c; 4], res: [], bands: [], precs: [], blocks: [], nodes: [], next_layer: [] }
+}

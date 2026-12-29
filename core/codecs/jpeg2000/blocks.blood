@@ -1,0 +1,184 @@
+/// Decoding all code blocks of a component on every core, and reading rows of a subband back out of them.
+///
+/// Blocks don't depend on each other, and they are most of the work. Each gets a slot of its own in one long
+/// buffer, so tasks never write to the same place. The wavelet transform then collects a row of a subband
+/// from the blocks it crosses.
+namespace turboimg.j2k
+
+/// A row of blocks in a subband: they share their top and bottom.
+@derive(Copy)
+pub struct BlockRow {
+    y0: u32,
+    y1: u32,
+    first: u32,
+    count: u32,
+}
+
+/// The rows of one subband.
+@derive(Copy)
+pub struct BandRows {
+    at: u64,
+    rows: u64,
+    w: u64,
+    h: u64,
+    step: f32,
+}
+
+pub struct Grid {
+    rows: Vec<BlockRow>,
+    /// Block numbers, left to right in each row.
+    order: Vec<u32>,
+    /// One entry for each band of the component.
+    bands: Vec<BandRows>,
+}
+
+/// Sorts a component's blocks into rows. Precincts split a subband too, so blocks aren't stored that way.
+pub fn grid_of(t: Tile, comp: u64, res: u64) -> Grid {
+    let g = Grid { rows: [], order: [], bands: [] }
+    let c = t.comps[comp]
+    for r in 0..res {
+        let k = t.res[c.res + r]
+        for b in 0..k.bands {
+            let band = t.bands[k.band + b]
+            let at = g.rows.len()
+            for j in 0..k.ph {
+                let first = t.precs[band.prec + j * k.pw]
+                for q in 0..first.ch {
+                    let row = BlockRow { y0: 0, y1: 0, first: g.order.len().to_u32(), count: 0 }
+                    for i in 0..k.pw {
+                        let p = t.precs[band.prec + j * k.pw + i]
+                        for m in 0..p.cw {
+                            let n = p.block + q * p.cw + m
+                            let s = t.blocks[n]
+                            if s.w == 0 || s.h == 0 { continue }
+                            row.y0 = s.y
+                            row.y1 = s.y + s.h
+                            row.count += 1
+                            g.order.push(n)
+                        }
+                    }
+                    if row.count > 0 { g.rows.push(row) }
+                }
+            }
+            g.bands.push(BandRows {
+                at: at, rows: g.rows.len() - at, w: (band.x1 - band.x0).to_u64(), h: (band.y1 - band.y0).to_u64(), step: band.step * 0.5,
+            })
+        }
+    }
+    g
+}
+
+/// Decoded blocks of a component. Slots are equal, with a word at the end that says what is in them.
+pub struct Slots {
+    slot: u64,
+    px: Vec<i32>,
+}
+
+const SLOT_EMPTY: i32 = 0
+const SLOT_FULL: i32 = 1
+const SLOT_BAD: i32 = 2
+
+/// Shifts the coefficients of a region of interest back down.
+@overflow(wrap)
+fn lower_region(mut px: [i32], shift: u32) {
+    for i in 0..px.len() {
+        let v = px[i]
+        let m = if v < 0 { 0 - v } else { v }
+        if shift >= 31 { px[i] = 0 }
+        else if m >= (1i32 << shift.to_i32()) { let s = m >> shift.to_i32(); px[i] = if v < 0 { 0 - s } else { s } }
+    }
+}
+
+/// Decodes the blocks of the first `res` resolutions. False if any of them can't be.
+pub fn decode_blocks(src: [u8], coded: Coded, tcp: Tcp, mut t: Tile, comp: u64, res: u64, mut out: Slots) -> bool needs { std.tasks.Tasks } {
+    let c = t.comps[comp]
+    let how = tcp.comps[comp]
+    let list: Vec<u32> = []
+    let orient: Vec<u8> = []
+    let most: u64 = 0
+    for r in 0..res {
+        let k = t.res[c.res + r]
+        for b in 0..k.bands {
+            let band = t.bands[k.band + b]
+            for i in band.block0..band.block0 + band.blocks {
+                let s = t.blocks[i]
+                if how.roishift + s.numbps >= 31 && (how.roishift + s.numbps).to_i32() >= 31 { return false }
+                if s.first_chunk == NO_NODE || s.w == 0 || s.h == 0 { continue }
+                most = std.num.max(most, s.w.to_u64() * s.h.to_u64())
+                list.push(i.to_u32())
+                orient.push(band.orient.to_u8())
+            }
+        }
+    }
+    out.slot = most + 1
+    for i in 0..list.len() { t.blocks[list[i]].at = i + 1 }
+    out.px = Vec.filled(out.slot * list.len(), 0i32)
+    if list.len() == 0 { return true }
+    let blocks = t.blocks.view_of()
+    let slot = out.slot
+    let each = std.num.max(1u64, std.num.min(64u64, list.len() / (std.tasks.Tasks.width() * 16)))
+    if list.len() < 4 { each = 4 }
+    std.tasks.par_for_chunks_mut(mut out.px, slot * each) { g, mut px =>
+        let t1 = new_t1()
+        let n = px.len() / slot
+        for j in 0..n {
+            let q = g * each + j
+            let k = blocks[list[q]]
+            let any = false
+            let size = k.w.to_u64() * k.h.to_u64()
+            let ok = decode_block(src, coded, k, orient[q].to_u32(), how.sty, how.roishift, mut t1, mut any)
+            if ok && any {
+                std.slice.copy_from(mut px[j * slot..j * slot + size], t1.data[0..size])
+                if how.roishift != 0 { lower_region(mut px[j * slot..j * slot + size], how.roishift) }
+            }
+            px[j * slot + slot - 1] = if !ok { SLOT_BAD } else if any { SLOT_FULL } else { SLOT_EMPTY }
+        }
+    }
+    for i in 0..list.len() { if out.px[i * slot + slot - 1] == SLOT_BAD { return false } }
+    true
+}
+
+/// The row of blocks that holds row `y` of a band.
+fn find_block_row(g: Grid, b: BandRows, y: u64) -> BlockRow {
+    let lo = b.at
+    let hi = b.at + b.rows
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if g.rows[mid].y0.to_u64() <= y { lo = mid } else { hi = mid }
+    }
+    g.rows[lo]
+}
+
+/// Row `y` of a subband as whole numbers.
+@overflow(wrap)
+pub fn band_row_exact(g: Grid, blocks: [Block], s: Slots, b: BandRows, y: u64, mut out: [i32]) {
+    if b.rows == 0 { for i in 0..out.len() { out[i] = 0 }; return }
+    let r = find_block_row(g, b, y)
+    for i in 0..r.count {
+        let k = blocks[g.order[r.first + i]]
+        if k.at == 0 { std.slice.fill(mut out[k.x.to_u64()..k.x.to_u64() + k.w.to_u64()], 0i32); continue }
+        let at = (k.at - 1) * s.slot + (y - r.y0.to_u64()) * k.w.to_u64()
+        halve_row(s.px[at..at + k.w.to_u64()], mut out[k.x.to_u64()..k.x.to_u64() + k.w.to_u64()])
+    }
+}
+
+@overflow(wrap)
+fn halve_row(a: [i32], mut out: [i32]) {
+    for i in 0..std.num.min(a.len(), out.len()) { out[i] = (a[i] + ((a[i] >> 31) & 1)) >> 1 }
+}
+
+/// Row `y` of a subband, scaled by its step size.
+pub fn band_row_scaled(g: Grid, blocks: [Block], s: Slots, b: BandRows, y: u64, mut out: [f32]) {
+    if b.rows == 0 { for i in 0..out.len() { out[i] = 0.0 }; return }
+    let r = find_block_row(g, b, y)
+    for i in 0..r.count {
+        let k = blocks[g.order[r.first + i]]
+        if k.at == 0 { std.slice.fill(mut out[k.x.to_u64()..k.x.to_u64() + k.w.to_u64()], 0.0f32); continue }
+        let at = (k.at - 1) * s.slot + (y - r.y0.to_u64()) * k.w.to_u64()
+        scale_row(s.px[at..at + k.w.to_u64()], b.step, mut out[k.x.to_u64()..k.x.to_u64() + k.w.to_u64()])
+    }
+}
+
+fn scale_row(a: [i32], step: f32, mut out: [f32]) {
+    for i in 0..std.num.min(a.len(), out.len()) { out[i] = a[i].to_f32() * step }
+}

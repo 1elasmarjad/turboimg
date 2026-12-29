@@ -1,0 +1,280 @@
+/// The order of a codestream: main header, tile parts, end. It walks the file as OpenJPEG does and stops
+/// each time a tile has all its data, because what follows a tile is only looked at once it is decoded.
+namespace turboimg.j2k
+
+/// Where the reader is. These are bits, as a segment may be allowed in several places.
+const AT_SIZ: u32 = 2
+const AT_MAIN: u32 = 4
+const AT_TILE_PART: u32 = 8
+const AT_TILE_HEADER: u32 = 16
+const AT_NO_END: u32 = 0x40
+const AT_END: u32 = 0x100
+
+pub struct Codec {
+    siz: Siz,
+    want_w: u32,
+    want_h: u32,
+    reduce: u32,
+    layers: u32,
+    default: Tcp,
+    /// The tiles seen so far, and for each tile of the grid its place in that list plus one.
+    tcps: Vec<Tcp>,
+    slot: Vec<u32>,
+    /// Packed packet headers of the whole file, and how much of them the tiles have used.
+    has_ppm: bool,
+    ppm_parts: Vec<Vec<u8>>,
+    ppm: Vec<u8>,
+    ppm_at: u64,
+    state: u32,
+    tile: u32,
+    last_part: bool,
+    ready: bool,
+    part_left: u64,
+}
+
+pub fn new_codec(want_w: u32, want_h: u32, reduce: u32, layers: u32) -> Codec {
+    let c = Comp { prec: 0, sgnd: false, dx: 1, dy: 1 }
+    Codec {
+        siz: Siz { x0: 0, y0: 0, x1: 0, y1: 0, tx0: 0, ty0: 0, tdx: 0, tdy: 0, tw: 0, th: 0, n: 0, comps: [c; 4] },
+        want_w: want_w, want_h: want_h, reduce: reduce, layers: layers, default: new_tcp(), tcps: [], slot: [],
+        has_ppm: false, ppm_parts: [], ppm: [], ppm_at: 0, state: AT_SIZ, tile: 0, last_part: false, ready: false, part_left: 0,
+    }
+}
+
+fn allowed(id: u32) -> u32 {
+    match id {
+        M_SIZ => AT_SIZ,
+        M_TLM | M_PLM | M_PPM | M_CRG | M_CBD | M_CAP | M_CPF => AT_MAIN,
+        M_PLT | M_PPT => AT_TILE_HEADER,
+        M_SOT => AT_MAIN | AT_TILE_PART,
+        M_SOP => 0,
+        _ => AT_MAIN | AT_TILE_HEADER,
+    }
+}
+
+fn is_known(id: u32) -> bool {
+    match id {
+        M_SOT | M_COD | M_COC | M_RGN | M_QCD | M_QCC | M_POC | M_SIZ | M_TLM | M_PLM | M_PLT | M_PPM | M_PPT | M_SOP | M_CRG
+        | M_COM | M_MCT | M_CBD | M_CAP | M_CPF | M_MCC | M_MCO => true,
+        _ => false,
+    }
+}
+
+/// Reads a segment's payload; its bounds in `src` come back in `d0` and `d1`.
+fn take_segment(src: [u8], mut s: Stream, mut d0: u64, mut d1: u64) -> bool {
+    let size: u32 = 0
+    if !take_u16(src, mut s, mut size) || size < 2 { return false }
+    let n = size.to_u64() - 2
+    if take(src, mut s, n) != n.to_i64() { return false }
+    d0 = s.pos - n
+    d1 = s.pos
+    true
+}
+
+pub fn read_main_header(src: [u8], mut s: Stream, mut c: Codec) -> bool {
+    let id: u32 = 0
+    if !take_u16(src, mut s, mut id) || id != M_SOC || !take_u16(src, mut s, mut id) { return false }
+    let cod = false
+    let qcd = false
+    while id != M_SOT {
+        if id < 0xff00 { return false }
+        while !is_known(id) {
+            // An unknown segment has no trusted length: look for the next marker, two bytes at a time.
+            if !take_u16(src, mut s, mut id) { return false }
+            if id >= 0xff00 && (allowed(id) & c.state) == 0 { return false }
+        }
+        if id == M_SOT { break }
+        if (allowed(id) & c.state) == 0 { return false }
+        let d0: u64 = 0
+        let d1: u64 = 0
+        if !take_segment(src, mut s, mut d0, mut d1) { return false }
+        let d = src[d0..d1]
+        match id {
+            M_SIZ => {
+                if !read_siz(d, c.want_w, c.want_h, mut c.siz, mut c.default) { return false }
+                c.slot = Vec.filled(c.siz.tw.to_u64() * c.siz.th.to_u64(), 0u32)
+                c.state = AT_MAIN
+            },
+            M_CBD => { if !read_cbd(d, mut c.siz) { return false } },
+            M_PPM => {
+                c.has_ppm = true
+                if !file_part(d, mut c.ppm_parts) { return false }
+            },
+            _ => {
+                if id == M_COD { cod = true }
+                if id == M_QCD { qcd = true }
+                if !read_segment(id, d, c.siz.n, c.reduce, c.layers, mut c.default) { return false }
+            },
+        }
+        if !take_u16(src, mut s, mut id) { return false }
+    }
+    if c.siz.n == 0 || !cod || !qcd || !join_ppm(mut c) { return false }
+    c.state = AT_TILE_PART
+    true
+}
+
+/// The PPM segments hold runs of headers, each with its length in front; a run may cross segments but a
+/// length may not.
+fn join_ppm(mut c: Codec) -> bool {
+    if !c.has_ppm { return true }
+    let rest: u64 = 0
+    for i in 0..c.ppm_parts.len() {
+        let d = c.ppm_parts[i].view_of()
+        let at = std.num.min(rest, d.len())
+        c.ppm.push_bytes(d[0..at])
+        rest -= at
+        while at < d.len() {
+            if d.len() - at < 4 { return false }
+            let n = be32(d, at).to_u64()
+            at += 4
+            let have = std.num.min(n, d.len() - at)
+            c.ppm.push_bytes(d[at..at + have])
+            at += have
+            rest = n - have
+        }
+    }
+    rest == 0 && c.ppm.len() > 0
+}
+
+/// The place of the current tile in `c.tcps`, which it gets with its first use.
+fn tile_slot(mut c: Codec) -> u64 {
+    let at = c.slot[c.tile.to_u64()]
+    if at != 0 { return at.to_u64() - 1 }
+    c.tcps.push(c.default.clone())
+    c.slot[c.tile.to_u64()] = c.tcps.len().to_u32()
+    c.tcps.len() - 1
+}
+
+fn read_sot(d: [u8], mut c: Codec) -> bool {
+    if d.len() != 8 { return false }
+    c.tile = be16(d, 0)
+    if c.tile.to_u64() >= c.slot.len() { return false }
+    let total = be32(d, 2)
+    let part = d[6].to_u32()
+    let parts = d[7].to_u32()
+    let at = tile_slot(mut c)
+    if c.tcps[at].part + 1 != part.to_i32() { return false }
+    c.tcps[at].part = part.to_i32()
+    if total != 0 && total < 14 && total != 12 { return false }
+    if total == 0 { c.last_part = true }
+    if c.tcps[at].parts != 0 && part >= c.tcps[at].parts { return false }
+    if parts != 0 {
+        if part >= parts { return false }
+        c.tcps[at].parts = parts
+    }
+    if c.tcps[at].parts == part + 1 { c.ready = true }
+    c.part_left = if c.last_part { 0 } else { total.to_u64() - 12 }
+    c.state = AT_TILE_HEADER
+    true
+}
+
+/// Notes where a tile part's data lies.
+fn read_sod(src: [u8], mut s: Stream, mut c: Codec) -> bool {
+    if c.last_part {
+        let n = left(s) - 2
+        if n < 0 { return false }
+        c.part_left = n.to_u64()
+    } else if c.part_left >= 2 { c.part_left -= 2 }
+    if c.part_left == 0 { c.state = AT_TILE_PART; return true }
+    if c.part_left.to_i64() > left(s) || c.part_left > 0xffff_fffd { return false }
+    let start = s.pos
+    let got = take(src, mut s, c.part_left)
+    if got < 0 { return false }
+    let at = tile_slot(mut c)
+    c.tcps[at].has_data = true
+    c.tcps[at].data.push(Span { at: start, len: got.to_u64() })
+    c.state = if got.to_u64() == c.part_left { AT_TILE_PART } else { AT_NO_END }
+    true
+}
+
+/// Reads on until a tile can be decoded. `more` is false when the file has no further tile.
+pub fn next_tile(src: [u8], mut s: Stream, mut c: Codec, mut more: bool) -> bool {
+    let id = M_SOT
+    more = false
+    if c.state == AT_END { id = M_EOC } else if c.state != AT_TILE_PART { return false }
+    while !c.ready && id != M_EOC {
+        while id != M_SOD {
+            if left(s) == 0 { c.state = AT_NO_END; break }
+            let size: u32 = 0
+            if !take_u16(src, mut s, mut size) || size < 2 { return false }
+            if id == 0x8080 && left(s) == 0 { c.state = AT_NO_END; break }
+            if c.state == AT_TILE_HEADER && c.part_left != 0 {
+                if c.part_left < size.to_u64() + 2 { return false }
+                c.part_left -= size.to_u64() + 2
+            }
+            let n = size.to_u64() - 2
+            if !is_known(id) || (allowed(id) & c.state) == 0 { return false }
+            if take(src, mut s, n) != n.to_i64() { return false }
+            let d = src[s.pos - n..s.pos]
+            if id == M_SOT { if !read_sot(d, mut c) { return false } }
+            else {
+                let at = tile_slot(mut c)
+                if id == M_PPT {
+                    if c.has_ppm { return false }
+                    c.tcps[at].has_ppt = true
+                    if !file_part(d, mut c.tcps[at].ppt_parts) { return false }
+                } else if !read_segment(id, d, c.siz.n, c.reduce, c.layers, mut c.tcps[at]) { return false }
+            }
+            if !take_u16(src, mut s, mut id) { return false }
+        }
+        if left(s) == 0 && c.state == AT_NO_END { break }
+        if !read_sod(src, mut s, mut c) { return false }
+        if !c.ready && !take_u16(src, mut s, mut id) {
+            // Some files count one tile part too many and have no end marker. Their last tile is decoded.
+            if c.tile.to_u64() + 1 != c.slot.len() { return false }
+            let found = false
+            for i in 0..c.slot.len() {
+                if c.slot[i] == 0 { continue }
+                let t = c.slot[i].to_u64() - 1
+                if c.tcps[t].part == 0 && c.tcps[t].parts == 0 { c.tile = i.to_u32(); found = true; break }
+            }
+            if !found { return false }
+            c.state = AT_END
+            break
+        }
+    }
+    if id == M_EOC && c.state != AT_END { c.tile = 0; c.state = AT_END }
+    if !c.ready {
+        while c.tile.to_u64() < c.slot.len() {
+            let at = c.slot[c.tile.to_u64()]
+            if at != 0 && c.tcps[at.to_u64() - 1].has_data { break }
+            c.tile += 1
+        }
+        if c.tile.to_u64() == c.slot.len() { return true }
+    }
+    more = true
+    join_ppt(mut c)
+}
+
+fn join_ppt(mut c: Codec) -> bool {
+    let at = tile_slot(mut c)
+    if c.tcps[at].ppt_joined { return false }
+    if !c.tcps[at].has_ppt { return true }
+    for i in 0..c.tcps[at].ppt_parts.len() { c.tcps[at].ppt.push_bytes(c.tcps[at].ppt_parts[i].view_of()) }
+    c.tcps[at].ppt_parts = []
+    c.tcps[at].ppt_joined = true
+    true
+}
+
+/// The place of the current tile's settings, or -1 when it has no data at all.
+pub fn current_tile(c: Codec) -> i64 {
+    let at = c.slot[c.tile.to_u64()].to_i64() - 1
+    if at >= 0 && c.tcps[at.to_u64()].has_data { at } else { -1 }
+}
+
+/// What OpenJPEG does right after decoding a tile: drop its data and look at the next marker.
+pub fn after_tile(src: [u8], mut s: Stream, mut c: Codec) -> bool {
+    let at = tile_slot(mut c)
+    c.tcps[at].has_data = false
+    c.tcps[at].data = []
+    c.ready = false
+    if left(s) == 0 && c.state == AT_NO_END { return true }
+    if c.state == AT_END { return true }
+    let id: u32 = 0
+    if !take_u16(src, mut s, mut id) { return false }
+    if id == M_EOC { c.tile = 0; c.state = AT_END; return true }
+    if id == M_SOT { return true }
+    if left(s) != 0 { return false }
+    c.state = AT_NO_END
+    true
+}

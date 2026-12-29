@@ -1,0 +1,351 @@
+/// The marker segments that describe an image and its tiles. Each reader takes the segment's payload and
+/// answers false where OpenJPEG gives up on the file.
+namespace turboimg.j2k
+
+pub const M_CAP: u32 = 0xff50
+pub const M_SIZ: u32 = 0xff51
+pub const M_COD: u32 = 0xff52
+pub const M_COC: u32 = 0xff53
+pub const M_TLM: u32 = 0xff55
+pub const M_PLM: u32 = 0xff57
+pub const M_PLT: u32 = 0xff58
+pub const M_CPF: u32 = 0xff59
+pub const M_QCD: u32 = 0xff5c
+pub const M_QCC: u32 = 0xff5d
+pub const M_RGN: u32 = 0xff5e
+pub const M_POC: u32 = 0xff5f
+pub const M_PPM: u32 = 0xff60
+pub const M_PPT: u32 = 0xff61
+pub const M_CRG: u32 = 0xff63
+pub const M_COM: u32 = 0xff64
+pub const M_MCT: u32 = 0xff74
+pub const M_MCC: u32 = 0xff75
+pub const M_MCO: u32 = 0xff77
+pub const M_CBD: u32 = 0xff78
+pub const M_SOT: u32 = 0xff90
+pub const M_SOP: u32 = 0xff91
+pub const M_EPH: u32 = 0xff92
+pub const M_SOD: u32 = 0xff93
+pub const M_EOC: u32 = 0xffd9
+pub const M_SOC: u32 = 0xff4f
+
+/// What `COD` or `COC` say after the layer count: resolutions, code blocks, the transform, precincts.
+fn read_block_style(d: [u8], reduce: u32, mut c: Tccp) -> bool {
+    if d.len() < 5 { return false }
+    c.numres = d[0].to_u32() + 1
+    if c.numres > MAX_RES.to_u32() || reduce >= c.numres { return false }
+    c.cblkw = d[1].to_u32() + 2
+    c.cblkh = d[2].to_u32() + 2
+    if c.cblkw > 10 || c.cblkh > 10 || c.cblkw + c.cblkh > 12 { return false }
+    c.sty = d[3].to_u32()
+    if (c.sty & STY_HTMIXED) != 0 || d[4] > 1 { return false }
+    c.exact = d[4] == 1
+    let n = c.numres.to_u64()
+    if (c.csty & CSTY_PRT) == 0 {
+        for i in 0..n { c.prcw[i] = 15; c.prch[i] = 15 }
+        return d.len() == 5
+    }
+    if d.len() != 5 + n { return false }
+    for i in 0..n {
+        let v = d[5 + i].to_u32()
+        if i != 0 && ((v & 15) == 0 || (v >> 4) == 0) { return false }
+        c.prcw[i] = v & 15
+        c.prch[i] = v >> 4
+    }
+    true
+}
+
+fn read_cod(d: [u8], n: u64, reduce: u32, layers: u32, mut t: Tcp) -> bool {
+    if d.len() < 5 { return false }
+    t.csty = d[0].to_u32()
+    if t.csty > 7 { return false }
+    t.prg = d[1].to_u32()
+    t.layers = be16(d, 2)
+    if t.layers < 1 { return false }
+    t.layers_to_decode = if layers != 0 { layers } else { t.layers }
+    t.mct = d[4].to_u32()
+    if t.mct > 1 { return false }
+    let c = t.comps[0]
+    c.csty = t.csty & CSTY_PRT
+    if !read_block_style(d[5..], reduce, mut c) { return false }
+    for i in 0..n {
+        t.comps[i].csty = c.csty
+        t.comps[i].numres = c.numres
+        t.comps[i].cblkw = c.cblkw
+        t.comps[i].cblkh = c.cblkh
+        t.comps[i].sty = c.sty
+        t.comps[i].exact = c.exact
+        t.comps[i].prcw = c.prcw
+        t.comps[i].prch = c.prch
+    }
+    true
+}
+
+fn read_coc(d: [u8], n: u64, reduce: u32, mut t: Tcp) -> bool {
+    if d.len() < 2 || d[0].to_u64() >= n { return false }
+    let i = d[0].to_u64()
+    let c = t.comps[i]
+    c.csty = d[1].to_u32()
+    if !read_block_style(d[2..], reduce, mut c) { return false }
+    t.comps[i] = c
+    true
+}
+
+/// Step sizes: exponents alone, one pair every band derives from, or a pair for each band.
+fn read_steps(d: [u8], mut c: Tccp) -> bool {
+    if d.len() < 1 { return false }
+    c.qntsty = (d[0] & 31).to_u32()
+    c.guard = (d[0] >> 5).to_u32()
+    let n = d.len() - 1
+    if c.qntsty == 0 {
+        for i in 0..std.num.min(n, MAX_BANDS) { c.expn[i] = (d[1 + i] >> 3).to_i32(); c.mant[i] = 0 }
+        return true
+    }
+    if c.qntsty == 1 {
+        if n != 2 { return false }
+        let v = be16(d, 1)
+        for i in 0..MAX_BANDS {
+            let drop = if i == 0 { 0u64 } else { (i - 1) / 3 }
+            c.expn[i] = std.num.max(0, (v >> 11).to_i32() - drop.to_i32())
+            c.mant[i] = (v & 0x7ff).to_i32()
+        }
+        return true
+    }
+    if n % 2 != 0 { return false }
+    for i in 0..std.num.min(n / 2, MAX_BANDS) {
+        let v = be16(d, 1 + 2 * i)
+        c.expn[i] = (v >> 11).to_i32()
+        c.mant[i] = (v & 0x7ff).to_i32()
+    }
+    true
+}
+
+fn read_qcd(d: [u8], n: u64, mut t: Tcp) -> bool {
+    let c = t.comps[0]
+    if !read_steps(d, mut c) { return false }
+    for i in 0..n {
+        t.comps[i].qntsty = c.qntsty
+        t.comps[i].guard = c.guard
+        t.comps[i].expn = c.expn
+        t.comps[i].mant = c.mant
+    }
+    true
+}
+
+fn read_qcc(d: [u8], n: u64, mut t: Tcp) -> bool {
+    if d.len() < 1 || d[0].to_u64() >= n { return false }
+    let c = t.comps[d[0].to_u64()]
+    if !read_steps(d[1..], mut c) { return false }
+    t.comps[d[0].to_u64()] = c
+    true
+}
+
+fn read_poc(d: [u8], n: u64, mut t: Tcp) -> bool {
+    if d.len() < 7 || d.len() % 7 != 0 { return false }
+    let old = if t.has_poc { t.numpocs + 1 } else { 0u64 }
+    let count = d.len() / 7
+    if old + count >= MAX_POCS { return false }
+    t.has_poc = true
+    for i in 0..count {
+        let p = d[7 * i..7 * i + 7]
+        t.pocs[old + i] = Poc {
+            resno0: p[0].to_u32(), compno0: p[1].to_u32(), layno1: std.num.min(be16(p, 2), t.layers), resno1: p[4].to_u32(),
+            compno1: std.num.min(p[5].to_u32(), n.to_u32()), prg: p[6].to_u32(),
+        }
+    }
+    t.numpocs = old + count - 1
+    true
+}
+
+/// Packet lengths. They are never used, but a list that stops inside a number is an error.
+fn read_plt(d: [u8]) -> bool {
+    if d.len() < 1 { return false }
+    let len: u32 = 0
+    for i in 1..d.len() {
+        len |= (d[i] & 0x7f).to_u32()
+        len = if (d[i] & 0x80) != 0 { len << 7 } else { 0 }
+    }
+    len == 0
+}
+
+/// Files a numbered part of the packed packet headers in its place; a number that comes twice is an error.
+pub fn file_part(d: [u8], mut parts: Vec<Vec<u8>>) -> bool {
+    if d.len() < 2 { return false }
+    let z = d[0].to_u64()
+    while parts.len() <= z { let none: Vec<u8> = []; parts.push(none) }
+    if parts[z].len() != 0 { return false }
+    parts[z].push_bytes(d[1..])
+    true
+}
+
+fn read_mct(d: [u8], mut t: Tcp) -> bool {
+    if d.len() < 2 { return false }
+    if be16(d, 0) != 0 { return true }
+    if d.len() <= 6 { return false }
+    let v = be16(d, 2)
+    let index = v & 0xff
+    let at: u64 = 0
+    while at < t.arrays.len() && t.arrays[at].index != index { at += 1 }
+    let a = MctArray { index: index, elem: (v >> 10) & 3, data: [] }
+    if be16(d, 4) == 0 { a.data.push_bytes(d[6..]) }
+    if at == t.arrays.len() { t.arrays.push(a) } else { t.arrays[at] = a }
+    true
+}
+
+fn find_array(t: Tcp, index: u32) -> i64 {
+    for i in 0..t.arrays.len() { if t.arrays[i].index == index { return i.to_i64() } }
+    -1
+}
+
+/// One list of component numbers in an MCC segment; OpenJPEG accepts only 0, 1, 2 and so on.
+fn plain_list(d: [u8], at: u64, count: u64, size: u64) -> bool {
+    for j in 0..count {
+        let v = if size == 1 { d[at + j].to_u64() } else { be16(d, at + 2 * j).to_u64() }
+        if v != j { return false }
+    }
+    true
+}
+
+fn read_mcc(d: [u8], mut t: Tcp) -> bool {
+    if d.len() < 2 { return false }
+    if be16(d, 0) != 0 { return true }
+    if d.len() < 7 { return false }
+    let index = d[2].to_u32()
+    let last = t.chains.len() - 1
+    let at: u64 = 0
+    while at < last && t.chains[at].index != index { at += 1 }
+    t.chains[at].index = index
+    if be16(d, 3) != 0 { return true }
+    let collections = be16(d, 5)
+    if collections > 1 { return true }
+    let room = d.len() - 7
+    if collections == 1 {
+        if room < 3 { return false }
+        if d[7] != 1 { return true }
+        let v = be16(d, 8).to_u64()
+        let size = 1 + (v >> 15)
+        let count = v & 0x7fff
+        t.chains[at].comps = count.to_u32()
+        room -= 3
+        if room < size * count + 2 { return false }
+        room -= size * count + 2
+        if !plain_list(d, 10, count, size) { return true }
+        let p = 10 + size * count
+        v = be16(d, p).to_u64()
+        size = 1 + (v >> 15)
+        if (v & 0x7fff) != count { return true }
+        if room < size * count + 3 { return false }
+        room -= size * count + 3
+        if !plain_list(d, p + 2, count, size) { return true }
+        p += 2 + size * count
+        t.chains[at].matrix = -1
+        t.chains[at].offset = -1
+        if d[p + 2] != 0 {
+            t.chains[at].matrix = find_array(t, d[p + 2].to_u32())
+            if t.chains[at].matrix < 0 { return false }
+        }
+        if d[p + 1] != 0 {
+            t.chains[at].offset = find_array(t, d[p + 1].to_u32())
+            if t.chains[at].offset < 0 { return false }
+        }
+    }
+    if room != 0 { return false }
+    if at == last { t.chains.push(MctChain { index: 0, comps: 0, matrix: -1, offset: -1 }) }
+    true
+}
+
+/// An offset as OpenJPEG reads it: the integer kinds unsigned, the float kinds cut off.
+fn array_offset(d: [u8], elem: u32, i: u64) -> i32 {
+    match elem {
+        0 => be16(d, 2 * i).to_i32(),
+        1 => be32(d, 4 * i).to_i32(),
+        2 => std.f32.from_bits(be32(d, 4 * i)).to_i32(),
+        _ => std.f64.from_bits((be32(d, 8 * i).to_u64() << 32) | be32(d, 8 * i + 4).to_u64()).to_i32(),
+    }
+}
+
+/// OpenJPEG looks only at the first chain, and then uses nothing of it but the offsets.
+fn read_mco(d: [u8], n: u64, mut t: Tcp) -> bool {
+    if d.len() < 1 { return false }
+    let stages = d[0].to_u64()
+    if stages > 1 { return true }
+    if d.len() != stages + 1 { return false }
+    for i in 0..n { t.comps[i].dc_shift = 0 }
+    if stages == 0 || t.chains.len() == 1 { return true }
+    let chain = t.chains[0].clone()
+    if chain.index != d[1].to_u32() || chain.comps.to_u64() != n { return true }
+    let sizes: [u64; 4] = [2, 4, 4, 8]
+    if chain.matrix >= 0 {
+        let m = chain.matrix.to_u64()
+        if t.arrays[m].data.len() != sizes[t.arrays[m].elem.to_u64() & 3] * n * n { return false }
+    }
+    if chain.offset >= 0 {
+        let m = chain.offset.to_u64()
+        let elem = t.arrays[m].elem
+        if t.arrays[m].data.len() != sizes[elem.to_u64() & 3] * n { return false }
+        for i in 0..n { t.comps[i].dc_shift = array_offset(t.arrays[m].data.view_of(), elem, i) }
+    }
+    true
+}
+
+/// Reads a segment that sets how a tile is coded, or that does nothing at all.
+pub fn read_segment(id: u32, d: [u8], n: u64, reduce: u32, layers: u32, mut t: Tcp) -> bool {
+    match id {
+        M_COD => read_cod(d, n, reduce, layers, mut t),
+        M_COC => read_coc(d, n, reduce, mut t),
+        M_QCD => read_qcd(d, n, mut t),
+        M_QCC => read_qcc(d, n, mut t),
+        M_POC => read_poc(d, n, mut t),
+        M_RGN => {
+            if d.len() != 3 || d[0].to_u64() >= n { return false }
+            t.comps[d[0].to_u64()].roishift = d[2].to_u32()
+            true
+        },
+        M_MCT => read_mct(d, mut t),
+        M_MCC => read_mcc(d, mut t),
+        M_MCO => read_mco(d, n, mut t),
+        M_PLT => read_plt(d),
+        M_CRG => d.len() == 4 * n,
+        M_TLM => d.len() >= 2,
+        M_PLM => d.len() >= 1,
+        _ => true,
+    }
+}
+
+pub fn read_siz(d: [u8], want_w: u32, want_h: u32, mut s: Siz, mut t: Tcp) -> bool {
+    if d.len() < 36 || (d.len() - 36) % 3 != 0 { return false }
+    s.x1 = be32(d, 2)
+    s.y1 = be32(d, 6)
+    s.x0 = be32(d, 10)
+    s.y0 = be32(d, 14)
+    s.tdx = be32(d, 18)
+    s.tdy = be32(d, 22)
+    s.tx0 = be32(d, 26)
+    s.ty0 = be32(d, 30)
+    s.n = be16(d, 34).to_u64()
+    if s.n != (d.len() - 36) / 3 || s.n < 1 || s.n > MAX_COMPS { return false }
+    if s.x0 >= s.x1 || s.y0 >= s.y1 || s.tdx == 0 || s.tdy == 0 || s.tx0 > s.x0 || s.ty0 > s.y0 { return false }
+    if s.tx0.to_u64() + s.tdx.to_u64() <= s.x0.to_u64() || s.ty0.to_u64() + s.tdy.to_u64() <= s.y0.to_u64() { return false }
+    if want_w > 0 && want_h > 0 && (want_w != s.x1 - s.x0 || want_h != s.y1 - s.y0) { return false }
+    for i in 0..s.n {
+        let v = d[36 + 3 * i]
+        let c = Comp { prec: (v & 0x7f).to_u32() + 1, sgnd: v >= 0x80, dx: d[37 + 3 * i].to_u32(), dy: d[38 + 3 * i].to_u32() }
+        if c.dx < 1 || c.dy < 1 || c.prec > 31 { return false }
+        s.comps[i] = c
+        t.comps[i].dc_shift = if c.sgnd { 0 } else { 1i32 << (c.prec - 1).to_i32() }
+    }
+    s.tw = up_div((s.x1 - s.tx0).to_i64(), s.tdx.to_i64()).to_u32()
+    s.th = up_div((s.y1 - s.ty0).to_i64(), s.tdy.to_i64()).to_u32()
+    s.tw <= 65535 / s.th
+}
+
+/// CBD: the components' depths, given again.
+pub fn read_cbd(d: [u8], mut s: Siz) -> bool {
+    if d.len() != s.n + 2 || be16(d, 0).to_u64() != s.n { return false }
+    for i in 0..s.n {
+        s.comps[i].sgnd = d[2 + i] >= 0x80
+        s.comps[i].prec = (d[2 + i] & 0x7f).to_u32() + 1
+        if s.comps[i].prec > 31 { return false }
+    }
+    true
+}

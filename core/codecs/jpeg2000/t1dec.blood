@@ -1,0 +1,312 @@
+/// Decoding a code block, bit plane by bit plane.
+///
+/// Four rows share one flag word per column, laid out as in OpenJPEG: bits 0-17 say which of the 3 by 6
+/// coefficients around are significant, 18, 19, 22, 25, 28 and 31 are the signs of the column's own six, and
+/// each row has a bit for "refined before" (20 + 3r) and "visited in this plane" (21 + 3r). The rows a pass
+/// must visit then come out of a few logic operations, instead of a test per coefficient.
+namespace turboimg.j2k
+
+/// One bit for each of four rows, three bits apart.
+const ROWS: u32 = 0x249
+const VISITED: u32 = 0x4920_0000
+
+pub struct T1 {
+    flags: [u32; 4096],
+    data: [i32; 4096],
+    cx: [u32; 32],
+    mq: Mq,
+    raw: Raw,
+    w: u64,
+    h: u64,
+    /// Where `ZERO_CONTEXTS` starts for this band.
+    zc: u32,
+    vsc: bool,
+    /// The coded bytes, joined.
+    code: Vec<u8>,
+}
+
+pub fn new_t1() -> T1 {
+    T1 {
+        flags: [0; 4096], data: [0; 4096], cx: [0; 32], mq: Mq { c: 0, a: 0, ct: 0, pos: 0 }, raw: Raw { c: 0, ct: 0, pos: 0 },
+        w: 0, h: 0, zc: 0, vsc: false, code: [],
+    }
+}
+
+fn reset_contexts(mut cx: [u32; 32]) {
+    for i in 0..19 { cx[i & 31] = MQ_STATES[0] }
+    cx[0] = MQ_STATES[8]
+    cx[17] = MQ_STATES[6]
+    cx[18] = MQ_STATES[92]
+}
+
+/// Clears the block and marks rows that don't exist as visited.
+pub fn clear_block(mut t: T1, w: u64, h: u64) {
+    t.w = w
+    t.h = h
+    for i in 0..std.num.min(w * h, 4096) { t.data[i & 4095] = 0 }
+    let stride = w + 2
+    let rows = (h + 3) / 4
+    for i in 0..std.num.min(stride * (rows + 2), 4096) { t.flags[i & 4095] = 0 }
+}
+
+/// Which of the four rows have a significant neighbour (or are significant).
+@inline(always)
+fn rows_near(f: u32) -> u32 {
+    let n = f | (f >> 1) | (f >> 2)
+    n | (n >> 3) | (n >> 6)
+}
+
+/// The index of the sign tables: neighbours' significance and signs, given the words to the left and right.
+@inline(always)
+fn sign_index(f: u32, left: u32, right: u32, r: u32) -> u32 {
+    let above = if r == 0 { f >> 14 } else { f >> (12 + r) }
+    ((f >> r) & 0xaa) | ((left >> (19 + r)) & 1) | ((right >> (17 + r)) & 4) | (above & 16) | ((f >> (16 + r)) & 64)
+}
+
+/// Marks a coefficient significant for all its neighbours. `f` is the word at `at`; the caller stores it.
+@inline(always)
+@overflow(wrap)
+fn spread(mut flags: [u32; 4096], mut f: u32, at: u64, stride: u64, r: u32, s: u32, vsc: bool) {
+    flags[(at - 1) & 4095] |= 0x20u32 << r
+    flags[(at + 1) & 4095] |= 8u32 << r
+    f |= ((s << 19) | 16) << r
+    if r == 0 && !vsc {
+        let n = at - stride
+        flags[n & 4095] |= (s << 31) | 0x1_0000
+        flags[(n - 1) & 4095] |= 0x2_0000
+        flags[(n + 1) & 4095] |= 0x8000
+    }
+    if r == 9 {
+        let n = at + stride
+        flags[n & 4095] |= (s << 18) | 2
+        flags[(n - 1) & 4095] |= 4
+        flags[(n + 1) & 4095] |= 1
+    }
+}
+
+@inline(always)
+fn rows_of(h: u64, y: u64) -> u32 { if h - y >= 4 { ROWS } else { ROWS & ((1u32 << (3 * (h - y)).to_u32()) - 1) } }
+
+/// Coefficients next to significant ones.
+@inline(never)
+@overflow(wrap)
+fn pass_near(d: [u8], mut t: T1, value: i32) {
+    let m = t.mq
+    let stride = t.w + 2
+    let w = t.w
+    let y: u64 = 0
+    while y < t.h {
+        let rows = rows_of(t.h, y)
+        let fp = (y / 4 + 1) * stride + 1
+        let dp = y * w
+        for x in 0..w {
+            let at = fp + x
+            let f = t.flags[at & 4095]
+            let todo = rows_near(f) & ~(f >> 4) & ~(f >> 21) & rows
+            if todo == 0 { continue }
+            while true {
+                let r = todo.trailing_zeros()
+                if mq_skewed(d, mut m, mut t.cx, ZERO_CONTEXTS[(t.zc + ((f >> r) & 0x1ff)) & 2047].to_u32()) != 0 {
+                    let k = SIGN_CONTEXTS[sign_index(f, t.flags[(at - 1) & 4095], t.flags[(at + 1) & 4095], r) & 255].to_u32()
+                    let s = mq_skewed(d, mut m, mut t.cx, k & 31) ^ (k >> 7)
+                    t.data[(dp + x + (r / 3).to_u64() * w) & 4095] = if s != 0 { 0 - value } else { value }
+                    spread(mut t.flags, mut f, at, stride, r, s, t.vsc)
+                    f |= 0x20_0000u32 << r
+                    todo = rows_near(f) & ~(f >> 4) & ~(f >> 21) & rows & (0xffff_fffeu32 << r)
+                } else {
+                    f |= 0x20_0000u32 << r
+                    todo &= todo - 1
+                }
+                if todo == 0 { break }
+            }
+            t.flags[at & 4095] = f
+        }
+        y += 4
+    }
+    t.mq = m
+}
+
+/// One more bit for coefficients that are significant already.
+@inline(never)
+@overflow(wrap)
+fn pass_refine(d: [u8], mut t: T1, half: i32) {
+    let m = t.mq
+    let stride = t.w + 2
+    let w = t.w
+    let y: u64 = 0
+    while y < t.h {
+        let rows = rows_of(t.h, y)
+        let fp = (y / 4 + 1) * stride + 1
+        let dp = y * w
+        for x in 0..w {
+            let at = fp + x
+            let f = t.flags[at & 4095]
+            let todo = (f >> 4) & ~(f >> 21) & rows
+            if todo == 0 { continue }
+            let again = f
+            f |= todo << 20
+            while todo != 0 {
+                let r = todo.trailing_zeros()
+                let near: u32 = if ((again >> r) & 0x1ef) != 0 { 15 } else { 14 }
+                let v = mq_even(d, mut m, mut t.cx, if ((again >> (20 + r)) & 1) != 0 { 16 } else { near })
+                let p = (dp + x + (r / 3).to_u64() * w) & 4095
+                let old = t.data[p]
+                // Away from zero for a 1 bit, towards it for a 0.
+                let up = (v.to_i32() - 1) ^ (old >> 31)
+                t.data[p] = old + ((half ^ up) - up)
+                todo &= todo - 1
+            }
+            t.flags[at & 4095] = f
+        }
+        y += 4
+    }
+    t.mq = m
+}
+
+/// Everything the other two passes left out. Columns of four with nothing near take a single symbol.
+@inline(never)
+@overflow(wrap)
+fn pass_clean(d: [u8], mut t: T1, value: i32) {
+    let m = t.mq
+    let stride = t.w + 2
+    let w = t.w
+    let y: u64 = 0
+    while y < t.h {
+        let rows = rows_of(t.h, y)
+        let fp = (y / 4 + 1) * stride + 1
+        let dp = y * w
+        for x in 0..w {
+            let at = fp + x
+            let f = t.flags[at & 4095]
+            let todo = ~((f >> 4) | (f >> 21)) & rows
+            let known = false
+            if f == 0 && rows == ROWS {
+                if mq_skewed(d, mut m, mut t.cx, 17) == 0 { continue }
+                let r = mq_even(d, mut m, mut t.cx, 18) * 6
+                r += mq_even(d, mut m, mut t.cx, 18) * 3
+                todo = (ROWS << r) & ROWS
+                known = true
+            }
+            while todo != 0 {
+                let r = todo.trailing_zeros()
+                if known || mq_skewed(d, mut m, mut t.cx, ZERO_CONTEXTS[(t.zc + ((f >> r) & 0x1ff)) & 2047].to_u32()) != 0 {
+                    known = false
+                    let k = SIGN_CONTEXTS[sign_index(f, t.flags[(at - 1) & 4095], t.flags[(at + 1) & 4095], r) & 255].to_u32()
+                    let s = mq_skewed(d, mut m, mut t.cx, k & 31) ^ (k >> 7)
+                    t.data[(dp + x + (r / 3).to_u64() * w) & 4095] = if s != 0 { 0 - value } else { value }
+                    spread(mut t.flags, mut f, at, stride, r, s, t.vsc)
+                }
+                todo &= todo - 1
+            }
+            t.flags[at & 4095] = f & ~VISITED
+        }
+        y += 4
+    }
+    t.mq = m
+}
+
+/// The two passes that may hold plain bits.
+@overflow(wrap)
+fn pass_raw(d: [u8], mut t: T1, value: i32, refine: bool) {
+    let stride = t.w + 2
+    let y: u64 = 0
+    while y < t.h {
+        let rows = rows_of(t.h, y)
+        for x in 0..t.w {
+            let at = (y / 4 + 1) * stride + 1 + x
+            let f = t.flags[at & 4095]
+            for i in 0..4u64 {
+                let r = i.to_u32() * 3
+                if (rows >> r) & 1 == 0 || ((f >> (21 + r)) & 1) != 0 { continue }
+                let p = ((y + i) * t.w + x) & 4095
+                if refine {
+                    if ((f >> (4 + r)) & 1) == 0 { continue }
+                    let v = raw_bit(d, mut t.raw)
+                    let away = (v != 0) != (t.data[p] < 0)
+                    t.data[p] += if away { value } else { 0 - value }
+                    f |= 0x10_0000u32 << r
+                } else {
+                    if ((f >> (4 + r)) & 1) != 0 || ((f >> r) & 0x1ef) == 0 { continue }
+                    if raw_bit(d, mut t.raw) != 0 {
+                        let s = raw_bit(d, mut t.raw)
+                        t.data[p] = if s != 0 { 0 - value } else { value }
+                        spread(mut t.flags, mut f, at, stride, r, s, t.vsc)
+                    }
+                    f |= 0x20_0000u32 << r
+                }
+            }
+            t.flags[at & 4095] = f
+        }
+        y += 4
+    }
+}
+
+/// Joins a block's chunks in `out`, each segment followed by two bytes of 0xff.
+fn gather_code(src: [u8], c: Coded, k: Block, mut out: Vec<u8>) {
+    out.clear()
+    let q = k.first_chunk
+    let used: u32 = 0
+    let seg = k.first_seg
+    while seg != NO_NODE {
+        let left = c.segs[seg].len
+        while left > 0 && q != NO_NODE {
+            let u = c.chunks[q]
+            let n = std.num.min(left, u.len - used)
+            let at = u.at + used.to_u64()
+            out.push_bytes(src[at..at + n.to_u64()])
+            left -= n
+            used += n
+            if used == u.len { q = u.next; used = 0 }
+        }
+        out.push(0xff)
+        out.push(0xff)
+        seg = c.segs[seg].next
+    }
+}
+
+/// Decodes a block into `t.data`, at twice its values. False when OpenJPEG would not decode it; `any` says
+/// whether there was anything to decode.
+@overflow(wrap)
+pub fn decode_block(src: [u8], c: Coded, k: Block, orient: u32, sty: u32, roi: u32, mut t: T1, mut any: bool) -> bool {
+    any = false
+    let bp = (roi + k.numbps).to_i32()
+    if bp >= 31 { return false }
+    if k.first_chunk == NO_NODE { return true }
+    any = true
+    clear_block(mut t, k.w.to_u64(), k.h.to_u64())
+    t.zc = orient << 9
+    t.vsc = (sty & STY_VSC) != 0
+    reset_contexts(mut t.cx)
+    gather_code(src, c, k, mut t.code)
+    let code = std.mem.take(mut t.code)
+    let kind: u32 = 2
+    let seg = k.first_seg
+    let start: u64 = 0
+    while seg != NO_NODE {
+        let s = c.segs[seg]
+        let d = code[start..start + s.len.to_u64() + 2]
+        let raw = bp <= k.numbps.to_i32() - 4 && kind < 2 && (sty & STY_LAZY) != 0
+        if raw { t.raw = Raw { c: 0, ct: 0, pos: 0 } } else { t.mq = mq_start(d, 0) }
+        for _ in 0..s.kept {
+            if bp < 1 { break }
+            let one = 1i32 << bp
+            let half = one >> 1
+            if raw { pass_raw(d, mut t, if kind == 0 { one | half } else { half }, kind == 1) }
+            else {
+                if kind == 0 { pass_near(d, mut t, one | half) }
+                else if kind == 1 { pass_refine(d, mut t, half) }
+                else {
+                    pass_clean(d, mut t, one | half)
+                    if (sty & STY_SEGSYM) != 0 { for _ in 0..4 { let _ = mq_even(d, mut t.mq, mut t.cx, 18) } }
+                }
+                if (sty & STY_RESET) != 0 { reset_contexts(mut t.cx) }
+            }
+            kind += 1
+            if kind == 3 { kind = 0; bp -= 1 }
+        }
+        start += s.len.to_u64() + 2
+        seg = s.next
+    }
+    t.code = code
+    true
+}

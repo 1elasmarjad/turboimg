@@ -1,0 +1,181 @@
+/// The JP2 container: boxes around the codestream, with OpenJPEG's rules on which are needed and when.
+/// Palettes and channel definitions are only checked, never applied; Pillow deals with them itself.
+namespace turboimg.j2k
+
+const HAS_SIGNATURE: u32 = 1
+const HAS_FILE_TYPE: u32 = 2
+const HAS_HEADER: u32 = 4
+const HAS_CODESTREAM: u32 = 8
+/// OpenJPEG marks an unknown box by setting every other bit too, and later checks see them.
+const HAS_UNKNOWN: u32 = 0x7fff_ffff
+
+pub struct Boxes {
+    state: u32,
+    has_jp2h: bool,
+    has_codestream: bool,
+    has_ihdr: bool,
+    w: u32,
+    h: u32,
+    comps: u32,
+    has_colr: bool,
+    enumcs: u32,
+    has_cdef: bool,
+    pclr_channels: u32,
+    has_cmap: bool,
+}
+
+pub fn new_boxes() -> Boxes {
+    Boxes {
+        state: 0, has_jp2h: false, has_codestream: false, has_ihdr: false, w: 0, h: 0, comps: 0, has_colr: false, enumcs: 0, has_cdef: false, pclr_channels: 0,
+        has_cmap: false,
+    }
+}
+
+pub fn space_of(b: Boxes) -> u32 {
+    match b.enumcs { 16 => SPACE_SRGB, 17 => SPACE_GREY, 18 => SPACE_SYCC, 24 => SPACE_EYCC, 12 => SPACE_CMYK, _ => SPACE_UNKNOWN }
+}
+
+fn read_ihdr(d: [u8], mut b: Boxes) -> bool {
+    if b.has_ihdr { return true }
+    if d.len() != 14 { return false }
+    b.h = be32(d, 0)
+    b.w = be32(d, 4)
+    b.comps = be16(d, 8)
+    if b.h < 1 || b.w < 1 || b.comps < 1 || b.comps > 16384 { return false }
+    b.has_ihdr = true
+    true
+}
+
+fn read_pclr(d: [u8], mut b: Boxes) -> bool {
+    if b.pclr_channels != 0 || d.len() < 3 { return false }
+    let entries = be16(d, 0).to_u64()
+    let channels = d[2].to_u64()
+    if entries == 0 || entries > 1024 || channels == 0 || d.len() < 3 + channels { return false }
+    let row: u64 = 0
+    for i in 0..channels { row += std.num.min(4u64, ((d[3 + i] & 0x7f).to_u64() + 8) / 8) }
+    b.pclr_channels = channels.to_u32()
+    d.len() >= 3 + channels + entries * row
+}
+
+fn read_colr(d: [u8], mut b: Boxes) -> bool {
+    if d.len() < 3 { return false }
+    if b.has_colr { return true }
+    if d[0] == 1 {
+        if d.len() < 7 { return false }
+        b.enumcs = be32(d, 3)
+        b.has_colr = true
+    } else if d[0] == 2 { b.has_colr = true }
+    true
+}
+
+/// A box that belongs inside `jp2h`; `known` says whether it is one at all.
+fn read_header_box(kind: u32, d: [u8], mut b: Boxes, mut known: bool) -> bool {
+    known = true
+    match kind {
+        0x6968_6472 => read_ihdr(d, mut b),
+        0x636f_6c72 => read_colr(d, mut b),
+        0x6270_6363 => d.len() == b.comps.to_u64(),
+        0x7063_6c72 => read_pclr(d, mut b),
+        0x636d_6170 => {
+            if b.pclr_channels == 0 || b.has_cmap || d.len() < b.pclr_channels.to_u64() * 4 { return false }
+            b.has_cmap = true
+            true
+        },
+        0x6364_6566 => {
+            if b.has_cdef || d.len() < 2 { return false }
+            let n = be16(d, 0).to_u64()
+            if n == 0 || d.len() < 2 + n * 6 { return false }
+            b.has_cdef = true
+            true
+        },
+        _ => { known = false; true },
+    }
+}
+
+fn read_jp2h(d: [u8], mut b: Boxes) -> bool {
+    if (b.state & HAS_FILE_TYPE) == 0 { return false }
+    let at: u64 = 0
+    let ihdr = false
+    while at < d.len() {
+        let room = d.len() - at
+        if room < 8 { return false }
+        let len = be32(d, at).to_u64()
+        let kind = be32(d, at + 4)
+        let head: u64 = 8
+        if len == 1 {
+            if room < 16 || be32(d, at + 8) != 0 { return false }
+            len = be32(d, at + 12).to_u64()
+            head = 16
+        }
+        if len < head || len > room { return false }
+        let known = false
+        if !read_header_box(kind, d[at + head..at + len], mut b, mut known) { return false }
+        if kind == 0x6968_6472 { ihdr = true }
+        at += len
+    }
+    if !ihdr { return false }
+    b.state |= HAS_HEADER
+    b.has_jp2h = true
+    true
+}
+
+/// Reads boxes up to the codestream, or to the end of the file when there is none. OpenJPEG runs this again
+/// after the last tile, so what follows the codestream can still fail.
+pub fn read_boxes(src: [u8], mut s: Stream, mut b: Boxes) -> bool {
+    while take(src, mut s, 8) == 8 {
+        let len = be32(src, s.pos - 8).to_u64()
+        let kind = be32(src, s.pos - 4)
+        let head: u64 = 8
+        if len == 0 {
+            let rest = left(s)
+            if rest > 0xffff_fff7 { break }
+            len = (rest + 8).to_u32().to_u64()
+        } else if len == 1 {
+            if take(src, mut s, 8) != 8 || be32(src, s.pos - 8) != 0 { break }
+            len = be32(src, s.pos - 4).to_u64()
+            head = 16
+        }
+        if kind == 0x6a70_3263 {
+            if (b.state & HAS_HEADER) == 0 { return false }
+            b.state |= HAS_CODESTREAM
+            b.has_codestream = true
+            return true
+        }
+        if len < head { return false }
+        let size = len - head
+        let main = kind == 0x6a50_2020 || kind == 0x6674_7970 || kind == 0x6a70_3268
+        let image = kind == 0x6968_6472 || kind == 0x636f_6c72 || kind == 0x6270_6363 || kind == 0x7063_6c72
+            || kind == 0x636d_6170 || kind == 0x6364_6566
+        if main || (image && (b.state & HAS_HEADER) != 0) {
+            if size.to_i64() > left(s) || take(src, mut s, size) != size.to_i64() { return false }
+            let d = src[s.pos - size..s.pos]
+            let known = false
+            let ok = match kind {
+                0x6a50_2020 => {
+                    let good = b.state == 0 && size == 4 && be32(d, 0) == 0x0d0a_870a
+                    b.state |= HAS_SIGNATURE
+                    good
+                },
+                0x6674_7970 => {
+                    let good = b.state == HAS_SIGNATURE && size >= 8 && size % 4 == 0
+                    b.state |= HAS_FILE_TYPE
+                    good
+                },
+                0x6a70_3268 => read_jp2h(d, mut b),
+                _ => read_header_box(kind, d, mut b, mut known),
+            }
+            if !ok { return false }
+        } else if image {
+            b.state |= HAS_UNKNOWN
+            if !skip(mut s, size) { return false }
+        } else {
+            if (b.state & HAS_SIGNATURE) == 0 || (b.state & HAS_FILE_TYPE) == 0 { return false }
+            b.state |= HAS_UNKNOWN
+            if !skip(mut s, size) { return b.has_codestream }
+        }
+    }
+    true
+}
+
+/// True once the boxes a JP2 file can't do without have been seen.
+pub fn has_needed_boxes(b: Boxes) -> bool { b.has_jp2h && b.has_ihdr }

@@ -1,0 +1,192 @@
+/// Reading packets: their headers say which code blocks get more passes, and how many bytes follow for each.
+namespace turboimg.j2k
+
+/// A run of coding passes with an arithmetic code word of its own.
+@derive(Copy)
+pub struct Seg {
+    len: u32,
+    /// Passes announced so far, and how many of them the caller kept.
+    passes: u32,
+    kept: u32,
+    max: u32,
+    fresh: u32,
+    next: u32,
+}
+
+/// One packet's bytes for a code block.
+@derive(Copy)
+pub struct Chunk {
+    at: u64,
+    len: u32,
+    next: u32,
+}
+
+/// Bytes a header has announced, in the order they follow.
+@derive(Copy)
+struct Due {
+    block: u32,
+    seg: u32,
+    len: u32,
+}
+
+pub struct Coded {
+    segs: Vec<Seg>,
+    chunks: Vec<Chunk>,
+    due: Vec<Due>,
+}
+
+pub fn new_coded() -> Coded { Coded { segs: [], chunks: [], due: [] } }
+
+fn count_passes(d: [u8], mut b: HeadBits) -> u32 {
+    if head_bit(d, mut b) == 0 { return 1 }
+    if head_bit(d, mut b) == 0 { return 2 }
+    let n = head_number(d, mut b, 2)
+    if n != 3 { return 3 + n }
+    n = head_number(d, mut b, 5)
+    if n != 31 { return 6 + n }
+    37 + head_number(d, mut b, 7)
+}
+
+/// Starts a segment after `last` (or the first one) and links it in.
+fn add_seg(mut c: Coded, mut k: Block, last: u32, sty: u32) -> u32 {
+    let max: u32 = 109
+    if (sty & STY_TERMALL) != 0 { max = 1 }
+    else if (sty & STY_LAZY) != 0 {
+        max = 10
+        if last != NO_NODE { let m = c.segs[last].max; max = if m == 1 || m == 10 { 2 } else { 1 } }
+    }
+    let at = c.segs.len().to_u32()
+    c.segs.push(Seg { len: 0, passes: 0, kept: 0, max: max, fresh: 0, next: NO_NODE })
+    if last == NO_NODE { k.first_seg = at } else { c.segs[last].next = at }
+    at
+}
+
+/// The header's part on one code block that this packet adds to.
+@overflow(wrap)
+fn read_block_head(d: [u8], mut b: HeadBits, mut c: Coded, mut k: Block, at: u32, sty: u32) -> bool {
+    let n = count_passes(d, mut b)
+    while head_bit(d, mut b) != 0 { k.lenbits += 1 }
+    let first = k.numsegs == 0
+    let seg = k.last_seg
+    if first { seg = add_seg(mut c, mut k, NO_NODE, sty) }
+    else if c.segs[seg].passes == c.segs[seg].max { seg = add_seg(mut c, mut k, seg, sty); first = false }
+    let whole = (sty & STY_HT) != 0
+    let lone = whole && (first || seg == k.first_seg)
+    while true {
+        let s = c.segs[seg]
+        s.fresh = if whole { if lone { 1 } else { n } } else {
+            let room = (s.max - s.passes).to_i32()
+            if room < n.to_i32() { room.to_u32() } else { n }
+        }
+        lone = false
+        let bits = k.lenbits + (if s.fresh == 0 { 0u32 } else { 31 - s.fresh.leading_zeros() })
+        if bits > 32 { return false }
+        c.segs[seg] = s
+        c.due.push(Due { block: at, seg: seg, len: head_number(d, mut b, bits) })
+        n -= s.fresh
+        if n.to_i32() <= 0 { return true }
+        seg = add_seg(mut c, mut k, seg, sty)
+    }
+    true
+}
+
+/// Reads a packet's header from `d` between `at` and `end`; `at` moves past it. The blocks' new bytes go to
+/// `c.due`.
+@overflow(wrap)
+fn read_packet_head(d: [u8], mut at: u64, end: u64, tcp: Tcp, mut t: Tile, mut c: Coded, comp: u32, res: Res, prec: u64, layer: u32) -> bool {
+    let sty = tcp.comps[comp].sty
+    let b = head_bits(at, end - at)
+    let present = head_bit(d, mut b) != 0
+    if present {
+        for i in 0..res.bands {
+            let band = t.bands[res.band + i]
+            if band.x0 == band.x1 || band.y0 == band.y1 { continue }
+            let p = t.precs[band.prec + prec]
+            let count = p.cw * p.ch
+            for q in 0..count {
+                let k = t.blocks[p.block + q]
+                if k.numsegs == 0 {
+                    if !tree_below(d, mut b, mut t.nodes, (p.incl + q).to_u64(), layer + 1) { continue }
+                    let i: u32 = 0
+                    while !tree_below(d, mut b, mut t.nodes, (p.imsb + q).to_u64(), i) { i += 1 }
+                    k.numbps = band.numbps + 1 - i
+                    k.lenbits = 3
+                } else if head_bit(d, mut b) == 0 { continue }
+                if !read_block_head(d, mut b, mut c, mut k, p.block + q, sty) { return false }
+                t.blocks[p.block + q] = k
+            }
+        }
+        if !head_align(d, mut b) { return false }
+    } else { let _ = head_align(d, mut b) }
+    let stop = b.pos
+    if (tcp.csty & CSTY_EPH) != 0 {
+        if end - stop < 2 || d[stop] != 0xff || d[stop + 1] != 0x92 { return false }
+        stop += 2
+    }
+    if present && stop == at { return false }
+    at = stop
+    true
+}
+
+/// Hands out the bytes that follow a header. Packets the caller doesn't want are only stepped over.
+@overflow(wrap)
+fn read_packet_data(mut at: u64, end: u64, keep: bool, mut t: Tile, mut c: Coded) -> bool {
+    for i in 0..c.due.len() {
+        let u = c.due[i]
+        if at + u.len.to_u64() > end { return false }
+        let k = t.blocks[u.block]
+        let fresh = c.segs[u.seg].fresh
+        c.segs[u.seg].passes += fresh
+        k.last_seg = u.seg
+        k.numsegs += 1
+        if keep {
+            c.segs[u.seg].len += u.len
+            c.segs[u.seg].kept = c.segs[u.seg].passes
+            let n = c.chunks.len().to_u32()
+            c.chunks.push(Chunk { at: at, len: u.len, next: NO_NODE })
+            if k.last_chunk == NO_NODE { k.first_chunk = n } else { c.chunks[k.last_chunk].next = n }
+            k.last_chunk = n
+        }
+        t.blocks[u.block] = k
+        at += u.len.to_u64()
+    }
+    true
+}
+
+/// Whether any of a precinct can matter to the image. Only odd corner cases answer no.
+fn is_wanted(t: Tile, res: Res, prec: u64, exact: bool) -> bool {
+    let m: i64 = if exact { 2 } else { 3 }
+    for i in 0..res.bands {
+        let b = t.bands[res.band + i]
+        let p = t.precs[b.prec + prec]
+        if p.x0 < b.x1 + m && p.y0 < b.y1 + m && p.x1 > std.num.max(b.x0 - m, 0) && p.y1 > std.num.max(b.y0 - m, 0) { return true }
+    }
+    false
+}
+
+/// Reads all packets of a tile from `d`. `heads` holds packed headers, read from `head_at` on, if there are any.
+pub fn read_packets(d: [u8], heads: [u8], packed: bool, mut head_at: u64, s: Siz, tcp: Tcp, mut t: Tile, mut c: Coded) -> bool {
+    let at: u64 = 0
+    let rounds = if tcp.has_poc { tcp.numpocs + 1 } else { 1u64 }
+    if !tcp.has_poc && tcp.prg > CPRL { return false }
+    for i in 0..rounds {
+        let p = new_packets(if tcp.has_poc { tcp.pocs[i] } else { plain_poc(t, tcp) })
+        let none_yet: [bool; 4] = [true; 4]
+        while next_packet(s, mut t, mut p) {
+            let q = p.comp & 3
+            let tc = t.comps[q]
+            let res = t.res[tc.res + p.res.to_u64()]
+            let keep = p.layer < tcp.layers_to_decode && p.res < tc.minres && is_wanted(t, res, p.prec, tcp.comps[q].exact)
+            if (tcp.csty & CSTY_SOP) != 0 && d.len() - at >= 6 && d[at] == 0xff && d[at + 1] == 0x91 { at += 6 }
+            c.due.clear()
+            let ok = if packed { read_packet_head(heads, mut head_at, heads.len(), tcp, mut t, mut c, q, res, p.prec, p.layer) }
+                else { read_packet_head(d, mut at, d.len(), tcp, mut t, mut c, q, res, p.prec, p.layer) }
+            if !ok || !read_packet_data(mut at, d.len(), keep, mut t, mut c) { return false }
+            if keep {
+                none_yet[q] = false
+                t.comps[q].got = std.num.max(t.comps[q].got, p.res)
+            } else if none_yet[q] && t.comps[q].got == 0 { t.comps[q].got = tc.minres - 1 }
+        }
+    }
+    true
+}

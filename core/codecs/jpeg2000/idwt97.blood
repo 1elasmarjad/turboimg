@@ -1,0 +1,156 @@
+/// The irreversible 9/7 transform, made row by row like the 5/3 one next door.
+///
+/// It is four lifting steps after a scaling. Every addition and product happens in OpenJPEG's order, on f32
+/// and without fused products, because the last bit of each decides how pixels round.
+namespace turboimg.j2k
+
+pub const LIFT_ALPHA: f32 = -1.586134342
+pub const LIFT_BETA: f32 = -0.052980118
+pub const LIFT_GAMMA: f32 = 0.882911075
+pub const LIFT_DELTA: f32 = 0.443506852
+const LOW_SCALE: f32 = 1.230174105
+const HIGH_SCALE: f32 = 1.625732422
+
+/// c = c + (a + b) * k
+@inline(always)
+fn lift_by(a: [f32], b: [f32], k: f32, mut c: [f32]) {
+    let n = std.num.min(c.len(), std.num.min(a.len(), b.len()))
+    let p = a[0..n]
+    let q = b[0..n]
+    for i in 0..n { c[i] = c[i] + (p[i] + q[i]) * k }
+}
+
+fn scale_by(k: f32, mut c: [f32]) { for i in 0..c.len() { c[i] = c[i] * k } }
+
+/// One lifting step across a row. `shift` is how far the left neighbour's index is behind.
+fn step_across(other: [f32], shift: u64, k: f32, mut c: [f32]) {
+    let n = c.len()
+    let m = other.len()
+    if n == 0 || m == 0 { return }
+    if shift == 1 { c[0] = c[0] + (other[0] + other[0]) * k }
+    let whole = std.num.min(n - shift, m - 1)
+    lift_by(other[0..whole], other[1..1 + whole], k, mut c[shift..shift + whole])
+    for i in shift + whole..n {
+        let a = other[held(i.to_i64() - shift.to_i64(), m)]
+        let b = other[held((i + 1).to_i64() - shift.to_i64(), m)]
+        c[i] = c[i] + (a + b) * k
+    }
+}
+
+fn across_smooth(cx: u64, mut low: [f32], mut high: [f32]) {
+    if low.len() + high.len() < 2 { return }
+    scale_by(LOW_SCALE, mut low)
+    scale_by(HIGH_SCALE, mut high)
+    step_across(high, 1 - cx, -LIFT_DELTA, mut low)
+    step_across(low, cx, -LIFT_GAMMA, mut high)
+    step_across(high, 1 - cx, -LIFT_BETA, mut low)
+    step_across(low, cx, -LIFT_ALPHA, mut high)
+}
+
+pub struct SmoothRow {
+    lo: Vec<f32>,
+    hi: Vec<f32>,
+}
+
+pub fn new_smooth_row(v: Level) -> SmoothRow { SmoothRow { lo: Vec.filled(v.lw, 0.0f32), hi: Vec.filled(v.w - v.lw, 0.0f32) } }
+
+fn load_smooth(g: Coefficients, blocks: [Block], low: [f32], v: Level, res: u64, high: bool, y: u64, mut out: SmoothRow) {
+    let b = 3 * (res - 1) + 1
+    if v.lw > 0 {
+        if high { band_row_scaled(g.grid, blocks, g.slots, g.grid.bands[b + 1], y, mut out.lo) }
+        else if low.len() == 0 { band_row_scaled(g.grid, blocks, g.slots, g.grid.bands[0], y, mut out.lo) }
+        else { let _ = std.slice.copy_from(mut out.lo, low[y * v.lw..(y + 1) * v.lw]) }
+    }
+    if v.w > v.lw { band_row_scaled(g.grid, blocks, g.slots, g.grid.bands[if high { b + 2 } else { b }], y, mut out.hi) }
+    across_smooth(v.cx, mut out.lo, mut out.hi)
+    if v.h > 1 {
+        let k = if high { HIGH_SCALE } else { LOW_SCALE }
+        scale_by(k, mut out.lo)
+        scale_by(k, mut out.hi)
+    }
+}
+
+/// Rows in progress after each of the four stages: high rows as read, low after the first step, high after
+/// the second, low after the third. Two of each are enough.
+pub struct SmoothRows {
+    rows: Vec<SmoothRow>,
+    at: [i64; 8],
+}
+
+pub fn new_smooth_rows(v: Level) -> SmoothRows {
+    let rows: Vec<SmoothRow> = []
+    for _ in 0..8 { rows.push(new_smooth_row(v)) }
+    SmoothRows { rows: rows, at: [-1; 8] }
+}
+
+/// c = from + (a + b) * k, over both halves of the rows in those places.
+fn lift_rows(mut r: SmoothRows, a: u64, b: u64, k: f32, from: u64, to: u64) {
+    let lo = std.mem.take(mut r.rows[to].lo)
+    let hi = std.mem.take(mut r.rows[to].hi)
+    if from != to { let _ = std.slice.copy_from(mut lo, r.rows[from].lo.view_of()); let _ = std.slice.copy_from(mut hi, r.rows[from].hi.view_of()) }
+    lift_by(r.rows[a].lo.view_of(), r.rows[b].lo.view_of(), k, mut lo)
+    lift_by(r.rows[a].hi.view_of(), r.rows[b].hi.view_of(), k, mut hi)
+    r.rows[to].lo = lo
+    r.rows[to].hi = hi
+}
+
+/// Makes row `i` of stage `n` (0 to 3) in its buffer. Only called for levels at least two rows high.
+fn need_stage(g: Coefficients, blocks: [Block], low: [f32], v: Level, res: u64, n: u64, i: u64, mut r: SmoothRows) {
+    let k = (2 * n + (i & 1)) & 7
+    if r.at[k] == i.to_i64() { return }
+    if n == 0 { load_smooth(g, blocks, low, v, res, true, i, mut r.rows[k]) }
+    else {
+        let is_low = (n & 1) == 1
+        if n == 1 { load_smooth(g, blocks, low, v, res, false, i, mut r.rows[k]) }
+        else { need_stage(g, blocks, low, v, res, n - 2, i, mut r) }
+        let back = if is_low { 1 - v.cy } else { v.cy }
+        let count = if is_low { v.h - v.lh } else { v.lh }
+        let a = held(i.to_i64() - back.to_i64(), count)
+        let b = held((i + 1).to_i64() - back.to_i64(), count)
+        need_stage(g, blocks, low, v, res, n - 1, a, mut r)
+        need_stage(g, blocks, low, v, res, n - 1, b, mut r)
+        let c = match n { 1 => -LIFT_DELTA, 2 => -LIFT_GAMMA, _ => -LIFT_BETA }
+        lift_rows(mut r, 2 * (n - 1) + (a & 1), 2 * (n - 1) + (b & 1), c, if n == 1 { k } else { k - 4 }, k)
+    }
+    r.at[k] = i.to_i64()
+}
+
+fn copy_smooth(a: SmoothRow, mut b: SmoothRow) {
+    let _ = std.slice.copy_from(mut b.lo, a.lo.view_of())
+    let _ = std.slice.copy_from(mut b.hi, a.hi.view_of())
+}
+
+/// Makes row `y` of a level.
+pub fn make_row_smooth(g: Coefficients, blocks: [Block], low: [f32], v: Level, res: u64, y: u64, mut r: SmoothRows, mut out: SmoothRow) {
+    if v.h == 1 { load_smooth(g, blocks, low, v, res, v.lh == 0, 0, mut out); return }
+    if ((y + v.cy) & 1) == 0 {
+        let i = y / 2
+        need_stage(g, blocks, low, v, res, 3, i, mut r)
+        copy_smooth(r.rows[6 + (i & 1)], mut out)
+        return
+    }
+    let i = y / 2
+    let a = held(i.to_i64() - v.cy.to_i64(), v.lh)
+    let b = held((i + 1).to_i64() - v.cy.to_i64(), v.lh)
+    need_stage(g, blocks, low, v, res, 3, a, mut r)
+    need_stage(g, blocks, low, v, res, 3, b, mut r)
+    need_stage(g, blocks, low, v, res, 2, i, mut r)
+    copy_smooth(r.rows[4 + (i & 1)], mut out)
+    lift_by(r.rows[6 + (a & 1)].lo.view_of(), r.rows[6 + (b & 1)].lo.view_of(), -LIFT_ALPHA, mut out.lo)
+    lift_by(r.rows[6 + (a & 1)].hi.view_of(), r.rows[6 + (b & 1)].hi.view_of(), -LIFT_ALPHA, mut out.hi)
+}
+
+/// Makes a whole resolution as pixels, from the one below it.
+pub fn make_level_smooth(g: Coefficients, blocks: [Block], low: [f32], v: Level, res: u64, mut out: [f32]) needs { std.tasks.Tasks } {
+    if v.w == 0 || v.h == 0 { return }
+    let rows = turboimg.par.rows_per_chunk(v.w * 4, v.h, 16, std.tasks.Tasks.width())
+    if rows < v.h { rows = std.num.max(rows, 24) }
+    std.tasks.par_for_chunks_mut(mut out[0..v.w * v.h], rows * v.w) { i, mut band =>
+        let r = new_smooth_rows(v)
+        let row = new_smooth_row(v)
+        for j in 0..band.len() / v.w {
+            make_row_smooth(g, blocks, low, v, res, i * rows + j, mut r, mut row)
+            weave(row.lo.view_of(), row.hi.view_of(), v.cx, mut band[j * v.w..(j + 1) * v.w])
+        }
+    }
+}

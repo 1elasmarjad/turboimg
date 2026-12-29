@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import sys
 
-from ._core import access, convert, draw, filters, geometry, gif, image, jpeg, raw, rawcodecs, stats, tiffdecode, tiffencode, zipcodec
+from ._core import access, convert, draw, filters, geometry, gif, image, jpeg, jpeg2k, raw, rawcodecs, stats, tiffdecode, tiffencode, zipcodec
 from ._core.native import lib
 from ._version import __version__ as PILLOW_VERSION
 
@@ -14,6 +14,6 @@ zlib_version = "1.3.1"
 engine_abi = lib.ti_abi_version()
 
 _module = sys.modules[__name__]
-for _domain in (image, access, raw, convert, stats, geometry, filters, draw, jpeg, zipcodec, gif, rawcodecs, tiffdecode, tiffencode):
+for _domain in (image, access, raw, convert, stats, geometry, filters, draw, jpeg, jpeg2k, zipcodec, gif, rawcodecs, tiffdecode, tiffencode):
     _domain.install(image.ImagingCore, _module)
 del _domain, _module
