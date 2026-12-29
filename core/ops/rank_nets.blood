@@ -1,5 +1,6 @@
-/// Selection networks for 3x3 and 5x5 windows whose columns are already sorted. Generated, then checked on
-/// every input of zeros and ones, which is enough for a network of minimums and maximums.
+/// Selection networks for 3x3 and 5x5 windows whose columns are already sorted. Made by
+/// `tools/nets/select_nets.py`, which checks them on every input of zeros and ones; that is enough for a network
+/// of minimums and maximums.
 ///
 /// `v[i * size + j]` is the `i`-th value of sorted column `j`. Ranks past the middle have no network:
 /// `Down` turns the order around and finds them from the other end.
@@ -13,33 +14,33 @@ priv fn hi<T: std.Copy + Lanes>(a: T, b: T) -> T { Lanes.upper(a, b) }
 
 @inline(always)
 priv fn net3_1<T: std.Copy + Lanes>(v: [T; 9]) -> T {
-    let n0 = lo(v[0], v[5]); let n1 = lo(n0, v[4]); let n2 = lo(v[1], v[3]); let n3 = lo(n1, v[2])
-    let n4 = hi(n1, v[2]); let n5 = lo(n2, n4)
-    hi(n3, n5)
+    let n0 = lo(v[0], v[5]); let n1 = lo(v[1], v[3]); let n2 = lo(n0, v[2]); let n3 = hi(n0, v[2])
+    let n4 = lo(n1, n3); let n5 = lo(n2, v[4])
+    hi(n5, n4)
 }
 
 @inline(always)
 priv fn net3_2<T: std.Copy + Lanes>(v: [T; 9]) -> T {
     let n0 = lo(v[4], v[5]); let n1 = lo(v[1], v[2]); let n2 = hi(v[1], v[2]); let n3 = lo(n2, v[3])
-    let n4 = lo(v[0], v[7]); let n5 = lo(n4, v[8]); let n6 = hi(n1, n3); let n7 = lo(n6, v[6]); let n8 = lo(n5, n7)
-    let n9 = hi(n5, n7); let n10 = hi(n8, n0)
-    lo(n9, n10)
+    let n4 = lo(v[0], v[7]); let n5 = lo(n4, v[8]); let n6 = lo(n1, v[6]); let n7 = hi(n5, n6); let n8 = lo(n7, n0)
+    let n9 = hi(n7, n0); let n10 = lo(n3, n9)
+    hi(n8, n10)
 }
 
 @inline(always)
 priv fn net3_3<T: std.Copy + Lanes>(v: [T; 9]) -> T {
-    let n0 = lo(v[4], v[8]); let n1 = lo(n0, v[6]); let n2 = lo(v[1], v[3]); let n3 = hi(v[1], v[3])
-    let n4 = hi(n2, v[5]); let n5 = lo(n4, v[7]); let n6 = lo(v[2], n1); let n7 = hi(v[2], n1); let n8 = lo(n3, n7)
-    let n9 = hi(n6, n8); let n10 = lo(v[0], n5); let n11 = hi(v[0], n5); let n12 = lo(n9, n11)
-    hi(n10, n12)
+    let n0 = lo(v[3], v[7]); let n1 = lo(n0, v[8]); let n2 = lo(v[4], v[5]); let n3 = hi(v[4], v[5])
+    let n4 = hi(v[0], n2); let n5 = lo(n1, n3); let n6 = lo(v[1], v[2]); let n7 = hi(v[1], v[2]); let n8 = lo(n7, n5)
+    let n9 = hi(n7, n5); let n10 = lo(n9, n4); let n11 = hi(n6, v[6]); let n12 = lo(n10, n11)
+    hi(n8, n12)
 }
 
 @inline(always)
 priv fn net3_4<T: std.Copy + Lanes>(v: [T; 9]) -> T {
-    let n0 = lo(v[6], v[8]); let n1 = lo(n0, v[7]); let n2 = hi(v[1], v[2]); let n3 = lo(v[4], v[5])
-    let n4 = hi(v[4], v[5]); let n5 = hi(v[3], n3); let n6 = lo(n5, n4); let n7 = hi(v[0], n2); let n8 = lo(n6, n1)
-    let n9 = hi(n6, n1); let n10 = hi(n7, n8)
-    lo(n10, n9)
+    let n0 = hi(v[0], v[1]); let n1 = hi(n0, v[2]); let n2 = lo(v[6], v[7]); let n3 = lo(v[3], v[4])
+    let n4 = hi(v[3], v[4]); let n5 = lo(n4, v[5]); let n6 = hi(n3, n5); let n7 = lo(n2, v[8]); let n8 = lo(n1, n7)
+    let n9 = hi(n1, n7); let n10 = lo(n6, n9)
+    hi(n8, n10)
 }
 
 @inline(always)
@@ -59,8 +60,8 @@ priv fn net5_2<T: std.Copy + Lanes>(v: [T; 25]) -> T {
     let n14 = lo(n12, n13); let n15 = lo(v[5], v[8]); let n16 = hi(v[5], v[8]); let n17 = lo(v[6], v[9])
     let n18 = lo(n15, v[7]); let n19 = lo(n17, n16); let n20 = lo(n18, n19); let n21 = lo(v[10], v[13])
     let n22 = hi(v[10], v[13]); let n23 = lo(v[11], v[14]); let n24 = lo(n21, v[12]); let n25 = lo(n23, n22)
-    let n26 = lo(n24, n25); let n27 = lo(n11, n26); let n28 = hi(n27, n20)
-    lo(n14, n28)
+    let n26 = lo(n24, n25); let n27 = lo(n11, n26); let n28 = lo(n14, n20)
+    hi(n27, n28)
 }
 
 @inline(always)
@@ -74,9 +75,9 @@ priv fn net5_3<T: std.Copy + Lanes>(v: [T; 25]) -> T {
     let n26 = lo(n24, n25); let n27 = lo(v[10], v[13]); let n28 = hi(v[10], v[13]); let n29 = lo(v[11], v[14])
     let n30 = lo(n27, v[12]); let n31 = lo(n29, n28); let n32 = lo(n30, n31); let n33 = lo(v[15], v[18])
     let n34 = hi(v[15], v[18]); let n35 = lo(v[16], v[19]); let n36 = lo(n33, v[17]); let n37 = lo(n35, n34)
-    let n38 = lo(n36, n37); let n39 = lo(n14, n26); let n40 = lo(n15, n23); let n41 = hi(n39, n40)
-    let n42 = lo(n11, n38); let n43 = hi(n42, n32)
-    lo(n41, n43)
+    let n38 = lo(n36, n37); let n39 = lo(n14, n26); let n40 = lo(n15, n23); let n41 = lo(n11, n38)
+    let n42 = hi(n39, n40); let n43 = hi(n41, n32)
+    lo(n42, n43)
 }
 
 @inline(always)
@@ -92,10 +93,10 @@ priv fn net5_4<T: std.Copy + Lanes>(v: [T; 25]) -> T {
     let n34 = lo(v[15], v[18]); let n35 = hi(v[15], v[18]); let n36 = lo(v[16], v[19]); let n37 = lo(n34, v[17])
     let n38 = lo(n36, n35); let n39 = lo(n37, n38); let n40 = lo(v[20], v[23]); let n41 = hi(v[20], v[23])
     let n42 = lo(v[21], v[24]); let n43 = lo(n40, v[22]); let n44 = lo(n42, n41); let n45 = lo(n43, n44)
-    let n46 = lo(n27, n39); let n47 = lo(n16, n46); let n48 = hi(n47, n24); let n49 = lo(n14, n48)
-    let n50 = lo(n49, n33); let n51 = hi(n49, n33); let n52 = lo(n15, n51); let n53 = hi(n52, n50)
-    let n54 = hi(n11, n53)
-    lo(n54, n45)
+    let n46 = lo(n27, n39); let n47 = lo(n16, n33); let n48 = hi(n15, n24); let n49 = lo(n14, n46)
+    let n50 = lo(n11, n45); let n51 = lo(n49, n48); let n52 = hi(n49, n48); let n53 = hi(n47, n51)
+    let n54 = lo(n53, n52)
+    hi(n50, n54)
 }
 
 @inline(always)
@@ -113,11 +114,11 @@ priv fn net5_5<T: std.Copy + Lanes>(v: [T; 25]) -> T {
     let n42 = lo(n38, n36); let n43 = lo(n41, n42); let n44 = lo(v[15], v[18]); let n45 = hi(v[15], v[18])
     let n46 = lo(v[16], v[19]); let n47 = lo(n44, v[17]); let n48 = lo(n46, n45); let n49 = lo(n47, n48)
     let n50 = lo(v[20], v[23]); let n51 = hi(v[20], v[23]); let n52 = lo(v[21], v[24]); let n53 = lo(n50, v[22])
-    let n54 = lo(n52, n51); let n55 = lo(n53, n54); let n56 = lo(n16, n32); let n57 = lo(n56, n49)
-    let n58 = hi(n15, n40); let n59 = lo(n14, n55); let n60 = lo(n57, n43); let n61 = hi(n59, n25)
-    let n62 = lo(n61, n29); let n63 = hi(n11, n60); let n64 = lo(n63, n58); let n65 = hi(n63, n58)
-    let n66 = lo(n62, n65)
-    hi(n64, n66)
+    let n54 = lo(n52, n51); let n55 = lo(n53, n54); let n56 = lo(n16, n49); let n57 = lo(n29, n55)
+    let n58 = lo(n56, n32); let n59 = hi(n15, n40); let n60 = lo(n58, n43); let n61 = hi(n14, n25)
+    let n62 = lo(n61, n59); let n63 = hi(n11, n60); let n64 = lo(n62, n57); let n65 = hi(n62, n57)
+    let n66 = lo(n63, n65)
+    hi(n66, n64)
 }
 
 @inline(always)
@@ -135,10 +136,10 @@ priv fn net5_6<T: std.Copy + Lanes>(v: [T; 25]) -> T {
     let n42 = lo(v[15], v[18]); let n43 = hi(v[15], v[18]); let n44 = lo(v[16], v[19]); let n45 = lo(n42, v[17])
     let n46 = lo(n44, n43); let n47 = lo(n45, n46); let n48 = lo(v[20], v[23]); let n49 = hi(v[20], v[23])
     let n50 = lo(v[21], v[24]); let n51 = lo(n48, v[22]); let n52 = lo(n50, n49); let n53 = lo(n51, n52)
-    let n54 = lo(n30, n47); let n55 = lo(n13, n54); let n56 = lo(n15, n41); let n57 = hi(n14, n38)
-    let n58 = lo(n56, n53); let n59 = lo(n27, n57); let n60 = hi(n27, n57); let n61 = hi(n58, n59)
-    let n62 = lo(n55, n60); let n63 = hi(n55, n60); let n64 = hi(n62, n61)
-    lo(n64, n63)
+    let n54 = lo(n41, n53); let n55 = lo(n13, n54); let n56 = lo(n15, n47); let n57 = hi(n15, n47)
+    let n58 = hi(n56, n27); let n59 = lo(n55, n30); let n60 = hi(n14, n38); let n61 = lo(n59, n58)
+    let n62 = hi(n59, n58); let n63 = lo(n62, n60); let n64 = hi(n61, n63)
+    lo(n64, n57)
 }
 
 @inline(always)
@@ -157,11 +158,11 @@ priv fn net5_7<T: std.Copy + Lanes>(v: [T; 25]) -> T {
     let n46 = hi(v[16], v[19]); let n47 = lo(n43, v[17]); let n48 = hi(n43, v[17]); let n49 = lo(n45, n44)
     let n50 = lo(n47, n49); let n51 = hi(n47, n49); let n52 = lo(n48, n46); let n53 = lo(n51, n52)
     let n54 = lo(v[20], v[23]); let n55 = hi(v[20], v[23]); let n56 = lo(v[21], v[24]); let n57 = lo(n54, v[22])
-    let n58 = lo(n56, n55); let n59 = lo(n57, n58); let n60 = lo(n13, n42); let n61 = lo(n30, n59)
-    let n62 = hi(n14, n50); let n63 = hi(n15, n39); let n64 = lo(n61, n63); let n65 = hi(n61, n63)
-    let n66 = lo(n60, n65); let n67 = hi(n27, n64); let n68 = lo(n67, n53); let n69 = lo(n66, n31)
-    let n70 = lo(n68, n62); let n71 = hi(n68, n62); let n72 = lo(n69, n71)
-    hi(n72, n70)
+    let n58 = lo(n56, n55); let n59 = lo(n57, n58); let n60 = lo(n30, n59); let n61 = lo(n13, n42)
+    let n62 = hi(n14, n50); let n63 = hi(n15, n39); let n64 = lo(n60, n63); let n65 = hi(n60, n63)
+    let n66 = lo(n61, n65); let n67 = hi(n27, n64); let n68 = lo(n67, n53); let n69 = lo(n66, n31)
+    let n70 = lo(n69, n68); let n71 = hi(n69, n68); let n72 = lo(n71, n62)
+    hi(n70, n72)
 }
 
 @inline(always)
@@ -181,12 +182,12 @@ priv fn net5_8<T: std.Copy + Lanes>(v: [T; 25]) -> T {
     let n50 = lo(v[16], v[19]); let n51 = hi(v[16], v[19]); let n52 = lo(n48, v[17]); let n53 = hi(n48, v[17])
     let n54 = lo(n50, n49); let n55 = lo(n52, n54); let n56 = hi(n52, n54); let n57 = lo(n53, n51)
     let n58 = lo(n56, n57); let n59 = lo(v[20], v[23]); let n60 = hi(v[20], v[23]); let n61 = lo(v[21], v[24])
-    let n62 = lo(n59, v[22]); let n63 = lo(n61, n60); let n64 = lo(n62, n63); let n65 = lo(n31, n44)
-    let n66 = lo(n30, n58); let n67 = hi(n66, n40); let n68 = hi(n14, n65); let n69 = hi(n27, n55)
-    let n70 = lo(n68, n67); let n71 = hi(n68, n67); let n72 = lo(n13, n71); let n73 = lo(n15, n47)
-    let n74 = lo(n70, n64); let n75 = hi(n70, n64); let n76 = hi(n73, n74); let n77 = lo(n72, n75)
-    let n78 = lo(n77, n76); let n79 = hi(n77, n76); let n80 = lo(n79, n69)
-    hi(n78, n80)
+    let n62 = lo(n59, v[22]); let n63 = lo(n61, n60); let n64 = lo(n62, n63); let n65 = lo(n30, n58)
+    let n66 = lo(n31, n44); let n67 = hi(n65, n40); let n68 = hi(n14, n66); let n69 = hi(n27, n55)
+    let n70 = lo(n68, n67); let n71 = hi(n68, n67); let n72 = lo(n13, n71); let n73 = lo(n15, n70)
+    let n74 = hi(n15, n70); let n75 = lo(n74, n64); let n76 = lo(n75, n47); let n77 = lo(n72, n69)
+    let n78 = hi(n72, n69); let n79 = hi(n77, n76); let n80 = hi(n73, n79)
+    lo(n80, n78)
 }
 
 @inline(always)
@@ -209,12 +210,11 @@ priv fn net5_9<T: std.Copy + Lanes>(v: [T; 25]) -> T {
     let n62 = lo(v[21], v[24]); let n63 = hi(v[21], v[24]); let n64 = lo(n60, v[22]); let n65 = hi(n60, v[22])
     let n66 = lo(n62, n61); let n67 = lo(n64, n66); let n68 = hi(n64, n66); let n69 = lo(n65, n63)
     let n70 = lo(n68, n69); let n71 = lo(n32, n48); let n72 = lo(n71, n67); let n73 = hi(n13, n27)
-    let n74 = lo(n73, n59); let n75 = hi(n72, n41); let n76 = hi(n14, n74); let n77 = lo(n15, n70)
-    let n78 = lo(n45, n56); let n79 = hi(n45, n56); let n80 = hi(n31, n78); let n81 = lo(n75, n80)
-    let n82 = hi(n75, n80); let n83 = lo(n76, n82); let n84 = lo(n30, n81); let n85 = lo(n77, n79)
-    let n86 = hi(n77, n79); let n87 = hi(n85, n83); let n88 = lo(n87, n86); let n89 = hi(n87, n86)
-    let n90 = lo(n84, n89)
-    hi(n88, n90)
+    let n74 = lo(n73, n59); let n75 = hi(n14, n74); let n76 = hi(n72, n41); let n77 = lo(n15, n70)
+    let n78 = lo(n30, n76); let n79 = lo(n78, n45); let n80 = hi(n78, n45); let n81 = hi(n77, n79)
+    let n82 = lo(n75, n31); let n83 = hi(n75, n31); let n84 = lo(n83, n80); let n85 = hi(n82, n56)
+    let n86 = lo(n84, n85); let n87 = hi(n84, n85); let n88 = lo(n81, n87)
+    hi(n86, n88)
 }
 
 @inline(always)
@@ -236,12 +236,12 @@ priv fn net5_10<T: std.Copy + Lanes>(v: [T; 25]) -> T {
     let n58 = lo(n56, n57); let n59 = lo(v[20], v[23]); let n60 = hi(v[20], v[23]); let n61 = lo(v[21], v[24])
     let n62 = hi(v[21], v[24]); let n63 = lo(n59, v[22]); let n64 = hi(n59, v[22]); let n65 = lo(n61, n60)
     let n66 = lo(n63, n65); let n67 = hi(n63, n65); let n68 = lo(n64, n62); let n69 = lo(n67, n68)
-    let n70 = lo(n31, n58); let n71 = hi(n30, n55); let n72 = hi(n15, n44); let n73 = lo(n72, n69)
-    let n74 = lo(n29, n47); let n75 = hi(n74, n40); let n76 = lo(n70, n66); let n77 = hi(n70, n66)
-    let n78 = lo(n13, n77); let n79 = lo(n78, n71); let n80 = hi(n78, n71); let n81 = hi(n79, n73)
-    let n82 = lo(n75, n80); let n83 = hi(n14, n76); let n84 = lo(n83, n82); let n85 = hi(n83, n82)
-    let n86 = hi(n84, n81)
-    lo(n85, n86)
+    let n70 = lo(n31, n58); let n71 = hi(n30, n55); let n72 = hi(n15, n44); let n73 = lo(n29, n71)
+    let n74 = lo(n13, n69); let n75 = hi(n70, n40); let n76 = lo(n72, n66); let n77 = hi(n72, n66)
+    let n78 = lo(n47, n77); let n79 = lo(n74, n73); let n80 = hi(n74, n73); let n81 = hi(n79, n76)
+    let n82 = lo(n80, n78); let n83 = lo(n82, n75); let n84 = hi(n82, n75); let n85 = hi(n83, n81)
+    let n86 = lo(n84, n85)
+    hi(n14, n86)
 }
 
 @inline(always)
@@ -264,12 +264,12 @@ priv fn net5_11<T: std.Copy + Lanes>(v: [T; 25]) -> T {
     let n62 = lo(n60, n61); let n63 = lo(v[20], v[23]); let n64 = hi(v[20], v[23]); let n65 = lo(v[21], v[24])
     let n66 = hi(v[21], v[24]); let n67 = lo(n63, v[22]); let n68 = hi(n63, v[22]); let n69 = lo(n65, n64)
     let n70 = lo(n67, n69); let n71 = hi(n67, n69); let n72 = lo(n68, n66); let n73 = lo(n71, n72)
-    let n74 = lo(n46, n55); let n75 = hi(n29, n42); let n76 = lo(n45, n73); let n77 = lo(n28, n76)
-    let n78 = lo(n62, n70); let n79 = lo(n13, n75); let n80 = hi(n13, n75); let n81 = hi(n79, n78)
-    let n82 = lo(n77, n80); let n83 = hi(n77, n80); let n84 = lo(n83, n59); let n85 = hi(n82, n74)
-    let n86 = lo(n84, n85); let n87 = hi(n84, n85); let n88 = lo(n30, n87); let n89 = hi(n14, n86)
-    let n90 = lo(n89, n81); let n91 = hi(n89, n81); let n92 = hi(n88, n90)
-    lo(n92, n91)
+    let n74 = lo(n14, n62); let n75 = hi(n29, n42); let n76 = lo(n46, n55); let n77 = lo(n28, n70)
+    let n78 = lo(n13, n73); let n79 = lo(n78, n30); let n80 = hi(n78, n30); let n81 = lo(n80, n59)
+    let n82 = hi(n79, n76); let n83 = lo(n81, n77); let n84 = hi(n81, n77); let n85 = hi(n83, n75)
+    let n86 = lo(n84, n45); let n87 = hi(n84, n45); let n88 = hi(n74, n86); let n89 = lo(n87, n82)
+    let n90 = lo(n88, n85); let n91 = hi(n88, n85); let n92 = lo(n91, n89)
+    hi(n90, n92)
 }
 
 @inline(always)
@@ -292,12 +292,12 @@ priv fn net5_12<T: std.Copy + Lanes>(v: [T; 25]) -> T {
     let n62 = lo(n60, n61); let n63 = lo(v[20], v[23]); let n64 = hi(v[20], v[23]); let n65 = lo(v[21], v[24])
     let n66 = hi(v[21], v[24]); let n67 = lo(n63, v[22]); let n68 = hi(n63, v[22]); let n69 = lo(n65, n64)
     let n70 = lo(n67, n69); let n71 = hi(n67, n69); let n72 = lo(n68, n66); let n73 = lo(n71, n72)
-    let n74 = hi(n29, n59); let n75 = lo(n46, n74); let n76 = lo(n30, n73); let n77 = hi(n76, n55)
-    let n78 = hi(n14, n75); let n79 = lo(n13, n62); let n80 = hi(n42, n77); let n81 = lo(n45, n80)
-    let n82 = hi(n45, n80); let n83 = lo(n28, n82); let n84 = lo(n79, n78); let n85 = hi(n79, n78)
-    let n86 = hi(n84, n81); let n87 = lo(n83, n85); let n88 = lo(n87, n70); let n89 = hi(n87, n70)
-    let n90 = lo(n86, n89)
-    hi(n88, n90)
+    let n74 = hi(n29, n70); let n75 = lo(n46, n74); let n76 = hi(n30, n55); let n77 = lo(n76, n73)
+    let n78 = lo(n28, n59); let n79 = hi(n13, n42); let n80 = hi(n14, n78); let n81 = lo(n79, n62)
+    let n82 = lo(n80, n81); let n83 = hi(n80, n81); let n84 = lo(n45, n75); let n85 = hi(n45, n75)
+    let n86 = hi(n82, n84); let n87 = lo(n83, n85); let n88 = lo(n87, n86); let n89 = hi(n87, n86)
+    let n90 = hi(n88, n77)
+    lo(n89, n90)
 }
 
 /// Rank `rank` of the 3x3 windows over sorted columns `c`, one per pixel of `out`; pixels are `step`
