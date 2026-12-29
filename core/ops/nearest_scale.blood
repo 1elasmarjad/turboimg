@@ -190,7 +190,7 @@ pub fn nearest_scale(src: [u8], t: Warp, mut dst: [u8]) needs { std.tasks.Tasks 
                 clear(mut band[from..lo])
                 clear(mut band[hi..to])
             }
-            pick_row(src[y.to_u64() * stride..(y.to_u64() + 1) * stride], c, px, mut band[lo..hi])
+            pick_row(src[y.to_u64() * t.line..y.to_u64() * t.line + stride], c, px, mut band[lo..hi])
         }
     }
 }

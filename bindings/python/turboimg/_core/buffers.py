@@ -51,13 +51,14 @@ class Buffer:
     fill all of it takes `unread()` instead and saves the pass.
     """
 
-    __slots__ = ("_ptr", "_blank", "nbytes", "shares", "stable", "_raw", "_cls", "owner")
+    __slots__ = ("_ptr", "_blank", "nbytes", "shares", "stable", "_raw", "_cls", "owner", "waiting")
 
     def __init__(self, nbytes: int, zero: bool = False):
         global _held
         self.nbytes = nbytes
         self.shares = 1  # images that point here; see ImagingCore.wptr
         self.owner = None
+        self.waiting = None  # images that will read this later, see view.py
         self.stable = True  # False when someone else can write this memory
         self._blank = False
         cls = self._cls = _size_class(nbytes)
@@ -97,7 +98,7 @@ class Buffer:
     def borrowed(cls, ptr: int, nbytes: int, owner: object) -> Buffer:
         """Wraps memory someone else owns (an mmap, an arrow array); `owner` keeps it alive."""
         self = object.__new__(cls)
-        self._blank = False
+        self._blank, self.waiting = False, None
         self._ptr, self.nbytes, self.shares, self._raw, self._cls, self.owner = ptr, nbytes, 2, None, 0, owner
         self.stable = False
         return self

@@ -11,6 +11,8 @@ pub struct Warp {
     pub w: u64
     pub h: u64
     pub px: u64
+    /// Bytes from one source row to the next. Only [[nearest_scale]] takes more than `w * px`.
+    pub line: u64
     /// `BYTES`, `WORD`, `INT` or `FLOAT`.
     pub kind: u32
     /// Channels a blending filter writes.

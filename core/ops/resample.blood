@@ -26,6 +26,8 @@ pub struct Job {
     pub out_h: u64
     /// Bytes per pixel.
     pub px: u64
+    /// Bytes from one source row to the next. More than `w * px` when the source is a window of an image.
+    pub line: u64
     /// `BYTES`, `WORD`, `WORD_BE`, `INT` or `FLOAT`.
     pub kind: u32
     /// For bytes: which channels to keep, as a mask over a pixel. The others are written as zero.
@@ -153,7 +155,6 @@ priv fn blend(src: [u8], at: Shelf, j: Job, p: Pass, y: u64, keep: u32, mut rows
 
 /// Squeezes the source rows from `first` on into `band`.
 priv fn squeeze_rows(src: [u8], first: u64, j: Job, p: Pass, keep: u32, mut band: [u8]) needs { Vnni } {
-    let stride = j.w * j.px
     let pitch = j.out_w * j.px
     let n = band.len() / pitch
     let y: u64 = 0
@@ -162,7 +163,7 @@ priv fn squeeze_rows(src: [u8], first: u64, j: Job, p: Pass, keep: u32, mut band
         let to = [0u64; 2]
         for k in 0..BATCH {
             let r = std.num.min(y + k, n - 1)
-            from[k] = (first + r) * stride
+            from[k] = (first + r) * j.line
             to[k] = r * pitch
         }
         squeeze(src, from, j, p, keep, mut band, to)
@@ -197,7 +198,7 @@ priv fn resample_down_first(src: [u8], j: Job, across: Pass, down: Pass, mut dst
     let pitch = j.out_w * j.px
     let cost = j.out_h * (blend_cost(stride, down) + squeeze_cost(j, across))
     let rows = (rows_each(j.out_h, cost, 3, std.tasks.Tasks.width()) + BATCH - 1) / BATCH * BATCH
-    let at = Shelf { pitch: stride, first: 0, last: j.h - 1, ring: j.h }
+    let at = Shelf { pitch: j.line, first: 0, last: j.h - 1, ring: j.h }
     std.tasks.par_for_chunks_mut(mut dst[0..pitch * j.out_h], rows * pitch) { c, mut band =>
         let offs: Vec<u64> = Vec.with_capacity(down.axis.widest.to_u64() + 8)
         let tmp: Vec<u8> = Vec.filled(stride * BATCH, 0)
@@ -220,7 +221,6 @@ priv fn resample_down_first(src: [u8], j: Job, across: Pass, down: Pass, mut dst
 
 /// Width first, then height, each strip of output squeezing the rows it needs itself.
 priv fn resample_strips(src: [u8], j: Job, across: Pass, down: Pass, keep_rows: Live, rows: u64, mut dst: [u8]) needs { std.tasks.Tasks, Vnni } {
-    let stride = j.w * j.px
     let pitch = j.out_w * j.px
     let ring = keep_rows.span + BATCH
     let at = Shelf { pitch, first: 0, last: j.h - 1, ring }
@@ -237,7 +237,7 @@ priv fn resample_strips(src: [u8], j: Job, across: Pass, down: Pass, keep_rows: 
                 let to = [0u64; 2]
                 for i in 0..BATCH {
                     let r = std.num.min(made + i, j.h - 1)
-                    from[i] = r * stride
+                    from[i] = r * j.line
                     to[i] = r % ring * pitch
                 }
                 squeeze(src, from, j, across, std.u32.MAX, mut kept.view_of_mut(), to)
@@ -265,7 +265,7 @@ pub fn resample(src: [u8], j: Job, filter: u32, bx: [f32; 4], mut scratch: [u8],
     }
     let down = down_pass(j, bx[1], bx[3], filter)
     if !wide {
-        resample_height(src, Shelf { pitch, first: 0, last: j.h - 1, ring: j.h }, j, down, mut dst)
+        resample_height(src, Shelf { pitch: j.line, first: 0, last: j.h - 1, ring: j.h }, j, down, mut dst)
         return true
     }
     let across = across_pass(j, bx[0], bx[2], filter)

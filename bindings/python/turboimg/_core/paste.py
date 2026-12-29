@@ -4,6 +4,7 @@ from __future__ import annotations
 from operator import index
 
 from . import plan as planner
+from . import view
 from .access import getink
 from .buffers import Buffer
 from .image import I16, MODES, UINT8, ImagingCore
@@ -63,10 +64,11 @@ def _strips(gap: int, length: int):
 
 def _held(im, held, x: int, y: int, w: int, h: int, px: int):
     """(address, stride) of a rectangle to read. If its image is the one being written, that's a copy."""
+    if im is not held:
+        ptr, _, line, lease = view.window(im)
+        return lease, ptr + y * line + x * px, line
     line = im.linesize
     ptr = im.buf.ptr + y * line + x * px
-    if im is not held:
-        return None, ptr, line
     copy = Buffer(w * px * h)
     check(lib.ti_paste(_COPY, 1, ptr, (h - 1) * line + w * px, line, None, 0, 0, copy.ptr, copy.nbytes, w * px, w * px, h))
     return copy, copy.ptr, w * px
@@ -167,7 +169,7 @@ def crop(self, box) -> ImagingCore:
     x0, y0, x1, y1 = _box(box)
     w, h = max(0, x1 - x0), max(0, y1 - y0)
     inside = x0 >= 0 and y0 >= 0 and x0 + w <= self.xsize and y0 + h <= self.ysize
-    if inside and w == self.xsize and self.buf.stable and w and h:
+    if inside and w == self.xsize and self.plan is None and self.buf.stable and w and h:
         if h == self.ysize:
             return self.copy()
         if h * 4 >= self.ysize:
@@ -175,6 +177,10 @@ def crop(self, box) -> ImagingCore:
             # large image alive.
             part = self.buf.part(y0 * self.linesize, h * self.linesize)
             return _with_palette(ImagingCore(self.mode, (w, h), buf=part), self)
+    if inside and w and h:
+        later = view.crop(self, x0, y0, w, h)
+        if later is not None:
+            return later
     out = _with_palette(ImagingCore(self.mode, (w, h), zero=False), self)
     sx, sy, dx, dy = max(0, x0), max(0, y0), max(0, -x0), max(0, -y0)
     w, h = min(w - dx, self.xsize - sx), min(h - dy, self.ysize - sy)

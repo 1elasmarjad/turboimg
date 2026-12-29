@@ -2,6 +2,13 @@
 namespace turboimg.exports
 
 priv const MOST: u64 = 0x7fff_ffff
+
+/// Whether `len` bytes hold `h` rows of `w` pixels that start `line` bytes apart. The last may end early,
+/// so a window of a larger image will do.
+priv fn holds(len: u64, w: u64, h: u64, px: u64, line: u64) -> bool {
+    line >= w * px && line <= 0xffff_ffff && (h == 0 || len >= (h - 1) * line + w * px)
+}
+
 /// A bit above every filter number.
 priv const RESAMPLE_PLAIN: u32 = 256
 
@@ -10,11 +17,11 @@ priv const RESAMPLE_PLAIN: u32 = 256
 
 /// Resizes a box, four little-endian floats `x0, y0, x1, y1`, with a filter. `kind` is one of `turboimg.geo.BYTES` (`px` 1 or
 /// 4), `WORD`, `WORD_BE` (2), `INT` or `FLOAT` (4). `scratch` may be empty; `out_w * px * h` bytes make
-/// strong downscales faster. Adding `RESAMPLE_PLAIN` to `filter` leaves out the machine code for newer CPUs, so tests
+/// strong downscales faster. Source rows are `line` bytes apart, here and below. Adding `RESAMPLE_PLAIN` to `filter` leaves out the machine code for newer CPUs, so tests
 /// can compare the two.
 @export("ti_resample")
 pub fn ti_resample(
-    src: [u8], w: u64, h: u64, px: u64, kind: u32, keep: u32, filter: u32, area: [u8],
+    src: [u8], w: u64, h: u64, px: u64, line: u64, kind: u32, keep: u32, filter: u32, area: [u8],
     mut scratch: [u8], mut dst: [u8], out_w: u64, out_h: u64,
 ) -> i32 {
     let fits = if kind == turboimg.geo.BYTES { px == 1 || px == 4 }
@@ -23,12 +30,12 @@ pub fn ti_resample(
     let kernel = filter & (RESAMPLE_PLAIN - 1)
     if !fits || w == 0 || h == 0 || out_w == 0 || out_h == 0 || turboimg.geo.reach(kernel) == 0.0 { return turboimg.BAD_ARG }
     if area.len() != 16 || w > MOST || h > MOST || out_w > MOST || out_h > MOST { return turboimg.BAD_ARG }
-    if src.len() < w * px * h || dst.len() < out_w * px * out_h { return turboimg.BAD_ARG }
+    if !holds(src.len(), w, h, px, line) || dst.len() < out_w * px * out_h { return turboimg.BAD_ARG }
     let b = [0.0f32; 4]
     for i in 0..4 { b[i] = std.f32.from_bits(std.bytes.load_u32_le(area, i * 4)) }
     let (x0, y0, x1, y1) = (b[0], b[1], b[2], b[3])
     if !(x0 >= 0.0 && y0 >= 0.0 && x1 <= w.to_f32() && y1 <= h.to_f32() && x0 <= x1 && y0 <= y1) { return turboimg.BAD_ARG }
-    let j = turboimg.geo.Job { w, h, out_w, out_h, px, kind, keep, plain: filter != kernel }
+    let j = turboimg.geo.Job { w, h, out_w, out_h, px, line, kind, keep, plain: filter != kernel }
     let ok = provide { std.tasks.PoolTasks, turboimg.geo.Libm, turboimg.geo.Vnni } {
         turboimg.geo.resample(src, j, kernel, b, mut scratch, mut dst)
     }
@@ -38,14 +45,14 @@ pub fn ti_resample(
 /// Scales by picking the nearest pixels, of 1, 2 or 4 bytes. `map` holds four doubles: how far the source
 /// moves per output pixel and where it starts, across and down.
 @export("ti_nearest")
-pub fn ti_nearest(src: [u8], w: u64, h: u64, px: u64, map: [u8], mut dst: [u8], out_w: u64, out_h: u64) -> i32 {
+pub fn ti_nearest(src: [u8], w: u64, h: u64, px: u64, line: u64, map: [u8], mut dst: [u8], out_w: u64, out_h: u64) -> i32 {
     if (px != 1 && px != 2 && px != 4) || map.len() != 32 || w > MOST || h > MOST || out_w > MOST || out_h > MOST { return turboimg.BAD_ARG }
-    if src.len() < w * px * h || dst.len() < out_w * px * out_h { return turboimg.BAD_ARG }
+    if !holds(src.len(), w, h, px, line) || dst.len() < out_w * px * out_h { return turboimg.BAD_ARG }
     if out_w == 0 || out_h == 0 { return turboimg.OK }
     let m = [0.0f64; 4]
     for i in 0..4 { m[i] = std.f64.from_bits(std.bytes.load_u64_le(map, i * 8)) }
     let t = turboimg.geo.Warp {
-        method: 0, a: [m[0], 0.0, m[1], 0.0, m[2], m[3], 0.0, 0.0], w, h, px, kind: turboimg.geo.BYTES, keep: 0, gray: false,
+        method: 0, a: [m[0], 0.0, m[1], 0.0, m[2], m[3], 0.0, 0.0], w, h, px, line, kind: turboimg.geo.BYTES, keep: 0, gray: false,
         fill: true, fresh: true, x0: 0, y0: 0, x1: out_w, y1: out_h, pitch: out_w * px,
     }
     provide { std.tasks.PoolTasks } { turboimg.geo.nearest_scale(src, t, mut dst) }
@@ -72,11 +79,11 @@ pub fn ti_reduce(
 
 /// Flips or turns an image of `px` (1, 2 or 4) bytes a pixel. `op` is Pillow's `Transpose` value.
 @export("ti_transpose")
-pub fn ti_transpose(src: [u8], w: u64, h: u64, px: u64, op: u32, mut dst: [u8]) -> i32 {
+pub fn ti_transpose(src: [u8], w: u64, h: u64, px: u64, line: u64, op: u32, mut dst: [u8]) -> i32 {
     if (px != 1 && px != 2 && px != 4) || op > turboimg.geo.TRANSVERSE || w > MOST || h > MOST { return turboimg.BAD_ARG }
-    if src.len() < w * px * h || dst.len() < w * px * h { return turboimg.BAD_ARG }
+    if !holds(src.len(), w, h, px, line) || dst.len() < w * px * h { return turboimg.BAD_ARG }
     if w == 0 || h == 0 { return turboimg.OK }
-    provide { std.tasks.PoolTasks } { turboimg.geo.transpose(src, w, h, px, op, mut dst) }
+    provide { std.tasks.PoolTasks } { turboimg.geo.transpose(src, line, w, h, px, op, mut dst) }
     turboimg.OK
 }
 
@@ -98,7 +105,7 @@ pub fn ti_transform(
     let a = [0.0f64; 8]
     for i in 0..8 { a[i] = std.f64.from_bits(std.bytes.load_u64_le(map, i * 8)) }
     let t = turboimg.geo.Warp {
-        method, a, w, h, px, kind, keep, gray: keep == 0xff00_00ff,
+        method, a, w, h, px, line: w * px, kind, keep, gray: keep == 0xff00_00ff,
         fill: fill != 0, fresh: fresh != 0, x0, y0, x1, y1, pitch: out_w * px,
     }
     provide { std.tasks.PoolTasks } { turboimg.geo.warp(src, t, filter, mut dst) }

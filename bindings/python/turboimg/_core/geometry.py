@@ -6,10 +6,11 @@ from ctypes import c_float
 from operator import index
 from struct import Struct
 
-from . import storage
+from . import storage, view
 from .buffers import Buffer
 from .image import FLOAT32, I16, INT32, ImagingCore
 from .native import check, lib
+from .view import window
 
 _floats = Struct("<4f")
 _map = Struct("<4d").pack
@@ -91,7 +92,8 @@ def resize(self, size, resample=_NEAREST, box=None):
         out = self.like(size=(xsize, ysize))
         if self.palette is not None:
             out.palette = self.palette.copy()
-        check(lib.ti_nearest(self.buf.ptr, self.nbytes, self.xsize, self.ysize, self.pixelsize,
+        ptr, n, line, _lease = window(self)
+        check(lib.ti_nearest(ptr, n, self.xsize, self.ysize, self.pixelsize, line,
                              _map((x1 - x0) / xsize, x0, (y1 - y0) / ysize, y0), 32, out.buf.ptr, out.nbytes, xsize, ysize))
         return out
     if self.mode in ("P", "1"):
@@ -111,8 +113,9 @@ def resize(self, size, resample=_NEAREST, box=None):
     # Only strong downscales of large images use the scratch rows.
     room = out.linesize * self.ysize if ysize * 2 < self.ysize and self.ysize > 64 else 0
     scratch = Buffer(room) if room else None
+    ptr, n, line, _lease = window(self)
     check(lib.ti_resample(
-        self.buf.ptr, self.nbytes, self.xsize, self.ysize, self.pixelsize, _kind(self), _KEEP[self.bands], resample + _PLAIN,
+        ptr, n, self.xsize, self.ysize, self.pixelsize, line, _kind(self), _KEEP[self.bands], resample + _PLAIN,
         _floats.pack(x0, y0, x1, y1), 16, scratch.ptr if room else 0, room, out.buf.ptr, out.nbytes, xsize, ysize))
     return out
 
@@ -134,9 +137,10 @@ def reduce(self, factor, box=None):
         raise ValueError("image has wrong mode")
     w, h = x1 - x0, y1 - y0
     out = self.like(size=((w - 1) // xs + 1, (h - 1) // ys + 1))
+    ptr, n, wide, high, left, top, _lease = view.placed(self)
     check(lib.ti_reduce(
-        self.buf.ptr, self.nbytes, self.xsize, self.ysize, self.pixelsize, _kind(self), _KEEP[self.bands],
-        xs, ys, x0, y0, w, h, out.buf.ptr, out.nbytes))
+        ptr, n, wide, high, self.pixelsize, _kind(self), _KEEP[self.bands],
+        xs, ys, left + x0, top + y0, w, h, out.buf.ptr, out.nbytes))
     return out
 
 
@@ -144,10 +148,14 @@ def transpose(self, op):
     op = index(op)
     if not 0 <= op <= 6:
         raise ValueError("No such transpose operation")
+    later = view.transpose(self, op)
+    if later is not None:
+        return later
     out = self.like(size=self.size if op in (0, 1, 3) else self.size[::-1])
     if self.palette is not None:
         out.palette = self.palette.copy()
-    check(lib.ti_transpose(self.buf.ptr, self.nbytes, self.xsize, self.ysize, self.pixelsize, op, out.buf.ptr, out.nbytes))
+    check(lib.ti_transpose(self.buf.ptr, self.nbytes, self.xsize, self.ysize, self.pixelsize,
+                           self.linesize, op, out.buf.ptr, out.nbytes))
     return out
 
 
