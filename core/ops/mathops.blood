@@ -275,20 +275,34 @@ priv fn math_cost(p: MathProgram) -> u64 {
     c / 4
 }
 
+priv fn math_input(k: u64, s0: [u8], s1: [u8], s2: [u8], s3: [u8]) -> [u8] {
+    if k == 0 { s0 } else if k == 1 { s1 } else if k == 2 { s2 } else { s3 }
+}
+
 /// Runs `p` over `n` pixels of every input. The caller has checked the codes and that each input holds
 /// `n` pixels of the size its load asks for.
 pub fn math_run(p: MathProgram, n: u64, s0: [u8], s1: [u8], s2: [u8], s3: [u8], mut dst: [u8]) needs { std.tasks.Tasks } {
     let tile = MATH_TILE * p.out_px
     let tiles = (n - 1) / MATH_TILE + 1
     let step = turboimg.par.chunk_bytes(tile, tiles, math_cost(p) * 4 / p.out_px, std.tasks.Tasks.width())
+    let (direct, x, y) = match math_direct_inputs(p) {
+        .Some(v) => (true, math_input(v.0, s0, s1, s2, s3), math_input(v.1, s0, s1, s2, s3))
+        .None => (false, s0, s0)
+    }
     std.tasks.par_for_chunks_mut(mut dst[0..n * p.out_px], step) { i, mut band =>
+        let done: u64 = 0
+        if direct {
+            let to = i * step + band.len()
+            done = math_direct(p.code[2] & 255, x[i * step..to], y[i * step..to], mut band)
+            if done == band.len() { return }
+            // The rest is less than a tile.
+        }
         let r: [u8; 32768] = [0; 32768]
         for c in 0..p.consts.len() / 2 {
             let base = (p.consts[c * 2] & 15).to_u64() * MATH_REG
             for k in 0..MATH_TILE { put32(mut r, base + k * 4, p.consts[c * 2 + 1]) }
         }
         let at = i * step / p.out_px
-        let done: u64 = 0
         while done < band.len() {
             let end = std.num.min(band.len(), done + tile)
             let m = (end - done) / p.out_px

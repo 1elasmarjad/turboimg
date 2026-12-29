@@ -73,11 +73,21 @@ priv fn band_box(a: [u8], b: [u8], w: u64, y0: u64, y1: u64, t: Tables) -> Box {
     out
 }
 
+/// Rows looked at before other threads are asked: most frames either change all over, which shows here, or
+/// hardly at all.
+priv const PROBE: u64 = 16
+
 /// The smallest box holding every pixel that differs between two `w` x `h` frames.
 @overflow(wrap)
 pub fn changed_box(a: [u8], b: [u8], w: u64, h: u64, t: Tables) -> Box needs { std.tasks.Tasks } {
     let cost: u64 = if t.used { 8 } else { 1 }
     let rows = turboimg.par.rows_per_chunk(w, h, cost, std.tasks.Tasks.width())
+    if rows < h && h > PROBE {
+        let top = band_box(a, b, w, 0, PROBE, t)
+        if top.x0 == 0 && top.x1 == w && top.y0 == 0 && first_change(a[(h - 1) * w..h * w], b[(h - 1) * w..h * w], t, 0, w) < w {
+            return Box { x0: 0, y0: 0, x1: w, y1: h }
+        }
+    }
     let starts: Vec<u64> = []
     let y: u64 = 0
     while y < h {
@@ -125,7 +135,7 @@ priv fn pack_row(mut dst: [u8], a: [u8], b: [u8], t: Tables, clear: u8) {
 @overflow(wrap)
 pub fn pack_changes(a: [u8], b: [u8], w: u64, r: Box, t: Tables, clear: Option<u8>, mut dst: [u8]) needs { std.tasks.Tasks } {
     let row = r.x1 - r.x0
-    let cost: u64 = if t.used { 8 } else { 1 }
+    let cost: u64 = if t.used && clear.is_some() { 8 } else { 1 }
     let step = turboimg.par.chunk_bytes(row, r.y1 - r.y0, cost, std.tasks.Tasks.width())
     std.tasks.par_for_chunks_mut(mut dst[0..row * (r.y1 - r.y0)], step) { n, mut band =>
         let y0 = r.y0 + n * (step / row)
@@ -135,5 +145,19 @@ pub fn pack_changes(a: [u8], b: [u8], w: u64, r: Box, t: Tables, clear: Option<u
             if clear is .Some(c) { pack_row(mut band[to..to + row], a[at..at + row], b[at..at + row], t, c) }
             else { let _ = std.slice.copy_bytes(mut band[to..to + row], b[at..at + row]) }
         }
+    }
+}
+
+/// Marks in `seen` which values occur in `src`. Stops early once the first `most` all do.
+@overflow(wrap)
+pub fn values_used(src: [u8], most: u64, mut seen: [u8; 256]) {
+    let at: u64 = 0
+    while at < src.len() {
+        let end = std.num.min(at + 4096, src.len())
+        for v in src[at..end] { seen[v] = 1 }
+        at = end
+        let n: u64 = 0
+        while n < most && seen[n & 255] != 0 { n += 1 }
+        if n == most { return }
     }
 }

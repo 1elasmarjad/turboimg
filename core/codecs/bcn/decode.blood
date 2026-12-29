@@ -14,7 +14,14 @@ pub fn block_bytes(n: u32) -> u64 { if n == 1 || n == 4 { 8 } else { 16 } }
 priv fn block_row(src: [u8], n: u32, signed: bool, count: u64, x0: u64, t: Tile, mut band: [u8]) {
     let size = block_bytes(n)
     let rows = std.num.min(4, band.len() / t.stride)
-    for k in 0..count {
+    let done: u64 = 0
+    if n <= 3 && rows == 4 {
+        while done + 2 <= count && x0 + done * 4 + 8 <= t.clip_x {
+            two_blocks(src, done * size, n, mut band, (x0 + done * 4) * 4, t.stride)
+            done += 2
+        }
+    }
+    for k in done..count {
         let lo = std.bytes.load_u64_le(src, k * size)
         let hi = if size == 16 { std.bytes.load_u64_le(src, k * size + 8) } else { 0 }
         let x = x0 + k * 4

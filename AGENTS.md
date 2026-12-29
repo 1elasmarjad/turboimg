@@ -84,24 +84,28 @@ Rows are contiguous: `stride = width * pixelsize`. `1`/`L`/`P` 1 byte (`1` store
 - A plain u16 high-multiply loop becomes `vpmulhuw`. Saturating f64 to i32 doesn't vectorize: add 1.5*2^52 instead.
 - Loads exactly 4096 bytes from recent stores stall. GNU `as` splits macro arguments at spaces: write `4*\D`.
 - Blood's `sin`/`cos`/`pow` differ from libm in the last bit; where Pillow uses them, match libm.
+- The number of threads must never shape output bytes: cut work by the input alone.
+- Huge pages (`madvise`) for big buffers were tried: first use got slower, later use no faster.
 - Waking the pool costs 40 us or more and one core copies about 25 GB/s, so a copy under 3 MB stays on one thread.
 
 ## The planner
 
-`_core/plan.py` lets an image wait as one colour, or as a table look-up over another image. `point`, `invert`, `blend` and the
+`_core/plan.py` lets an image wait as one colour, or as a table look-up over another image; `view.py` does the same for crops, flips and
+quarter turns, `plancolor.py` for conversions, matrices and bands of large images. `point`, `invert`, `blend` and the
 chops merge such plans instead of running them, and reading `im.buf` does the work. `TURBOIMG_PLAN=0` turns it off; test both ways.
 
 ## The connector
 
 `bindings/python/src/` is C on Python's stable ABI: `connector.c` (calls into the engine for 40 ns instead of ctypes' 280,
-pixel access, shapes), `images.h` (`Buffer` and `Core`, the base of `ImagingCore`), `small.h` (`fill`, `crop`, `paste` under
-64 KB). It is optional: `_core/pyimages.py` has the same two classes in Python, so change both. A C method takes the plain case
+pixel access, shapes), `pixels.h` (lists of pixels), `images.h` (`Buffer` and `Core`, the base of `ImagingCore`), `small.h` (`fill`, `crop`, `paste` under
+64 KB), `read.h` (`split`, `merge`, `getbbox` and others, which call the engine directly for small images), `arrow.h`. It is optional: `_core/pyimages.py` has the same two classes in Python, so change both. A C method takes the plain case
 and hands the rest, errors included, to the Python method of the same name with `py_` in front (`by_connector`).
-Test both ways: `TURBOIMG_CONNECTOR=0`. Keep a name on any temporary whose address you pass.
+Test both ways: `TURBOIMG_CONNECTOR=0`. Reading ints and tuples without a call relies on their layout, learnt and checked at
+start-up (`learn_ints`); keep the fallback. `PyArg_ParseTuple` must not use `#`. Keep a name on any temporary whose address you pass.
 
 ## Windows
 
-Build with `tools/windows/build.ps1`, then run `python -m pytest tests/oracle` with `PYTHONPATH=bindings/python`. The few places
+Build with `tools/windows/build.ps1` (`build_node.ps1` for the Node package), then run `python -m pytest tests/oracle` with `PYTHONPATH=bindings/python`. The few places
 where Pillow itself differs there are listed with reasons in `tests/oracle/conftest.py`; turboimg gives the Linux result everywhere.
 
 ## House rules

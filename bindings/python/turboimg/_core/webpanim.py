@@ -26,6 +26,9 @@ _CACHED = 30
 # Pictures up to this many pixels leave cores idle, so several are coded at a time. None of them can be too
 # big for the format, which has to be known at once.
 _SMALL, _AT_ONCE = 1 << 20, 6
+# So many small frames wait from a possible key frame on, since what it takes is compared before the next
+# is decided. All of them are coded meanwhile.
+_LAG = 5
 _FEW_COLORS, _MANY_COLORS = 31, 194
 _BLANK_LOSSLESS = [(b"VP8L", bytes.fromhex("2f00000010888808"))]
 _BLANK_LOSSY = [
@@ -46,6 +49,17 @@ class _Slot:
     def __init__(self):
         self.sub = self.key = None
         self.is_key = False
+
+
+class _Incoming:
+    """A frame as it came in. `rects` are where it differs from `before`; `delta` is it as a change to
+    that and `keys` as a key frame, if those were started on early."""
+
+    __slots__ = ("canvas", "how", "duration", "before", "rects", "delta", "keys")
+
+    def __init__(self, canvas, how, duration):
+        self.canvas, self.how, self.duration = canvas, how, duration
+        self.before = self.rects = self.delta = self.keys = None
 
 
 class WebPAnimEncoder:
@@ -71,6 +85,10 @@ class WebPAnimEncoder:
         self._rect = (0, 0, 0, 0)
         self._last_how = None
         self._pool, self._busy = None, deque()
+        # Frames nothing is decided about yet, the last canvas among them that changed anything, and how
+        # far that will be from a key frame.
+        self._queue: deque[_Incoming] = deque()
+        self._newest, self._newest_since = None, 0
 
     @staticmethod
     def _key_range(kmin: int, kmax: int, never: bool) -> tuple[int, int]:
@@ -89,39 +107,87 @@ class WebPAnimEncoder:
     # -- frames in ------------------------------------------------------------
     def add(self, capsule, timestamp, lossless, quality, alpha_quality, method) -> None:
         if capsule is None:
-            if self._first or self._lengthen(timestamp) is None:
-                self._null, self._last_time = True, timestamp
+            self._settle(0)
+            if self._first or self._gap(timestamp) is not None:
                 if self._first:
                     self._first_time = timestamp
+                else:
+                    self._extend(self._gap(timestamp))
+                self._null, self._last_time = True, timestamp
             return
         s = image_of(capsule)
         how = config(lossless, quality, alpha_quality, method)
         ptr, alpha = pixels(s)
+        duration = 0
         if self._first:
             self._first_time = timestamp
-        elif problem := self._lengthen(timestamp):
-            raise RuntimeError(problem)
+        elif (duration := self._gap(timestamp)) is None:
+            raise RuntimeError("ERROR adding frame: timestamps must be non-decreasing.")
         w, h = self._size
+        fits = (s.xsize, s.ysize) == (w, h) and w <= WIDEST and h <= WIDEST
+        wait = fits and not self._first and w * h <= _SMALL
+        if not wait:
+            self._settle(0)
+            if not self._first:
+                self._extend(duration)
         if (s.xsize, s.ysize) != (w, h):
             raise RuntimeError("ERROR adding frame: Invalid frame dimensions.")
-        try:
-            if w > WIDEST or h > WIDEST:
-                raise Failure(BAD_DIMENSION)
-            now = Buffer(self._bytes)
-            check(lib.ti_webp_canvas(ptr, self._bytes, w, h, alpha, now.unread(), self._bytes))
-            self._cache(now, how)
-        except Failure as e:
-            raise RuntimeError(f"ERROR adding frame. WebPEncodingError: {e.args[0]}.") from None
-        self._flush_frames()
+        if not fits:
+            raise self._sorry(BAD_DIMENSION)
+        now = Buffer(self._bytes)
+        check(lib.ti_webp_canvas(ptr, self._bytes, w, h, alpha, now.unread(), self._bytes))
+        item = _Incoming(now, how, duration)
+        if wait:
+            self._look_ahead(item)
+            self._queue.append(item)
+            self._settle(_LAG if any(i.keys for i in self._queue) else 0)
+        else:
+            self._decide(item)
         self._last_time = timestamp
 
-    def _lengthen(self, timestamp: int) -> str | None:
-        """Shows the last frame until `timestamp`. Returns what is wrong with that, if anything."""
+    def _gap(self, timestamp: int) -> int | None:
+        """How long the last frame shows if the next comes at `timestamp`. None if that can't be."""
         duration = (timestamp - self._last_time) & 0xFFFFFFFF
-        if duration >= _MAX_DURATION:
-            return "ERROR adding frame: timestamps must be non-decreasing."
-        self._extend(duration)
-        return None
+        return duration if duration < _MAX_DURATION else None
+
+    @staticmethod
+    def _sorry(code: int) -> RuntimeError:
+        return RuntimeError(f"ERROR adding frame. WebPEncodingError: {code}.")
+
+    def _look_ahead(self, item: _Incoming) -> None:
+        """Starts on what will be needed. Whether a frame may become a key frame depends only on how many
+        came since the last chance. The frames after such a one wait until its size is known."""
+        if not self._queue:
+            self._newest, self._newest_since = self._prev, self._since_key
+        item.before = self._newest
+        if item.before is None:
+            return
+        item.rects = self._rects(item.before, item.canvas, False, True, item.how[1])
+        if self._nothing_new(item.rects, item.how[0]):
+            return
+        self._newest = item.canvas
+        self._newest_since += 1
+        if self._newest_since > self._kmin:
+            whole = (0, 0, *self._size)
+            item.keys = list(self._candidates(False, None, item.canvas, (whole, whole), item.how, True))
+            if self._newest_since >= self._kmax:
+                self._newest_since = 0
+        if item.keys or any(i.keys for i in self._queue):
+            item.delta = list(self._candidates(False, item.before, item.canvas, item.rects, item.how, False))
+
+    def _settle(self, most: int) -> None:
+        """Decides about frames until only `most` are waiting."""
+        while len(self._queue) > most:
+            item = self._queue.popleft()
+            self._extend(item.duration)
+            self._decide(item)
+
+    def _decide(self, item: _Incoming) -> None:
+        try:
+            self._cache(item)
+        except Failure as e:
+            raise self._sorry(e.args[0]) from None
+        self._flush_frames()
 
     def _extend(self, duration: int) -> None:
         last = self._waiting[-1]
@@ -140,21 +206,21 @@ class WebPAnimEncoder:
         self._since_key += 1
         self._flush, self._undecided, self._rect = len(self._waiting) - 1, False, (0, 0, 1, 1)
 
-    def _cache(self, now: Buffer, how: tuple) -> None:
+    def _cache(self, item: _Incoming) -> None:
         """`CacheFrame`: codes the frame, twice when it may become a key frame."""
         slot = _Slot()
         self._waiting.append(slot)
-        self._last_how = how
+        self._last_how = item.how
         count = len(self._waiting)
         try:
             if self._first:
-                slot.key = slot.sub = self._code(now, how, True)
+                slot.key = slot.sub = self._code(item, True)
                 slot.is_key = True
                 self._flush = self._since_key = 0
                 self._undecided = False
             else:
                 self._since_key += 1
-                slot.sub = self._code(now, how, False)
+                slot.sub = self._code(item, False)
                 if slot.sub is None:  # nothing changed
                     self._waiting.pop()
                     self._since_key -= 1
@@ -163,18 +229,18 @@ class WebPAnimEncoder:
                 if self._since_key <= self._kmin:
                     self._flush, self._undecided = count - 1, False
                 else:
-                    self._consider_key(slot, now, how, count)
+                    self._consider_key(slot, item, count)
         except Failure:
             self._waiting.pop()
             if not self._first:
                 self._since_key -= 1
             raise
-        self._prev, self._first = now, False
+        self._prev, self._first = item.canvas, False
         self._seen += 1
 
-    def _consider_key(self, slot: _Slot, now: Buffer, how: tuple, count: int) -> None:
+    def _consider_key(self, slot: _Slot, item: _Incoming, count: int) -> None:
         sub_rect = self._rect
-        slot.key = self._code(now, how, True)
+        slot.key = self._code(item, True)
         delta = slot.key.size - slot.sub.size
         if delta <= self._best:
             if self._keyframe >= 0:
@@ -209,14 +275,20 @@ class WebPAnimEncoder:
             return exact, exact
         return exact, self._changed(prev, now, key, may_be_empty, _slack(quality), exact)
 
-    def _code(self, now: Buffer, how: tuple, key: bool) -> Frame | None:
+    def _nothing_new(self, rects, lossless) -> bool:
+        return ((lossless or self._mixed) and not rects[0][2]) or ((not lossless or self._mixed) and not rects[1][2])
+
+    def _code(self, item: _Incoming, key: bool) -> Frame | None:
         """`SetFrame`: the smallest of the ways to store this frame, or None if it shows nothing new."""
-        prev = self._prev
+        now, how, prev = item.canvas, item.how, self._prev
         if prev is None:
             prev = Buffer(self._bytes, zero=True)
         lossless, quality = how[0], how[1]
-        rects = self._rects(prev, now, key, not self._first, quality)
-        if ((lossless or self._mixed) and not rects[0][2]) or ((not lossless or self._mixed) and not rects[1][2]):
+        if not key and item.rects and item.before is prev:
+            rects = item.rects
+        else:
+            rects = self._rects(prev, now, key, not self._first, quality)
+        if self._nothing_new(rects, lossless):
             return None
         tries = [(False, prev, rects)]
         if not key and not self._undecided:
@@ -230,7 +302,10 @@ class WebPAnimEncoder:
                 tries.append((True, cleared, other))
             elif other[pick][2] * other[pick][3] < rects[pick][2] * rects[pick][3]:
                 tries = [(True, cleared, other)]
-        ways = [c for clear, base, two in tries for c in self._candidates(clear, base, now, two, how, key)]
+        ways = []
+        for clear, base, two in tries:
+            early = item.keys if key else item.delta if two is item.rects else None
+            ways += early or self._candidates(clear, base, now, two, how, key)
         _, clear, frame = ways[0] if len(ways) == 1 else min(ways, key=lambda c: (c[2].size, c[0]))
         if not key:
             self._clear_before(clear)
@@ -288,6 +363,7 @@ class WebPAnimEncoder:
     # -- the file -------------------------------------------------------------
     def assemble(self, icc, exif, xmp) -> bytes:
         icc, exif, xmp = text(icc, 1), text(exif, 2), text(xmp, 3)
+        self._settle(0)
         if not self._seen:
             raise RuntimeError("ERROR: No frames to assemble.")
         if not self._null and self._seen > 1 and self._waiting:

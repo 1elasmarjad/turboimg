@@ -337,3 +337,16 @@ def test_refusals():
     both(lambda m, w: w.WebPAnimEncoder((4, 4), 0, 0, 0, 3, 5, 0, 0).add(7, 0, 0, 80, 100, 4))
     both(lambda m, w: save(m, [picture((9, 9), "RGB"), picture((9, 9), "RGB", 2)], duration=[-5, 5]))
     both(lambda m, w: save(m, [picture((9, 9), "RGB"), picture((9, 9), "RGB", 2)], loop=65536))
+
+
+@pytest.mark.parametrize("options", ANIMATIONS + [dict(quality=50, kmin=2, kmax=9)], ids=str)
+@pytest.mark.parametrize("mode", ["RGB", "RGBA"])
+def test_frames_that_wait_change_nothing(options, mode, monkeypatch):
+    """Small frames are decided about later than they come in. Taking them one by one gives the same file."""
+    from turboimg._core import webpanim
+
+    frames = moving((130, 97), mode, 24, 5)
+    options = dict(duration=[10 + i for i in range(24)], **options)
+    early = save(OI, frames, **options)
+    monkeypatch.setattr(webpanim, "_SMALL", 0)
+    assert save(OI, frames, **options) == early

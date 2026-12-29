@@ -16,6 +16,30 @@ pub fn ti_unpack(op: u32, src: [u8], src_stride: u64, mut dst: [u8], dst_stride:
     turboimg.OK
 }
 
+/// Three or four planes of `w * h` bytes, one after the other in `src`, into four-byte pixels. With three the
+/// fourth byte is zero. `flip` says the bottom row comes first.
+@export("ti_unpack_planes")
+pub fn ti_unpack_planes(src: [u8], planes: u64, w: u64, h: u64, flip: u32, mut dst: [u8]) -> i32 {
+    if planes < 3 || planes > 4 || w == 0 || h == 0 || w > 1 << 31 || h > 1 << 31 { return turboimg.BAD_ARG }
+    if src.len() < w * h * planes || dst.len() < w * h * 4 { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { turboimg.ops.weave_planes(src, planes, w, h, flip != 0, mut dst[0..w * h * 4]) }
+    turboimg.OK
+}
+
+/// Puts the pieces of `src` that `spots` lists, an offset and a size for each, one after the other in `out`,
+/// which they fill.
+@export("ti_gather")
+pub fn ti_gather(src: [u8], spots: [u64], mut out: [u8]) -> i32 {
+    let total: u64 = 0
+    for i in 0..spots.len() / 2 {
+        if spots[i * 2] > src.len() || spots[i * 2 + 1] > src.len() - spots[i * 2] { return turboimg.BAD_ARG }
+        total = total.saturating_add(spots[i * 2 + 1])
+    }
+    if total != out.len() { return turboimg.BAD_ARG }
+    provide { std.tasks.PoolTasks } { provide { turboimg.par.LightTasks } { turboimg.ops.gather(src, spots, mut out) } }
+    turboimg.OK
+}
+
 /// Packs `h` rows of `w` pixels from a raster (or part of one) at `src`.
 @export("ti_pack")
 pub fn ti_pack(op: u32, src: [u8], src_stride: u64, mut dst: [u8], dst_stride: u64, w: u64, h: u64, flip: u32) -> i32 {

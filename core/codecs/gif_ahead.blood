@@ -1,0 +1,86 @@
+/// Decoding the frames of an animation ahead of time. A frame's data stands by itself; only drawing it
+/// needs the frames before. So whoever reads one frame after another gets several decoded at once.
+namespace turboimg.gif
+
+/// Words `find_frames` writes for a frame: where its data starts and ends, width, height, bits and
+/// whether it is interlaced.
+pub const FOUND: u64 = 6
+
+/// The end of the sub-blocks at `at`, past the empty one. None when the data stops before that.
+@overflow(wrap)
+priv fn past_blocks(data: [u8], at: u64) -> Option<u64> {
+    let i = at
+    while i < data.len() {
+        let n = data[i].to_u64()
+        i += n + 1
+        if n == 0 { return .Some(i) }
+    }
+    .None
+}
+
+/// Lists the frame whose sub-blocks start at `from` and the ones after it, as long as all of a frame is in
+/// `data`. The caller knows the first one's size, so only its start and end are filled in. Returns how many.
+@overflow(wrap)
+pub fn find_frames(data: [u8], from: u64, mut out: [u64]) -> u64 {
+    let most = out.len() / FOUND
+    let .Some(end) = past_blocks(data, from) else { return 0 }
+    if most == 0 { return 0 }
+    out[0] = from
+    out[1] = end
+    let n: u64 = 1
+    let at = end
+    while n < most && at < data.len() {
+        let mark = data[at]
+        at += 1
+        if mark == 0x3b { break }
+        if mark == 0x21 {
+            let .Some(next) = past_blocks(data, at + 1) else { break }
+            at = next
+        } else if mark == 0x2c {
+            if at + 10 > data.len() { break }
+            let head = data[at..at + 9]
+            at += 9
+            if head[8] & 128 != 0 { at += 3u64 << ((head[8] & 7).to_u64() + 1) }
+            if at >= data.len() { break }
+            let bits = data[at].to_u64()
+            let .Some(next) = past_blocks(data, at + 1) else { break }
+            let f = n * FOUND
+            out[f] = at + 1
+            out[f + 1] = next
+            out[f + 2] = head[4].to_u64() | (head[5].to_u64() << 8)
+            out[f + 3] = head[6].to_u64() | (head[7].to_u64() << 8)
+            out[f + 4] = bits
+            out[f + 5] = (head[8].to_u64() >> 6) & 1
+            n += 1
+            at = next
+        }
+    }
+    n
+}
+
+/// Decodes the frame in `f` into `mine`: its pixels row by row, and in the last byte 1 if they are all
+/// there. The ordinary decoder has to look at a frame that failed, to say what is wrong.
+priv fn decode_one(data: [u8], f: [u64], mut lin: [u8], mut mine: [u8]) needs { std.tasks.Tasks } {
+    let w = f[2]
+    let h = f[3]
+    let src = data[f[0]..f[1]]
+    let st: Vec<u64> = Vec.filled(STATE_WORDS, 0)
+    let work = std.Vec.zeroed_u8(src.len() + 24)
+    let place = Place { stride: w, xoff: 0, yoff: 0, w, h, interlace: f[5] != 0, transparency: -1 }
+    decode(src, mut st, mut work, mut lin, mut mine[0..w * h], place, f[4].to_i32())
+    mine[mine.len() - 1] = if st[ERRCODE] == 0 && st[CONSUMED] == std.u64.MAX { 1 } else { 0 }
+}
+
+/// Decodes `frames`, listed as `find_frames` does, side by side into `slot` bytes of `out` each. A lone
+/// frame works in `scratch`, `slot + PAD` bytes. The caller has checked that sizes and places fit.
+pub fn decode_frames(data: [u8], frames: [u64], slot: u64, mut scratch: [u8], mut out: [u8]) needs { std.tasks.Tasks } {
+    if frames.len() < 2 * FOUND {
+        decode_one(data, frames, mut scratch, mut out)
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut out, slot) { i, mut mine =>
+        let f = frames[i * FOUND..(i + 1) * FOUND]
+        let lin = std.Vec.zeroed_u8(f[2] * f[3] + PAD)
+        decode_one(data, f, mut lin, mut mine)
+    }
+}

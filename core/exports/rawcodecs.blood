@@ -38,6 +38,24 @@ pub fn ti_rle_decode(kind: u32, src: [u8], row: u64, a: u64, b: u64, mut st: [u6
     turboimg.OK
 }
 
+/// A whole run-length file straight into the image it fills: `kind`, `a` and `b` as for `ti_rle_decode`,
+/// `op` as for `ti_unpack`. Answers `UNSUPPORTED` for anything but a big picture in perfect order; the image
+/// may be part done then, and `ti_rle_decode` has to do it.
+@export("ti_rle_image")
+pub fn ti_rle_image(kind: u32, src: [u8], op: u32, w: u64, h: u64, row: u64, a: u64, b: u64, flip: i32, mut im: [u8], line: u64) -> i32 {
+    let px = turboimg.ops.unpack_pixel_bytes(op)
+    if px == 0 || w == 0 || h == 0 || w > 1 << 31 || h > 1 << 31 || row > 1 << 33 { return turboimg.BAD_ARG }
+    if row < turboimg.ops.unpack_row_bytes(op, w) || line != w * px || im.len() < line * h { return turboimg.BAD_ARG }
+    let done = false
+    let c = turboimg.rle.Canvas { op, w, h, row, line, flip: flip != 0 }
+    provide { std.tasks.PoolTasks } {
+        if kind == 1 && a > 0 && a <= row && b <= row / a { done = turboimg.rle.token_image(src, c, a, b, mut im) }
+        else if kind == 3 && a > 0 && a <= 16 { done = turboimg.rle.tga_image(src, c, a, mut im) }
+        else if kind == 5 { done = turboimg.rle.token_image(src, c, 0, 0, mut im) }
+    }
+    if done { turboimg.OK } else { turboimg.UNSUPPORTED }
+}
+
 /// SGI RLE from a file without its header. `res[0]` gets the rows decoded, `res[1]` 1 if it is damaged.
 @export("ti_sgi_decode")
 pub fn ti_sgi_decode(src: [u8], w: u64, h: u64, bands: u64, bpc: u64, slot: u64, mut out: [u8], mut res: [u64]) -> i32 {
@@ -110,23 +128,30 @@ pub fn ti_bcn_decode(src: [u8], n: u32, signed: i32, xoff: u64, yoff: u64, w: u6
     turboimg.OK
 }
 
-/// Bytes `ti_rle_encode` may need for each row.
-@export("ti_rle_slot")
-pub fn ti_rle_slot(row: u64, unit: u64, planes: u64) -> u64 {
-    if unit == 0 || row > 1 << 32 || unit > row || planes > 4 { return 0 }
-    8 + if planes == 0 { turboimg.rle.tga_bound(row / unit, unit) } else { turboimg.rle.pcx_bound(unit, planes) }
+priv fn rle_job(op: u32, w: u64, h: u64, stride: u64, flip: i32, unit: u64, planes: u64) -> turboimg.rle.Job {
+    turboimg.rle.Job { op, w, h, stride, flip: flip != 0, unit, planes }
 }
 
-/// Targa (`planes` 0, `unit` bytes per pixel) and PCX (`unit` bytes per plane) compression. `out` needs
-/// `ti_rle_slot` bytes per row. `len[0]` gets the size.
+/// Bytes `ti_rle_encode` may need for each row, or 0 for a bad description.
+@export("ti_rle_slot")
+pub fn ti_rle_slot(op: u32, w: u64, unit: u64, planes: u64) -> u64 {
+    if turboimg.ops.pack_pixel_bytes(op) == 0 || w == 0 || w > 1 << 31 || unit == 0 || unit > 1 << 33 || planes > 4 { return 0 }
+    let need = turboimg.ops.pack_row_bytes(op, w)
+    if planes > 0 && unit * planes > need || planes == 0 && (unit > 8 || need > w * unit) { return 0 }
+    turboimg.rle.row_slot(rle_job(op, w, 1, 0, 0, unit, planes)) + turboimg.rle.SPARE
+}
+
+/// Targa (`planes` 0, `unit` bytes per pixel) and PCX (`unit` bytes per plane) compression of image rows
+/// that `op` packs, as for `ti_pack`. `out` needs `ti_rle_slot` bytes per row. The output comes in pieces:
+/// `spots` gets the offset and size of each, two words per row at most, and `count[0]` how many there are.
 @export("ti_rle_encode")
-pub fn ti_rle_encode(src: [u8], stride: u64, row: u64, h: u64, unit: u64, planes: u64, flip: i32, mut out: [u8], mut len: [u64]) -> i32 {
-    let slot = ti_rle_slot(row, unit, planes)
-    if slot == 0 || h == 0 || h > 1 << 31 || stride > 1 << 33 || row > stride || len.len() < 1 { return turboimg.BAD_ARG }
-    if planes > 0 && unit * planes > row || src.len() < stride * (h - 1) + row || out.len() / slot < h { return turboimg.BAD_ARG }
+pub fn ti_rle_encode(op: u32, src: [u8], stride: u64, w: u64, h: u64, unit: u64, planes: u64, flip: i32, mut out: [u8], mut spots: [u64], mut count: [u64]) -> i32 {
+    let slot = ti_rle_slot(op, w, unit, planes)
+    let line = w * turboimg.ops.pack_pixel_bytes(op)
+    if slot == 0 || h == 0 || h > 1 << 31 || stride > 1 << 34 || line > stride || count.len() < 1 { return turboimg.BAD_ARG }
+    if src.len() < stride * (h - 1) + line || out.len() / slot < h || spots.len() / 2 < h { return turboimg.BAD_ARG }
     provide { std.tasks.PoolTasks } {
-        let rows = turboimg.rle.Rows { count: h, bytes: row, stride, flip: flip != 0 }
-        len[0] = turboimg.rle.encode_rows(src, rows, unit, planes, slot, mut out)
+        count[0] = turboimg.rle.encode_rows(src, rle_job(op, w, h, stride, flip, unit, planes), mut spots, mut out)
     }
     turboimg.OK
 }

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+from collections import deque
 
 from .buffers import Buffer
 from .image import ImagingCore
@@ -18,14 +19,33 @@ _ramp = bytes(range(256))
 
 def _colours(frame):
     """The RGBA value `frame.convert("RGBA")` gives each of the 256 pixel values."""
+    palette, table = frame.palette, frame.im.palette
+    key = frame.mode, frame.im.mode, repr(frame.info.get("transparency")), palette and (
+        palette.mode, palette.rawmode, palette.dirty, bytes(palette.palette)), table and (table.mode, bytes(table.data))
+    for known, colours in _known:
+        if known == key:
+            return colours
     core = ImagingCore(frame.im.mode, (256, 1), zero=False)
     ctypes.memmove(core.buf.ptr, _ramp, 256)
-    if frame.im.palette is not None:
-        core.palette = frame.im.palette.copy()
+    if table is not None:
+        core.palette = table.copy()
     ramp = frame._new(core)
-    if ramp.palette is not None and frame.palette is not None:
-        ramp.palette.dirty = frame.palette.dirty
-    return (ctypes.c_uint32 * 256).from_buffer_copy(ramp.convert("RGBA").tobytes())
+    if ramp.palette is not None and palette is not None:
+        ramp.palette.dirty = palette.dirty
+    colours = (ctypes.c_uint32 * 256).from_buffer_copy(ramp.convert("RGBA").tobytes())
+    _known.append((key, colours))
+    return colours
+
+
+# The last two answers: a frame is compared with the one before it and then with the one after.
+_known: deque = deque(maxlen=2)
+
+
+def values_used(im):
+    """The pixel values an `L` or `P` image has, in order."""
+    seen = ctypes.create_string_buffer(256)
+    check(lib.ti_values_used(im.buf.ptr, im.nbytes, 256, seen, 256))
+    return [v for v, some in enumerate(seen.raw) if some]
 
 
 class Delta:
@@ -55,40 +75,38 @@ class Batch:
     def __init__(self, maxblock):
         self.maxblock = maxblock
         self.jobs, self.held, self.results = [], 0, []
+        self.pixels = None  # of all jobs, one after the other
 
     def add(self, im, box, changes=None, clear=-1):
         """Queues a box of `im`. With `clear`, pixels equal to the frame before turn into that index.
         Returns the frame's number, for `data`."""
         x0, y0, x1, y1 = box
         w, h = x1 - x0, y1 - y0
-        pixels = Buffer(w * h)
+        at, n = self.held, w * h
+        if self.pixels is None or at + n > self.pixels.nbytes:
+            # Room for a few more like this one, so that a long animation is seldom copied.
+            old, self.pixels = self.pixels, Buffer(max(at * 4, at + n))
+            if at:
+                ctypes.memmove(self.pixels.ptr, old.ptr, at)
         a = changes.luts if changes else (None, 0, None, 0)
         before = changes.before.buf.ptr if changes else None
         check(lib.ti_frame_pack(
             before, im.nbytes if before else 0, im.buf.ptr, im.nbytes, im.xsize, x0, y0, x1, y1,
-            a[0], a[1], a[2], a[3], clear, pixels.ptr, w * h))
-        self.jobs.append((pixels, w, h))
-        self.held += w * h
+            a[0], a[1], a[2], a[3], clear, self.pixels.ptr + at, n))
+        self.jobs.append((at, w, h, max(self.maxblock, w * 4)))
+        self.held += n
         if self.held > _WINDOW:
             self.flush()
         return len(self.results) + len(self.jobs) - 1
 
     def flush(self):
-        jobs, self.jobs, total, self.held = self.jobs, [], self.held, 0
+        jobs, total, src = self.jobs, self.held, self.pixels
+        self.jobs, self.held, self.pixels = [], 0, None
         if not jobs:
             return
         n = len(jobs)
-        if n == 1:
-            src = jobs[0][0]
-        else:
-            src = Buffer(total)
-        words, at, bound = (ctypes.c_uint64 * (n * 4))(), 0, 0
-        for i, (pixels, w, h) in enumerate(jobs):
-            if n > 1:
-                ctypes.memmove(src.ptr + at, pixels.ptr, w * h)
-            words[i * 4:i * 4 + 4] = at, w, h, max(self.maxblock, w * 4)
-            at += w * h
-            bound += w * h * 2 + w * h // 64 + 256
+        words = (ctypes.c_uint64 * (n * 4))(*(v for job in jobs for v in job))
+        bound = sum(w * h * 2 + w * h // 64 + 256 for _, w, h, _ in jobs)
         out, ends = Buffer(bound), (ctypes.c_uint64 * n)()
         check(lib.ti_gif_encode_batch(src.ptr, total, words, n * 4, out.ptr, bound, ends, n))
         start = 0
@@ -112,22 +130,26 @@ def map_frames(fn, frames):
         return list(pool.map(fn, frames))
 
 
-def draw(canvas, frame, box, clear):
+def draw(canvas, frame, box, clear, pixels=None):
     """Paints the box of an `L` or `P` frame onto an RGB or RGBA canvas, in place. False when the two
-    don't fit that description."""
+    don't fit that description. `pixels` is the address of the box's own pixels, if they aren't in `frame`."""
     if canvas.pixelsize != 4 or canvas.mode not in ("RGB", "RGBA") or frame.mode not in ("L", "P"):
         return False
     if canvas.size != frame.size or (clear is not None and not 0 <= clear < 256):
         return False
     if frame.palette is not None:
         lut = (ctypes.c_uint32 * 256).from_buffer_copy(frame.palette.data)
-        for i in range(256):
-            lut[i] |= 0xFF000000
     else:
         lut = _GREY
     x0, y0, x1, y1 = box
+    w, h = frame.size
+    line = w if pixels is None else x1 - x0
+    if not 0 <= x0 < x1 <= w or not 0 <= y0 < y1 <= h:
+        return False
+    if pixels is None:
+        pixels = frame.buf.ptr + y0 * w + x0
     check(lib.ti_frame_draw(
-        frame.buf.ptr, frame.nbytes, frame.xsize, frame.ysize, x0, y0, x1, y1, lut, 256,
+        pixels, line * (y1 - y0 - 1) + x1 - x0, line, w, h, x0, y0, x1, y1, lut, 256,
         256 if clear is None else clear, canvas.wptr(), canvas.nbytes))
     return True
 

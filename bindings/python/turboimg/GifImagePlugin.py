@@ -47,7 +47,7 @@ from . import (
     ImagePalette,
     ImageSequence,
 )
-from ._core import animation
+from ._core import animation, gifahead
 from ._binary import i16le as i16
 from ._binary import o8
 from ._binary import o16le as o16
@@ -92,6 +92,8 @@ class GifImageFile(ImageFile.ImageFile):
     _close_exclusive_fp_after_loading = False
 
     global_palette = None
+    _early: gifahead.Early | None = None
+    _pixels = None
 
     def data(self) -> bytes | None:
         assert self.fp is not None
@@ -435,15 +437,8 @@ class GifImageFile(ImageFile.ImageFile):
             elif k in self.info:
                 del self.info[k]
 
-    def load_read(self, read_bytes: int) -> bytes:
-        # The decoder splits large frames over threads, so hand it more each time it asks.
-        assert self.fp is not None
-        size = max(read_bytes, self._read_size)
-        self._read_size = size * 4
-        return self.fp.read(size)
-
     def load_prepare(self) -> None:
-        self._read_size = 0
+        self._pixels = None
         temp_mode = "P" if self._frame_palette else "L"
         self._prev_im = None
         if self.__frame == 0:
@@ -470,6 +465,18 @@ class GifImageFile(ImageFile.ImageFile):
 
         super().load_prepare()
 
+    def load_at_once(self) -> bool:
+        if len(self.tile) != 1:
+            return False
+        assert self.fp is not None
+        if self._early is None:
+            self._early = gifahead.Early()
+        pixels = self._early.take(self.fp, self.tile[0], self.__frame == 0)
+        if pixels and self._prev_im:
+            self._pixels = pixels  # load_end draws them
+            return True
+        return bool(pixels) and gifahead.put(self.im, self.tile[0], pixels)
+
     def load_end(self) -> None:
         if self.__frame == 0:
             if self.mode == "P" and LOADING_STRATEGY == LoadingStrategy.RGB_ALWAYS:
@@ -495,7 +502,11 @@ class GifImageFile(ImageFile.ImageFile):
             assert self._prev_im is not None
         assert self.dispose_extent is not None
         if animation.draw(
-            self._prev_im, self.im, self.dispose_extent, self._frame_transparency
+            self._prev_im,
+            self.im,
+            self.dispose_extent,
+            self._frame_transparency,
+            self._pixels and self._pixels.ptr,
         ):
             self.im = self._prev_im
             self._mode = self.im.mode
@@ -985,10 +996,8 @@ def _get_optimize(im: Image.Image, info: dict[str, Any]) -> list[int] | None:
         optimise = _FORCE_OPTIMIZE or im.mode == "L"
         if optimise or im.width * im.height < 512 * 512:
             # check which colors are used
-            used_palette_colors = []
-            for i, count in enumerate(im.histogram()):
-                if count:
-                    used_palette_colors.append(i)
+            im.load()
+            used_palette_colors = animation.values_used(im.im)
 
             if optimise or max(used_palette_colors) >= len(used_palette_colors):
                 return used_palette_colors

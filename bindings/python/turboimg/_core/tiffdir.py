@@ -178,12 +178,12 @@ class Directory:
             if self.bits < 8:
                 raise Broken
             self.photometric = 2 if self.spp == 3 else 1
-        self.subsampling = 2, 2
-        if 530 in self.entries:
+        self.subsampling, self.says_subsampling = (2, 2), False
+        if self.entries.get(530, (0, 0))[1] == 2:
             try:
                 pair = self.values(530, 2)
-                if len(pair) == 2:
-                    self.subsampling = int(pair[0]), int(pair[1])
+                if all(0 <= v <= 0xFFFF for v in pair):
+                    self.subsampling, self.says_subsampling = (int(pair[0]), int(pair[1])), True
             except Broken:
                 pass
 
