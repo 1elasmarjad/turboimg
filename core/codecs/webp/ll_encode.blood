@@ -261,15 +261,15 @@ priv fn ll_put_body(mut out: LlBits, px: [u32], steps: Vec<Vec<u32>>, near: [u8;
 @derive(Copy)
 pub struct LlPlan { palette: bool = false, green: bool = false, predict: bool = false, tint: bool = false }
 
-/// Guesses the cheapest plan from histograms of some of the rows, as libwebp does.
+/// Counts for `ll_guess_plan` from rows `from`, `from + step` and so on below `end`: alpha, red, green and blue
+/// as they are, and as differences from the left; red and blue less green; hashes.
 @overflow(wrap)
-priv fn ll_guess_plan(px: [u32], w: u64, h: u64, colors: u64, bits: u64) -> LlPlan {
-    // Alpha, red, green and blue as they are, and as differences from the left; red and blue less green; hashes.
+priv fn ll_sample(px: [u32], w: u64, from: u64, end: u64, step: u64) -> Vec<u32> {
     let c: Vec<u32> = ll_words(13 * 256)
-    let step = std.num.max(w * h / 300000, 1)
-    let last = px[0]
-    let y: u64 = 0
-    while y < h {
+    if from >= end { return c }
+    let y = from
+    let last = if y == 0 { px[0] } else { px[(y - step) * w + w - 1] }
+    while y < end {
         for x in 0..w {
             let i = y * w + x
             let v = px[i]
@@ -294,6 +294,19 @@ priv fn ll_guess_plan(px: [u32], w: u64, h: u64, colors: u64, bits: u64) -> LlPl
         }
         y += step
     }
+    c
+}
+
+/// Guesses the cheapest plan from histograms of some of the rows, as libwebp does.
+@overflow(wrap)
+priv fn ll_guess_plan(px: [u32], w: u64, h: u64, colors: u64, bits: u64) -> LlPlan needs { std.tasks.Tasks } {
+    let step = std.num.max(w * h / 300000, 1)
+    let rows = (h + step - 1) / step
+    let parts = std.num.min(std.num.min(rows * w / LL_FEW + 1, std.tasks.Tasks.width()), rows)
+    let per = (rows + parts - 1) / parts * step
+    let some = std.tasks.par_map_dynamic(ll_ids(parts), 1, { i => ll_sample(px, w, i * per, std.num.min((i + 1) * per, h), step) })
+    let c: Vec<u32> = ll_words(13 * 256)
+    for one in some { for k in 0..c.len() { c[k] += one[k] } }
     for k in [1024u64, 1280, 1536, 1792, 2560, 2816] { c[k] += 1 }
     let e = [0f32; 13]
     for k in 0..13u64 { e[k] = ll_entropy(c, k * 256, [], 0, 256) * step.to_f32() }
