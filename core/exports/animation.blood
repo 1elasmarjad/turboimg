@@ -101,3 +101,14 @@ pub fn ti_gif_skip(data: [u8]) -> i64 {
     }
     -1 - at.to_i64()
 }
+
+/// Sets `seen[v]`, 256 bytes, to 1 for each value `v` in `src` and to 0 for the others. No value may be
+/// `most` or more, except when `most` is 256.
+@export("ti_values_used")
+pub fn ti_values_used(src: [u8], most: u64, mut seen: [u8]) -> i32 {
+    if seen.len() < 256 || most < 1 || most > 256 { return turboimg.BAD_ARG }
+    let marks = [0u8; 256]
+    turboimg.animation.values_used(src, most, mut marks)
+    let _ = std.slice.copy_bytes(mut seen[0..256], marks)
+    turboimg.OK
+}
