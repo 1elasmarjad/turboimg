@@ -278,7 +278,7 @@ static void access_free(PyObject *self) {
 /* -- many pixels ----------------------------------------------------------------------------- */
 
 /* What `iter(image)` returns. Pictures repeat colours, and equal ones can share a tuple: a small table of
- * recent tuples, placed by colour, saves making most of them. Where a trial finds few, it goes again. */
+ * recent tuples, placed by colour, saves making most of them. Where a trial, once it is warm, finds few, it goes again. */
 enum { RECENT = 1 << 14, TRIAL = 4096 };
 typedef struct { PyObject *made; uint32_t word; } Made;
 typedef struct {
@@ -318,7 +318,7 @@ static PyObject *pixels_next(PyObject *self) {
     Pixels *p = (Pixels *)self;
     if (p->at >= p->count) return NULL;
     const uint8_t *px = p->px + p->at++ * p->step;
-    if (p->recent && p->at == TRIAL && p->hits < TRIAL / 8) forget(p);
+    if (p->recent && p->at == RECENT + TRIAL && p->hits < TRIAL / 8) forget(p);
     if (!p->recent) return read_pixel(px, p->kind);
     uint32_t word;
     __builtin_memcpy(&word, px, 4);
@@ -330,7 +330,7 @@ static PyObject *pixels_next(PyObject *self) {
         drop(&m->made);
         m->made = t;
         m->word = word;
-    } else p->hits += p->at < TRIAL;
+    } else p->hits += p->at > RECENT;
     return keep(m->made);
 }
 static PyObject *pixels_hint(PyObject *self, PyObject *none) {
