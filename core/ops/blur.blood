@@ -45,6 +45,12 @@ priv struct Plan {
     sharpen: Sharpen
 }
 
+/// Bytes that a pixel and a row take between the two directions.
+priv fn Plan.unit(p: Plan) -> u64 { if p.packed { 3 } else { p.px } }
+priv fn Plan.row(p: Plan) -> u64 { p.stride / p.px * p.unit() }
+/// Where byte `x` of such a row lies in a row of the image.
+priv fn Plan.image_x(p: Plan, x: u64) -> u64 { if p.packed { x / 3 * 4 } else { x } }
+
 /// Lines are cut into pieces, each blurred with some pixels beyond its ends: a running sum that starts late is
 /// exact as soon as its window no longer touches the cut, one `radius + 1` per pass.
 priv fn blur_margin(a: BoxAxis, passes: u64) -> u64 { passes * (a.w.radius + 1) }
@@ -163,7 +169,7 @@ priv fn blur_strip(rows: [u8], from: StripAt, y0: u64, y1: u64, x: u64, n: u64, 
     for c in 0..columns { in_b = k.blur(c, h, p.ya.w, p.passes) }
     let line = [0u8; 256]
     let piece = [0u8; 256]
-    let size = if p.packed { n / 3 * 4 } else { n }
+    let size = p.image_x(n)
     let lines = if in_b { k.b } else { k.a }
     for y in y0..y1 {
         let at = y * p.stride + x
@@ -183,8 +189,8 @@ pub fn blur_scratch(stride: u64, h: u64, px: u64) -> u64 {
     (stride + (stride / px / PIECE_X + 1) * STRIP) * (h + BAND)
 }
 
-/// `passes` box passes along x, then along y, from `src` to the equally large `dst`. `scratch` holds [[blur_scratch]] bytes. `sharpen` needs
-/// `ya.on`.
+/// `passes` box passes along x, then along y, from `src` to the equally large `dst`. `scratch` holds
+/// [[blur_scratch]] bytes. `sharpen` needs `ya.on`.
 pub fn box_blur(
     src: [u8], stride: u64, h: u64, px: u64, xa: BoxAxis, ya: BoxAxis, passes: u64, sharpen: Sharpen,
     mut dst: [u8], mut scratch: [u8],
@@ -229,8 +235,8 @@ priv fn blur_with(src: [u8], p: Plan, mut dst: [u8], mut scratch: [u8]) -> bool 
     // The image is cut into tiles, `BAND` rows high. Tiles go to `scratch` blurred along x: first all that
     // start at the left edge, from top to bottom, then the next column of tiles. In a tile, strips follow
     // one another, so the columns step finds each strip in one place.
-    let row = if p.packed { p.stride / 4 * 3 } else { p.stride }
-    let unit = if p.packed { 3 } else { p.px }
+    let row = p.row()
+    let unit = p.unit()
     let tile = piece_len(p.stride / p.px, PIECE_X, blur_margin(p.xa, p.passes), STRIP / unit) * unit
     let high = (p.h + BAND - 1) / BAND
     let size = tile * BAND
@@ -255,8 +261,8 @@ priv fn blur_with(src: [u8], p: Plan, mut dst: [u8], mut scratch: [u8]) -> bool 
 /// Both directions tile by tile, each tile with a margin all around. Rows in the upper and lower margins are
 /// blurred along x more than once, but nothing leaves the second-level cache between the two directions.
 priv fn blur_fused(src: [u8], p: Plan, out: u64) -> bool needs { std.tasks.Tasks, RawCopy } {
-    let row = if p.packed { p.stride / 4 * 3 } else { p.stride }
-    let unit = if p.packed { 3 } else { p.px }
+    let row = p.row()
+    let unit = p.unit()
     let margin = blur_margin(p.ya, p.passes)
     let wide = TILE_X / (STRIP / unit) * STRIP
     let tall = TILE_Y - margin * 2
@@ -282,7 +288,7 @@ priv fn blur_fused(src: [u8], p: Plan, out: u64) -> bool needs { std.tasks.Tasks
             let s: u64 = 0
             while s < sink.width {
                 let from = StripAt { at: s * high, block: BAND * STRIP, step: STRIP, base }
-                blur_strip(part, from, y0, y1, if p.packed { (x + s) / 3 * 4 } else { x + s }, std.num.min(STRIP, sink.width - s), p, src, mut k, out)
+                blur_strip(part, from, y0, y1, p.image_x(x + s), std.num.min(STRIP, sink.width - s), p, src, mut k, out)
                 s += STRIP
             }
             i = next.fetch_add(1, std.sync.Ordering.Relaxed)
@@ -294,7 +300,7 @@ priv fn blur_fused(src: [u8], p: Plan, out: u64) -> bool needs { std.tasks.Tasks
 /// The passes along y. A tile column is `tile` bytes wide and starts `next_tile` bytes after the one before;
 /// `first` is its first strip. Every worker takes pieces of strips until none are left and keeps its buffers.
 priv fn blur_columns(rows: [u8], first: StripAt, tile: u64, next_tile: u64, p: Plan, src: [u8], alone: bool, out: u64) needs { std.tasks.Tasks, RawCopy } {
-    let row = if p.packed { p.stride / 4 * 3 } else { p.stride }
+    let row = p.row()
     let strips = (row + STRIP - 1) / STRIP
     let margin = blur_margin(p.ya, p.passes)
     let tall = piece_len(p.h, PIECE_Y, margin, 1)
@@ -307,7 +313,7 @@ priv fn blur_columns(rows: [u8], first: StripAt, tile: u64, next_tile: u64, p: P
             let x = i % strips * STRIP
             let y = i / strips * tall
             let from = StripAt { at: x / tile * next_tile + x % tile * BAND, ..first }
-            blur_strip(rows, from, y, std.num.min(p.h, y + tall), if p.packed { x / 3 * 4 } else { x }, std.num.min(STRIP, row - x), p, src, mut k, out)
+            blur_strip(rows, from, y, std.num.min(p.h, y + tall), p.image_x(x), std.num.min(STRIP, row - x), p, src, mut k, out)
             i = next.fetch_add(1, std.sync.Ordering.Relaxed)
         }
     }
