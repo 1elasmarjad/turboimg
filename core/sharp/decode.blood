@@ -12,12 +12,18 @@ priv fn said(e: image.Error, who: str) -> Fault {
     }
 }
 
-/// Keep the bands a picture really has out of RGBA pixels. Rows and columns past `w` by `h` go.
+/// Keep the bands a picture really has out of RGBA pixels. Rows and columns past `w` by `h` go. Colour without
+/// alpha stays loose.
 pub fn from_rgba(move px: Vec<u8>, pw: u64, w: u64, h: u64, bands: u64) -> Img needs { std.tasks.Tasks } {
     let space: Space = if bands < 3 { .Bw } else { .Srgb }
     if bands == 4 && pw == w {
         px.truncate(w * h * 4)
         return Img.of_u8(w, h, 4, space, move px)
+    }
+    if bands == 3 {
+        let im = Img.of_u8(w, h, 3, space, move px)
+        im.loose = pw * 4
+        return im
     }
     let out: Vec<u8> = Vec.filled(w * h * bands, 0)
     let src = px.view_of()
@@ -33,13 +39,7 @@ pub fn from_rgba(move px: Vec<u8>, pw: u64, w: u64, h: u64, bands: u64) -> Img n
 
 priv fn keep_bands(src: [u8], bands: u64, mut dst: [u8]) {
     let n = src.len() / 4
-    if bands == 3 {
-        for x in 0..n {
-            dst[x * 3] = src[x * 4]
-            dst[x * 3 + 1] = src[x * 4 + 1]
-            dst[x * 3 + 2] = src[x * 4 + 2]
-        }
-    } else if bands == 1 {
+    if bands == 1 {
         for x in 0..n { dst[x] = src[x * 4] }
     } else if bands == 2 {
         for x in 0..n {
@@ -82,7 +82,7 @@ priv fn gif_pixels(d: [u8], h: Head, page: u64, pages: u64) -> Img needs { std.t
 pub fn pixels(d: [u8], h: Head, page: u64, pages: u64, shrink: f64, care: Care, mut room: Room) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } fails { Fault } {
     match h.kind {
         .Jpeg => jpeg_pixels(d, shrink.to_u64(), h.bands, care, mut room)?,
-        .Png => png_pixels(d, h, care)?,
+        .Png => png_pixels(d, h, care, mut room)?,
         .Webp => webp_pixels(d, h, page, pages, shrink)?,
         .Gif => gif_pixels(d, h, page, pages)?,
         .Tiff => {

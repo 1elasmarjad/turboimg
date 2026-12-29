@@ -49,8 +49,7 @@ pub fn jpeg_pixels(d: [u8], shrink: u64, bands: u64, care: Care, mut room: Room)
     let out: u32 = if bands == 1 { turboimg.jpeg.OUT_L } else if bands == 4 { turboimg.jpeg.OUT_CMYK_INV } else { turboimg.jpeg.OUT_RGBX }
     let px: u64 = if bands == 1 { 1 } else { 4 }
     // Colour comes at four bytes a pixel, for `tight` to pack.
-    let dst: Vec<u8> = if bands == 3 { std.mem.replace(mut room.picture, []) } else { [] }
-    at_least(mut dst, pw * px * ph, 0u8)
+    let dst = room.lend(pw * px * ph)
     // Files in several scans need scratch of a second kind; lossless ones go straight to the careful reader.
     let (n, deep): (u64, u64) = if h.lossless { (0, 0) } else if h.many { turboimg.jpeg.layers_need(d, mut h) } else { (turboimg.jpeg.scratch_words(h, d.len() - h.pos, std.tasks.Tasks.width()), 0) }
     let words = std.mem.replace(mut room.notes, [])
@@ -109,7 +108,7 @@ priv fn png_extras(d: [u8]) -> PngExtras {
 
 /// The samples of a PNG, 8 or 16 bits each, exactly as wide as the file's own colour type, and
 /// whether some never arrived.
-priv fn png_samples(d: [u8], h: Head, first: u64, stored: u64, care: Care) -> (Vec<u8>, bool) needs { std.tasks.Tasks } fails { Fault } {
+priv fn png_samples(d: [u8], h: Head, first: u64, stored: u64, care: Care, mut room: Room) -> (Vec<u8>, bool) needs { std.tasks.Tasks } fails { Fault } {
     let bits = stored * h.bits
     let f = turboimg.png.Format {
         kind: if h.bits < 8 { turboimg.png.TO_BYTES } else { turboimg.png.TO_FLAT },
@@ -129,27 +128,39 @@ priv fn png_samples(d: [u8], h: Head, first: u64, stored: u64, care: Care) -> (V
     }
     let real = packed.len()
     for _ in 0..40 { packed.push(0) }
-    let raw: Vec<u8> = Vec.filled(size + 64, 0)
+    let raw = std.mem.replace(mut room.wide, [])
+    at_least(mut raw, size + 64, 0u8)
     let have = size
-    let scratch: Vec<u8> = Vec.filled(turboimg.deflate.parallel_scratch(real, size), 0)
-    if !turboimg.deflate.inflate_parallel(packed.view_of(), real, mut scratch[..], mut raw[..], size) {
+    let scratch = std.mem.replace(mut room.bytes, [])
+    let need = turboimg.deflate.parallel_scratch(real, size)
+    at_least(mut scratch, need, 0u8)
+    if !turboimg.deflate.inflate_parallel(packed.view_of(), real, mut scratch[..need], mut raw[..size + 64], size) {
         let r = turboimg.deflate.Resume.new()
         let t = turboimg.deflate.Tables.new()
         let used: u64 = 0
-        let _ = turboimg.deflate.inflate_run(packed[0..real], mut r, mut t, mut raw[..], size, mut used)
+        let _ = turboimg.deflate.inflate_run(packed[0..real], mut r, mut t, mut raw[..size + 64], size, mut used)
         have = r.pos
+        // What the last job left there must not show.
+        std.slice.fill(mut raw[have..size], 0u8)
         if have < size && care.strict { fail Fault { msg: "vipspng: libpng read error" } }
     }
-    let out: Vec<u8> = Vec.filled(h.w * h.h * f.px, 0)
-    let whole = turboimg.png.decode_image(raw.view_of(), have, f, h.w, h.h, h.interlaced, mut out[..]) && have >= size
+    let out = room.lend(h.w * h.h * f.px)
+    let whole = turboimg.png.decode_image(raw[..size + 64], have, f, h.w, h.h, h.interlaced, mut out[..]) && have >= size
+    if !whole {
+        // Rows that never arrived are black, not what the last job left there.
+        std.slice.fill(mut out[..], 0u8)
+        let _ = turboimg.png.decode_image(raw[..size + 64], have, f, h.w, h.h, h.interlaced, mut out[..])
+    }
+    room.wide = move raw
+    room.bytes = move scratch
     if !whole && care.strict { fail Fault { msg: "vipspng: libpng read error" } }
     (move out, !whole)
 }
 
-pub fn png_pixels(d: [u8], h: Head, care: Care) -> Img needs { std.tasks.Tasks } fails { Fault } {
+pub fn png_pixels(d: [u8], h: Head, care: Care, mut room: Room) -> Img needs { std.tasks.Tasks } fails { Fault } {
     let e = png_extras(d)
     let stored: u64 = match d[25] { 2 => 3, 4 => 2, 6 => 4, _ => 1 }
-    let (raw, cut) = png_samples(d, h, e.first, stored, care)?
+    let (raw, cut) = png_samples(d, h, e.first, stored, care, mut room)?
     let im = png_shaped(move raw, e, stored, d[25] == 3, h)
     im.cut_short = cut
     im

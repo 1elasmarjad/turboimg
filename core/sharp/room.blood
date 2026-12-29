@@ -5,8 +5,10 @@
 namespace turboimg.sharp
 
 pub struct Room {
-    /// Pixels at four bytes each: as decoded, and on their way to the encoder.
-    pub picture: Vec<u8>,
+    /// The picture as decoded, and how many bytes there are behind it: it is as long as the last picture was.
+    picture: Vec<u8>,
+    behind: u64,
+    /// Pixels on their way into or out of a codec.
     pub wide: Vec<u8>,
     /// The JPEG decoder's notes.
     pub notes: Vec<u32>,
@@ -17,12 +19,12 @@ pub struct Room {
     pub bytes: Vec<u8>,
 }
 
-pub fn Room.new() -> Room { Room { picture: [], wide: [], notes: [], store: [], tokens: [], bits: [], bytes: [] } }
+pub fn Room.new() -> Room { Room { picture: [], behind: 0, wide: [], notes: [], store: [], tokens: [], bits: [], bytes: [] } }
 
 /// Bytes each buffer takes up. All but pixels are made for the worst case, and a photograph never touches some
 /// nine tenths of them, which costs address space but no memory. They count for a quarter.
 priv fn Room.sizes(r: Room) -> [u64; 7] {
-    [r.picture.len(), r.wide.len(), r.notes.len(), r.store.len(), r.tokens.len(), r.bits.len() * 2, r.bytes.len() / 4]
+    [r.behind, r.wide.len(), r.notes.len(), r.store.len(), r.tokens.len(), r.bits.len() * 2, r.bytes.len() / 4]
 }
 
 pub fn Room.size(r: Room) -> u64 {
@@ -39,7 +41,10 @@ pub fn Room.trim(mut r: Room, most: u64) -> u64 {
         let at: u64 = 0
         for i in 1..big.len() { if big[i] > big[at] { at = i } }
         match at {
-            0 => { r.picture = [] },
+            0 => {
+                r.picture = []
+                r.behind = 0
+            },
             1 => { r.wide = [] },
             2 => { r.notes = [] },
             3 => { r.store = [] },
@@ -49,6 +54,21 @@ pub fn Room.trim(mut r: Room, most: u64) -> u64 {
         }
     }
     r.size()
+}
+
+/// A buffer of just `n` bytes for a picture. Hand it back with `back` once the picture is no longer needed.
+pub fn Room.lend(mut r: Room, n: u64) -> Vec<u8> {
+    if r.behind < n || r.picture.len() == 0 { return Vec.filled(n, 0) }
+    let v = std.mem.replace(mut r.picture, [])
+    if v.len() > n { v.truncate(n) } else { v.resize_u8(n, 0) }
+    v
+}
+
+pub fn Room.back(mut r: Room, move v: Vec<u8>) {
+    // A shorter one than was there may still be the same one.
+    if r.picture.len() > 0 && v.len() < r.behind { return }
+    r.behind = std.num.max(r.behind, v.len())
+    r.picture = move v
 }
 
 /// Make `v` at least `n` long. Whatever it held may be lost.

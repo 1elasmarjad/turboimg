@@ -202,6 +202,6 @@ pub fn save_jpeg(move im: Img, o: Opts, keep: Keep, mut room: Room) -> Vec<u8> n
     }
     let ready = if im.loose > 0 { move im } else { for_jpeg(move im) }
     let done = write_jpeg(ready, how, keep, mut room)?
-    if ready.b.len() > room.picture.len() { room.picture = move ready.b }
+    room.back(move ready.b)
     done
 }

@@ -273,20 +273,16 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Job 
     let was = j.im.fmt
     j.premultiplied = (late || j.im.has_alpha()) && (resizing || soft != 0.0 || kernel.is_some() || sharp != 0.0)
     if j.premultiplied && !late { j.im = if j.im.is8() { premultiply_bytes(move j.im) } else { cast(premultiply(move j.im), was) } }
-    if resizing && j.im.loose > 0 {
-        match shrink_loose(j.im, hs, vs, Kernel.parse(o.text("kernel", "lanczos3"))) {
-            .Some(small) => {
-                room.picture = std.mem.replace(mut j.im.b, [])
-                j.im = move small
-                resizing = false
-            },
-            .None => {},
-        }
-    }
-    if resizing { j.im = tight(move j.im, mut room) }
     if resizing {
-        j.im = resize(move j.im, 1.0 / hs, 1.0 / vs, Kernel.parse(o.text("kernel", "lanczos3")))?
-        if kept { j.gain.im = resize(move j.gain.im, 1.0 / hs, 1.0 / vs, Kernel.parse(o.text("kernel", "lanczos3")))? }
+        let how = Kernel.parse(o.text("kernel", "lanczos3"))
+        match shrink_only(j.im, hs, vs, how) {
+            .Some(small) => {
+                room.back(std.mem.replace(mut j.im.b, []))
+                j.im = move small
+            },
+            .None => { j.im = resize(tight(move j.im, mut room), 1.0 / hs, 1.0 / vs, how)? },
+        }
+        if kept { j.gain.im = resize(move j.gain.im, 1.0 / hs, 1.0 / vs, how)? }
     }
     if turn_by != 0 {
         if turn_by != 180 { one_page(pages, "Rotate")? }
