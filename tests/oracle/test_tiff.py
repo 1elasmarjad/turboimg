@@ -124,6 +124,24 @@ def test_damaged_jpeg_strips(mode):
             assert outcome(OI, hurt, 0) == outcome(RI, hurt, 0), (spot - at, value)
 
 
+@pytest.mark.filterwarnings("ignore")
+@pytest.mark.parametrize("kind", [1, 3, 4, 6])
+def test_jpeg_subsampling_tag(kind):
+    """A readable tag must say what the JPEG inside says. Any other tag counts as missing."""
+    b = io.BytesIO()
+    RI.open(os.path.join(IMAGES, "hopper.ppm")).convert("YCbCr").save(b, "TIFF", compression="jpeg", tiffinfo={530: (1, 1)})
+    data = bytearray(b.getvalue())
+    at = data.find(struct.pack("<HHI", 530, 3, 2))
+    assert at > 0
+    for count in (0, 1, 2, 3):
+        for h in (0, 1, 2, 3, 4, 66):
+            for v in (0, 1, 2, 4):
+                value = struct.pack("<HH", h, v) if kind in (3, 4) else bytes([h, v, 0, 0])
+                struct.pack_into("<HHI4s", data, at, 530, kind, count, value)
+                hurt = bytes(data)
+                assert outcome(OI, hurt, 0) == outcome(RI, hurt, 0), (count, h, v)
+
+
 TAGS = {
     292: 5, 266: 2, 270: "hello", 305: "odd", 33432: "c", 37000: 7, 65000: "abcd", 65001: (1, 2, 3), 65002: 1.7, 65003: b"xyz",
     65004: (1.5, 2.5), 65005: -1.3, 65006: 0.1,

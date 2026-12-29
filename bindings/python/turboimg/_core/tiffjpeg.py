@@ -147,7 +147,9 @@ def decode_jpeg(codec, d, planes, ops):
             source, stride = _narrow(chunk, d.cw, tall), d.cw * 3
         check(lib.ti_unpack(ops[plane], source.ptr, stride * h, stride, to, (h - 1) * line + w * px, line, w, h, 0))
 
-    if ycc:
+    if ycc and d.says_subsampling:
+        first[0] = d.subsampling
+    elif ycc:
         for at, n in zip(d.offsets, d.counts):  # libtiff takes the sampling from the first strip there is
             if n and at + n <= len(view):
                 seen = frame(whole_file(tables, bytes(view[at:at + n])))
