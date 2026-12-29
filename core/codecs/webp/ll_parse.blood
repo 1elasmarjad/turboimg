@@ -1,0 +1,256 @@
+/// Choosing between literals, cache entries and copies by what each will cost.
+///
+/// A band's parse is a list of steps: 0 for a literal, 1 for a cache entry, else a copy.
+namespace turboimg.webp
+
+/// Prices in 1/64 bit. `words` follows the layout of histograms; `length` has a price for every length.
+pub struct LlPrices {
+    words: Vec<u32>
+    length: Vec<u32>
+    /// Words in the green part.
+    room: u64
+}
+
+/// What symbols cost if they turn up as often as in `h`. Symbols not seen yet get a price as well. Where a
+/// colour channel has a single value it is free, until a second one makes every pixel pay a bit; `strict` puts
+/// that on the bill.
+@overflow(wrap)
+pub fn ll_prices(h: [u32], room: u64, strict: bool) -> LlPrices {
+    let words: Vec<u32> = ll_words(h.len())
+    for part in 0..5u64 {
+        let from = if part == 0 { 0 } else { room + (part - 1) * 256 }
+        let to = if part == 0 { room } else if part == 4 { h.len() } else { from + 256 }
+        let sum: u64 = 0
+        let used: u64 = 0
+        for k in from..to {
+            sum += h[k].to_u64()
+            if h[k] != 0 { used += 1 }
+        }
+        let top = ll_log2(sum)
+        let new = if strict && used == 1 && part > 0 && part < 4 { std.num.max(std.num.min(sum.to_f32(), 500.0), 16.0) } else { std.num.min(top + 2.0, 16.0) }
+        for k in from..to {
+            // A lone symbol is free.
+            let bits = if h[k] == 0 { new } else if used == 1 { 0.0 } else { top - ll_log2(h[k].to_u64()) }
+            words[k] = (std.num.max(bits, if used == 1 && h[k] != 0 { 0.0 } else { 1.0 }) * 64.0 + 0.5).to_u32()
+        }
+    }
+    let length: Vec<u32> = ll_words(LL_LONGEST + 1)
+    for l in 1..LL_LONGEST + 1 {
+        let (s, extra) = ll_prefix(l)
+        length[l] = words[LL_LENGTHS + s] + extra.to_u32() * 64
+    }
+    LlPrices { words: move words, length: move length, room }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn LlPrices.literal(p: LlPrices, v: u32) -> u32 {
+    p.words[(v >> 8 & 255).to_u64()] + p.words[p.room + (v >> 16 & 255).to_u64()] + p.words[p.room + 256 + (v & 255).to_u64()] + p.words[p.room + 512 + (v >> 24).to_u64()]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn LlPrices.far(p: LlPrices, near: [u8; 128], dist: u64, w: u64) -> u32 {
+    let (s, extra) = ll_prefix(ll_plane(near, dist, w))
+    p.words[p.room + 768 + s] + extra.to_u32() * 64
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn ll_slot(v: u32, bits: u64) -> u64 { (v.wrapping_mul(0x1e35_a7bd) >> (32 - bits.to_u32())).to_u64() }
+
+/// Whether each pixel is in a cache of `1 << bits` colours when its turn comes. The cache takes in every
+/// pixel, so this doesn't depend on the parse.
+@overflow(wrap)
+pub fn ll_hits(px: [u32], b: LlBands, bits: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let size = 1u64 << bits
+    let out = std.Vec.zeroed_u8(b.n)
+    // A band doesn't know what the ones before it left in the cache: 2 marks what it can't tell.
+    std.tasks.par_for_chunks_mut(mut out[..], b.size) { i, mut hit =>
+        let cache = [0u32; 1024]
+        let known = [0u8; 1024]
+        for k in 0..hit.len() {
+            let v = px[i * b.size + k]
+            let s = ll_slot(v, bits) & 1023
+            hit[k] = if known[s] == 0 { 2 } else if cache[s] == v { 1 } else { 0 }
+            known[s] = 1
+            cache[s] = v
+        }
+    }
+    let cache = [0u32; 1024]
+    for i in 0..b.count() {
+        let from = i * b.size
+        let to = std.num.min(from + b.size, b.n)
+        let known = [0u8; 1024]
+        let left = size
+        let k = from
+        while k < to && left > 0 {
+            if out[k] == 2 {
+                let s = ll_slot(px[k], bits) & 1023
+                out[k] = if cache[s] == px[k] { 1 } else { 0 }
+                known[s] = 1
+                left -= 1
+            }
+            k += 1
+        }
+        // What the band leaves behind, found from its end.
+        let need: u64 = 0
+        for s in 0..size { need += known[s].to_u64() }
+        k = to
+        while k > from && need > 0 {
+            k -= 1
+            let s = ll_slot(px[k], bits) & 1023
+            if known[s] != 0 {
+                known[s] = 0
+                cache[s] = px[k]
+                need -= 1
+            }
+        }
+    }
+    out
+}
+
+/// A quick parse to learn prices from: the longest copy at each pixel, unless the next has a better one.
+/// With `runs`, only copies from the left or from straight above count, which leaves more to the cache.
+@overflow(wrap)
+pub fn ll_greedy(px: [u32], found: [u32], b: LlBands, runs: bool) -> Vec<Vec<u32>> needs { std.tasks.Tasks } {
+    let ids = ll_ids(b.count())
+    std.tasks.par_map_dynamic(ids, 1, { i =>
+        let from = i * b.size
+        let to = std.num.min(from + b.size, b.n)
+        let steps: Vec<u32> = Vec.with_capacity(std.num.max((to - from) / 4, 16))
+        let p = from
+        while p < to {
+            let m = if runs { ll_run_at(px, p, b.w, to) } else { ll_better(found, p) }
+            let len = (m >> 20).to_u64()
+            if len < (if runs { 4 } else { 3 }) || (!runs && p + 1 < to && (ll_better(found, p + 1) >> 20).to_u64() > len + 1) {
+                steps.push(0)
+                p += 1
+            } else {
+                steps.push(m)
+                p += len
+            }
+        }
+        steps
+    })
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ll_run_at(px: [u32], p: u64, w: u64, to: u64) -> u32 {
+    let most = std.num.min(to - p, LL_LONGEST)
+    let v = px[p]
+    let left = if p > 0 && px[p - 1] == v { ll_same(px, p - 1, p, most) } else { 0 }
+    let above = if p >= w && px[p - w] == v { ll_same(px, p - w, p, most) } else { 0 }
+    (if left >= above { (left << 20) | 1 } else { (above << 20) | w }).to_u32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ll_better(found: [u32], p: u64) -> u32 {
+    let a = found[p * 2]
+    let c = found[p * 2 + 1]
+    if (c >> 20) > (a >> 20) + 2 { c } else { a }
+}
+
+pub fn ll_ids(n: u64) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { v.push(i) }
+    v
+}
+
+/// The cheapest parse at these prices, band by band.
+pub fn ll_cheapest(px: [u32], found: [u32], hits: [u8], bits: u64, p: LlPrices, near: [u8; 128], b: LlBands) -> Vec<Vec<u32>> needs { std.tasks.Tasks } {
+    let ids = ll_ids(b.count())
+    std.tasks.par_map_dynamic(ids, 1, { i =>
+        let steps: Vec<u32> = Vec.with_capacity(b.size / 4 + 16)
+        let from = i * b.size
+        let end = std.num.min(from + b.size, b.n)
+        while from < end {
+            let to = std.num.min(from + LL_REACH, end)
+            ll_cheapest_run(px, found, hits, bits, p, near, b.w, from, to, mut steps)
+            from = to
+        }
+        steps
+    })
+}
+
+/// Pixels priced in one go: few enough for sums of 1/64 bits to fit 32 bits, and for the cache.
+priv const LL_REACH: u64 = 1 << 16
+
+@inline(always)
+@overflow(wrap)
+priv fn ll_offer(mut cost: [u32], mut how: [u32], to: u64, price: u32, step: u32) {
+    if price < cost[to] {
+        cost[to] = price
+        how[to] = step
+    }
+}
+
+@overflow(wrap)
+priv fn ll_cheapest_run(px: [u32], found: [u32], hits: [u8], bits: u64, p: LlPrices, near: [u8; 128], w: u64, from: u64, to: u64, mut steps: Vec<u32>) {
+    let n = to - from
+    let costs: Vec<u32> = Vec.filled(n + 1, std.u32.MAX)
+    let hows: Vec<u32> = ll_words(n + 1)
+    let cost = costs.view_of_mut()
+    let how = hows.view_of_mut()
+    cost[0] = 0
+    let last = [0u32; 2]
+    let price = [0u32; 2]
+    for k in 0..n {
+        let c = cost[k]
+        let v = px[from + k]
+        let lit = p.literal(v)
+        let step: u32 = 0
+        if hits.len() != 0 && hits[from + k] != 0 {
+            let e = p.words[LL_GREEN + ll_slot(v, bits)]
+            if e < lit {
+                lit = e
+                step = 1
+            }
+        }
+        ll_offer(mut cost, mut how, k + 1, c + lit, step)
+        for j in 0..2u64 {
+            let m = found[(from + k) * 2 + j]
+            if m == 0 { continue }
+            let d = m & LL_DIST_MASK
+            if last[j] != d {
+                last[j] = d
+                price[j] = p.far(near, d.to_u64(), w)
+            }
+            let base = c + price[j]
+            let len = std.num.min((m >> 20).to_u64(), n - k)
+            // Part of a copy that got here already: all its ends have been offered, but for one past the longest.
+            if how[k] & LL_DIST_MASK == d && how[k] >> 20 != 0 {
+                if len == LL_LONGEST { ll_offer(mut cost, mut how, k + len, base + p.length[len], m) }
+                continue
+            }
+            let l: u64 = 1
+            while l <= len && l <= 8 {
+                ll_offer(mut cost, mut how, k + l, base + p.length[l & 4095], ((l << 20) | d.to_u64()).to_u32())
+                l += 1
+            }
+            // Beyond that, only the longest length each symbol can say.
+            l = 12
+            let half: u64 = 4
+            while l < len {
+                ll_offer(mut cost, mut how, k + l, base + p.length[l & 4095], ((l << 20) | d.to_u64()).to_u32())
+                l += half
+                if l.popcount() == 1 { half = l / 2 }
+            }
+            if len > 8 { ll_offer(mut cost, mut how, k + len, base + p.length[len & 4095], ((len << 20) | d.to_u64()).to_u32()) }
+        }
+    }
+    let back: Vec<u32> = Vec.with_capacity(n / 4 + 16)
+    let k = n
+    while k > 0 {
+        let s = how[k]
+        back.push(s)
+        k -= if s >> 20 == 0 { 1 } else { (s >> 20).to_u64() }
+    }
+    let j = back.len()
+    while j > 0 {
+        j -= 1
+        steps.push(back[j])
+    }
+}

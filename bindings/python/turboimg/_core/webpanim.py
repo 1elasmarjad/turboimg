@@ -4,6 +4,8 @@ compare file sizes, so they can differ from libwebp's where our sizes do."""
 from __future__ import annotations
 
 import math
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from ctypes import c_uint64
 from operator import index
 from struct import pack
@@ -21,6 +23,9 @@ _NEVER = 2**31 - 1
 _NO_DELTA = 1 << 32
 _MAX_DURATION = 1 << 24
 _CACHED = 30
+# Pictures up to this many pixels leave cores idle, so several are coded at a time. None of them can be too
+# big for the format, which has to be known at once.
+_SMALL, _AT_ONCE = 1 << 20, 6
 _FEW_COLORS, _MANY_COLORS = 31, 194
 _BLANK_LOSSLESS = [(b"VP8L", bytes.fromhex("2f00000010888808"))]
 _BLANK_LOSSY = [
@@ -65,6 +70,7 @@ class WebPAnimEncoder:
         self._seen = 0
         self._rect = (0, 0, 0, 0)
         self._last_how = None
+        self._pool, self._busy = None, deque()
 
     @staticmethod
     def _key_range(kmin: int, kmax: int, never: bool) -> tuple[int, int]:
@@ -224,12 +230,8 @@ class WebPAnimEncoder:
                 tries.append((True, cleared, other))
             elif other[pick][2] * other[pick][3] < rects[pick][2] * rects[pick][3]:
                 tries = [(True, cleared, other)]
-        best = None
         ways = [c for clear, base, two in tries for c in self._candidates(clear, base, now, two, how, key)]
-        for _, clear, frame in sorted(ways, key=lambda c: c[0]):
-            if best is None or frame.size < best[1].size:
-                best = clear, frame
-        clear, frame = best
+        _, clear, frame = ways[0] if len(ways) == 1 else min(ways, key=lambda c: (c[2].size, c[0]))
         if not key:
             self._clear_before(clear)
         self._rect = frame.x, frame.y, frame.width, frame.height
@@ -251,8 +253,20 @@ class WebPAnimEncoder:
             blend = check(lib.ti_webp_cut(
                 None if key else base.ptr, 0 if key else self._bytes, now.ptr, self._bytes, *self._size, *rect,
                 0 if ll else _slack(how[1]), cut.unread(), w * h * 4)) == 2
-            chunks = encode(cut.ptr, w, h, 1, (int(ll), *how[1:]), 0 if blend and not ll else 60)
+            chunks = self._encode(cut, w, h, (int(ll), *how[1:]), 0 if blend and not ll else 60)
             yield (0 if ll else 2) + clear, clear, Frame(x, y, w, h, chunks, blend)
+
+    def _encode(self, cut: Buffer, w: int, h: int, how: tuple, smooth: int):
+        """The chunks for `cut`, or a promise of them."""
+        if w * h > _SMALL:
+            return encode(cut.ptr, w, h, 1, how, smooth)
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(_AT_ONCE)
+        elif len(self._busy) >= 2 * _AT_ONCE:
+            self._busy.popleft().result()
+        job = self._pool.submit(lambda: encode(cut.ptr, w, h, 1, how, smooth))
+        self._busy.append(job)
+        return job
 
     def _clear_before(self, clear: bool) -> None:
         """How the frame before this one leaves the canvas."""

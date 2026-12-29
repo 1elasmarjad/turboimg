@@ -1,0 +1,111 @@
+/// WebP's lossless format: undoing the transforms that look at one pixel at a time, a row at once, and
+/// writing finished rows.
+namespace turboimg.webp
+
+/// A signed multiplier, scaled so that the high half of a product with `x << 8` is `m * x >> 5`.
+@inline(always)
+@overflow(wrap)
+priv fn vp8l_factor(v: u32) -> i16 { ((v << 24).to_i32() >> 21).to_i16() }
+
+/// Undoes the colour transform in a run of pixels that share multipliers.
+@inline(always)
+@overflow(wrap)
+priv fn vp8l_uncross(mut px: [u32], tile: u32) {
+    let g2r = vp8l_factor(tile)
+    let g2b = vp8l_factor(tile >> 8)
+    let r2b = vp8l_factor(tile >> 16)
+    let first = std.simd.i16x16.from_array([g2b, g2r, g2b, g2r, g2b, g2r, g2b, g2r, g2b, g2r, g2b, g2r, g2b, g2r, g2b, g2r])
+    let second = std.simd.i16x16.from_array([0i16, r2b, 0i16, r2b, 0i16, r2b, 0i16, r2b, 0i16, r2b, 0i16, r2b, 0i16, r2b, 0i16, r2b])
+    // Bytes are B, G, R, A. `greens` puts G in the high half of both 16-bit lanes.
+    let greens = std.simd.u8x32.from_array([255u8, 1, 255, 1, 255, 5, 255, 5, 255, 9, 255, 9, 255, 13, 255, 13, 255, 1, 255, 1, 255, 5, 255, 5, 255, 9, 255, 9, 255, 13, 255, 13])
+    let downs = std.simd.u8x32.from_array([2u8, 255, 255, 255, 6, 255, 255, 255, 10, 255, 255, 255, 14, 255, 255, 255, 2, 255, 255, 255, 6, 255, 255, 255, 10, 255, 255, 255, 14, 255, 255, 255])
+    let low = std.simd.u8x32.from_array([255u8, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0])
+    let k: u64 = 0
+    let n = px.len()
+    while k < n {
+        let tail = [0u32; 8]
+        let whole = k + 8 <= n
+        if !whole { for j in 0..n - k { tail[j] = px[k + j] } }
+        let v = wl_from_px(if whole { std.simd.u32x8.load_slice(px, k) } else { std.simd.u32x8.load_slice(tail, 0) })
+        let d = v.wrapping_add(wl_bytes(wl_mulhi(wl_words(v.swizzle(greens)), first)) & low)
+        let blue = wl_bytes(wl_mulhi(wl_words(d) << 8i16, second))
+        let out = wl_to_px(d.wrapping_add(blue.swizzle(downs)))
+        if whole { std.simd.u32x8.store_slice(out, mut px, k) } else {
+            std.simd.u32x8.store_slice(out, mut tail, 0)
+            for j in 0..n - k { px[k + j] = tail[j] }
+        }
+        k += 8
+    }
+}
+
+/// Undoes a transform that looks at one pixel at a time, in row `y`.
+@overflow(wrap)
+pub fn vp8l_undo_row(t: Vp8lTransform, y: u64, mut px: [u32]) {
+    if t.kind == VP8L_GREEN {
+        let spread = std.simd.u8x32.from_array([1u8, 255, 1, 255, 5, 255, 5, 255, 9, 255, 9, 255, 13, 255, 13, 255, 1, 255, 1, 255, 5, 255, 5, 255, 9, 255, 9, 255, 13, 255, 13, 255])
+        let k: u64 = 0
+        while k + 8 <= px.len() {
+            let v = wl_from_px(std.simd.u32x8.load_slice(px, k))
+            std.simd.u32x8.store_slice(wl_to_px(v.wrapping_add(v.swizzle(spread))), mut px, k)
+            k += 8
+        }
+        while k < px.len() {
+            let g = (px[k] >> 8) & 255
+            px[k] = vp8l_add(px[k], (g << 16) | g)
+            k += 1
+        }
+    } else if t.kind == VP8L_CROSS {
+        let line = (y >> t.bits) * vp8l_tiles(t.width, t.bits)
+        let x: u64 = 0
+        while x < px.len() {
+            let end = std.num.min(x + (1u64 << t.bits), px.len())
+            vp8l_uncross(mut px[x..end], t.data[line + (x >> t.bits)])
+            x = end
+        }
+    } else {
+        for i in 0..px.len() { px[i] = t.data[((px[i] >> 8) & 255).to_u64()] }
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn vp8l_unpack_row(t: Vp8lTransform, src: [u32], mut dst: [u32]) {
+    let per = 1u64 << t.bits
+    let map: [u32] = t.data
+    let x: u64 = 0
+    let i: u64 = 0
+    while x < dst.len() {
+        let from = ((src[i] >> 8) & 255).to_u64() * per
+        let n = std.num.min(per, dst.len() - x)
+        for k in 0..n { dst[x + k] = map[from + k] }
+        x += per
+        i += 1
+    }
+}
+
+/// `B, G, R, A` words to `R, G, B, A` bytes, or to `R, G, B, 255`.
+@inline
+@overflow(wrap)
+pub fn vp8l_emit(px: [u32], mut dst: [u8], opaque: bool) {
+    let order = std.simd.u8x32.from_array([2u8, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15])
+    let solid = wl_from_px(std.simd.u32x8.splat(if opaque { 0xff00_0000 } else { 0 }))
+    let k: u64 = 0
+    while k + 8 <= px.len() && k * 4 + 32 <= dst.len() {
+        std.simd.u8x32.store(wl_from_px(std.simd.u32x8.load_slice(px, k)).swizzle(order) | solid, mut dst, k * 4)
+        k += 8
+    }
+    while k < px.len() {
+        let v = px[k]
+        dst[k * 4] = (v >> 16).to_u8()
+        dst[k * 4 + 1] = (v >> 8).to_u8()
+        dst[k * 4 + 2] = v.to_u8()
+        dst[k * 4 + 3] = if opaque { 255 } else { (v >> 24).to_u8() }
+        k += 1
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn vp8l_emit_green(px: [u32], mut dst: [u8]) {
+    for k in 0..std.num.min(px.len(), dst.len()) { dst[k] = (px[k] >> 8).to_u8() }
+}

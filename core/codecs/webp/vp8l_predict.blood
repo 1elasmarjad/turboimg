@@ -27,7 +27,7 @@ priv fn vp8l_add8(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> { wl_to_px(w
 /// `sum(|l - c|) - sum(|t - c|) <= 0` picks the top pixel, else the left one.
 @inline(always)
 @overflow(wrap)
-priv fn vp8l_select(l: u32, t: u32, c: u32) -> u32 {
+pub fn vp8l_select(l: u32, t: u32, c: u32) -> u32 {
     let d: i32 = 0
     for k in 0..4u32 {
         let s = k * 8
@@ -138,22 +138,24 @@ priv fn vp8l_predict_run(mode: u32, mut px: [u32], at: u64, n: u64, w: u64) {
     }
 }
 
-/// Undoes prediction over a whole image. `modes` holds one pixel per tile, its green the predictor.
+/// Undoes prediction in pixels `lo..hi` of row `y`, which starts at `row` in `px`, right after the one above.
+/// `modes` holds one pixel per tile, its green the predictor.
 @overflow(wrap)
-pub fn vp8l_unpredict(mut px: [u32], w: u64, h: u64, modes: [u32], bits: u64) {
-    px[0] = vp8l_add(px[0], VP8L_BLACK)
-    for x in 1..w { px[x] = vp8l_add(px[x], px[x - 1]) }
+pub fn vp8l_unpredict(mut px: [u32], row: u64, w: u64, y: u64, lo: u64, hi: u64, modes: [u32], bits: u64) {
+    let x = lo
+    if x == 0 {
+        px[row] = vp8l_add(px[row], if y == 0 { VP8L_BLACK } else { px[row - w] })
+        x = 1
+    }
+    if y == 0 {
+        for k in row + x..row + hi { px[k] = vp8l_add(px[k], px[k - 1]) }
+        return
+    }
     let tile = 1u64 << bits
-    let across = (w + tile - 1) >> bits
-    for y in 1..h {
-        let row = y * w
-        px[row] = vp8l_add(px[row], px[row - w])
-        let line = (y >> bits) * across
-        let x: u64 = 1
-        while x < w {
-            let end = std.num.min(((x >> bits) + 1) << bits, w)
-            vp8l_predict_run((modes[line + (x >> bits)] >> 8) & 15, mut px, row + x, end - x, w)
-            x = end
-        }
+    let line = (y >> bits) * ((w + tile - 1) >> bits)
+    while x < hi {
+        let end = std.num.min(((x >> bits) + 1) << bits, hi)
+        vp8l_predict_run((modes[line + (x >> bits)] >> 8) & 15, mut px, row + x, end - x, w)
+        x = end
     }
 }

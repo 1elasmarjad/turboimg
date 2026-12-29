@@ -185,6 +185,29 @@ def test_damaged_containers():
     assert 300 < refused < 1400
 
 
+def test_alpha_that_runs_out():
+    """A two-level alpha plane with bits missing at its end, where libwebp reads a little on."""
+    a = picture((90, 70), "RGBA")
+    a[..., 3] = np.where(np.add.outer(np.arange(70) // 9, np.arange(90) // 7) % 3 == 0, 0, 255)
+    data = save(RI, [a])
+    at = data.index(b"ALPH")
+    n, = struct.unpack_from("<I", data, at + 4)
+    rng, seen = random.Random(8), set()
+    for i in range(3000):
+        body = bytearray(data[at + 8:at + 8 + n])
+        cut = rng.randrange(max(1, n - 12), n + 1)
+        for _ in range(rng.randrange(3)):
+            body[rng.randrange(1, cut)] ^= 1 << rng.randrange(8)
+        body = bytes(body[:cut])
+        tail = data[at + 8 + n + (n & 1):]
+        whole = data[12:at] + b"ALPH" + struct.pack("<I", cut) + body + b"\0" * (cut & 1) + tail
+        hurt = b"RIFF" + struct.pack("<I", len(whole) + 4) + b"WEBP" + whole
+        want = read(real, hurt)
+        seen.add(isinstance(want[-1], str))
+        assert read(ours, hurt) == want, i
+    assert len(seen) == 2
+
+
 # -- writing -----------------------------------------------------------------------------------------
 
 
@@ -200,6 +223,15 @@ def test_lossless(size, mode):
             seen = a[..., 3] > 0 if mode == "RGBA" else np.ones(a.shape[:2], bool)
             assert (out[seen] == a[seen]).all()
             assert mode == "RGB" or (out[..., 3] == a[..., 3]).all()
+
+
+@pytest.mark.parametrize("name", PHOTOS)
+@pytest.mark.parametrize("method", [4, 6])
+def test_lossless_is_as_small_as_libwebp(name, method):
+    with RI.open(os.path.join(IMAGES, name)) as im:
+        for im in (im.convert("RGB"), im.convert("RGB").quantize(24).convert("RGB")):
+            want, got = (save(m, [np.asarray(im)], lossless=True, method=method) for m in (RI, OI))
+            assert len(got) < len(want) * 1.05
 
 
 @pytest.mark.parametrize("size", SIZES, ids=str)

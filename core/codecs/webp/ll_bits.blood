@@ -1,0 +1,224 @@
+/// Writing WebP's lossless format: bits, numbers as prefix codes, and what a histogram will cost.
+///
+/// All histograms, prices and codes of an image share one layout, in one row of words: green with
+/// lengths and cache entries (`LL_GREEN` and up, padded to 8), red, blue, alpha, distances.
+namespace turboimg.webp
+
+/// Bits not yet written whole sit in `acc`.
+pub struct LlBits {
+    bytes: Vec<u8> = Vec.new()
+    acc: u64 = 0
+    n: u64 = 0
+}
+
+pub const LL_LENGTHS: u64 = 256
+/// Literal greens and lengths, before the cache entries.
+pub const LL_GREEN: u64 = 280
+pub const LL_DISTANCES: u64 = 40
+/// What follows the green part: red, blue, alpha and distances.
+pub const LL_REST: u64 = 3 * 256 + LL_DISTANCES
+
+/// Words of zeros.
+pub fn ll_words(n: u64) -> Vec<u32> { Vec.filled<u32>(n, 0u32) }
+
+/// Words in the green part when the cache has `1 << bits` entries.
+@inline
+pub fn ll_green_room(bits: u64) -> u64 { LL_GREEN + if bits == 0 { 0 } else { (std.num.max(1u64 << bits, 8)) } }
+
+@inline
+@overflow(wrap)
+pub fn ll_put(mut b: LlBits, v: u64, n: u64) {
+    b.acc |= v << b.n
+    b.n += n
+    while b.n >= 8 {
+        b.bytes.push((b.acc & 255).to_u8())
+        b.acc >>= 8
+        b.n -= 8
+    }
+}
+
+/// Appends `n` bits that start on a byte.
+@overflow(wrap)
+pub fn ll_join(mut b: LlBits, data: [u8], n: u64) {
+    let whole = n >> 3
+    if b.n == 0 {
+        b.bytes.push_bytes(data[0..whole])
+    } else {
+        let s = b.n
+        let room: Vec<u8> = std.Vec.zeroed_u8(whole)
+        let carry = b.acc
+        let k: u64 = 0
+        while k + 8 <= whole {
+            let v = std.bytes.load_u64_le(data, k)
+            std.bytes.store_u64_le_slice(mut room, k, (v << s) | carry)
+            carry = v >> (64 - s)
+            k += 8
+        }
+        while k < whole {
+            let v = data[k].to_u64()
+            room[k] = ((v << s) | carry).to_u8()
+            carry = ((v << s) | carry) >> 8
+            k += 1
+        }
+        b.bytes.push_bytes(room)
+        b.acc = carry
+    }
+    if n & 7 != 0 { ll_put(mut b, data[whole].to_u64() & ((1 << (n & 7)) - 1), n & 7) }
+}
+
+/// Bits written so far.
+@inline
+pub fn ll_length(b: LlBits) -> u64 { b.bytes.len() * 8 + b.n }
+
+/// Everything `more` has, after what is there.
+pub fn ll_append(mut b: LlBits, more: LlBits) {
+    ll_join(mut b, more.bytes, more.bytes.len() * 8)
+    ll_put(mut b, more.acc, more.n)
+}
+
+/// The last byte, filled up with zeros.
+pub fn ll_close(mut b: LlBits) { if b.n > 0 { ll_put(mut b, 0, 8 - b.n) } }
+
+/// The symbol for a length or distance of `v` (at least 1), and how many bits follow it.
+@inline(always)
+@overflow(wrap)
+pub fn ll_prefix(v: u64) -> (u64, u64) {
+    let d = v - 1
+    if d < 4 { return (d, 0) }
+    let top = 63 - d.leading_zeros()
+    (2 * top + ((d >> (top - 1)) & 1), top - 1)
+}
+
+/// Codes 1 to 120 are places near the pixel, by columns back (plus 8) and rows up. Built from
+/// the reader's table, so the two can't disagree.
+@overflow(wrap)
+pub fn ll_near_codes() -> [u8; 128] {
+    let t = [0u8; 128]
+    for i in 0..120u64 { t[VP8L_NEAR[i].to_u64() & 127] = i.to_u8() + 1 }
+    t
+}
+
+/// The number that stands for a distance in an image `w` wide.
+@inline(always)
+@overflow(wrap)
+pub fn ll_plane(near: [u8; 128], dist: u64, w: u64) -> u64 {
+    let up = dist / w
+    let back = dist - up * w
+    if back <= 8 && up < 8 {
+        let c = near[((up << 4) + 8 - back) & 127].to_u64()
+        if c != 0 { return c }
+    }
+    if back + 8 > w && up < 7 {
+        let c = near[(((up + 1) << 4) + 8 + (w - back)) & 127].to_u64()
+        if c != 0 { return c }
+    }
+    dist + 120
+}
+
+/// `v * log2(v)` per lane, to about 1e-5 of `v`; 0 for 0.
+@inline(always)
+@overflow(wrap)
+pub fn ll_vlogv(v: simd<i32, 8>) -> simd<f32, 8> {
+    let f = std.simd.i32x8.to_f32(v)
+    let a = std.simd.f32x8.to_array(f)
+    let whole = [0i32; 8]
+    let part = [0f32; 8]
+    for i in 0..8u64 {
+        let u = a[i].to_bits()
+        whole[i] = (u >> 23).to_i32() - 127
+        part[i] = std.f32.from_bits((u & 0x7f_ffff) | 0x3f80_0000)
+    }
+    let t = std.simd.f32x8.from_array(part) - std.simd.f32x8.splat(1.0)
+    let p = t * std.simd.f32x8.splat(-0.02547892) + std.simd.f32x8.splat(0.11961593)
+    p = p * t + std.simd.f32x8.splat(-0.27412075)
+    p = p * t + std.simd.f32x8.splat(0.45484104)
+    p = p * t + std.simd.f32x8.splat(-0.71732803)
+    p = p * t + std.simd.f32x8.splat(1.44246342)
+    f * (std.simd.i32x8.to_f32(std.simd.i32x8.from_array(whole)) + p * t)
+}
+
+@inline
+@overflow(wrap)
+pub fn ll_log2(v: u64) -> f32 { if v == 0 { 0.0 } else { v.to_f64().log2().to_f32() } }
+
+/// Bits for the symbols counted in `h[a..a + n]`, plus those in `h[b..b + n]` when `two`, together with
+/// the bits their code lengths take. `n` is a multiple of 8.
+///
+/// Prefix codes spend at least one bit on the commonest symbol and two on others, so skewed counts cost
+/// more than their entropy says.
+@inline(always)
+@overflow(wrap)
+priv fn ll_price_of(h: [u32], a: u64, b: u64, n: u64, two: bool) -> f32 {
+    let sum = std.simd.i32x8.splat(0)
+    let most = std.simd.i32x8.splat(0)
+    let used: u32 = 0
+    let edges: u32 = 0
+    let last: u32 = 0
+    let logs = std.simd.f32x8.splat(0.0)
+    let zero = std.simd.i32x8.splat(0)
+    let k: u64 = 0
+    while k < n {
+        let v = ll_load(h, a + k)
+        if two { v = v + ll_load(h, b + k) }
+        let some = (v == zero).bitmask() ^ 255
+        if some != 0 {
+            sum = sum + v
+            most = std.simd.i32x8.max(most, v)
+            logs = logs + ll_vlogv(v)
+        }
+        used += some.popcount()
+        edges += ((some ^ ((some << 1) | last)) & 255).popcount()
+        last = some >> 7
+        k += 8
+    }
+    if used == 0 { return 0.0 }
+    let total = std.simd.i32x8.reduce_add(sum).to_u32().to_u64()
+    let top = ll_most(most)
+    if used <= 2 { return (if used == 1 { 0.0 } else { total.to_f32() }) + 12.0 }
+    let bits = total.to_f32() * ll_log2(total) - std.simd.f32x8.reduce_add(logs)
+    let floor = (2 * total - top).to_f32()
+    let mix = if used == 3 { 0.95 } else if used == 4 { 0.7 } else { 0.627 }
+    let least = floor * mix + bits * (1.0 - mix)
+    (if bits < least { least } else { bits }) + 47.9 + used.to_f32() * 2.9 + edges.to_f32() * 1.4
+}
+
+@inline(always)
+priv fn ll_most(v: simd<i32, 8>) -> u64 {
+    let a = std.simd.i32x8.to_array(v)
+    let m: i32 = 0
+    for x in a { if x > m { m = x } }
+    m.to_u64()
+}
+
+@inline(always)
+priv fn ll_load(h: [u32], at: u64) -> simd<i32, 8> {
+    let b = [0u32; 8]
+    std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(h, at), mut b, 0)
+    let c = [0i32; 8]
+    for i in 0..8u64 { c[i] = b[i].to_i32() }
+    std.simd.i32x8.from_array(c)
+}
+
+@inline(never)
+pub fn ll_price(h: [u32], a: u64, n: u64) -> f32 { ll_price_of(h, a, a, n, false) }
+
+@inline(never)
+pub fn ll_price_sum(h: [u32], a: u64, b: u64, n: u64) -> f32 { ll_price_of(h, a, b, n, true) }
+
+/// Plain entropy, in bits, of the counts in `h[a..a + n]`, or of the sums with `g[b..b + n]`.
+@inline(never)
+@overflow(wrap)
+pub fn ll_entropy(h: [u32], a: u64, g: [u32], b: u64, n: u64) -> f32 {
+    let sum = std.simd.i32x8.splat(0)
+    let logs = std.simd.f32x8.splat(0.0)
+    let k: u64 = 0
+    while k < n {
+        let v = ll_load(h, a + k)
+        if g.len() != 0 { v = v + ll_load(g, b + k) }
+        sum = sum + v
+        logs = logs + ll_vlogv(v)
+        k += 8
+    }
+    let total = std.simd.i32x8.reduce_add(sum).to_u32().to_u64()
+    total.to_f32() * ll_log2(total) - std.simd.f32x8.reduce_add(logs)
+}

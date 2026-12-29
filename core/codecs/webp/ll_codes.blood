@@ -1,0 +1,315 @@
+/// Prefix codes for WebP's lossless format: choosing lengths and writing them down.
+namespace turboimg.webp
+
+/// Code lengths of at most `limit` bits for any number of symbols; 0 for unused ones.
+@overflow(wrap)
+pub fn ll_lengths(freq: [u32], limit: u64, mut lens: [u8]) {
+    let order: Vec<u64> = Vec.with_capacity(freq.len())
+    for s in 0..freq.len() {
+        lens[s] = 0
+        if freq[s] != 0 { order.push((freq[s].to_u64() << 16) | s) }
+    }
+    let used = order.len()
+    if used == 0 { return }
+    if used == 1 {
+        lens[order[0] & 0xffff] = 1
+        return
+    }
+    std.slice.sort_u64(mut order[..])
+    // Moffat and Katajainen's in-place algorithm: `w` holds weights, then parents, then depths.
+    let w: Vec<u64> = Vec.with_capacity(used)
+    for v in order { w.push(v >> 16) }
+    let leaf: u64 = 0
+    let root: u64 = 0
+    for next in 0..used - 1 {
+        let sum: u64 = 0
+        for _ in 0..2u64 {
+            if leaf >= used || (root < next && w[root] < w[leaf]) {
+                sum += w[root]
+                w[root] = next
+                root += 1
+            } else {
+                sum += w[leaf]
+                leaf += 1
+            }
+        }
+        w[next] = sum
+    }
+    let count = [0u64; 64]
+    w[used - 2] = 0
+    let open: u64 = used - 2
+    while open > 0 {
+        open -= 1
+        w[open] = w[w[open]] + 1
+    }
+    let avail: u64 = 1
+    let inner: u64 = used - 1
+    let depth: u64 = 0
+    while avail > 0 {
+        let taken: u64 = 0
+        while inner > 0 && w[inner - 1] == depth {
+            taken += 1
+            inner -= 1
+        }
+        count[std.num.min(depth, limit) & 63] += avail - taken
+        avail = taken * 2
+        depth += 1
+    }
+    // Codes cut to `limit` overfill the tree. Each round frees one slot at the bottom.
+    let room: u64 = 0
+    for d in 1..limit + 1 { room += count[d & 63] << (limit - d) }
+    while room > (1u64 << limit) {
+        let d = limit - 1
+        while count[d & 63] == 0 { d -= 1 }
+        count[d & 63] -= 1
+        count[(d + 1) & 63] += 2
+        count[limit & 63] -= 1
+        room -= 1
+    }
+    let at: u64 = 0
+    let d = limit
+    while d > 0 {
+        for _ in 0..count[d & 63] {
+            lens[order[at] & 0xffff] = d.to_u8()
+            at += 1
+        }
+        d -= 1
+    }
+}
+
+/// Evens out neighbouring counts where that lets the lengths be written as runs. This is libwebp's
+/// `OptimizeHuffmanForRle`, which follows Zopfli's.
+@overflow(wrap)
+priv fn ll_even_out(mut c: [u32]) {
+    let n = c.len()
+    while n > 0 && c[n - 1] == 0 { n -= 1 }
+    if n == 0 { return }
+    let keep: Vec<u8> = std.Vec.zeroed_u8(n + 1)
+    let symbol = c[0]
+    let run: u64 = 0
+    for i in 0..n + 1 {
+        if i == n || c[i] != symbol {
+            if (symbol == 0 && run >= 5) || (symbol != 0 && run >= 7) { for k in 0..run { keep[i - k - 1] = 1 } }
+            run = 1
+            if i != n { symbol = c[i] }
+        } else {
+            run += 1
+        }
+    }
+    let limit = c[0].to_u64()
+    let sum: u64 = 0
+    run = 0
+    for i in 0..n + 1 {
+        let far = i != n && (if c[i].to_u64() > limit { c[i].to_u64() - limit } else { limit - c[i].to_u64() }) >= 4
+        if i == n || keep[i] != 0 || (i != 0 && keep[i - 1] != 0) || far {
+            if run >= 4 || (run >= 3 && sum == 0) {
+                let v = if sum == 0 { 0u64 } else { std.num.max((sum + run / 2) / run, 1) }
+                for k in 0..run { c[i - k - 1] = v.to_u32() }
+            }
+            run = 0
+            sum = 0
+            limit = if i + 3 < n { (c[i].to_u64() + c[i + 1].to_u64() + c[i + 2].to_u64() + c[i + 3].to_u64() + 2) / 4 }
+                else if i < n { c[i].to_u64() } else { 0 }
+        }
+        run += 1
+        if i != n {
+            sum += c[i].to_u64()
+            if run >= 4 { limit = (sum + run / 2) / run }
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn ll_backwards(v: u32, n: u32) -> u32 {
+    let r: u32 = 0
+    for i in 0..n { r |= ((v >> i) & 1) << (n - 1 - i) }
+    r
+}
+
+/// Code and length of every symbol, as `code | length << 16`. A lone symbol takes no bits.
+@overflow(wrap)
+priv fn ll_assign(lens: [u8], mut out: [u32]) {
+    let count = [0u32; 16]
+    let used: u64 = 0
+    for l in lens {
+        count[(l & 15).to_u64()] += 1
+        if l != 0 { used += 1 }
+    }
+    let next = [0u32; 16]
+    let code: u32 = 0
+    count[0] = 0
+    for d in 1..16u64 {
+        code = (code + count[d - 1]) << 1
+        next[d] = code
+    }
+    for s in 0..lens.len() {
+        let l = (lens[s] & 15).to_u64()
+        out[s] = 0
+        if l != 0 && used > 1 {
+            out[s] = ll_backwards(next[l], l.to_u32()) | (l.to_u32() << 16)
+            next[l] += 1
+        }
+    }
+}
+
+priv struct LlRuns { kind: Vec<u8>, extra: Vec<u8> }
+
+@overflow(wrap)
+priv fn LlRuns.add(mut r: LlRuns, kind: u8, extra: u64) {
+    r.kind.push(kind)
+    r.extra.push(extra.to_u8())
+}
+
+/// The lengths as run-length symbols: 0 to 15 are lengths, 16 repeats the last, 17 and 18 are zeros.
+@overflow(wrap)
+priv fn ll_runs(lens: [u8]) -> LlRuns {
+    let out = LlRuns { kind: [], extra: [] }
+    let last: u8 = 8
+    let i: u64 = 0
+    while i < lens.len() {
+        let v = lens[i]
+        let end = i + 1
+        while end < lens.len() && lens[end] == v { end += 1 }
+        let n = end - i
+        i = end
+        if v == 0 {
+            while n > 0 {
+                if n < 3 {
+                    for _ in 0..n { out.add(0, 0) }
+                    n = 0
+                } else if n < 11 {
+                    out.add(17, n - 3)
+                    n = 0
+                } else {
+                    let k = std.num.min(n, 138)
+                    out.add(18, k - 11)
+                    n -= k
+                }
+            }
+        } else {
+            if v != last {
+                out.add(v, 0)
+                n -= 1
+                last = v
+            }
+            while n > 0 {
+                if n < 3 {
+                    for _ in 0..n { out.add(v, 0) }
+                    n = 0
+                } else {
+                    let k = std.num.min(n, 6)
+                    out.add(16, k - 3)
+                    n -= k
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Writes one code and fills `out` with it. `freq` is changed on the way.
+@overflow(wrap)
+pub fn ll_put_code(mut b: LlBits, mut freq: [u32], mut out: [u32]) {
+    let used: u64 = 0
+    let first: u64 = 0
+    let second: u64 = 0
+    for s in 0..freq.len() {
+        if freq[s] != 0 {
+            if used == 0 { first = s } else if used == 1 { second = s }
+            used += 1
+        }
+    }
+    let lens: Vec<u8> = std.Vec.zeroed_u8(freq.len())
+    if used == 0 {
+        ll_put(mut b, 1, 4)
+        ll_assign(lens, mut out)
+        return
+    }
+    if used <= 2 && first < 256 && second < 256 {
+        ll_put(mut b, 1 | ((used - 1) << 1), 2)
+        if first <= 1 { ll_put(mut b, first << 1, 2) } else { ll_put(mut b, 1 | (first << 1), 9) }
+        lens[first] = 1
+        if used == 2 {
+            ll_put(mut b, second, 8)
+            lens[second] = 1
+        }
+        ll_assign(lens, mut out)
+        return
+    }
+    // Evening out usually pays, but not always.
+    let runs = LlRuns { kind: [], extra: [] }
+    let table = [0u8; 19]
+    let best: u64 = std.u64.MAX
+    for smooth in 0..2u64 {
+        let c: Vec<u32> = Vec.with_capacity(freq.len())
+        for f in freq { c.push(f) }
+        if smooth == 1 { ll_even_out(mut c[..]) }
+        let l: Vec<u8> = std.Vec.zeroed_u8(freq.len())
+        ll_lengths(c, 15, mut l[..])
+        let r = ll_runs(l)
+        let (t, header) = ll_run_code(r)
+        let bits = header
+        for s in 0..freq.len() { bits += freq[s].to_u64() * l[s].to_u64() }
+        if bits < best {
+            best = bits
+            lens = move l
+            runs = move r
+            table = t
+        }
+    }
+    ll_put_runs(mut b, runs, table)
+    ll_assign(lens, mut out)
+}
+
+priv const LL_RUN_EXTRA: [u64; 3] = [2, 3, 7]
+priv const LL_RUN_ORDER: [u64; 19] = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+/// The code for the run symbols, and roughly what all of it takes to write.
+@overflow(wrap)
+priv fn ll_run_code(r: LlRuns) -> ([u8; 19], u64) {
+    let freq = [0u32; 19]
+    for k in r.kind { freq[(k % 19).to_u64()] += 1 }
+    let lens = [0u8; 19]
+    ll_lengths(freq, 7, mut lens)
+    let bits: u64 = 5
+    let last: u64 = 4
+    for i in 0..19u64 {
+        if lens[LL_RUN_ORDER[i]] != 0 { last = std.num.max(last, i + 1) }
+        bits += freq[i].to_u64() * (lens[i].to_u64() + if i >= 16 { LL_RUN_EXTRA[i - 16] } else { 0 })
+    }
+    (lens, bits + last * 3)
+}
+
+@overflow(wrap)
+priv fn ll_put_runs(mut b: LlBits, r: LlRuns, lens: [u8; 19]) {
+    ll_put(mut b, 0, 1)
+    let last: u64 = 4
+    for i in 4..19u64 { if lens[LL_RUN_ORDER[i]] != 0 { last = i + 1 } }
+    ll_put(mut b, last - 4, 4)
+    for i in 0..last { ll_put(mut b, lens[LL_RUN_ORDER[i]].to_u64(), 3) }
+    let codes = [0u32; 19]
+    ll_assign(lens, mut codes)
+    // Zeros at the end can be left off if the count is given.
+    let n = r.kind.len()
+    let spare: u64 = 0
+    while n > 0 && (r.kind[n - 1] == 0 || r.kind[n - 1] >= 17) {
+        n -= 1
+        let k = r.kind[n].to_u64()
+        spare += (codes[k] >> 16).to_u64() + if k >= 17 { LL_RUN_EXTRA[k - 16] } else { 0 }
+    }
+    if n > 1 && spare > 12 {
+        ll_put(mut b, 1, 1)
+        let top = if n == 2 { 0u64 } else { 63 - (n - 2).leading_zeros() }
+        ll_put(mut b, top / 2, 3)
+        ll_put(mut b, n - 2, (top / 2 + 1) * 2)
+    } else {
+        n = r.kind.len()
+        ll_put(mut b, 0, 1)
+    }
+    for i in 0..n {
+        let k = r.kind[i].to_u64()
+        ll_put(mut b, (codes[k] & 0xffff).to_u64(), (codes[k] >> 16).to_u64())
+        if k >= 16 { ll_put(mut b, r.extra[i].to_u64(), LL_RUN_EXTRA[k - 16]) }
+    }
+}

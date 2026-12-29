@@ -1,6 +1,8 @@
 """WebPAnimDecoder: a WebP file's frames, each as the whole canvas."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 from .buffers import Buffer, Lease, copy
 from .image import ImagingCore
 from .native import OK, check, lib
@@ -8,6 +10,10 @@ from .pointers import Pinned, raw_bytes
 from .webpfile import Broken, Demux, Frame, Short, headers
 
 _HEAD = lib.ti_webp_headroom()
+_HEAD_LOSSLESS = lib.ti_webp_lossless_headroom()
+# Whoever asks for a second frame usually wants the rest, so that many are decoded ahead. A frame bigger
+# than this keeps enough cores busy by itself.
+_AHEAD, _SMALL = 4, 1 << 20
 
 
 def decode_frame(b: bytes, base: int, f: Frame) -> Buffer | None:
@@ -17,17 +23,17 @@ def decode_frame(b: bytes, base: int, f: Frame) -> Buffer | None:
     except (Broken, Short):
         return None
     w, h, at = f.width, f.height, info.image
-    if info.lossless:
-        out = Buffer(w * h * 4)
-        ok = lib.ti_webp_lossless_decode(base + at, f.end - at, w, h, 0, out.unread(), w * h * 4)
-        return out if ok == OK else None
-    n = (h + _HEAD) * w * 4
+    head = _HEAD_LOSSLESS if info.lossless else _HEAD
+    n = (h + head) * w * 4
     room = Buffer(n)
-    a0, a1 = info.alph or (0, 0)
-    ok = lib.ti_webp_lossy_decode(base + at, f.end - at, base + a0, a1 - a0, w, h, room.unread(), n)
+    if info.lossless:
+        ok = lib.ti_webp_lossless_decode(base + at, f.end - at, w, h, 0, room.unread(), n)
+    else:
+        a0, a1 = info.alph or (0, 0)
+        ok = lib.ti_webp_lossy_decode(base + at, f.end - at, base + a0, a1 - a0, w, h, room.unread(), n)
     if ok != OK:
         return None
-    out = room.part(_HEAD * w * 4, w * h * 4)
+    out = room.part(head * w * 4, w * h * 4)
     out.shares = 1  # nobody else sees the rest of `room`, so writing in place is fine
     return out
 
@@ -43,6 +49,7 @@ class WebPAnimDecoder:
             raise OSError("could not create decoder object") from None
         self._b, self._pin = data, Pinned(data)
         self._mode = "RGBA" if info.alpha else "RGBX"
+        self._pool, self._early = None, {}
         self.reset()
 
     def get_info(self):
@@ -54,8 +61,19 @@ class WebPAnimDecoder:
 
     def reset(self) -> None:
         self._at, self._time = 0, 0
+        self._early.clear()
         self._canvas = self._last = None  # the canvas as shown, and the frame that made it
         self._was_key = False
+
+    def _decode(self, i: int) -> Buffer | None:
+        """Frame `i`, with the next few started on when this isn't the first."""
+        frames = self._file.frames
+        early, now = self._early, self._early.pop(i, None)
+        for k in range(i + 1, min(i + 1 + _AHEAD, len(frames)) if i else 0):
+            if k not in early and frames[k].width * frames[k].height <= _SMALL:
+                self._pool = self._pool or ThreadPoolExecutor(_AHEAD)
+                early[k] = self._pool.submit(decode_frame, self._b, self._pin.ptr, frames[k])
+        return now.result() if now else decode_frame(self._b, self._pin.ptr, frames[i])
 
     def advance(self) -> tuple[Buffer, int]:
         """The next canvas and the time it stops showing."""
@@ -68,7 +86,7 @@ class WebPAnimDecoder:
             last is None or (full and not (f.alpha and f.blend))
             or (last.clear and ((last.width, last.height) == (w, h) or self._was_key))
         )
-        canvas = decode_frame(self._b, self._pin.ptr, f)
+        canvas = self._decode(i)
         if canvas is None:
             raise OSError("failed to read next frame")
         if not (key and full):

@@ -49,9 +49,12 @@ pub fn vp8_split(b: Vp8Bool, prob: u64) -> u64 { (b.range * prob) >> 8 }
 
 /// Whether the next bit is 1. Callers branch on it and take the bit in each branch: the processor then
 /// guesses ahead, where picking the new range with a conditional move would have it wait.
+///
+/// A stream that starts with a byte of all ones breaks the rule that the value is within the range, and
+/// then it grows without end. libwebp looks at 32 bits of it, so we do too.
 @inline(always)
 @overflow(wrap)
-pub fn vp8_is_one(b: Vp8Bool, split: u64) -> bool { (b.value >> (b.bits.to_u64() & 63)) > split }
+pub fn vp8_is_one(b: Vp8Bool, split: u64) -> bool { (b.value >> (b.bits.to_u64() & 63)).to_u32() > split.to_u32() }
 
 @inline(always)
 @overflow(wrap)

@@ -67,3 +67,9 @@ pub layer LightTasks: std.tasks.Tasks needs { std.tasks.Tasks } {
     fn width() -> u64 { std.num.min(std.tasks.Tasks.width(), 8) }
     ..
 }
+
+/// Tasks for work so small that waking other threads costs more than it saves.
+pub layer LoneTask: std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { 1 }
+    ..
+}

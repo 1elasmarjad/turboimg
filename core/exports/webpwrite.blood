@@ -18,12 +18,13 @@ priv fn webp_input_ok(px: [u8], w: u64, h: u64) -> bool {
 /// The `VP8L` chunk for `px`, in `out`, its length in `len[0]`. `alpha` 0 ignores the fourth byte. When
 /// `out` is too small the length is still right.
 @export("ti_webp_lossless_encode")
-pub fn ti_webp_lossless_encode(px: [u8], w: u64, h: u64, alpha: i32, exact: i32, mut out: [u8], mut len: [u64]) -> i32 {
-    if !webp_input_ok(px, w, h) || len.len() < 1 { return turboimg.BAD_ARG }
+pub fn ti_webp_lossless_encode(px: [u8], w: u64, h: u64, alpha: i32, exact: i32, quality: f64, method: u32,
+    mut out: [u8], mut len: [u64]) -> i32 {
+    if !webp_input_ok(px, w, h) || len.len() < 1 || !(quality >= 0.0 && quality <= 100.0) || method > 6 { return turboimg.BAD_ARG }
     provide { std.tasks.PoolTasks } {
         let src = std.Vec.zeroed_u8(w * h * 4)
         turboimg.webp.webp_source(px, w, h, alpha != 0, exact != 0, mut src)
-        let body = turboimg.webp.webp_lossless(move src, w, h) ?? return turboimg.UNSUPPORTED
+        let body = turboimg.webp.webp_lossless(src, w, h, turboimg.webp.LlHow { method: method.to_u64(), quality: quality.to_u64(), exact: exact != 0 || alpha == 0 })
         webp_deliver(body, mut out, mut len, 0)
     }
 }
@@ -42,15 +43,19 @@ pub fn ti_webp_lossy_encode(
     provide { std.tasks.PoolTasks } {
         let src = px[0..w * h * 4]
         let clear = alpha != 0 && turboimg.webp.webp_any_clear(src)
-        let packed: Vec<u8> = Vec.new()
-        if clear { packed = turboimg.webp.webp_alpha(src, w, h, how.alpha) ?? return turboimg.UNSUPPORTED }
         // Without alpha the colours are averaged as they are, so the fourth byte has to be 255.
         let full: Vec<u8> = Vec.new()
         if !clear && turboimg.webp.webp_any_clear(src) {
             full = std.Vec.zeroed_u8(w * h * 4)
             turboimg.webp.webp_source(src, w, h, false, true, mut full)
         }
-        let body = turboimg.webp.webp_lossy(if full.len() > 0 { full.view_of() } else { src }, w, h, clear, exact != 0, how)
+        let from = if full.len() > 0 { full.view_of() } else { src }
+        let jobs = turboimg.webp.ll_ids(if clear { 2 } else { 1 })
+        let made = std.tasks.par_map_dynamic(jobs, 1, { i =>
+            if i == 0 { turboimg.webp.webp_lossy(from, w, h, clear, exact != 0, how) } else { turboimg.webp.webp_alpha(src, w, h, how.alpha, how.method) }
+        })
+        let body: [u8] = made[0]
+        let packed: [u8] = if clear { made[1] } else { [] }
         if body.len() == 0 { return turboimg.UNSUPPORTED }
         len[0] = packed.len()
         len[1] = body.len()

@@ -1,0 +1,93 @@
+/// Judging a transform on one tile of a lossless WebP image: how many bits what is left will take.
+///
+/// A tile is worth the bits its values take in a code of its own plus those they take in the code other
+/// tiles are likely to share, less a bonus for values near zero. All of it is added up pixel by pixel, in
+/// 1/1024 bit, because most tiles have fewer pixels than a histogram has rows.
+namespace turboimg.webp
+
+/// A sampled tile has at most this many pixels, plus a few that vectors write past the end.
+pub const LL_SEEN: u64 = 1024
+pub const LL_PAD: u64 = 1032
+
+/// `cost` holds alpha, red, green and blue, 256 values each. `grow[n]` is what a value saves by turning up
+/// once more after `n` times: `(n + 1) log(n + 1) - n log(n)`.
+pub struct LlJudge { cost: [i32; 1024], grow: [i32; 2048] }
+
+/// A judge who knows what other tiles left, in `prior`, unless that is empty. `one` is the bonus for zero in
+/// tenths of a bit, `next` that for its neighbours, which falls off with distance.
+@overflow(wrap)
+pub fn ll_judge(prior: [u32], one: f32, next: f32) -> LlJudge {
+    let j = LlJudge { cost: [0; 1024], grow: [0; 2048] }
+    for part in 0..prior.len() / 256 {
+        let sum: u64 = 0
+        for v in prior[part * 256..part * 256 + 256] { sum += v.to_u64() }
+        let top = (sum.to_f64() + 128.0).log2()
+        for k in 0..256u64 { j.cost[(part * 256 + k) & 1023] = ((top - (prior[part * 256 + k].to_f64() + 0.5).log2()) * 1024.0).to_i32() }
+    }
+    for part in 0..4u64 {
+        j.cost[part * 256] -= (one * 102.4).to_i32()
+        let e = next * 102.4
+        for i in 1..17u64 {
+            j.cost[part * 256 + i] -= e.to_i32()
+            j.cost[part * 256 + 256 - i] -= e.to_i32()
+            e *= 0.6
+        }
+    }
+    let last = 0.0
+    for n in 1..2049u64 {
+        let v = n.to_f64() * n.to_f64().log2()
+        j.grow[n - 1] = ((v - last) * 1024.0 + 0.5).to_i32()
+        last = v
+    }
+    j
+}
+
+/// Compares only between calls with the same `n`. Without `alpha` that channel is left out.
+@inline(always)
+@overflow(wrap)
+priv fn ll_weigh_pixels(j: LlJudge, px: [u32; 1032], n: u64, alpha: bool) -> i32 {
+    let seen = [0u16; 1024]
+    let sum: i32 = 0
+    for v in px[0..std.num.min(n, LL_SEEN)] {
+        let r = (256 + (v >> 16 & 255)).to_u64()
+        let g = (512 + (v >> 8 & 255)).to_u64()
+        let b = (768 + (v & 255)).to_u64()
+        let nr = seen[r]
+        let ng = seen[g]
+        let nb = seen[b]
+        sum += j.cost[r] + j.cost[g] + j.cost[b] - j.grow[(nr & 2047).to_u64()] - j.grow[(ng & 2047).to_u64()] - j.grow[(nb & 2047).to_u64()]
+        seen[r] = nr + 1
+        seen[g] = ng + 1
+        seen[b] = nb + 1
+        if alpha {
+            let a = (v >> 24).to_u64()
+            sum += j.cost[a] - j.grow[(seen[a] & 2047).to_u64()]
+            seen[a] += 1
+        }
+    }
+    sum
+}
+
+@inline(never)
+pub fn ll_weigh(j: LlJudge, px: [u32; 1032], n: u64, alpha: bool) -> i32 { if alpha { ll_weigh_pixels(j, px, n, true) } else { ll_weigh_pixels(j, px, n, false) } }
+
+/// Two lists of values for one channel at a time.
+@inline(never)
+@overflow(wrap)
+pub fn ll_weigh_two(j: LlJudge, channel: u64, a: [u8; 1032], b: [u8; 1032], n: u64) -> (i32, i32) {
+    let seen = [0u16; 512]
+    let x: i32 = 0
+    let y: i32 = 0
+    let base = (channel & 3) * 256
+    for k in 0..std.num.min(n, LL_SEEN) {
+        let v = a[k].to_u64()
+        let u = b[k].to_u64()
+        let nv = seen[v]
+        let nu = seen[256 + u]
+        x += j.cost[base + v] - j.grow[(nv & 2047).to_u64()]
+        y += j.cost[base + u] - j.grow[(nu & 2047).to_u64()]
+        seen[v] = nv + 1
+        seen[256 + u] = nu + 1
+    }
+    (x, y)
+}

@@ -1,0 +1,343 @@
+/// Lossless WebP, first transform: what each pixel's neighbours predict, chosen tile by tile.
+namespace turboimg.webp
+
+priv const LL_BLACK: u32 = 0xff00_0000
+pub const LL_MODES: u32 = 14
+/// Modes that together win less than one sample in this many are left out.
+priv const LL_RARE: u64 = 60
+
+@inline(always)
+@overflow(wrap)
+priv fn ll_avg8(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> { (a & b) + (((a ^ b) & std.simd.u32x8.splat(0xfefe_fefe)) >> 1u32) }
+
+/// The four bytes of each pixel, added up.
+@inline(always)
+@overflow(wrap)
+priv fn ll_bytes_sum(v: simd<u8, 32>) -> simd<u32, 8> {
+    let p = wl_to_px(v)
+    let m = std.simd.u32x8.splat(0x00ff_00ff)
+    let q = (p & m) + ((p >> 8u32) & m)
+    (q + (q >> 16u32)) & std.simd.u32x8.splat(0xffff)
+}
+
+/// Predictions for eight pixels from those left, above, above left and above right of them.
+@inline(always)
+@overflow(wrap)
+priv fn ll_guess(mode: u32, l: simd<u32, 8>, t: simd<u32, 8>, c: simd<u32, 8>, r: simd<u32, 8>) -> simd<u32, 8> {
+    match mode {
+        1 => l,
+        2 => t,
+        3 => r,
+        4 => c,
+        5 => ll_avg8(ll_avg8(l, r), t),
+        6 => ll_avg8(l, c),
+        7 => ll_avg8(l, t),
+        8 => ll_avg8(c, t),
+        9 => ll_avg8(t, r),
+        10 => ll_avg8(ll_avg8(l, c), ll_avg8(t, r)),
+        11 => {
+            let lb = wl_from_px(l)
+            let tb = wl_from_px(t)
+            let cb = wl_from_px(c)
+            let dl = std.simd.u32x8.to_array(ll_bytes_sum(lb.sat_sub(cb) | cb.sat_sub(lb)))
+            let dt = std.simd.u32x8.to_array(ll_bytes_sum(tb.sat_sub(cb) | cb.sat_sub(tb)))
+            let a = std.simd.u32x8.to_array(l)
+            let b = std.simd.u32x8.to_array(t)
+            let o = [0u32; 8]
+            for i in 0..8u64 { o[i] = if dl[i] <= dt[i] { b[i] } else { a[i] } }
+            std.simd.u32x8.from_array(o)
+        },
+        12 => {
+            let tb = wl_from_px(t)
+            let cb = wl_from_px(c)
+            wl_to_px(wl_from_px(l).sat_add(tb.sat_sub(cb)).sat_sub(cb.sat_sub(tb)))
+        },
+        13 => {
+            let a = wl_from_px(ll_avg8(l, t))
+            let cb = wl_from_px(c)
+            let low7 = std.simd.u8x32.splat(0x7f)
+            let up = (a.sat_sub(cb) >> 1u8) & low7
+            let down = (cb.sat_sub(a) >> 1u8) & low7
+            wl_to_px(a.sat_add(up).sat_sub(down))
+        },
+        _ => std.simd.u32x8.splat(LL_BLACK),
+    }
+}
+
+/// What is left of `n` pixels at `at` after prediction. Reads and writes up to 7 pixels more.
+@inline(always)
+@overflow(wrap)
+priv fn ll_left_over(mode: u32, px: [u32], at: u64, n: u64, w: u64, mut out: [u32]) {
+    let k: u64 = 0
+    while k < n {
+        let i = at + k
+        let v = std.simd.u32x8.load_slice(px, i)
+        let g = ll_guess(mode, std.simd.u32x8.load_slice(px, i - 1), std.simd.u32x8.load_slice(px, i - w),
+            std.simd.u32x8.load_slice(px, i - w - 1), std.simd.u32x8.load_slice(px, i - w + 1))
+        let d = wl_to_px(wl_from_px(v).wrapping_sub(wl_from_px(g)))
+        std.simd.u32x8.store_slice(d, mut out, k)
+        k += 8
+    }
+}
+
+@inline(never)
+priv fn ll_residual(mode: u32, px: [u32], at: u64, n: u64, w: u64, mut out: [u32]) {
+    match mode {
+        1 => ll_left_over(1, px, at, n, w, mut out),
+        2 => ll_left_over(2, px, at, n, w, mut out),
+        3 => ll_left_over(3, px, at, n, w, mut out),
+        4 => ll_left_over(4, px, at, n, w, mut out),
+        5 => ll_left_over(5, px, at, n, w, mut out),
+        6 => ll_left_over(6, px, at, n, w, mut out),
+        7 => ll_left_over(7, px, at, n, w, mut out),
+        8 => ll_left_over(8, px, at, n, w, mut out),
+        9 => ll_left_over(9, px, at, n, w, mut out),
+        10 => ll_left_over(10, px, at, n, w, mut out),
+        11 => ll_left_over(11, px, at, n, w, mut out),
+        12 => ll_left_over(12, px, at, n, w, mut out),
+        13 => ll_left_over(13, px, at, n, w, mut out),
+        _ => ll_left_over(0, px, at, n, w, mut out),
+    }
+}
+
+/// What a mode leaves of a tile with see-through pixels, which take the predicted colour and so change what
+/// comes after them. `work` holds the tile and its neighbours.
+@overflow(wrap)
+priv fn ll_try_clear(mode: u32, px: [u32], w: u64, x0: u64, x1: u64, y0: u64, y1: u64, mut work: [u32], mut out: [u32; 1032]) {
+    let wide = x1 - x0 + 2
+    for y in y0 - 1..y1 {
+        let to = (y + 1 - y0) * wide
+        for k in 0..wide { work[to + k] = px[y * w + x0 - 1 + k] }
+    }
+    let n: u64 = 0
+    for y in 1..y1 - y0 + 1 {
+        for i in y * wide + 1..y * wide + wide - 1 {
+            let g = ll_guess_one(mode, work[i - 1], work[i - wide], work[i - wide - 1], work[i - wide + 1])
+            let v = work[i]
+            if v >> 24 == 0 {
+                v = g & 0x00ff_ffff
+                work[i] = v
+            }
+            out[n & 1023] = ll_minus(v, g)
+            n += 1
+        }
+    }
+}
+
+/// Rows of a tile that get looked at: every so many that no more than `LL_SEEN` pixels do.
+@inline
+pub fn ll_row_step(t: LlTiles) -> u64 { if t.bits > 5 { 1u64 << (2 * (t.bits - 5)) } else if t.bits == 5 { 2 } else { 1 } }
+
+/// The best mode for a tile. `beside` is the mode of the tile to the left. `out` is left with what the
+/// first of `modes` leaves, and the result says how many pixels that is.
+@overflow(wrap)
+priv fn ll_mode(px: [u32], w: u64, h: u64, t: LlTiles, k: u64, clear: bool, alpha: bool, j: LlJudge, beside: u32, modes: [u32], mut out: [u32; 1032]) -> (u32, u64) {
+    let tx = k % t.across
+    let ty = k / t.across
+    let x0 = std.num.max(tx << t.bits, 1)
+    let x1 = std.num.min((tx + 1) << t.bits, w)
+    let y0 = std.num.max(ty << t.bits, 1)
+    let y1 = std.num.min((ty + 1) << t.bits, h)
+    if x0 >= x1 || y0 >= y1 { return (1, 0) }
+    let wide = x1 - x0
+    let gone: u64 = 0
+    if clear { for y in y0..y1 { for v in px[y * w + x0..y * w + x1] { if v >> 24 == 0 { gone += 1 } } } }
+    if gone == wide * (y1 - y0) { return (if beside == 0 || beside > 13 { 1 } else { beside }, 0) }
+    let work: Vec<u32> = Vec.new()
+    if gone != 0 {
+        // These need rows without gaps.
+        y1 = std.num.min(y1, y0 + LL_SEEN / wide)
+        work = ll_words((wide + 2) * (y1 - y0 + 1))
+    }
+    let step = ll_row_step(t)
+    let best = std.i32.MAX
+    let pick: u32 = 0
+    let n: u64 = 0
+    let i = modes.len()
+    while i > 0 {
+        i -= 1
+        let mode = modes[i]
+        n = 0
+        if gone != 0 {
+            ll_try_clear(mode, px, w, x0, x1, y0, y1, mut work[..], mut out)
+            n = wide * (y1 - y0)
+        } else {
+            let y = y0
+            while y < y1 && n + wide <= LL_SEEN {
+                ll_residual(mode, px, y * w + x0, wide, w, mut out[n..])
+                n += wide
+                y += step
+            }
+        }
+        let cost = ll_weigh(j, out, n, alpha) - if mode == beside { 15360 } else { 0 }
+        if cost < best {
+            best = cost
+            pick = mode
+        }
+    }
+    (pick, n)
+}
+
+/// Tiles in the first and the second sample.
+pub const LL_SAMPLES: [u64; 2] = [64, 400]
+
+/// A predictor for every tile, as pixels of the image that carries them. First a sample of tiles picks for
+/// itself; what those leave is the background a second sample chooses against, and that sample is the
+/// background of the real choice.
+@overflow(wrap)
+pub fn ll_choose_modes(px: [u32], w: u64, h: u64, t: LlTiles, clear: bool) -> Vec<u32> needs { std.tasks.Tasks } {
+    let all = t.across * t.down
+    let some: Vec<u32> = Vec.with_capacity(14)
+    for k in 0..LL_MODES { some.push(k) }
+    let alpha = false
+    for v in px[0..w * h] {
+        if v >> 24 != px[0] >> 24 {
+            alpha = true
+            break
+        }
+    }
+    let judge = ll_judge([], 1.0, 0.94)
+    for want in LL_SAMPLES {
+        let few = std.num.min(all, want)
+        let ids = ll_ids(few)
+        let samples = std.tasks.par_map_dynamic(ids, 1, { i =>
+            let k = i * all / few
+            let out = [0u32; 1032]
+            let (mode, _) = ll_mode(px, w, h, t, k, clear, alpha, judge, 99, some, mut out)
+            let one = [mode]
+            let (_, n) = ll_mode(px, w, h, t, k, clear, alpha, judge, 99, one, mut out)
+            let v: Vec<u32> = ll_words(1025)
+            for d in out[0..n] {
+                v[(d >> 24).to_u64()] += 1
+                v[256 + (d >> 16 & 255).to_u64()] += 1
+                v[512 + (d >> 8 & 255).to_u64()] += 1
+                v[768 + (d & 255).to_u64()] += 1
+            }
+            v[1024] = mode
+            v
+        })
+        let prior: Vec<u32> = ll_words(1024)
+        let wins = [0u64; 14]
+        for s in samples {
+            for k in 0..1024u64 { prior[k] += s[k] }
+            wins[s[1024].to_u64()] += 1
+        }
+        judge = ll_judge(prior, 1.0, 0.94)
+        if few < all && want != LL_SAMPLES[1] { continue }
+        // What hardly ever won isn't tried again.
+        some.clear()
+        let left = few
+        while left * LL_RARE > few || some.len() < 3 {
+            let top: u64 = 0
+            for k in 1..14u64 { if wins[k] > wins[top] { top = k } }
+            some.push(top.to_u32())
+            left -= wins[top]
+            wins[top] = 0
+            if some.len() == 14 { break }
+        }
+        break
+    }
+    let modes: Vec<u32> = ll_words(all)
+    std.tasks.par_for_chunks_mut(mut modes[..], t.across) { ty, mut line =>
+        let beside: u32 = 99
+        let out = [0u32; 1032]
+        for tx in 0..line.len() {
+            beside = ll_mode(px, w, h, t, ty * t.across + tx, clear, alpha, judge, beside, some, mut out).0
+            line[tx] = LL_BLACK | (beside << 8)
+        }
+    }
+    modes
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn ll_minus(a: u32, b: u32) -> u32 {
+    (((a | 0x00ff_00ff) - (b & 0xff00_ff00)) & 0xff00_ff00) | (((a | 0xff00_ff00) - (b & 0x00ff_00ff)) & 0x00ff_00ff)
+}
+
+/// The image with predictions taken off. It has room for eight pixels more, as `px` must have.
+@overflow(wrap)
+pub fn ll_predict(px: [u32], w: u64, h: u64, modes: [u32], t: LlTiles) -> Vec<u32> needs { std.tasks.Tasks } {
+    let out: Vec<u32> = ll_words(w * h + 8)
+    let rows = std.num.max(16384 / w, 1)
+    std.tasks.par_for_chunks_mut(mut out[0..w * h], rows * w) { i, mut band =>
+        let room = [0u32; 520]
+        for k in 0..band.len() / w {
+            let y = i * rows + k
+            let at = y * w
+            if y == 0 {
+                band[0] = ll_minus(px[0], LL_BLACK)
+                for x in 1..w { band[x] = ll_minus(px[x], px[x - 1]) }
+                continue
+            }
+            band[k * w] = ll_minus(px[at], px[at - w])
+            let x: u64 = 1
+            while x < w {
+                let end = std.num.min(((x >> t.bits) + 1) << t.bits, w)
+                let n = end - x
+                ll_residual(modes[(y >> t.bits) * t.across + (x >> t.bits)] >> 8 & 15, px, at + x, n, w, mut room)
+                for j in 0..n { band[k * w + x + j] = room[j] }
+                x = end
+            }
+        }
+    }
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ll_guess_one(mode: u32, l: u32, t: u32, c: u32, r: u32) -> u32 {
+    match mode {
+        1 => l,
+        2 => t,
+        3 => r,
+        4 => c,
+        5 => vp8l_avg(vp8l_avg(l, r), t),
+        6 => vp8l_avg(l, c),
+        7 => vp8l_avg(l, t),
+        8 => vp8l_avg(c, t),
+        9 => vp8l_avg(t, r),
+        10 => vp8l_avg(vp8l_avg(l, c), vp8l_avg(t, r)),
+        11 => vp8l_select(l, t, c),
+        12 => {
+            let a = wl_one(t)
+            let b = wl_one(c)
+            wl_first(wl_one(l).sat_add(a.sat_sub(b)).sat_sub(b.sat_sub(a)))
+        },
+        13 => {
+            let a = wl_one(vp8l_avg(l, t))
+            let b = wl_one(c)
+            let low7 = std.simd.u8x16.splat(0x7f)
+            wl_first(a.sat_add((a.sat_sub(b) >> 1u8) & low7).sat_sub((b.sat_sub(a) >> 1u8) & low7))
+        },
+        _ => LL_BLACK,
+    }
+}
+
+/// The same when see-through pixels may take any colour: they take the predicted one, and later pixels are
+/// predicted from that. So this runs in order, on one core.
+@overflow(wrap)
+pub fn ll_predict_clear(mut px: [u32], w: u64, h: u64, modes: [u32], t: LlTiles) -> Vec<u32> {
+    let out: Vec<u32> = ll_words(w * h + 8)
+    for y in 0..h {
+        let mode: u32 = 0
+        for x in 0..w {
+            let i = y * w + x
+            if x & ((1 << t.bits) - 1) == 0 { mode = modes[(y >> t.bits) * t.across + (x >> t.bits)] >> 8 & 15 }
+            let g = if y == 0 { if x == 0 { LL_BLACK } else { px[i - 1] } } else if x == 0 { px[i - w] }
+                else { ll_guess_one(mode, px[i - 1], px[i - w], px[i - w - 1], px[i - w + 1]) }
+            let v = px[i]
+            if v >> 24 == 0 {
+                v = g & 0x00ff_ffff
+                px[i] = v
+            }
+            out[i] = ll_minus(v, g)
+        }
+    }
+    out
+}
+
+pub fn ll_any_clear(px: [u32]) -> bool {
+    for v in px { if v >> 24 == 0 { return true } }
+    false
+}
