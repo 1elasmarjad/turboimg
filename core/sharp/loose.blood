@@ -2,8 +2,8 @@
 /// than the picture.
 ///
 /// Packing such a picture to three bytes costs about as much as shrinking it, and the JPEG encoder wants four
-/// bytes again. So it stays loose as long as only a resize lies ahead. Only this file, the resize and the
-/// encoder know the layout; before anything else touches the picture it goes through `tight`.
+/// bytes again. So it stays loose as long as only a resize, flips and quarter turns lie ahead. Only this file,
+/// those and the encoder know the layout; before anything else touches the picture it goes through `tight`.
 namespace turboimg.sharp
 
 /// Pack the picture if it is loose. Its memory goes back to the room.
@@ -18,7 +18,7 @@ pub fn tight(move im: Img, mut room: Room) -> Img needs { std.tasks.Tasks } {
 /// Whether nothing the caller asked for happens between decoding and resizing.
 pub fn calm_before(o: Opts, input: Opts, has_icc: bool) -> bool {
     if o.text("colourspacePipeline", "last") != "last" { return false }
-    if o.on("rotateBefore", false) || o.on("orientBefore", false) || o.on("greyscale", false) { return false }
+    if o.on("greyscale", false) || (o.on("rotateBefore", false) && o.num("rotationAngle", 0.0) != 0.0) { return false }
     if o.num("trimThreshold", -1.0) >= 0.0 || o.int("topOffsetPre", -1) != -1 || o.num("gamma", 0.0) != 0.0 { return false }
     if o.on("keepGainMap", false) || o.on("withGainMap", false) { return false }
     let keeps = o.int("keepMetadata", 0) & 8 != 0 && o.text("withIccProfile", "").len() == 0
@@ -31,17 +31,16 @@ pub fn jpeg_tight(d: [u8], bands: u64, care: Care) -> Img needs { std.tasks.Task
     tight(jpeg_pixels(d, 1, bands, care, mut room)?, mut room)
 }
 
-/// Options that leave the pixels alone once the picture has its size.
-priv const HARMLESS: [str; 21] = [
+/// Options that leave the pixels alone once the picture has its size, and those that a loose picture can take.
+priv const HARMLESS: [str; 26] = [
     "input", "width", "height", "canvas", "position", "kernel", "withoutEnlargement", "withoutReduction", "fastShrinkOnLoad", "formatOut", "fileOut",
     "keepMetadata", "withExif", "withExifMerge", "withXmp", "timeoutSeconds", "resizeBackground", "rotationBackground", "extendBackground",
-    "affineBackground", "flattenBackground",
+    "affineBackground", "flattenBackground", "angle", "flip", "flop", "rotateBefore", "orientBefore",
 ]
 
-/// Whether nothing happens between resizing and encoding, provided the size is then right. Only options that
+/// Whether nothing else happens between resizing and encoding, provided the size is then right. Only options that
 /// were changed get here, so anything not known to be harmless counts as work.
-pub fn calm_after(o: Opts, input: Opts) -> bool {
-    if input.on("autoOrient", false) { return false }
+pub fn calm_after(o: Opts) -> bool {
     for key in o.keys() {
         if key.starts_with("jpeg") || key.starts_with("withMetadata") || key == "pdfBackground" { continue }
         if key == "tint" && o.nums("tint")[0] < 0.0 { continue }

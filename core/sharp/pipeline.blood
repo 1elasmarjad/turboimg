@@ -283,8 +283,7 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Job 
             .None => {},
         }
     }
-    let fits = (tw <= 0 || j.im.w.to_i64() == tw) && (th <= 0 || j.im.h.to_i64() == th)
-    if resizing || !fits || !calm_after(o, input) { j.im = tight(move j.im, mut room) }
+    if resizing { j.im = tight(move j.im, mut room) }
     if resizing {
         j.im = resize(move j.im, 1.0 / hs, 1.0 / vs, Kernel.parse(o.text("kernel", "lanczos3")))?
         if kept { j.gain.im = resize(move j.gain.im, 1.0 / hs, 1.0 / vs, Kernel.parse(o.text("kernel", "lanczos3")))? }
@@ -307,6 +306,8 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Job 
         j.im = turn(move j.im, quarter_by)
         j.gain.im = turn(move j.gain.im, quarter_by)
     }
+    let fits = (tw <= 0 || j.im.w.to_i64() == tw) && (th <= 0 || j.im.h.to_i64() == th)
+    if !fits || !calm_after(o) { j.im = tight(move j.im, mut room) }
     for extra in joins {
         let (more, _) = extra_input(extra, main, aux, table)?
         let space = Space.parse(o.text("colourspace", "srgb")) ?? .Srgb
