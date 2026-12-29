@@ -120,6 +120,23 @@ def test_bbox_and_projection(mode):
             assert x.getprojection() == y.getprojection(), (w, h, k)
 
 
+@pytest.mark.parametrize("mode", ["L", "RGB", "RGBA", "LA", "F", "I;16"])
+def test_projection_of_sparse_pictures(mode):
+    """Columns fill up in patches, so rows are read around the ones already known."""
+    rng = np.random.default_rng(12)
+    dtype, bands = {"F": ("<f4", 1), "I;16": ("<u2", 1)}.get(mode, ("u1", len(PIL.Image.new(mode, (1, 1)).getbands())))
+    for w, h in ((40, 60), (333, 250), (1300, 900)):
+        for density in (0.5, 0.05, 0.002):
+            for left, right in ((0, w), (w // 3, w - w // 5), (w // 2, w // 2 + 3)):
+                a = np.zeros((h, w, bands), dtype)
+                hit = rng.random((h, right - left)) < density
+                a[:, left:right, rng.integers(0, bands)] = hit * 9
+                a[rng.integers(0, h, h // 6)] = 0
+                a[rng.integers(0, h), rng.integers(0, w)] = 1
+                x, y = make(mode, a)
+                assert x.getprojection() == y.getprojection(), (w, h, density, left)
+
+
 def test_bbox_empty():
     for mode in MODES:
         for size in ((0, 0), (0, 3), (3, 0)):
@@ -145,6 +162,27 @@ def test_getcolors_few_colors_many_pixels():
             x, y = make("RGB", a)
             for limit in (colors - 1, colors, 256, 4096):
                 assert ask(lambda: x.getcolors(limit)) == ask(lambda: y.getcolors(limit)), (colors, limit)
+
+
+def test_getcolors_many():
+    """Tens of thousands of colours. In a table that is just long enough most of them move on from their first slot."""
+    rng = np.random.default_rng(9)
+    for mode, dtype, bands in (("RGB", "u1", 3), ("RGBA", "u1", 4), ("CMYK", "u1", 4), ("I", "<i4", 1), ("F", "<f4", 1)):
+        for w, h in ((128, 128), (500, 401)):
+            if dtype == "u1":
+                pictures = [rng.integers(0, 256, (h, w, bands), np.uint8), rng.integers(0, 40, (h, w, bands), np.uint8) * 6]
+                if bands == 4:  # the same low bits everywhere
+                    pictures.append(rng.integers(0, 256, (h, w, bands), np.uint8) & np.array([3, 1, 0, 255], np.uint8))
+                pictures.append(pictures[0].copy())
+                pictures[-1][: h // 2] = 77  # looks simple at the top
+            else:
+                pictures = [rng.integers(-(2**31), 2**31, (h, w)), rng.integers(0, 90_000, (h, w)), rng.integers(0, 60_000, (h, w)) << 8]
+                pictures = [p.astype(dtype) for p in pictures]
+            for a in pictures:
+                x, y = make(mode, a)
+                n = len(x.getcolors(1 << 20))
+                for limit in (n - 1, n, n + 1, 16384, 20_000, 65_535, 1 << 20, 1 << 24):
+                    assert ask(lambda: x.getcolors(limit)) == ask(lambda: y.getcolors(limit)), (mode, w, limit)
 
 
 def test_getcolors_errors():

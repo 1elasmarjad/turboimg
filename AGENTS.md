@@ -97,7 +97,7 @@ chops merge such plans instead of running them, and reading `im.buf` does the wo
 ## The connector
 
 `bindings/python/src/` is C on Python's stable ABI: `connector.c` (calls into the engine for 40 ns instead of ctypes' 280,
-pixel access, shapes), `images.h` (`Buffer` and `Core`, the base of `ImagingCore`), `small.h` (`fill`, `crop`, `paste` under
+pixel access, shapes), `pixels.h` (lists of pixels), `images.h` (`Buffer` and `Core`, the base of `ImagingCore`), `small.h` (`fill`, `crop`, `paste` under
 64 KB), `read.h` (`split`, `merge`, `getbbox` and others, which call the engine directly for small images), `arrow.h`. It is optional: `_core/pyimages.py` has the same two classes in Python, so change both. A C method takes the plain case
 and hands the rest, errors included, to the Python method of the same name with `py_` in front (`by_connector`).
 Test both ways: `TURBOIMG_CONNECTOR=0`. Reading ints and tuples without a call relies on their layout, learnt and checked at

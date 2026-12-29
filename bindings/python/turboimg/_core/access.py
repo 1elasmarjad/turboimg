@@ -114,6 +114,8 @@ def _write(im, x: int, y: int, ink: int) -> None:
 
 def _c_int(v) -> int:
     v = index(v)
+    if not -(2**63) <= v < 2**63:
+        raise OverflowError("Python int too large to convert to C long")
     if v > 2**31 - 1:
         raise OverflowError("signed integer is greater than maximum")
     if v < -(2**31):
@@ -440,7 +442,8 @@ def iterate(self):
 
 
 def _is_sequence(v) -> bool:
-    return hasattr(type(v), "__getitem__") and not isinstance(v, dict)
+    # NumPy's scalars have `__getitem__` too, but C doesn't call them sequences.
+    return type(v) in (list, tuple, bytes) or hasattr(type(v), "__getitem__") and bool(ctypes.pythonapi.PySequence_Check(ctypes.py_object(v)))
 
 
 def _store(im, data, n: int) -> None:

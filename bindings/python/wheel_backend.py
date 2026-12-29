@@ -2,7 +2,7 @@
 
 `pip wheel bindings/python` compiles the engine when it isn't there yet, then packs the package.
 The library speaks plain C and the connector uses the stable ABI, so one wheel per platform
-serves every Python from 3.10 on.
+serves every Python from 3.11 on.
 """
 from __future__ import annotations
 
