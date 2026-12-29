@@ -4,6 +4,7 @@ from __future__ import annotations
 from operator import index
 
 from . import plan as planner
+from . import view
 from .access import getink
 from .buffers import Buffer
 from .image import I16, MODES, UINT8, ImagingCore, by_connector
@@ -63,10 +64,11 @@ def _strips(gap: int, length: int):
 
 def _held(im, held, x: int, y: int, w: int, h: int, px: int):
     """(address, stride) of a rectangle to read. If its image is the one being written, that's a copy."""
+    if im is not held:
+        ptr, _, line, lease = view.window(im)
+        return lease, ptr + y * line + x * px, line
     line = im.linesize
     ptr = im.buf.ptr + y * line + x * px
-    if im is not held:
-        return None, ptr, line
     copy = Buffer(w * px * h)
     check(lib.ti_paste(_COPY, 1, ptr, (h - 1) * line + w * px, line, None, 0, 0, copy.ptr, copy.nbytes, w * px, w * px, h))
     return copy, copy.ptr, w * px
@@ -138,8 +140,9 @@ def _fill_box(im, ink, kind, mask, x, y, sx, sy, w, h, whole) -> None:
 def fill(mode: str, size=(256, 256), color=0) -> ImagingCore:
     size = index(size[0]), index(size[1])
     if mode in MODES and MODES[mode][2] != 2 and min(size) > 0 and planner.worth(size[0] * size[1] * MODES[mode][2]):
-        one = ImagingCore(mode, (1, 1), zero=False)
-        return ImagingCore(mode, size, plan=planner.solid(_pixel_word(one, getink(one, color))))
+        im = ImagingCore(mode, size, plan=planner.solid(0))
+        im.plan = planner.solid(_pixel_word(im, getink(im, color)))
+        return im
     im = ImagingCore(mode, size, zero=False)
     ink = getink(im, color)
     if im.nbytes:
@@ -166,8 +169,9 @@ def _blacken(im, x0: int, y0: int, x1: int, y1: int) -> None:
 def crop(self, box) -> ImagingCore:
     x0, y0, x1, y1 = _box(box)
     w, h = max(0, x1 - x0), max(0, y1 - y0)
-    inside = x0 >= 0 and y0 >= 0 and x0 + w <= self.xsize and y0 + h <= self.ysize
-    if inside and w == self.xsize and self.buf.stable and w and h:
+    if not (w and h and x0 >= 0 and y0 >= 0 and x1 <= self.xsize and y1 <= self.ysize):
+        return _crop_over_edge(self, x0, y0, w, h)
+    if w == self.xsize and self.plan is None and self.buf.stable:
         if h == self.ysize:
             return self.copy()
         if h * 4 >= self.ysize:
@@ -175,23 +179,34 @@ def crop(self, box) -> ImagingCore:
             # large image alive.
             part = self.buf.part(y0 * self.linesize, h * self.linesize)
             return _with_palette(ImagingCore(self.mode, (w, h), buf=part), self)
+    out = view.crop(self, x0, y0, w, h)
+    if out is None:
+        out = _with_palette(ImagingCore(self.mode, (w, h), zero=False), self)
+        _copy_box(self, x0, y0, out, 0, 0, w, h)
+    return out
+
+
+def _copy_box(source, x: int, y: int, out, at_x: int, at_y: int, w: int, h: int) -> None:
+    px, line, oline = source.pixelsize, source.linesize, out.linesize
+    row = w * px
+    check(lib.ti_paste(
+        _COPY, px, source.buf.ptr + y * line + x * px, (h - 1) * line + row, line, None, 0, 0,
+        out.buf.ptr + at_y * oline + at_x * px, (h - 1) * oline + row, oline, w, h))
+
+
+def _crop_over_edge(self, x0: int, y0: int, w: int, h: int) -> ImagingCore:
+    """A crop that is empty or reaches past the image, where it is black."""
     out = _with_palette(ImagingCore(self.mode, (w, h), zero=False), self)
     sx, sy, dx, dy = max(0, x0), max(0, y0), max(0, -x0), max(0, -y0)
     w, h = min(w - dx, self.xsize - sx), min(h - dy, self.ysize - sy)
     if w <= 0 or h <= 0:
         _blacken(out, 0, 0, *out.size)
         return out
-    if not inside:
-        _blacken(out, 0, 0, out.xsize, dy)
-        _blacken(out, 0, dy + h, out.xsize, out.ysize)
-        _blacken(out, 0, dy, dx, dy + h)
-        _blacken(out, dx + w, dy, out.xsize, dy + h)
-    if w > 0 and h > 0:
-        px, line, oline = self.pixelsize, self.linesize, out.linesize
-        row = w * px
-        check(lib.ti_paste(
-            _COPY, px, self.buf.ptr + sy * line + sx * px, (h - 1) * line + row, line, None, 0, 0,
-            out.buf.ptr + dy * oline + dx * px, (h - 1) * oline + row, oline, w, h))
+    _blacken(out, 0, 0, out.xsize, dy)
+    _blacken(out, 0, dy + h, out.xsize, out.ysize)
+    _blacken(out, 0, dy, dx, dy + h)
+    _blacken(out, dx + w, dy, out.xsize, dy + h)
+    _copy_box(self, sx, sy, out, dx, dy, w, h)
     return out
 
 

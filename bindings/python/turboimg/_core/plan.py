@@ -5,6 +5,8 @@ another image's bytes. A look-up of a look-up is one look-up; so is a blend with
 blend of two look-ups over the same pixels. `invert`, a tone curve and two enhancements in a row then
 cost one pass over memory, which is what such simple steps spend their time on.
 
+Crops, flips and quarter turns wait too; `view.py` has those.
+
 Reading `im.buf` runs the plan (`run` below), so other code never sees the difference.
 Combined tables come from the kernels that would have done the work, run once over every byte value.
 The plan holds a share of its source, and a buffer with shares is copied before it is written, so
@@ -54,7 +56,7 @@ def solid(word: int) -> Plan:
 def _look(im):
     """What `im` is made of: (source or None, tables), or None if its bytes can change under us."""
     plan = im.plan
-    if plan is not None:
+    if plan is not None and plan.tables is not None:
         return plan.source, plan.tables
     return (im.buf, _IDENTITY) if im.buf.stable else None
 
@@ -133,6 +135,8 @@ def run(im) -> Buffer:
         plan = im.plan
         if plan is None:  # another thread was first
             return im.buf
+        if plan.tables is None:
+            return plan.run(im)
         n = im.nbytes
         buf = Buffer(n)
         source, tables = plan.source, plan.tables

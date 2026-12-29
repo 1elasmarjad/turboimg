@@ -1,0 +1,196 @@
+/// Nearest-neighbour scaling. Every output row picks the same source columns, so they are worked out
+/// once, as byte shuffles where enough neighbours come from the same 16 bytes.
+namespace turboimg.geo
+
+/// The columns to pick: output pixels `lo..hi` read the source bytes at `xs`, the rest fall outside.
+priv struct Columns {
+    xs: Vec<u32>
+    lo: u64
+    hi: u64
+    /// Every second column, from the first on.
+    halving: bool
+    /// Reads per 16 bytes of output, or 0 to go pixel by pixel. Every 32 output bytes take `2 * reads`
+    /// windows of 16 source bytes, which start at `base`, and `reads` shuffles of 32 bytes in `order`.
+    /// The last 32 bytes of the row overlap the ones before.
+    reads: u64
+    base: Vec<u32>
+    order: Vec<u8>
+}
+
+/// Where output `i` reads, on one axis. Pillow steps from pixel to pixel for bytes, ints and floats, and
+/// works each position out afresh for 16-bit pixels; the two round differently.
+priv fn positions(start: f64, step: f64, n: u64, limit: u64, afresh: bool) -> Vec<i32> {
+    let r: Vec<i32> = Vec.with_capacity(n)
+    let top = limit.to_f64()
+    let at = start + step * 0.5
+    for i in 0..n {
+        let v = if afresh { step * (i.to_f64() + 0.5) + start } else { at }
+        r.push(if v >= 0.0 && v < top { v.to_i32() } else { -1 })
+        at += step
+    }
+    r
+}
+
+/// Tries to serve every 16 bytes of output from `reads` windows.
+@inline(always)
+priv fn shuffles(mut c: Columns, px: u64, stride: u64, reads: u64) -> bool {
+    let xs = c.xs.view_of()[c.lo..c.hi]
+    let bytes = xs.len() * px
+    let each = 16 / reads / px
+    let blocks = (bytes + 31) / 32
+    let base: Vec<u32> = Vec.with_capacity(blocks * reads * 2)
+    let order: Vec<u8> = Vec.filled(blocks * reads * 32, 16)
+    for b in 0..blocks {
+        let from = std.num.min(b * 32, bytes - 32) / px
+        for r in 0..reads {
+            for half in 0..2 {
+                let first = half * (16 / px) + r * each
+                let x = xs[from + first..from + first + each]
+                let low = std.num.min(std.num.min(x[0], x[each - 1]).to_u64(), stride - 16).to_u32()
+                if std.num.max(x[0], x[each - 1]) - low + px.to_u32() > 16 { return false }
+                base.push(low)
+                let to = (b * reads + r) * 32 + first * px
+                for i in 0..each {
+                    let at = x[i] - low
+                    if px == 4 { std.bytes.store_u32_le_slice(mut order, to + i * 4, at * 0x0101_0101 + 0x0302_0100) }
+                    else { for k in 0..px { order[to + i * px + k] = (at.to_u64() + k).to_u8() } }
+                }
+            }
+        }
+    }
+    c.reads = reads
+    c.base = base
+    c.order = order
+    true
+}
+
+@inline(always)
+priv fn shuffled(mut c: Columns, px: u64, stride: u64) {
+    let reads: u64 = 1
+    while reads * px <= 8 && reads <= 4 {
+        if shuffles(mut c, px, stride, reads) { return }
+        reads = reads * 2
+    }
+}
+
+priv fn columns(t: Warp, rows: u64) -> Columns {
+    let n = t.x1 - t.x0
+    let at = positions(t.a[2], t.a[0], n, t.w, t.px == 2)
+    let c = Columns { xs: Vec.with_capacity(n), lo: n, hi: 0, halving: false, reads: 0, base: Vec.new(), order: Vec.new() }
+    let px = t.px.to_u32()
+    for i in 0..n {
+        let x = at[i]
+        if x >= 0 {
+            c.hi = i + 1
+            if i < c.lo { c.lo = i }
+        }
+        c.xs.push(if x >= 0 { x.to_u32() * px } else { 0 })
+    }
+    if c.lo > c.hi { c.lo = c.hi }
+    // Working out the shuffles costs about as much as picking the pixels of three rows.
+    if rows < 4 || (c.hi - c.lo) * t.px < 32 || t.w * t.px < 16 { return c }
+    if px == 4 && is_halving(c.xs.view_of()[c.lo..c.hi]) { c.halving = true }
+    else if px == 4 { shuffled(mut c, 4, t.w * 4) }
+    else if px == 2 { shuffled(mut c, 2, t.w * 2) }
+    else { shuffled(mut c, 1, t.w) }
+    c
+}
+
+/// Whether 4-byte pixels at `xs` are every second one.
+priv fn is_halving(xs: [u32]) -> bool {
+    for i in 0..xs.len() { if xs[i].to_u64() != xs[0].to_u64() + i * 8 { return false } }
+    true
+}
+
+/// Copies every second pixel of 4 bytes.
+priv fn half_row(row: [u8], mut dst: [u8]) {
+    let n = dst.len() / 4
+    let i: u64 = 0
+    while i + 8 <= n && i * 8 + 64 <= row.len() {
+        let a = std.simd.i32x8.load(row, i * 8).to_array()
+        let b = std.simd.i32x8.load(row, i * 8 + 32).to_array()
+        std.simd.i32x8.from_array([a[0], a[2], a[4], a[6], b[0], b[2], b[4], b[6]]).store(mut dst, i * 4)
+        i += 8
+    }
+    while i < n {
+        move_pixel(row, i * 8, 4, mut dst, i * 4)
+        i += 1
+    }
+}
+
+@inline(always)
+priv fn window32(row: [u8], a: u32, b: u32) -> simd<u8, 32> {
+    join16(std.simd.u8x16.load(row, a.to_u64()), std.simd.u8x16.load(row, b.to_u64()))
+}
+
+/// One row, 32 bytes at a time.
+@inline(always)
+priv fn shuffle_row(row: [u8], c: Columns, reads: u64, mut dst: [u8]) {
+    let n = dst.len()
+    for i in 0..(n + 31) / 32 {
+        let base = c.base.view_of()[i * reads * 2..i * reads * 2 + reads * 2]
+        let order = c.order.view_of()[i * reads * 32..i * reads * 32 + reads * 32]
+        let v = std.simd.u8x32.swizzle(window32(row, base[0], base[1]), std.simd.u8x32.load(order, 0))
+        if reads > 1 { v = v | std.simd.u8x32.swizzle(window32(row, base[2], base[3]), std.simd.u8x32.load(order, 32)) }
+        if reads > 2 {
+            v = v | std.simd.u8x32.swizzle(window32(row, base[4], base[5]), std.simd.u8x32.load(order, 64))
+                | std.simd.u8x32.swizzle(window32(row, base[6], base[7]), std.simd.u8x32.load(order, 96))
+        }
+        v.store(mut dst, std.num.min(i * 32, n - 32))
+    }
+}
+
+@inline(always)
+priv fn put_eight(row: [u8], x: [u32], px: u64, mut d: [u8]) {
+    for i in 0..8 { move_pixel(row, x[i].to_u64(), px, mut d, i * px) }
+}
+
+/// Copies the pixels of `row` at `xs`, eight at a time so that the output is checked once a block.
+@inline(always)
+priv fn pick_pixels(row: [u8], xs: [u32], px: u64, mut dst: [u8]) {
+    let n = std.num.min(xs.len(), dst.len() / px)
+    for b in 0..n / 8 { put_eight(row, xs[b * 8..b * 8 + 8], px, mut dst[b * 8 * px..b * 8 * px + 8 * px]) }
+    for i in n / 8 * 8..n { move_pixel(row, xs[i].to_u64(), px, mut dst, i * px) }
+}
+
+priv fn pick_row(row: [u8], c: Columns, px: u64, mut dst: [u8]) {
+    if dst.len() == 0 { return }
+    if c.halving { half_row(row[c.xs[c.lo].to_u64()..], mut dst) }
+    else if c.reads == 1 { shuffle_row(row, c, 1, mut dst) }
+    else if c.reads == 2 { shuffle_row(row, c, 2, mut dst) }
+    else if c.reads == 4 { shuffle_row(row, c, 4, mut dst) }
+    else if px == 4 { pick_pixels(row, c.xs.view_of()[c.lo..c.hi], 4, mut dst) }
+    else if px == 2 { pick_pixels(row, c.xs.view_of()[c.lo..c.hi], 2, mut dst) }
+    else { pick_pixels(row, c.xs.view_of()[c.lo..c.hi], 1, mut dst) }
+}
+
+/// Fills the output area of `t`, whose map only scales and shifts.
+pub fn nearest_scale(src: [u8], t: Warp, mut dst: [u8]) needs { std.tasks.Tasks } {
+    let (n, rows) = (t.x1 - t.x0, t.y1 - t.y0)
+    let c = columns(t, rows)
+    let ys = positions(t.a[5], t.a[4], rows, t.h, t.px == 2)
+    let (px, stride, fill, x0, pitch) = (t.px, t.w * t.px, t.fill, t.x0, t.pitch)
+    // Reading a row back right after writing it stalls, so only pixel by pixel is slower than that.
+    let repeats = fill && c.reads == 0 && !c.halving && n > 32
+    let each = rows_each(rows, rows * (n * px / 4 + 8), 3, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut dst[t.y0 * pitch..t.y1 * pitch], each * pitch) { k, mut band =>
+        for i in 0..band.len() / pitch {
+            let y = ys[k * each + i]
+            let (from, to) = (i * pitch + x0 * px, i * pitch + (x0 + n) * px)
+            if y < 0 {
+                if fill { clear(mut band[from..to]) }
+                continue
+            }
+            if repeats && i > 0 && ys[k * each + i - 1] == y {
+                std.slice.copy_within(mut band, from, from - pitch, to - from)
+                continue
+            }
+            let (lo, hi) = (from + c.lo * px, from + c.hi * px)
+            if fill {
+                clear(mut band[from..lo])
+                clear(mut band[hi..to])
+            }
+            pick_row(src[y.to_u64() * t.line..y.to_u64() * t.line + stride], c, px, mut band[lo..hi])
+        }
+    }
+}
