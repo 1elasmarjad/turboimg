@@ -28,13 +28,14 @@ def frame(data: bytes):
     """Width, height, bits and sampling factors from the frame header, or None."""
     at = 2
     while at + 9 < len(data):
-        if data[at] != 0xFF:
-            return None
+        if data[at] != 0xFF:  # libjpeg steps over stray bytes between segments
+            at += 1
+            continue
         mark = data[at + 1]
         if mark == 0xFF:
             at += 1
             continue
-        if mark == 0xD8 or 0xD0 <= mark <= 0xD7 or mark == 1:
+        if mark in (0, 1, 0xD8) or 0xD0 <= mark <= 0xD7:
             at += 2
             continue
         size = data[at + 2] << 8 | data[at + 3]
@@ -64,13 +65,15 @@ def decode_stream(src: bytes, space: int, out: int, w: int, rows: int, stride: i
         try:
             at = _address(m)
             status = lib.ti_jpeg_decode(
-                src, len(src), space, out, 1, fancy, 1, w, rows, stride,
+                src, len(src), space, out, 1, fancy, 2, w, rows, stride,
                 at, words, at + words * 4, layers, at, coefs, ptr, room)
         finally:
             _scratch.give(m)
         if status != TOO_SMALL:
             break
-    if status not in (MALFORMED, TRUNCATED):
+    if status == MALFORMED:  # libjpeg gave up before the last row, and so does libtiff
+        raise Broken
+    if status != TRUNCATED:
         check(status)
 
 
@@ -148,7 +151,7 @@ def decode_jpeg(codec, d, planes, ops):
         for at, n in zip(d.offsets, d.counts):  # libtiff takes the sampling from the first strip there is
             if n and at + n <= len(view):
                 seen = frame(whole_file(tables, bytes(view[at:at + n])))
-                if seen:
+                if seen and seen[3]:
                     first[0] = seen[3][0]
                 break
     jobs = [(p, y, x) for p in range(planes) for y in range(d.down) for x in range(d.across)]

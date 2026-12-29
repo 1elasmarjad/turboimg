@@ -1,0 +1,115 @@
+/// Lossless WebP for images of few colours: finding the palette, ordering it, and packing indexes.
+namespace turboimg.webp
+
+@inline(always)
+@overflow(wrap)
+priv fn ll_color_slot(v: u32) -> u64 { (v.wrapping_mul(0x9e37_79b1) >> 22).to_u64() }
+
+/// The image's colours in rising order, or nothing if there are more than 256.
+@overflow(wrap)
+pub fn ll_colors(px: [u32]) -> Vec<u32> {
+    let slots = [0u32; 1024]
+    let taken = [0u8; 1024]
+    let found: Vec<u64> = Vec.with_capacity(256)
+    let last = px[0] ^ 0xffff_ffff
+    for v in px {
+        if v == last { continue }
+        last = v
+        let s = ll_color_slot(v) & 1023
+        while taken[s] != 0 && slots[s] != v { s = (s + 1) & 1023 }
+        if taken[s] == 0 {
+            if found.len() == 256 { return [] }
+            taken[s] = 1
+            slots[s] = v
+            found.push(v.to_u64())
+        }
+    }
+    std.slice.sort_u64(mut found[..])
+    let out: Vec<u32> = Vec.with_capacity(found.len())
+    for v in found { out.push(v.to_u32()) }
+    out
+}
+
+@inline
+@overflow(wrap)
+priv fn ll_color_gap(a: u32, b: u32) -> u32 {
+    let d = [0u32; 4]
+    for k in 0..4u32 {
+        let v = ((a >> (8 * k)) - (b >> (8 * k))) & 255
+        d[k.to_u64()] = if v <= 128 { v } else { 256 - v }
+    }
+    (d[0] + d[1] + d[2]) * 9 + d[3]
+}
+
+/// Puts each colour next to one close to it, so that the differences stay small.
+@overflow(wrap)
+pub fn ll_order_colors(mut c: [u32]) {
+    let last: u32 = 0
+    for i in 0..c.len() {
+        let best = i
+        let least = std.u32.MAX
+        for k in i..c.len() {
+            let g = ll_color_gap(c[k], last)
+            if g < least {
+                least = g
+                best = k
+            }
+        }
+        let v = c[best]
+        c[best] = c[i]
+        c[i] = v
+        last = v
+    }
+}
+
+/// How many times two an index can be packed into one pixel.
+pub fn ll_packing(colors: u64) -> u64 { if colors <= 2 { 3 } else if colors <= 4 { 2 } else if colors <= 16 { 1 } else { 0 } }
+
+/// The image as indexes in green, `1 << pack` to a pixel. It has room for eight pixels more.
+@overflow(wrap)
+pub fn ll_indexes(px: [u32], w: u64, h: u64, colors: [u32], pack: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let slots = [0u32; 1024]
+    let place = [0xffffu16; 1024]
+    for i in 0..colors.len() {
+        let s = ll_color_slot(colors[i]) & 1023
+        while place[s] != 0xffff { s = (s + 1) & 1023 }
+        slots[s] = colors[i]
+        place[s] = i.to_u16()
+    }
+    let wide = (w + (1 << pack) - 1) >> pack
+    let bits = 8u32 >> pack.to_u32()
+    let mask = (1u64 << pack) - 1
+    let out: Vec<u32> = ll_words(wide * h + 8)
+    let rows = std.num.max(32768 / w, 1)
+    std.tasks.par_for_chunks_mut(mut out[0..wide * h], rows * wide) { i, mut band =>
+        let last = px[i * rows * w] ^ 0xffff_ffff
+        let index: u32 = 0
+        for k in 0..band.len() / wide {
+            let row = px[(i * rows + k) * w..(i * rows + k + 1) * w]
+            let acc: u32 = 0
+            for x in 0..w {
+                let v = row[x]
+                if v != last {
+                    last = v
+                    let s = ll_color_slot(v) & 1023
+                    while slots[s] != v || place[s] == 0xffff { s = (s + 1) & 1023 }
+                    index = place[s].to_u32()
+                }
+                acc |= index << ((x & mask).to_u32() * bits)
+                if x & mask == mask || x + 1 == w {
+                    band[k * wide + (x >> pack)] = 0xff00_0000 | (acc << 8)
+                    acc = 0
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The palette as it is stored: each colour as the difference from the last.
+@overflow(wrap)
+pub fn ll_color_steps(c: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = ll_words(c.len() + 8)
+    for i in 0..c.len() { out[i] = if i == 0 { c[0] } else { ll_minus(c[i], c[i - 1]) } }
+    out
+}

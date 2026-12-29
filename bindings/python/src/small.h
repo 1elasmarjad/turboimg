@@ -8,7 +8,7 @@ static PyObject *image_type, *slow_fill;
 static int plain_ink(const Mode *m, PyObject *color, uint32_t *out) {
     int64_t v; /* an int for several bands is all four bytes at once */
     if (m->type == 0 && m->bands > 2 && IS(color, PyTuple_Type)) {
-        Py_ssize_t n = PyTuple_Size(color);
+        Py_ssize_t n = tuple_size(color);
         if (n != 3 && n != 4) return 0;
         *out = n == 3 ? 255u << 24 : 0;
         for (Py_ssize_t i = 0; i < n; i++) {
@@ -36,7 +36,7 @@ static void copy_rows(uint8_t *to, Py_ssize_t to_line, const uint8_t *from, Py_s
 }
 
 static int four_ints(PyObject *t, int64_t *v) {
-    if (!IS(t, PyTuple_Type) || PyTuple_Size(t) != 4) return 0;
+    if (!IS(t, PyTuple_Type) || tuple_size(t) != 4) return 0;
     for (int i = 0; i < 4; i++)
         if (!small_int(ITEM(t, i), v + i)) return 0;
     return 1;

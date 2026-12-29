@@ -117,7 +117,7 @@ static PyObject *core_resize(PyObject *self, PyObject *const *args, Py_ssize_t n
         w < 1 || h < 1 || w >= SMALL || h >= SMALL || w * h * c->pixelsize >= SMALL)
         goto slow;
     if (n == 3) {
-        if (!IS(args[2], PyTuple_Type) || PyTuple_Size(args[2]) != 4) goto slow;
+        if (!IS(args[2], PyTuple_Type) || tuple_size(args[2]) != 4) goto slow;
         for (int i = 0; i < 4; i++)
             if (!as_double(ITEM(args[2], i), box + i)) goto slow;
             else box[i] = (double)(float)box[i]; /* as Pillow keeps them */

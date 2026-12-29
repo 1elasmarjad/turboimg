@@ -1,0 +1,86 @@
+/// Putting a parsed lossless WebP image into bits.
+namespace turboimg.webp
+
+/// The codes of all groups, in rows like the histograms they were made from.
+pub struct LlCodes { words: Vec<u32>, row: u64, room: u64 }
+
+/// Writes the codes of every group. `symbols` is the number of greens, lengths and cache entries.
+@overflow(wrap)
+pub fn ll_put_groups(mut b: LlBits, mut g: LlGroups, symbols: u64) -> LlCodes {
+    let row = g.row
+    let room = row - LL_REST
+    let words: Vec<u32> = ll_words(g.n * row)
+    for k in 0..g.n {
+        let at = k * row
+        ll_put_code(mut b, mut g.counts[at..at + symbols], mut words[at..at + symbols])
+        for p in 0..3u64 { ll_put_code(mut b, mut g.counts[at + room + p * 256..at + room + p * 256 + 256], mut words[at + room + p * 256..at + room + p * 256 + 256]) }
+        ll_put_code(mut b, mut g.counts[at + room + 768..at + room + 768 + LL_DISTANCES], mut words[at + room + 768..at + room + 768 + LL_DISTANCES])
+    }
+    LlCodes { words: move words, row, room }
+}
+
+priv struct LlRun { bytes: Vec<u8>, bits: u64 }
+
+/// Writes the pixels, every band on its own and then one after the other.
+pub fn ll_put_pixels(mut out: LlBits, px: [u32], steps: Vec<Vec<u32>>, near: [u8; 128], b: LlBands, t: LlTiles, tag: [u32], codes: LlCodes, cache: u64) needs { std.tasks.Tasks } {
+    let ids = ll_ids(steps.len())
+    let runs = std.tasks.par_map_dynamic(ids, 1, { i => ll_band_bits(px, steps[i], near, b, t, tag, codes, cache, i) })
+    for r in runs { ll_join(mut out, r.bytes, r.bits) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ll_say(mut out: [u8], mut bit: u64, v: u64, n: u64) {
+    let at = bit >> 3
+    std.bytes.store_u64_le_slice(mut out, at, out[at].to_u64() | (v << (bit & 7)))
+    bit += n
+}
+
+@overflow(wrap)
+priv fn ll_band_bits(px: [u32], steps: [u32], near: [u8; 128], b: LlBands, t: LlTiles, tag: [u32], codes: LlCodes, cache: u64, i: u64) -> LlRun {
+    let words: [u32] = codes.words
+    let room = codes.room
+    // Four codes of 15 bits at most for a literal; two codes and 28 more bits for a copy.
+    let buf: Vec<u8> = std.Vec.zeroed_u8(std.num.min(steps.len() * 8 + 16, (b.n + 2) * 8))
+    let bit: u64 = 0
+    let p = i * b.size
+    let x: u64 = 0
+    let y = p / b.w
+    for s in steps {
+        let c = if tag.len() == 1 { 0 } else { tag[(y >> t.bits) * t.across + (x >> t.bits)].to_u64() * codes.row }
+        if s == 0 {
+            let v = px[p]
+            let g = words[c + (v >> 8 & 255).to_u64()].to_u64()
+            let r = words[c + room + (v >> 16 & 255).to_u64()].to_u64()
+            let u = words[c + room + 256 + (v & 255).to_u64()].to_u64()
+            let a = words[c + room + 512 + (v >> 24).to_u64()].to_u64()
+            let n = g >> 16
+            ll_say(mut buf, mut bit, (g & 0xffff) | ((r & 0xffff) << n), n + (r >> 16))
+            n = u >> 16
+            ll_say(mut buf, mut bit, (u & 0xffff) | ((a & 0xffff) << n), n + (a >> 16))
+            p += 1
+            x += 1
+        } else if s == 1 {
+            let e = words[c + LL_GREEN + ll_slot(px[p], cache)].to_u64()
+            ll_say(mut buf, mut bit, e & 0xffff, e >> 16)
+            p += 1
+            x += 1
+        } else {
+            let len = (s >> 20).to_u64()
+            let (k, extra) = ll_prefix(len)
+            let e = words[c + LL_LENGTHS + k].to_u64()
+            ll_say(mut buf, mut bit, (e & 0xffff) | (((len - 1) & ((1 << extra) - 1)) << (e >> 16)), (e >> 16) + extra)
+            let d = ll_plane(near, (s & LL_DIST_MASK).to_u64(), b.w)
+            let (j, more) = ll_prefix(d)
+            let f = words[c + room + 768 + j].to_u64()
+            ll_say(mut buf, mut bit, (f & 0xffff) | (((d - 1) & ((1 << more) - 1)) << (f >> 16)), (f >> 16) + more)
+            p += len
+            x += len
+        }
+        if x >= b.w {
+            y += x / b.w
+            x %= b.w
+        }
+    }
+    LlRun { bytes: move buf, bits: bit }
+}

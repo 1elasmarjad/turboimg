@@ -2,7 +2,7 @@
 namespace turboimg.webp
 
 /// Short distances are two-dimensional: `dy << 4 | 8 - dx` for the first 120 codes.
-priv const VP8L_NEAR: [u8; 120] = [
+pub const VP8L_NEAR: [u8; 120] = [
     0x18, 0x07, 0x17, 0x19, 0x28, 0x06, 0x27, 0x29, 0x16, 0x1a, 0x26, 0x2a, 0x38, 0x05, 0x37, 0x39, 0x15, 0x1b, 0x36, 0x3a,
     0x25, 0x2b, 0x48, 0x04, 0x47, 0x49, 0x14, 0x1c, 0x35, 0x3b, 0x46, 0x4a, 0x24, 0x2c, 0x58, 0x45, 0x4b, 0x34, 0x3c, 0x03,
     0x57, 0x59, 0x13, 0x1d, 0x56, 0x5a, 0x23, 0x2d, 0x44, 0x4c, 0x55, 0x5b, 0x33, 0x3d, 0x68, 0x02, 0x67, 0x69, 0x12, 0x1e,
@@ -11,8 +11,8 @@ priv const VP8L_NEAR: [u8; 120] = [
     0x4f, 0x10, 0x20, 0x62, 0x6e, 0x30, 0x73, 0x7d, 0x51, 0x5f, 0x40, 0x72, 0x7e, 0x61, 0x6f, 0x50, 0x71, 0x7f, 0x60, 0x70,
 ]
 
-/// Pixels a copy may write past its end.
-pub const VP8L_SPILL: u64 = 16
+/// Rows that are handed over together.
+priv const VP8L_AHEAD: u64 = 4
 
 /// Which group of codes each tile of the image uses; `bits` is 0 when there is only one.
 pub struct Vp8lMeta {
@@ -31,6 +31,28 @@ priv fn vp8l_extra(data: [u8], mut r: Vp8lBits, symbol: u64) -> u64 {
     ((2 + (symbol & 1)) << n) + v + 1
 }
 
+/// The next bits as libwebp sees them near the end of short data: its window holds the last 8 bytes, and
+/// whoever reads on past them starts over at their beginning.
+@overflow(wrap)
+priv fn vp8l_tail_peek(data: [u8], r: Vp8lBits) -> u64 {
+    if r.bit < r.end { vp8l_peek(data, r) } else { std.bytes.load_u64_le(data, r.end / 8 - 8) >> ((r.bit - r.end) & 63) }
+}
+
+/// The value a length or distance `symbol` stands for, there. `over` turns on once the end was passed:
+/// then there are no more extra bits.
+@overflow(wrap)
+priv fn vp8l_tail_extra(data: [u8], mut r: Vp8lBits, mut over: bool, symbol: u64) -> u64 {
+    if symbol < 4 { return symbol + 1 }
+    let n = (symbol - 2) >> 1
+    let v = if over { 0 } else { vp8l_tail_peek(data, r) & ((1u64 << n) - 1) }
+    r.bit += n
+    if over || vp8l_overrun(r) {
+        over = true
+        r.bit = r.end - 64
+    }
+    ((2 + (symbol & 1)) << n) + v + 1
+}
+
 @inline(always)
 @overflow(wrap)
 priv fn vp8l_distance(code: u64, width: u64) -> u64 {
@@ -42,25 +64,13 @@ priv fn vp8l_distance(code: u64, width: u64) -> u64 {
 
 @inline
 @overflow(wrap)
-priv fn vp8l_copy(mut out: [u32], at: u64, dist: u64, len: u64) {
-    if dist >= 8 {
-        let k: u64 = 0
-        while k < len {
-            std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(out, at - dist + k), mut out, at + k)
-            k += 8
-        }
-        return
-    }
+priv fn vp8l_copy(out: [std.sync.Atomic<u32>], at: u64, dist: u64, len: u64) {
+    let from = out[at - dist..at - dist + len]
+    let to = out[at..at + len]
     if dist == 1 {
-        let v = std.simd.u32x8.splat(out[at - 1])
-        let k: u64 = 0
-        while k < len {
-            std.simd.u32x8.store_slice(v, mut out, at + k)
-            k += 8
-        }
-        return
-    }
-    for k in at..at + len { out[k] = out[k - dist] }
+        let v = from[0].load(std.sync.Ordering.Relaxed)
+        for k in 0..len { to[k].store(v, std.sync.Ordering.Relaxed) }
+    } else { for k in 0..len { to[k].store(from[k].load(std.sync.Ordering.Relaxed), std.sync.Ordering.Relaxed) } }
 }
 
 @inline(always)
@@ -86,40 +96,52 @@ priv const VP8L_CACHE_CODE: u64 = 280
 
 /// Decodes single pixels up to `stop` with one group of codes. Returns the code of the copy that
 /// ended the run, 0 at `stop`, or 1 when the data is bad. A loop with so little to keep track of runs
-/// in registers. Without a color cache, `cache` is empty.
-@inline(never)
+/// in registers. Without a color cache, `cache` is empty. `fixed` says what `run.arb` holds already.
+///
+/// Every lookup waits for the one before. Only green doesn't wait for fresh bits: enough of the old ones
+/// are left to find its entry with.
+@inline(always)
 @overflow(wrap)
-priv fn vp8l_singles(data: [u8], tables: [u32], mut run: Vp8lRun, stop: u64, limit: u64, mut out: [u32], mut cache: [u32]) -> u64 {
+priv fn vp8l_singles_of(data: [u8], tables: [u32], root: u64, mut run: Vp8lRun, stop: u64, limit: u64, fixed: u32, caching: bool, out: [std.sync.Atomic<u32>], mut cache: [u32]) -> u64 {
     let g = run
     let pos = g.pos
     let bit = g.bit
-    let caching = cache.len() > 0
+    let mask = (1u64 << root) - 1
+    let greens = tables[g.green..]
+    let reds = tables[g.red..]
+    let blues = tables[g.blue..]
+    let alphas = tables[g.alpha..]
     let why: u64 = 0
+    let left = std.bytes.load_u64_le(data, bit >> 3) >> (bit & 7)
     while pos < stop {
         if bit > limit {
             why = 1
             break
         }
+        let e = greens[left & mask]
         let w = std.bytes.load_u64_le(data, bit >> 3) >> (bit & 7)
-        let e = vp8l_entry(tables, g.green, w)
+        e = vp8l_second(greens, w, root, e)
         w >>= e & 63
         bit += (e & 255).to_u64()
         let code = (e >> 16).to_u64()
         let pixel = g.arb
         if code < 256 {
             pixel |= (code << 8).to_u32()
-            if g.fixed == VP8L_FIXED_NONE {
+            if fixed != VP8L_FIXED_RBA {
                 // One refill covers three 15-bit codes; alpha may need another.
-                let rd = vp8l_entry(tables, g.red, w)
+                let rd = vp8l_entry(reds, w, root)
                 w >>= rd & 63
-                let bl = vp8l_entry(tables, g.blue, w)
+                let bl = vp8l_entry(blues, w, root)
+                w >>= bl & 63
                 bit += ((rd & 255) + (bl & 255)).to_u64()
-                let al = tables[g.alpha]
-                if al & 255 != 0 {
-                    al = vp8l_entry(tables, g.alpha, std.bytes.load_u64_le(data, bit >> 3) >> (bit & 7))
+                pixel |= (rd & 0x00ff_0000) | (bl >> 16)
+                if fixed != VP8L_FIXED_A {
+                    w = std.bytes.load_u64_le(data, bit >> 3) >> (bit & 7)
+                    let al = vp8l_entry(alphas, w, VP8L_ROOT)
+                    w >>= al & 63
                     bit += (al & 255).to_u64()
+                    pixel |= (al >> 16) << 24
                 }
-                pixel |= ((al >> 16) << 24) | (rd & 0x00ff_0000) | (bl >> 16)
             }
         } else if code >= VP8L_CACHE_CODE {
             if code - VP8L_CACHE_CODE >= cache.len() {
@@ -131,7 +153,8 @@ priv fn vp8l_singles(data: [u8], tables: [u32], mut run: Vp8lRun, stop: u64, lim
             why = code
             break
         }
-        out[pos] = pixel
+        left = w
+        out[pos].store(pixel, std.sync.Ordering.Relaxed)
         pos += 1
         if caching { cache[vp8l_slot(pixel, g.shift)] = pixel }
     }
@@ -140,13 +163,26 @@ priv fn vp8l_singles(data: [u8], tables: [u32], mut run: Vp8lRun, stop: u64, lim
     why
 }
 
-/// Decodes `width * height` pixels, as `A << 24 | R << 16 | G << 8 | B`. `out` needs `VP8L_SPILL` more.
-/// False when the data is damaged or short. `lenient` lets the last symbol run over the end, as libwebp
-/// does for the alpha planes it decodes a byte at a time.
+@inline(never)
+priv fn vp8l_singles(data: [u8], tables: [u32], root: u64, mut run: Vp8lRun, stop: u64, limit: u64, out: [std.sync.Atomic<u32>], mut cache: [u32]) -> u64 {
+    if cache.len() > 0 {
+        if run.fixed == VP8L_FIXED_A { return vp8l_singles_of(data, tables, root, mut run, stop, limit, VP8L_FIXED_A, true, out, mut cache) }
+        if run.fixed == VP8L_FIXED_RBA { return vp8l_singles_of(data, tables, root, mut run, stop, limit, VP8L_FIXED_RBA, true, out, mut cache) }
+        return vp8l_singles_of(data, tables, root, mut run, stop, limit, VP8L_FIXED_NONE, true, out, mut cache)
+    }
+    if run.fixed == VP8L_FIXED_A { return vp8l_singles_of(data, tables, root, mut run, stop, limit, VP8L_FIXED_A, false, out, mut cache) }
+    if run.fixed == VP8L_FIXED_RBA { return vp8l_singles_of(data, tables, root, mut run, stop, limit, VP8L_FIXED_RBA, false, out, mut cache) }
+    vp8l_singles_of(data, tables, root, mut run, stop, limit, VP8L_FIXED_NONE, false, out, mut cache)
+}
+
+/// Decodes `width * height` pixels, as `A << 24 | R << 16 | G << 8 | B`, into `out`. False when the data is damaged or short. `lenient` lets the last symbol run over the end, as libwebp
+/// does for the alpha planes it decodes a byte at a time. `told`, unless it is empty, always says how many
+/// rows others may read already; that is why the pixels are atomic, which on this CPU costs nothing.
 @overflow(wrap)
-pub fn vp8l_pixels(data: [u8], mut bits: Vp8lBits, codes: Vp8lCodes, meta: Vp8lMeta, cache_bits: u64, width: u64, height: u64, lenient: bool, mut out: [u32]) -> bool {
+pub fn vp8l_pixels(data: [u8], mut bits: Vp8lBits, codes: Vp8lCodes, meta: Vp8lMeta, cache_bits: u64, width: u64, height: u64, lenient: bool,
+    told: [std.sync.Atomic<u64>], out: [std.sync.Atomic<u32>]) -> bool {
     let total = width * height
-    if out.len() < total + VP8L_SPILL { return false }
+    if out.len() < total { return false }
     let tables: [u32] = codes.tables
     let groups: [u32] = codes.groups
     let cache = Vec.filled<u32>(if cache_bits > 0 { 1u64 << cache_bits } else { 0 }, 0)
@@ -157,6 +193,8 @@ pub fn vp8l_pixels(data: [u8], mut bits: Vp8lBits, codes: Vp8lCodes, meta: Vp8lM
     let pos: u64 = 0
     let col: u64 = 0
     let row: u64 = 0
+    let gone: u64 = 0
+    let ahead = if told.len() == 0 { height } else { VP8L_AHEAD }
     while pos < total {
         if vp8l_overrun(r) { return false }
         // A group lasts to the end of its tile, or the row; only a copy crosses into another.
@@ -171,27 +209,60 @@ pub fn vp8l_pixels(data: [u8], mut bits: Vp8lBits, codes: Vp8lCodes, meta: Vp8lM
         run.arb = t[5]
         run.fixed = t[6]
         // With a single group nothing changes from row to row.
-        let stop = if meta.bits == 0 { total } else { pos + end - col }
+        let stop = if meta.bits == 0 { std.num.min(total, (row + ahead) * width) } else { pos + end - col }
         if run.fixed == VP8L_FIXED_ALL {
-            std.slice.fill(mut out[pos..stop], run.arb)
+            for k in pos..stop { out[k].store(run.arb, std.sync.Ordering.Relaxed) }
             if cache_bits > 0 { cache[vp8l_slot(run.arb, shift)] = run.arb }
             col += stop - pos
             pos = stop
         } else {
             run.pos = pos
             run.bit = r.bit
-            let code = vp8l_singles(data, tables, mut run, stop, r.end, mut out, mut cache)
+            let code = vp8l_singles(data, tables, codes.root, mut run, stop, if lenient { r.end - 1 } else { r.end }, out, mut cache)
             r.bit = run.bit
             col += run.pos - pos
             pos = run.pos
+            if code == 1 && lenient && r.bit == r.end {
+                // The data ran out exactly here; libwebp only notices after one more symbol.
+                let e = vp8l_entry(tables[run.green..], vp8l_tail_peek(data, r), codes.root)
+                r.bit += (e & 255).to_u64()
+                code = (e >> 16).to_u64()
+                if code < 256 {
+                    out[pos].store(run.arb | (code << 8).to_u32(), std.sync.Ordering.Relaxed)
+                    pos += 1
+                    col += 1
+                    code = 0
+                }
+            }
             if code != 0 {
                 if code == 1 || (vp8l_overrun(r) && !lenient) { return false }
-                let len = vp8l_extra(data, mut r, code - 256)
-                let d = vp8l_symbol(data, tables, run.dist, mut r)
-                let dist = vp8l_distance(vp8l_extra(data, mut r, d), width)
+                let len: u64 = 0
+                let far: u64 = 0
+                if lenient && r.bit + 64 > r.end {
+                    let over = false
+                    len = vp8l_tail_extra(data, mut r, mut over, code - 256)
+                    let e = vp8l_entry(tables[run.dist..], vp8l_tail_peek(data, r), VP8L_ROOT)
+                    r.bit += (e & 255).to_u64()
+                    if vp8l_overrun(r) {
+                        over = true
+                        r.bit = r.end - 64
+                    }
+                    far = vp8l_tail_extra(data, mut r, mut over, (e >> 16).to_u64())
+                    if over { r.bit = r.end + 1 }
+                } else {
+                    len = vp8l_extra(data, mut r, code - 256)
+                    let d = vp8l_symbol(data, tables, run.dist, mut r)
+                    far = vp8l_extra(data, mut r, d)
+                }
+                let dist = vp8l_distance(far, width)
                 if dist > pos || len > total - pos { return false }
-                vp8l_copy(mut out, pos, dist, len)
-                if cache_bits > 0 { for k in pos..pos + len { cache[vp8l_slot(out[k], shift)] = out[k] } }
+                vp8l_copy(out, pos, dist, len)
+                if cache_bits > 0 { 
+                    for k in pos..pos + len {
+                        let v = out[k].load(std.sync.Ordering.Relaxed)
+                        cache[vp8l_slot(v, shift)] = v
+                    }
+                }
                 pos += len
                 col += len
             }
@@ -199,8 +270,14 @@ pub fn vp8l_pixels(data: [u8], mut bits: Vp8lBits, codes: Vp8lCodes, meta: Vp8lM
         if col >= width {
             row += col / width
             col = col % width
+            if row >= gone + ahead && row < height {
+                told[0].store(row, std.sync.Ordering.Release)
+                gone = row
+            }
         }
     }
     bits = r
-    lenient || !vp8l_overrun(r)
+    if !lenient && vp8l_overrun(r) { return false }
+    if told.len() > 0 { told[0].store(height, std.sync.Ordering.Release) }
+    true
 }

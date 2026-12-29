@@ -178,10 +178,11 @@ static void read_input(input_t *in) {
   if (!in->path) return;
 #ifdef _WIN32
   wchar_t wide[4096];
-  MultiByteToWideChar(CP_UTF8, 0, in->path, -1, wide, 4096);
-  FILE *f = _wfopen(wide, L"rb");
+  FILE *f = NULL;
+  int fits = MultiByteToWideChar(CP_UTF8, 0, in->path, -1, wide, 4096);
+  if (fits) f = _wfopen(wide, L"rb");
   if (!f) {
-    in->state = errno == ENOENT ? STATE_MISSING : STATE_UNREADABLE;
+    in->state = !fits || errno == ENOENT || errno == EINVAL /* no name a file can have */ ? STATE_MISSING : STATE_UNREADABLE;
     return;
   }
   _fseeki64(f, 0, SEEK_END);
@@ -241,8 +242,7 @@ static napi_value set_inks(napi_env env, napi_callback_info info) {
 static void write_file(job_t *job, const char *path, const uint8_t *data, size_t len) {
 #ifdef _WIN32
   wchar_t wide[4096];
-  MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, 4096);
-  FILE *f = _wfopen(wide, L"wb");
+  FILE *f = MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, 4096) ? _wfopen(wide, L"wb") : NULL;
 #else
   FILE *f = fopen(path, "wb");
 #endif
@@ -270,8 +270,7 @@ static void make_folders(char *path) {
     *p = 0;
 #ifdef _WIN32
     wchar_t wide[4096];
-    MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, 4096);
-    CreateDirectoryW(wide, NULL);
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, 4096)) CreateDirectoryW(wide, NULL);
 #else
     mkdir(path, 0777);
 #endif

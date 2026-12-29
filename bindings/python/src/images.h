@@ -19,6 +19,33 @@ static ptrdiff_t at_items; /* where a tuple's items start (3.14 moved them), 0 w
 #define ITEM(t, i) (at_items ? ((PyObject **)((char *)(t) + at_items))[i] : PyTuple_GetItem(t, i))
 #define FAST(f) (PyCFunction)(void *)f, METH_FASTCALL, NULL
 
+static inline Py_ssize_t tuple_size(PyObject *t) { return at_items ? ((Py_ssize_t *)t)[2] : PyTuple_Size(t); }
+
+/* Asking Python for an int costs a call. Its value sits behind one word that tells the sign and the number of
+ * 30-bit digits, and on some versions a flag on the ints Python keeps for good. Both are learnt here from examples;
+ * if any doesn't fit, `one_digit` stays 0 and Python is asked. */
+static int learn_ints(void) {
+    static const long long yes[] = {1, 5, 255, 256, 257, 1234, 65536, (1 << 30) - 1}, no[] = {0, -1, -5, -1234, 1 << 30, 1LL << 33, -(1LL << 40), 1LL << 61};
+    uint64_t kept = 0, fresh = 0;
+    int good = 1;
+    for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < 8; i++) {
+            PyObject *a = PyLong_FromLongLong(yes[i]), *b = PyLong_FromLongLong(no[i]);
+            if (!a || !b) return 0;
+            if (!pass && yes[i] == 5) kept = WORD_AT(a, 2);
+            if (!pass && yes[i] == 1234) fresh = WORD_AT(a, 2);
+            if (pass) {
+                uint64_t flag = kept ^ fresh;
+                good &= (flag & (flag - 1)) == 0 && fresh != 0 && (WORD_AT(a, 2) & ~flag) == (fresh & ~flag) && ((uint32_t *)a)[6] == yes[i] &&
+                        (WORD_AT(b, 2) & ~flag) != (fresh & ~flag);
+            }
+            Py_DecRef(a);
+            Py_DecRef(b);
+        }
+    if (good) not_care = kept ^ fresh, one_digit = fresh & ~not_care;
+    return 1;
+}
+
 /* False only when memory runs out. */
 static int make_constants(void) {
     PyObject *t = PyTuple_New(2);
@@ -29,18 +56,18 @@ static int make_constants(void) {
     /* A tuple is the object head, its length, and on some versions its hash, before the items. */
     for (int at = 3; at <= 4; at++)
         if (((PyObject **)t)[at] == byte_ints[7]) {
-            if (at == 4 || ((PyObject **)t)[at + 1] == byte_ints[8]) at_items = at * (ptrdiff_t)sizeof(void *);
+            if ((at == 4 || ((PyObject **)t)[at + 1] == byte_ints[8]) && ((Py_ssize_t *)t)[2] == 2) at_items = at * (ptrdiff_t)sizeof(void *);
             break;
         }
     Py_DecRef(t);
-    return 1;
+    return learn_ints();
 }
 
 /* The Python methods that take over from C ones. */
-enum { PY_RECT, PY_ELLIPSE, PY_LINES, PY_POINTS, PY_POLYGON, PY_GETPIXEL, PY_PUTPIXEL, PY_COPY, PY_WPTR, PY_CROP, PY_PASTE, PY_GETBBOX, PY_GETCOLORS, PY_SPLIT, PY_RESIZE, PY_COUNT };
+enum { PY_RECT, PY_ELLIPSE, PY_LINES, PY_POINTS, PY_POLYGON, PY_GETPIXEL, PY_PUTPIXEL, PY_COPY, PY_WPTR, PY_CROP, PY_PASTE, PY_GETBBOX, PY_GETCOLORS, PY_SPLIT, PY_RESIZE, PY_INK, PY_COUNT };
 static const char *const py_names[PY_COUNT] = {
     "py_draw_rectangle", "py_draw_ellipse", "py_draw_lines", "py_draw_points", "py_draw_polygon",
-    "py_getpixel", "py_putpixel", "py_copy", "py_wptr", "py_crop", "py_paste", "py_getbbox", "py_getcolors", "py_split", "py_resize"};
+    "py_getpixel", "py_putpixel", "py_copy", "py_wptr", "py_crop", "py_paste", "py_getbbox", "py_getcolors", "py_split", "py_resize", "py_draw_ink"};
 static PyObject *s_py[PY_COUNT];
 
 static PyObject *by_python(PyObject *self, int name, PyObject *const *args, Py_ssize_t n) {
@@ -267,6 +294,7 @@ typedef struct {
     Block *buf;
     long long xsize, ysize, linesize;
     int type, bands, pixelsize, readonly;
+    const Mode *seen; /* what `mode` last meant */
 } Core;
 
 static int is_core(PyObject *o) {
@@ -283,11 +311,14 @@ static const Mode *find_mode(PyObject *name) {
     PyErr_Clear();
     return NULL;
 }
-static inline const Mode *mode_of(Core *c) { return c->mode ? find_mode(c->mode) : NULL; }
+static inline const Mode *mode_of(Core *c) {
+    if (c->seen && c->seen->name == c->mode) return c->seen;
+    return c->seen = c->mode ? find_mode(c->mode) : NULL;
+}
 
 static int two_ints(PyObject *t, long long *x, long long *y) {
     int a = 0, b = 0;
-    if (!IS(t, PyTuple_Type) || PyTuple_Size(t) != 2 || !IS(ITEM(t, 0), PyLong_Type) || !IS(ITEM(t, 1), PyLong_Type)) return 0;
+    if (!IS(t, PyTuple_Type) || tuple_size(t) != 2 || !IS(ITEM(t, 0), PyLong_Type) || !IS(ITEM(t, 1), PyLong_Type)) return 0;
     *x = PyLong_AsLongLongAndOverflow(ITEM(t, 0), &a);
     *y = PyLong_AsLongLongAndOverflow(ITEM(t, 1), &b);
     if (a > 0) *x = INT64_MAX;
@@ -310,6 +341,7 @@ static int core_fill(Core *c, PyObject *mode, PyObject *size, int zero, PyObject
     if (x < 0 || y < 0) return PyErr_SetString(PyExc_ValueError, "bad image size"), 0;
     if (x > 2147483647 / 4 - 1 || __builtin_mul_overflow(x * m->pixelsize, y, &n)) return PyErr_NoMemory(), 0;
     c->mode = keep(m->name);
+    c->seen = m;
     c->type = m->type;
     c->bands = m->bands;
     c->pixelsize = m->pixelsize;
@@ -415,7 +447,7 @@ static PyObject *core_like(PyObject *self, PyObject *args, PyObject *kw) {
     static char *names[] = {"mode", "size", NULL};
     PyObject *mode = NULL, *size = NULL;
     Core *c = (Core *)self;
-    if ((kw || PyTuple_Size(args)) && !PyArg_ParseTupleAndKeywords(args, kw, "|OO", names, &mode, &size)) return NULL;
+    if ((kw || tuple_size(args)) && !PyArg_ParseTupleAndKeywords(args, kw, "|OO", names, &mode, &size)) return NULL;
     PyObject *new = PyType_GenericAlloc(self->type, 0);
     if (new && !core_fill((Core *)new, mode && mode != NONE ? mode : c->mode, size && size != NONE ? size : c->size, 0, NULL, NULL)) drop(&new);
     return new;
@@ -466,7 +498,7 @@ static PyObject *images(PyObject *self, PyObject *args) {
     plain_size = keep(fn[3]);
     *(void **)&fill = (void *)(uintptr_t)address;
     mode_count = 0;
-    for (Py_ssize_t i = 0; i < PyTuple_Size(table) && i < 32; i++) {
+    for (Py_ssize_t i = 0; i < tuple_size(table) && i < 32; i++) {
         Mode *m = modes + mode_count;
         int swapped;
         if (!PyArg_ParseTuple(PyTuple_GetItem(table, i), "Oiiiipp", &m->name, &m->type, &m->bands, &m->pixelsize, &swapped, &m->palette, &m->alpha)) return NULL;

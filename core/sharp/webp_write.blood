@@ -34,27 +34,6 @@ priv fn riff(mut out: Vec<u8>, kind: [u8], body: [u8]) {
     if body.len() % 2 == 1 { out.push(0) }
 }
 
-/// A lossless bitstream, without the container the encoder wraps it in.
-priv fn lossless_stream(move px: Vec<u8>, w: u64, h: u64) -> Vec<u8> fails { Fault } {
-    let pic = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move px }
-    let file = try { image.webp_encode(pic)? } catch { _ => { fail Fault { msg: "webpsave: unable to encode" } } }
-    let at: u64 = 12
-    while at + 8 <= file.len() {
-        let n = le32(file, at + 4)
-        if holds(file, at, "VP8L") { return copy_bytes(file[at + 8..at + 8 + n]) }
-        at += 8 + n + (n & 1)
-    }
-    fail Fault { msg: "webpsave: unable to encode" }
-}
-
-/// Fewer alpha levels when the caller accepts some loss.
-priv fn coarse_alpha(mut a: Vec<u8>, quality: i64) {
-    if quality >= 100 { return }
-    let levels = if quality <= 70 { 2 + quality / 5 } else { 16 + (quality - 70) * 8 }
-    let n = std.num.max(std.num.min(levels, 256), 2).to_u32() - 1
-    for i in 0..a.len() { a[i] = ((a[i].to_u32() * n + 127) / 255 * 255 / n).to_u8() }
-}
-
 /// Round busy pixels to coarser values, coarsest first, leaving smooth areas exact.
 priv fn near_lossless(mut px: Vec<u8>, w: u64, h: u64, steps: u64) {
     if (w < 64 && h < 64) || h < 3 || w < 3 { return }
@@ -98,29 +77,12 @@ priv fn frame_chunks(move px: Vec<u8>, w: u64, h: u64, bands: u64, how: WebpHow)
             for i in 0..w * h { if full[i * 4 + 3] == 0 { for k in 0..3 { full[i * 4 + k] = 0 } } }
         }
         if how.near > 0 { near_lossless(mut full, w, h, how.near) }
-        riff(mut out, b"VP8L", lossless_stream(move full, w, h)?.view_of())
+        let q = std.num.max(std.num.min(how.vp.quality, 100.0), 0.0).to_u64()
+        riff(mut out, b"VP8L", turboimg.webp.webp_lossless(full, w, h, turboimg.webp.LlHow { method: std.num.min(how.vp.effort, 6), quality: q, exact: how.exact }).view_of())
         return (move out, clear)
     }
     if clear {
-        let a: Vec<u8> = Vec.with_capacity<u8>(w * h)
-        for i in 0..w * h { a.push(px[i * 4 + 3]) }
-        coarse_alpha(mut a, how.alpha)
-        // Alpha travels as the green of a lossless picture, minus that picture's own header.
-        let g: Vec<u8> = Vec.filled(w * h * 4, 255)
-        for i in 0..w * h {
-            g[i * 4] = 0
-            g[i * 4 + 1] = a[i]
-            g[i * 4 + 2] = 0
-        }
-        let packed = lossless_stream(move g, w, h)?
-        let body: Vec<u8> = []
-        if packed.len() < a.len() + 5 {
-            body.push(1)
-            body.push_bytes(packed[5..])
-        } else {
-            body.push(0)
-            body.push_bytes(a.view_of())
-        }
+        let body = turboimg.webp.webp_alpha(px, w, h, how.alpha, std.num.min(how.vp.effort, 6))
         riff(mut out, b"ALPH", body.view_of())
     }
     let vp = how.vp

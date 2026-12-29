@@ -37,7 +37,8 @@ pub fn ti_jpeg_end(src: [u8], from: u64) -> u64 { turboimg.jpeg.find_pair(src, f
 /// Decodes `src` into `dst`, whose rows are `stride` bytes apart. `w` and `rows` say what the caller
 /// expects; a file that gives something else is refused as libjpeg's caller would. Scratch comes as either
 /// `words` and `layers`, for the parallel decoder, or `coefs`, for the careful one. TOO_SMALL asks for the latter.
-/// With `clear` set, rows the file doesn't reach become zeros; otherwise they keep what they had.
+/// With `clear` set, rows the file doesn't reach become zeros; otherwise they keep what they had. With `clear`
+/// at 2, damage after the last row is fine too: libtiff has its picture by then and doesn't look further.
 @export("ti_jpeg_decode")
 pub fn ti_jpeg_decode(src: [u8], space: u32, out: u32, scale: u32, fancy: u32, clear: u32, w: u64, rows: u64, stride: u64,
     mut words: [u32], mut layers: [u64], mut coefs: [i16], mut dst: [u8]) -> i32 {
@@ -49,7 +50,7 @@ pub fn ti_jpeg_decode(src: [u8], space: u32, out: u32, scale: u32, fancy: u32, c
         let end = dst.len()
         std.slice.fill(mut dst[done * stride..end], 0u8)
     }
-    st
+    if clear == 2 && done > 0 && st == turboimg.MALFORMED { turboimg.OK } else { st }
 }
 
 /// Memory an encode needs, in `need`: coefficients and tokens (32-bit), bits (64-bit), bytes. `options` is

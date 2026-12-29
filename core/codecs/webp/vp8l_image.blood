@@ -1,14 +1,14 @@
 /// WebP's lossless format: headers, transforms, and the finished picture.
 namespace turboimg.webp
 
-priv const VP8L_PREDICT: u64 = 0
-priv const VP8L_CROSS: u64 = 1
-priv const VP8L_GREEN: u64 = 2
-priv const VP8L_PALETTE: u64 = 3
+pub const VP8L_PREDICT: u64 = 0
+pub const VP8L_CROSS: u64 = 1
+pub const VP8L_GREEN: u64 = 2
+pub const VP8L_PALETTE: u64 = 3
 
 /// One transform to undo. `width` is the row length before it was applied; `data` holds its tiles or,
 /// for a palette, 256 entries, or 256 runs of the pixels packed into one byte.
-priv struct Vp8lTransform {
+pub struct Vp8lTransform {
     kind: u64
     bits: u64
     width: u64
@@ -16,7 +16,7 @@ priv struct Vp8lTransform {
 }
 
 @inline
-priv fn vp8l_tiles(size: u64, bits: u64) -> u64 { (size + (1u64 << bits) - 1) >> bits }
+pub fn vp8l_tiles(size: u64, bits: u64) -> u64 { (size + (1u64 << bits) - 1) >> bits }
 
 /// A small image inside the stream: a transform's data or the map of code groups.
 priv fn vp8l_inner(data: [u8], mut r: Vp8lBits, w: u64, h: u64) -> Option<Vec<u32>> {
@@ -26,10 +26,12 @@ priv fn vp8l_inner(data: [u8], mut r: Vp8lBits, w: u64, h: u64) -> Option<Vec<u3
         if cache_bits < 1 || cache_bits > 11 { return .None }
     }
     if vp8l_overrun(r) { return .None }
-    let .Some(codes) = vp8l_read_groups(data, mut r, cache_bits, [0u32], 1) else { return .None }
-    let out: Vec<u32> = Vec.filled<u32>(w * h + VP8L_SPILL, 0)
+    let .Some(codes) = vp8l_read_groups(data, mut r, cache_bits, [0u32], 1, w * h) else { return .None }
+    let px = std.Vec.zeroed_atomic_u32(w * h)
     let meta = Vp8lMeta { bits: 0, across: 0, index: Vec.new() }
-    if !vp8l_pixels(data, mut r, codes, meta, cache_bits, w, h, false, mut out) { return .None }
+    if !vp8l_pixels(data, mut r, codes, meta, cache_bits, w, h, false, [], px) { return .None }
+    let out: Vec<u32> = Vec.with_capacity(w * h)
+    for k in 0..w * h { out.push(px[k].load(std.sync.Ordering.Relaxed)) }
     .Some(out)
 }
 
@@ -76,7 +78,7 @@ priv fn vp8l_transform(data: [u8], mut r: Vp8lBits, mut seen: u64, mut w: u64, h
 priv fn vp8l_main_codes(data: [u8], mut r: Vp8lBits, cache_bits: u64, w: u64, h: u64, mut meta: Vp8lMeta) -> Option<Vp8lCodes> {
     if vp8l_read(data, mut r, 1) == 0 {
         if vp8l_overrun(r) { return .None }
-        return vp8l_read_groups(data, mut r, cache_bits, [0u32], 1)
+        return vp8l_read_groups(data, mut r, cache_bits, [0u32], 1, w * h)
     }
     meta.bits = vp8l_read(data, mut r, 3) + 2
     meta.across = vp8l_tiles(w, meta.bits)
@@ -100,115 +102,7 @@ priv fn vp8l_main_codes(data: [u8], mut r: Vp8lBits, cache_bits: u64, w: u64, h:
         index[i] = keep[g]
     }
     meta.index = index
-    vp8l_read_groups(data, mut r, cache_bits, keep, used.to_u64())
-}
-
-/// A signed multiplier, scaled so that the high half of a product with `x << 8` is `m * x >> 5`.
-@inline(always)
-@overflow(wrap)
-priv fn vp8l_factor(v: u32) -> i16 { ((v << 24).to_i32() >> 21).to_i16() }
-
-/// Undoes the colour transform in a run of pixels that share multipliers.
-@inline(always)
-@overflow(wrap)
-priv fn vp8l_uncross(mut px: [u32], tile: u32) {
-    let g2r = vp8l_factor(tile)
-    let g2b = vp8l_factor(tile >> 8)
-    let r2b = vp8l_factor(tile >> 16)
-    let first = std.simd.i16x16.from_array([g2b, g2r, g2b, g2r, g2b, g2r, g2b, g2r, g2b, g2r, g2b, g2r, g2b, g2r, g2b, g2r])
-    let second = std.simd.i16x16.from_array([0i16, r2b, 0i16, r2b, 0i16, r2b, 0i16, r2b, 0i16, r2b, 0i16, r2b, 0i16, r2b, 0i16, r2b])
-    // Bytes are B, G, R, A. `greens` puts G in the high half of both 16-bit lanes.
-    let greens = std.simd.u8x32.from_array([255u8, 1, 255, 1, 255, 5, 255, 5, 255, 9, 255, 9, 255, 13, 255, 13, 255, 1, 255, 1, 255, 5, 255, 5, 255, 9, 255, 9, 255, 13, 255, 13])
-    let downs = std.simd.u8x32.from_array([2u8, 255, 255, 255, 6, 255, 255, 255, 10, 255, 255, 255, 14, 255, 255, 255, 2, 255, 255, 255, 6, 255, 255, 255, 10, 255, 255, 255, 14, 255, 255, 255])
-    let low = std.simd.u8x32.from_array([255u8, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0])
-    let k: u64 = 0
-    let n = px.len()
-    while k < n {
-        let tail = [0u32; 8]
-        let whole = k + 8 <= n
-        if !whole { for j in 0..n - k { tail[j] = px[k + j] } }
-        let v = wl_from_px(if whole { std.simd.u32x8.load_slice(px, k) } else { std.simd.u32x8.load_slice(tail, 0) })
-        let d = v.wrapping_add(wl_bytes(wl_mulhi(wl_words(v.swizzle(greens)), first)) & low)
-        let blue = wl_bytes(wl_mulhi(wl_words(d) << 8i16, second))
-        let out = wl_to_px(d.wrapping_add(blue.swizzle(downs)))
-        if whole { std.simd.u32x8.store_slice(out, mut px, k) } else {
-            std.simd.u32x8.store_slice(out, mut tail, 0)
-            for j in 0..n - k { px[k + j] = tail[j] }
-        }
-        k += 8
-    }
-}
-
-/// Undoes a transform that looks at one pixel at a time, in row `y`.
-@overflow(wrap)
-priv fn vp8l_undo_row(t: Vp8lTransform, y: u64, mut px: [u32]) {
-    if t.kind == VP8L_GREEN {
-        let spread = std.simd.u8x32.from_array([1u8, 255, 1, 255, 5, 255, 5, 255, 9, 255, 9, 255, 13, 255, 13, 255, 1, 255, 1, 255, 5, 255, 5, 255, 9, 255, 9, 255, 13, 255, 13, 255])
-        let k: u64 = 0
-        while k + 8 <= px.len() {
-            let v = wl_from_px(std.simd.u32x8.load_slice(px, k))
-            std.simd.u32x8.store_slice(wl_to_px(v.wrapping_add(v.swizzle(spread))), mut px, k)
-            k += 8
-        }
-        while k < px.len() {
-            let g = (px[k] >> 8) & 255
-            px[k] = vp8l_add(px[k], (g << 16) | g)
-            k += 1
-        }
-    } else if t.kind == VP8L_CROSS {
-        let line = (y >> t.bits) * vp8l_tiles(t.width, t.bits)
-        let x: u64 = 0
-        while x < px.len() {
-            let end = std.num.min(x + (1u64 << t.bits), px.len())
-            vp8l_uncross(mut px[x..end], t.data[line + (x >> t.bits)])
-            x = end
-        }
-    } else {
-        for i in 0..px.len() { px[i] = t.data[((px[i] >> 8) & 255).to_u64()] }
-    }
-}
-
-@inline
-@overflow(wrap)
-priv fn vp8l_unpack_row(t: Vp8lTransform, src: [u32], mut dst: [u32]) {
-    let per = 1u64 << t.bits
-    let map: [u32] = t.data
-    let x: u64 = 0
-    let i: u64 = 0
-    while x < dst.len() {
-        let from = ((src[i] >> 8) & 255).to_u64() * per
-        let n = std.num.min(per, dst.len() - x)
-        for k in 0..n { dst[x + k] = map[from + k] }
-        x += per
-        i += 1
-    }
-}
-
-/// `B, G, R, A` words to `R, G, B, A` bytes, or to `R, G, B, 255`.
-@inline
-@overflow(wrap)
-priv fn vp8l_emit(px: [u32], mut dst: [u8], opaque: bool) {
-    let order = std.simd.u8x32.from_array([2u8, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15])
-    let solid = wl_from_px(std.simd.u32x8.splat(if opaque { 0xff00_0000 } else { 0 }))
-    let k: u64 = 0
-    while k + 8 <= px.len() && k * 4 + 32 <= dst.len() {
-        std.simd.u8x32.store(wl_from_px(std.simd.u32x8.load_slice(px, k)).swizzle(order) | solid, mut dst, k * 4)
-        k += 8
-    }
-    while k < px.len() {
-        let v = px[k]
-        dst[k * 4] = (v >> 16).to_u8()
-        dst[k * 4 + 1] = (v >> 8).to_u8()
-        dst[k * 4 + 2] = v.to_u8()
-        dst[k * 4 + 3] = if opaque { 255 } else { (v >> 24).to_u8() }
-        k += 1
-    }
-}
-
-@inline
-@overflow(wrap)
-priv fn vp8l_emit_green(px: [u32], mut dst: [u8]) {
-    for k in 0..std.num.min(px.len(), dst.len()) { dst[k] = (px[k] >> 8).to_u8() }
+    vp8l_read_groups(data, mut r, cache_bits, keep, used.to_u64(), w * h)
 }
 
 /// What the finished pixels are written as.
@@ -217,7 +111,8 @@ pub const VP8L_RGBX: u64 = 1
 /// Only the green channel, one byte a pixel: how WebP keeps an alpha plane.
 pub const VP8L_ALPHA: u64 = 2
 
-/// Decodes the stream after its header into `dst`, rows of `w` pixels without gaps.
+/// Decodes the stream after its header into `dst`: `VP8L_HEADROOM` rows of room, then the picture's, without
+/// gaps.
 @overflow(wrap)
 priv fn vp8l_stream(data: [u8], mut r: Vp8lBits, w: u64, h: u64, kind: u64, mut dst: [u8]) -> bool needs { std.tasks.Tasks } {
     let list: Vec<Vp8lTransform> = Vec.new()
@@ -234,74 +129,9 @@ priv fn vp8l_stream(data: [u8], mut r: Vp8lBits, w: u64, h: u64, kind: u64, mut 
     }
     let meta = Vp8lMeta { bits: 0, across: 0, index: Vec.new() }
     let .Some(codes) = vp8l_main_codes(data, mut r, cache_bits, inner, h, mut meta) else { return false }
-    let px: Vec<u32> = Vec.filled<u32>(inner * h + VP8L_SPILL, 0)
     let lenient = kind == VP8L_ALPHA && cache_bits == 0 && list.len() == 1 && list[0].kind == VP8L_PALETTE && vp8l_only_green(codes)
-    if !vp8l_pixels(data, mut r, codes, meta, cache_bits, inner, h, lenient, mut px) { return false }
-    vp8l_finish(list, mut px, inner, w, h, kind, mut dst)
-    true
-}
-
-/// Undoes the transforms, last one first. Each run of transforms that look at single pixels becomes
-/// one pass over the rows, and the final run also writes the output.
-@overflow(wrap)
-priv fn vp8l_finish(list: [Vp8lTransform], mut px: Vec<u32>, inner: u64, w: u64, h: u64, kind: u64, mut dst: [u8]) needs { std.tasks.Tasks } {
-    let n = list.len()
-    // `list[n..done]` are waiting for a pass.
-    let done = n
-    let wide = inner
-    while n > 0 {
-        n -= 1
-        let k = list[n].kind
-        let packed = k == VP8L_PALETTE && list[n].bits > 0
-        if k != VP8L_PREDICT && !(packed && n > 0) { continue }
-        vp8l_pass(list, n + 1, done, mut px, wide, h)
-        done = n
-        if k == VP8L_PREDICT {
-            vp8l_unpredict(mut px, wide, h, list[n].data, list[n].bits)
-        } else {
-            let full = list[n].width
-            let next: Vec<u32> = Vec.filled<u32>(full * h + VP8L_SPILL, 0)
-            for y in 0..h { vp8l_unpack_row(list[n], px[y * wide..(y + 1) * wide], mut next[y * full..(y + 1) * full]) }
-            px = move next
-            wide = full
-        }
-    }
-    let spx: u64 = if kind == VP8L_ALPHA { 1 } else { 4 }
-    let from: [u32] = px
-    let step = turboimg.par.chunk_bytes(w * spx, h, 8 / spx, std.tasks.Tasks.width())
-    std.tasks.par_for_chunks_mut(mut dst[0..w * h * spx], step) { i, mut band =>
-        let y0 = i * step / (w * spx)
-        let row: Vec<u32> = Vec.filled<u32>(w, 0)
-        for j in 0..band.len() / (w * spx) {
-            let y = y0 + j
-            let src = from[y * wide..(y + 1) * wide]
-            let last = done
-            if done > 0 && list[done - 1].kind == VP8L_PALETTE && list[done - 1].bits > 0 {
-                last = done - 1
-                vp8l_unpack_row(list[last], src, mut row)
-            } else { std.slice.copy_from(mut row, src) }
-            while last > 0 {
-                last -= 1
-                vp8l_undo_row(list[last], y, mut row)
-            }
-            let out = j * w * spx
-            if spx == 1 { vp8l_emit_green(row, mut band[out..out + w]) } else { vp8l_emit(row, mut band[out..out + w * 4], kind == VP8L_RGBX) }
-        }
-    }
-}
-
-priv fn vp8l_pass(list: [Vp8lTransform], from: u64, to: u64, mut px: [u32], w: u64, h: u64) needs { std.tasks.Tasks } {
-    if from >= to { return }
-    let step = turboimg.par.chunk_bytes(w * 4, h, 4, std.tasks.Tasks.width()) / 4
-    std.tasks.par_for_chunks_mut(mut px[0..w * h], step) { i, mut band =>
-        for j in 0..band.len() / w {
-            let k = to
-            while k > from {
-                k -= 1
-                vp8l_undo_row(list[k], i * step / w + j, mut band[j * w..(j + 1) * w])
-            }
-        }
-    }
+    let job = Vp8lJob { list, codes, meta, cache_bits, inner, w, h, kind, lenient }
+    if w * h < VP8L_SERIAL { provide { Vp8Alone } { vp8l_run(data, r, job, mut dst) } } else { provide { Vp8Tasks } { vp8l_run(data, r, job, mut dst) } }
 }
 
 /// A copy of `data` the bit reader may run past.
@@ -312,10 +142,11 @@ pub fn vp8l_padded(data: [u8]) -> Vec<u8> {
     v
 }
 
-/// Decodes a `VP8L` chunk that must be `w` by `h`. False when it is damaged.
+/// Decodes a `VP8L` chunk that must be `w` by `h`. `dst` has `VP8L_HEADROOM` rows of room first. False when it is damaged.
 @overflow(wrap)
 pub fn vp8l_decode(chunk: [u8], w: u64, h: u64, kind: u64, mut dst: [u8]) -> bool needs { std.tasks.Tasks } {
-    if chunk.len() < 5 || chunk[0] != 0x2f { return false }
+    let line = if kind == VP8L_ALPHA { w } else { w * 4 }
+    if chunk.len() < 5 || chunk[0] != 0x2f || dst.len() < (h + VP8L_HEADROOM) * line { return false }
     let data = vp8l_padded(chunk)
     let r = Vp8lBits { bit: 8, end: std.num.max(chunk.len(), 8) * 8 }
     if vp8l_read(data, mut r, 14) + 1 != w || vp8l_read(data, mut r, 14) + 1 != h { return false }
@@ -331,20 +162,28 @@ priv fn vp8l_gradient(left: u8, top: u8, corner: u8) -> u8 {
     (if g < 0 { 0 } else if g > 255 { 255 } else { g }).to_u8()
 }
 
-/// Decodes an `ALPH` chunk into one byte a pixel.
+/// Decodes an `ALPH` chunk into one byte a pixel, after `VP8L_HEADROOM` rows of room.
 @overflow(wrap)
-pub fn alph_decode(chunk: [u8], w: u64, h: u64, mut dst: [u8]) -> bool needs { std.tasks.Tasks } {
-    if chunk.len() <= 1 || chunk[0] & 2 != 0 || chunk[0] >> 5 != 0 { return false }
+pub fn alph_decode(chunk: [u8], w: u64, h: u64, mut all: [u8]) -> bool needs { std.tasks.Tasks } {
+    let room = VP8L_HEADROOM * w
+    if all.len() < room + w * h || chunk.len() <= 1 || chunk[0] & 2 != 0 || chunk[0] >> 5 != 0 { return false }
     if chunk[0] & 1 == 0 {
         if chunk.len() - 1 < w * h { return false }
-        std.slice.copy_bytes(mut dst[0..w * h], chunk[1..1 + w * h])
+        std.slice.copy_bytes(mut all[room..room + w * h], chunk[1..1 + w * h])
     } else {
         let data = vp8l_padded(chunk[1..])
         let r = Vp8lBits { bit: 0, end: std.num.max(chunk.len() - 1, 8) * 8 }
-        if !vp8l_stream(data, mut r, w, h, VP8L_ALPHA, mut dst) { return false }
+        if !vp8l_stream(data, mut r, w, h, VP8L_ALPHA, mut all) { return false }
     }
     let filter = (chunk[0] >> 2) & 3
-    if filter == 0 { return true }
+    if filter != 0 { alph_unfilter(filter, w, h, mut all[room..room + w * h]) }
+    true
+}
+
+/// Adds back the neighbours an alpha plane was stored as differences from: 1 left, 2 above, 3 the plane
+/// through left, above and the corner.
+@overflow(wrap)
+priv fn alph_unfilter(filter: u8, w: u64, h: u64, mut dst: [u8]) {
     for y in 0..h {
         let at = y * w
         if y == 0 || filter == 1 {
@@ -376,5 +215,4 @@ pub fn alph_decode(chunk: [u8], w: u64, h: u64, mut dst: [u8]) -> bool needs { s
             }
         }
     }
-    true
 }

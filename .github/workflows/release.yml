@@ -19,6 +19,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.13" }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
       - name: Install Blood (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -40,16 +42,41 @@ jobs:
           python -m pip install --no-index --find-links dist turboimg
           cd "$RUNNER_TEMP"
           python -c "from turboimg import Image, ImageOps; assert ImageOps.invert(Image.new('RGB', (9, 9), (1, 2, 3))).getpixel((0, 0)) == (254, 253, 252)"
+      - name: Node addon (Linux)
+        if: runner.os == 'Linux'
+        run: tools/dev.sh node-build
+      - name: Node addon (Windows)
+        if: runner.os == 'Windows'
+        run: powershell -ExecutionPolicy Bypass -File tools\windows\build_node.ps1
       - uses: actions/upload-artifact@v4
         with: { name: "dist-${{ matrix.os }}", path: dist }
-  release:
+      - uses: actions/upload-artifact@v4
+        with: { name: "node-${{ matrix.os }}", path: bindings/node/build }
+  npm: # one package that holds the binaries of every platform
     needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v4
+        with: { path: bindings/node/build, pattern: "node-*", merge-multiple: true }
+      - run: node bindings/node/scripts/build.mjs && mkdir -p dist && npm pack ./bindings/node --pack-destination dist
+      - name: The package works away from the checkout
+        run: |
+          mkdir "$RUNNER_TEMP/try" && cp dist/*.tgz "$RUNNER_TEMP/try/turboimg.tgz" && cd "$RUNNER_TEMP/try"
+          npm init -y > /dev/null && npm install --no-audit --no-fund ./turboimg.tgz
+          node -e 'require("turboimg")({create:{width:9,height:9,channels:3,background:"red"}}).resize(3).png().toBuffer().then((b) => require("turboimg")(b).metadata()).then((m) => { if (m.width !== 3) process.exit(1) })'
+      - uses: actions/upload-artifact@v4
+        with: { name: dist-npm, path: dist }
+  release:
+    needs: [build, npm]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
-        with: { path: dist, merge-multiple: true }
+        with: { path: dist, pattern: "dist-*", merge-multiple: true }
       - env: { GH_TOKEN: "${{ github.token }}" }
         run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes

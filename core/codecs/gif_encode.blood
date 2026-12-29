@@ -4,6 +4,9 @@
 /// The dictionary is a plain array indexed by (string, next pixel) instead of a hash: one load per
 /// pixel and nothing to compare. A row per string is only as wide as the largest pixel needs, which
 /// keeps images with few colours inside the L1 cache.
+///
+/// Drawings are mostly runs of one colour. The longest known string of each colour alone is kept at hand,
+/// so a run costs a step per string and not per pixel.
 namespace turboimg.gif
 
 priv const CODE_LIMIT: u32 = 4096
@@ -17,6 +20,9 @@ pub const TABLE_LEN: u64 = 1_048_576
 priv struct Used {
     slots: [u32; 4096]
     count: u64
+    /// The longest string of one colour, by colour, and its length.
+    top: [u16; 256]
+    long: [u16; 256]
 }
 
 @derive(Copy)
@@ -52,6 +58,28 @@ priv fn restart(mut w: Writer, mut table: [u16], mut used: Used) {
     w.width = w.bits.to_u64() + 1
     for i in 0..used.count { table[used.slots[i]] = 0 }
     used.count = 0
+    for v in 0..256u64 {
+        used.top[v] = v.to_u16()
+        used.long[v] = 1
+    }
+}
+
+/// Runs shorter than this are followed pixel by pixel.
+priv const RUN_WORTH: u64 = 8
+
+/// Where the run of `v` that `from` is in ends.
+@inline(never)
+@overflow(wrap)
+priv fn run_end(src: [u8], from: u64, v: u8) -> u64 {
+    let i = from
+    let all = std.simd.u8x32.splat(v)
+    while i + 32 <= src.len() {
+        let same = (std.simd.u8x32.load(src, i) == all).bitmask()
+        if same != 0xffff_ffff { return i + (same ^ 0xffff_ffff).trailing_zeros().to_u64() }
+        i += 32
+    }
+    while i < src.len() && src[i] == v { i += 1 }
+    i
 }
 
 @overflow(wrap)
@@ -64,7 +92,19 @@ priv fn encode_run(mut state: Writer, shift: u32, mut table: [u16], mut used: Us
         w.head = src[0].to_u32()
         i = 1
     }
+    // What is known about the current run, which more than one string may take.
+    let end: u64 = 0
     while i < n {
+        let one = (w.head & 255).to_u64()
+        let long = used.long[one].to_u64()
+        if long >= RUN_WORTH && w.head >> w.bits == 0 && src[i].to_u64() == one {
+            if end <= i { end = run_end(src, i, src[i]) }
+            if end - i + 1 >= long {
+                w.head = used.top[one].to_u32()
+                i += long - 1
+                if i >= n { break }
+            }
+        }
         // The inner loop only follows strings that exist. Everything else leaves it.
         let tail: u32 = 0
         let key: u32 = 0
@@ -88,6 +128,11 @@ priv fn encode_run(mut state: Writer, shift: u32, mut table: [u16], mut used: Us
             table[key] = w.next.to_u16()
             used.slots[used.count] = key
             used.count += 1
+            let one = (tail & 255).to_u64()
+            if used.top[one].to_u32() == head {
+                used.top[one] = w.next.to_u16()
+                used.long[one] += 1
+            }
             if w.next >> w.width.to_u32() != 0 { w.width += 1 }
             w.next += 1
         } else {
@@ -126,7 +171,7 @@ pub fn table_len(top: u8) -> u64 { 4096u64 << (32 - std.num.max(top, 1).to_u32()
 @overflow(wrap)
 pub fn encode_rows(src: [u8], stride: u64, w: u64, h: u64, interlace: bool, bits: u32, mut table: [u16], mut out: [u8]) -> u64 {
     let shift = 32 - std.num.max(largest(src), 1).to_u32().leading_zeros()
-    let used = Used { slots: [0u32; 4096], count: 0 }
+    let used = Used { slots: [0u32; 4096], count: 0, top: [0; 256], long: [0; 256] }
     let s = Writer { bits }
     restart(mut s, mut table, mut used)
     put(mut out, mut s, 1u32 << bits)

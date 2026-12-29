@@ -701,7 +701,9 @@ def _encode_tile(
                 encoder.setfd(fp)
                 errcode = encoder.encode_to_pyfd()[1]
             else:
-                if exc:
+                if type(fp) is io.BytesIO and hasattr(encoder, "encode_to_memory"):
+                    errcode = encoder.encode_to_memory(fp, bufsize)
+                elif exc:
                     # compress to Python file-compatible object
                     while True:
                         errcode, data = encoder.encode(bufsize)[1:]

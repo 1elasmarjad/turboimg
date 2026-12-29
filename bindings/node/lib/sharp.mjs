@@ -10,7 +10,7 @@ const require = createRequire(import.meta.url);
 
 let addon;
 try {
-  addon = require('../build/turboimg.node');
+  addon = require(`../build/${process.platform}-${process.arch}/turboimg.node`);
 } catch (err) {
   throw new Error(`Could not load the turboimg engine for ${process.platform}-${process.arch}: ${err.message}`);
 }

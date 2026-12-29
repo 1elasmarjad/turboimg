@@ -81,7 +81,10 @@ def _position(im, x: int, y: int) -> tuple[int, int]:
 def _xy(im, xy) -> tuple[int, int]:
     if not isinstance(xy, tuple) or len(xy) != 2:
         raise TypeError("argument must be sequence of length 2")
-    return _whole(xy[0]), _whole(xy[1])
+    x, y = _whole(xy[0]), _whole(xy[1])
+    if -1 << 63 <= x < 1 << 63 and -1 << 63 <= y < 1 << 63:  # Pillow keeps the low 32 bits, sign included
+        x, y = (x + (1 << 31) & 0xFFFFFFFF) - (1 << 31), (y + (1 << 31) & 0xFFFFFFFF) - (1 << 31)
+    return x, y
 
 
 def _read(im, x: int, y: int):

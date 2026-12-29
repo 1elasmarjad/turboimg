@@ -208,7 +208,7 @@ priv fn vp8_block(data: [u8], mut state: Vp8Bool, probs: [u8; 2048], kind: u64, 
         vp8_need(data, mut b)
         let half = b.range >> 1
         let at = b.bits.to_u64() & 63
-        let sign = if (b.value >> at) > half { -1 } else { 0 }
+        let sign = (half.to_u32() - (b.value >> at).to_u32()).to_i32() >> 31
         b.value -= (half + 1) * ((-sign).to_u64()) << at
         b.range = (b.range + sign.to_u64()) | 1
         b.bits -= 1

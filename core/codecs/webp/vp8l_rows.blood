@@ -1,0 +1,200 @@
+/// WebP's lossless format: turning pixels into picture while they are still being read.
+///
+/// Reading the bits is a chain nobody can cut, so it has a job of its own. The others each take a band of
+/// rows as soon as it has been read, undo the transforms and write it. A predicted pixel needs its left,
+/// upper and upper right neighbours, so a band works through blocks that lean one pixel to the left with
+/// every row, and starts one when the band above is past its upper right corner.
+namespace turboimg.webp
+
+/// Rows of room the caller leaves above the picture: the chunk that stands for the reading job.
+pub const VP8L_HEADROOM: u64 = 16
+/// Rows in a band, and pixels in a block of it.
+priv const VP8L_BAND: u64 = VP8L_HEADROOM
+priv const VP8L_BLOCK: u64 = 256
+
+/// Pixels that a row may be written past its end.
+priv const VP8L_SPILL: u64 = 16
+
+/// A picture this small is quicker on one thread than waking the others.
+pub const VP8L_SERIAL: u64 = 300_000
+
+/// All that comes before the pixels. `inner` is how wide a row is as stored.
+pub struct Vp8lJob {
+    list: Vec<Vp8lTransform>
+    codes: Vp8lCodes
+    meta: Vp8lMeta
+    cache_bits: u64
+    inner: u64
+    w: u64
+    h: u64
+    kind: u64
+    lenient: bool
+}
+
+/// What the jobs share: `read` has the pixels as stored, and `told` how many rows are there, or
+/// `VP8_FAILED`. `pass` has the last row of a band for the one below, in words of two pixels, and `done`
+/// how far it is.
+priv struct Vp8lShared {
+    read: Vec<std.sync.Atomic<u32>>
+    told: Vec<std.sync.Atomic<u64>>
+    pass: Vec<std.sync.Atomic<u64>>
+    done: Vec<std.sync.Atomic<u64>>
+    lanes: u64
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_give(px: [u32], to: [std.sync.Atomic<u64>]) {
+    let n = px.len() / 2
+    for k in 0..n { to[k].store(px[2 * k].to_u64() | px[2 * k + 1].to_u64() << 32, std.sync.Ordering.Relaxed) }
+    if px.len() & 1 == 1 { to[n].store(px[2 * n].to_u64(), std.sync.Ordering.Relaxed) }
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8l_take(from: [std.sync.Atomic<u64>], mut px: [u32]) {
+    let n = px.len() / 2
+    for k in 0..n {
+        let v = from[k].load(std.sync.Ordering.Relaxed)
+        px[2 * k] = v.to_u32()
+        px[2 * k + 1] = (v >> 32).to_u32()
+    }
+    if px.len() & 1 == 1 { px[2 * n] = from[n].load(std.sync.Ordering.Relaxed).to_u32() }
+}
+
+@inline
+priv fn vp8l_load(from: [std.sync.Atomic<u32>], mut px: [u32]) {
+    for k in 0..std.num.min(from.len(), px.len()) { px[k] = from[k].load(std.sync.Ordering.Relaxed) }
+}
+
+/// New memory costs its first user a page fault every 1024 pixels. The reader is what everybody waits for,
+/// so the others touch the pages before it gets there.
+@overflow(wrap)
+priv fn vp8l_warm(job: Vp8lJob, read: [std.sync.Atomic<u32>], b: u64) {
+    let row = job.inner * VP8L_BAND
+    let k = b * row
+    while k < std.num.min((b + 1) * row, read.len()) {
+        let _ = read[k].fetch_add(0, std.sync.Ordering.Relaxed)
+        k += 1024
+    }
+}
+
+/// Decodes the pixels at `r` and finishes the picture in `dst`.
+@overflow(wrap)
+pub fn vp8l_run(data: [u8], r: Vp8lBits, job: Vp8lJob, mut dst: [u8]) -> bool needs { std.tasks.Tasks } {
+    let predict = job.list.len()
+    for k in 0..job.list.len() { if job.list[k].kind == VP8L_PREDICT { predict = k } }
+    let wide = if predict < job.list.len() { job.list[predict].width } else { 0 }
+    let bands = (job.h + VP8L_BAND - 1) / VP8L_BAND
+    // Bands start in order and none can finish before the one above, so this many never overlap.
+    let lanes = std.tasks.Tasks.width() + 1
+    let s = Vp8lShared {
+        read: std.Vec.zeroed_atomic_u32(job.h * job.inner),
+        told: std.Vec.zeroed_atomic_u64(1),
+        pass: std.Vec.zeroed_atomic_u64(lanes * ((wide + 1) / 2)),
+        done: std.Vec.zeroed_atomic_u64(bands * 8),
+        lanes,
+    }
+    let line = if job.kind == VP8L_ALPHA { job.w } else { job.w * 4 }
+    std.tasks.par_for_chunks_mut(mut dst[0..(job.h + VP8L_HEADROOM) * line], VP8L_BAND * line) { i, mut band =>
+        if i > 0 { vp8l_band(job, s, predict, wide, i - 1, line, mut band) } else {
+            let from = r
+            if !vp8l_pixels(data, mut from, job.codes, job.meta, job.cache_bits, job.inner, job.h, job.lenient, s.told, s.read) {
+                s.told[0].store(VP8_FAILED, std.sync.Ordering.Release)
+            }
+        }
+    }
+    s.told[0].load(std.sync.Ordering.Acquire) < VP8_FAILED
+}
+
+/// Undoes `list[from..to]` in a row that starts `n` pixels wide, and says how wide it ends.
+@inline
+@overflow(wrap)
+priv fn vp8l_undo(list: [Vp8lTransform], from: u64, to: u64, y: u64, n: u64, mut px: [u32], mut spare: [u32]) -> u64 {
+    let k = to
+    let wide = n
+    while k > from {
+        k -= 1
+        if list[k].kind == VP8L_PALETTE && list[k].bits > 0 {
+            std.slice.copy_from(mut spare[0..wide], px[0..wide])
+            wide = list[k].width
+            vp8l_unpack_row(list[k], spare, mut px[0..wide])
+        } else { vp8l_undo_row(list[k], y, mut px[0..wide]) }
+    }
+    wide
+}
+
+/// Finishes band `b`. `wide` is the width of its rows where prediction is undone.
+@overflow(wrap)
+priv fn vp8l_band(job: Vp8lJob, s: Vp8lShared, predict: u64, wide: u64, b: u64, line: u64, mut dst: [u8]) {
+    let list: [Vp8lTransform] = job.list
+    let y0 = b * VP8L_BAND
+    let rows = dst.len() / line
+    if s.lanes > 2 {
+        if b < s.lanes { vp8l_warm(job, s.read, b) }
+        vp8l_warm(job, s.read, b + s.lanes)
+    }
+    if !vp8_wait(s.told[0], y0 + rows) {
+        s.done[b * 8].store(VP8_FAILED, std.sync.Ordering.Release)
+        return
+    }
+    let row: Vec<u32> = Vec.filled<u32>(job.w + VP8L_SPILL, 0)
+    let spare: Vec<u32> = Vec.filled<u32>(job.w + VP8L_SPILL, 0)
+    let px: Vec<u32> = Vec.new()
+    if predict < list.len() {
+        px = Vec.filled<u32>((rows + 1) * wide + VP8L_SPILL, 0)
+        for j in 0..rows {
+            let at = (j + 1) * wide
+            vp8l_load(s.read[(y0 + j) * job.inner..(y0 + j + 1) * job.inner], mut px[at..at + job.inner])
+            let _ = vp8l_undo(list, predict + 1, list.len(), y0 + j, job.inner, mut px[at..at + wide], mut spare)
+        }
+        if !vp8l_blocks(list[predict], s, b, rows, wide, mut px) {
+            s.done[b * 8].store(VP8_FAILED, std.sync.Ordering.Release)
+            return
+        }
+    }
+    for j in 0..rows {
+        if predict < list.len() {
+            std.slice.copy_from(mut row[0..wide], px[(j + 1) * wide..(j + 2) * wide])
+            let _ = vp8l_undo(list, 0, predict, y0 + j, wide, mut row, mut spare)
+        } else {
+            vp8l_load(s.read[(y0 + j) * job.inner..(y0 + j + 1) * job.inner], mut row[0..job.inner])
+            let _ = vp8l_undo(list, 0, list.len(), y0 + j, job.inner, mut row, mut spare)
+        }
+        let out = j * line
+        if job.kind == VP8L_ALPHA { vp8l_emit_green(row[0..job.w], mut dst[out..out + line]) } else { vp8l_emit(row[0..job.w], mut dst[out..out + line], job.kind == VP8L_RGBX) }
+    }
+}
+
+/// Undoes prediction in a band: `px` has room for the row above it, then its own `rows`.
+@overflow(wrap)
+priv fn vp8l_blocks(t: Vp8lTransform, s: Vp8lShared, b: u64, rows: u64, w: u64, mut px: [u32]) -> bool {
+    let words = (w + 1) / 2
+    let above = if b == 0 { 0 } else { (b - 1) % s.lanes * words }
+    let below = b % s.lanes * words
+    let have: u64 = 0
+    let gone: u64 = 0
+    let from: u64 = 0
+    while from < w {
+        let to = if from + VP8L_BLOCK + VP8L_BAND >= w { w } else { from + VP8L_BLOCK }
+        if b > 0 {
+            let need = std.num.min(to + 1, w)
+            if !vp8_wait(s.done[(b - 1) * 8], need) { return false }
+            let upto = std.num.min((need + 1) & ~1u64, w)
+            vp8l_take(s.pass[above + have / 2..above + words], mut px[have..upto])
+            have = upto
+        }
+        for j in 0..rows {
+            let lo = if from == 0 { 0 } else { from - j }
+            let hi = if to == w { w } else { to - j }
+            vp8l_unpredict(mut px, (j + 1) * w, w, b * VP8L_BAND + j, lo, hi, t.data, t.bits)
+        }
+        let last = rows * w
+        let end = if to == w { w } else { (to + 1 - rows) & ~1u64 }
+        vp8l_give(px[last + gone..last + end], s.pass[below + gone / 2..below + words])
+        s.done[b * 8].store(end, std.sync.Ordering.Release)
+        gone = end
+        from = to
+    }
+    true
+}

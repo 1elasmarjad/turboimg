@@ -23,8 +23,9 @@
   "sideEffects": true,
   "files": [
     "dist",
-    "build/turboimg.node",
-    "build/libturboimg.*",
+    "build/*/turboimg.node",
+    "build/*/libturboimg.so",
+    "build/*/turboimg.dll",
     "lib/index.d.ts",
     "lib/profiles",
     "NOTICE.md"

@@ -4,6 +4,7 @@ import glob
 import io
 import os
 import random
+import struct
 import sys
 
 import PIL.Image as RI
@@ -73,6 +74,56 @@ def test_decode_damaged(compression):
         assert got == want, at
 
 
+def stretched(data, more_offsets, more_counts):
+    """The same file with entries added to (or cut from) the lists of strip offsets and sizes."""
+    d = bytearray(data)
+    at, = struct.unpack_from("<I", d, 4)
+    for spot in range(at + 2, at + 2 + 12 * struct.unpack_from("<H", d, at)[0], 12):
+        tag, kind, n, value = struct.unpack_from("<HHII", d, spot)
+        if tag not in (273, 279):
+            continue
+        code = "H" if kind == 3 else "I"
+        whole = n * struct.calcsize(code)
+        nums = struct.unpack_from(f"<{n}{code}", d, spot + 8 if whole <= 4 else value)
+        left = max(n + (more_offsets if tag == 273 else more_counts), 1)
+        raw = struct.pack(f"<{left}I", *(nums + (7,) * left)[:left])
+        struct.pack_into("<HI", d, spot + 2, 4, left)
+        if left == 1:
+            d[spot + 8:spot + 12] = raw
+        else:
+            d += bytes(len(d) & 1)
+            struct.pack_into("<I", d, spot + 8, len(d))
+            d += raw
+    return bytes(d)
+
+
+@pytest.mark.parametrize("rows", [1, 2, 4, 8])
+@pytest.mark.parametrize("compression", ["tiff_lzw", "tiff_adobe_deflate", "packbits"])
+def test_strip_lists_of_the_wrong_length(compression, rows):
+    b = io.BytesIO()
+    RI.linear_gradient("L").resize((40, 8)).save(b, "TIFF", compression=compression, tiffinfo={278: rows})
+    for more in ((0, 0), (1, 0), (0, 1), (2, 0), (0, 2), (10, 0), (0, 10), (5, 5), (5, 6), (-1, 0), (0, -1), (-1, -1)):
+        hurt = stretched(b.getvalue(), *more)
+        assert outcome(OI, hurt, 0) == outcome(RI, hurt, 0), more
+
+
+@pytest.mark.filterwarnings("ignore")
+@pytest.mark.parametrize("mode", ["L", "RGB", "YCbCr", "CMYK"])
+def test_damaged_jpeg_strips(mode):
+    """Damage in the tables, in the rows and after the last row all end differently in libtiff. No 0xFF: it can
+    make a marker, and tables found after one strip then change the next strip in libtiff but not here."""
+    b = io.BytesIO()
+    RI.open(os.path.join(IMAGES, "hopper.ppm")).convert(mode).save(b, "TIFF", compression="jpeg", tiffinfo={278: 64})
+    data = b.getvalue()
+    with RI.open(io.BytesIO(data)) as im:
+        at, n = im.tag_v2[273][0], im.tag_v2[279][0]
+    spots = [*range(at, at + 40), *range(at + 40, at + n - 8, 37), *range(at + n - 8, at + n)]
+    for spot in spots:
+        for value in (0x00, 0x79, 0xD9):
+            hurt = data[:spot] + bytes([value]) + data[spot + 1:]
+            assert outcome(OI, hurt, 0) == outcome(RI, hurt, 0), (spot - at, value)
+
+
 TAGS = {
     292: 5, 266: 2, 270: "hello", 305: "odd", 33432: "c", 37000: 7, 65000: "abcd", 65001: (1, 2, 3), 65002: 1.7, 65003: b"xyz",
     65004: (1.5, 2.5), 65005: -1.3, 65006: 0.1,
@@ -140,3 +191,23 @@ def test_zstd_without_pythons_own(monkeypatch):
         OI.open(io.BytesIO(bytes(damaged))).load()
     except (OSError, SyntaxError):
         pass
+
+
+@pytest.mark.parametrize("tag", [258, 259, 277, 278, 280, 281, 339, 32996])
+def test_odd_entries(tag):
+    """An entry changed or added, with every sort of type, count and value."""
+    b = io.BytesIO()
+    RI.linear_gradient("L").resize((40, 8)).save(b, "TIFF", compression="tiff_lzw", tiffinfo={339: 1})
+    data = b.getvalue()
+    at, = struct.unpack_from("<I", data, 4)
+    n, = struct.unpack_from("<H", data, at)
+    rows = [struct.unpack_from("<HHI4s", data, at + 2 + 12 * i) for i in range(n)]
+    for kind in (0, 1, 3, 4, 5, 77):
+        for count in (0, 1, 2, 3, 1 << 20):
+            for value in (0, 1, 5, 8, 70000):
+                mine = (tag, kind, count, struct.pack("<I", value))
+                new = sorted([r for r in rows if r[0] != tag] + [mine], key=lambda r: r[0])
+                hurt = bytearray(data)
+                struct.pack_into("<I", hurt, 4, len(data))
+                hurt += struct.pack("<H", len(new)) + b"".join(struct.pack("<HHI4s", *r) for r in new) + bytes(4)
+                assert outcome(OI, bytes(hurt), 0) == outcome(RI, bytes(hurt), 0), (kind, count, value)

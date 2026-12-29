@@ -32,9 +32,10 @@ const seconds = value('--timeout', 180);
 
 const scratch = mkdtempSync(path.join(tmpdir(), 'ti-sharp-'));
 cpSync(path.join(source, 'test'), path.join(scratch, 'test'), { recursive: true });
-symlinkSync(path.join(ours, 'dist'), path.join(scratch, 'dist'));
-symlinkSync(path.join(ours, 'package.json'), path.join(scratch, 'package.json'));
-symlinkSync(modules, path.join(scratch, 'node_modules'));
+// 'junction' only means something on Windows, where a real symlink takes administrator rights.
+symlinkSync(path.join(ours, 'dist'), path.join(scratch, 'dist'), 'junction');
+cpSync(path.join(ours, 'package.json'), path.join(scratch, 'package.json'));
+symlinkSync(modules, path.join(scratch, 'node_modules'), 'junction');
 
 const wanted = args.map((a) => path.basename(a).replace(/\.js$/, ''));
 const files = readdirSync(path.join(scratch, 'test/unit'))
@@ -49,7 +50,7 @@ const runFile = (file) => new Promise((resolve) => {
   child.stderr.on('data', (d) => { out += d; });
   const timer = setTimeout(() => {
     stopped = true;
-    try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+    try { process.kill(process.platform === 'win32' ? child.pid : -child.pid, 'SIGKILL'); } catch {}
   }, seconds * 1000);
   child.on('close', () => {
     clearTimeout(timer);
