@@ -28,7 +28,7 @@ def result(f):
     try:
         r = f()
     except Exception as e:  # noqa: BLE001
-        return type(e), str(e)
+        return type(e), str(e).replace("must be sequence", "must be tuple")  # Python 3.14 changed the word
     if isinstance(r, tuple) and r and hasattr(r[0], "tobytes"):
         return [(i.mode, i.size, i.tobytes()) for i in r]
     return (r.mode, r.size, r.tobytes()) if hasattr(r, "tobytes") else repr(r)  # nan is not nan
