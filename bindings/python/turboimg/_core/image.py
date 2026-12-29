@@ -15,73 +15,31 @@ from operator import index
 from . import plan as planner
 from . import storage
 from .buffers import Buffer, copy
+from .modes import FLOAT32, I16, INT32, MODES, UINT8, Palette
+from .native import address, connector
+from .pyimages import LIMIT
 
-UINT8, INT32, FLOAT32, I16 = 0, 1, 2, 3
-# mode -> (type, bands, bytes per pixel)
-MODES = {
-    "1": (UINT8, 1, 1), "L": (UINT8, 1, 1), "P": (UINT8, 1, 1),
-    "I": (INT32, 1, 4), "F": (FLOAT32, 1, 4),
-    "I;16": (I16, 1, 2), "I;16L": (I16, 1, 2), "I;16B": (I16, 1, 2), "I;16N": (I16, 1, 2),
-    "LA": (UINT8, 2, 4), "La": (UINT8, 2, 4), "PA": (UINT8, 2, 4),
-    "RGB": (UINT8, 3, 4), "YCbCr": (UINT8, 3, 4), "LAB": (UINT8, 3, 4), "HSV": (UINT8, 3, 4),
-    "RGBA": (UINT8, 4, 4), "RGBX": (UINT8, 4, 4), "RGBa": (UINT8, 4, 4), "CMYK": (UINT8, 4, 4),
-}
+__all__ = ["FLOAT32", "I16", "INT32", "MODES", "UINT8", "ImagingCore", "Palette"]
 
 
-_BLACK = b"\0\0\0\xff" * 256
+def _plain_size(size) -> tuple[int, int]:
+    x, y = size
+    return index(x), index(y)
 
 
-class Palette:
-    """256 RGBA entries, four bytes each."""
-
-    __slots__ = ("mode", "size", "data")
-
-    def __init__(self, mode: str = "RGB"):
-        if mode not in ("RGB", "RGBA", "CMYK"):
-            raise ValueError("unrecognized image mode")
-        self.mode = mode
-        self.size = 0
-        self.data = bytearray(_BLACK)
-
-    def copy(self) -> Palette:
-        new = object.__new__(Palette)
-        new.mode, new.size, new.data = self.mode, self.size, bytearray(self.data)
-        return new
-
-    @property
-    def ptr(self) -> int:
-        return ctypes.addressof(ctypes.c_char.from_buffer(self.data))
+if connector is not None:
+    Core = connector.Core
+    connector.images(
+        tuple((*(mode, *what), mode == "I;16B", mode in ("P", "PA")) for mode, what in MODES.items()),
+        Palette, planner.run, storage.describe, _plain_size, address("ti_fill"), LIMIT)
+else:
+    from .pyimages import Core
 
 
-class ImagingCore:
-    __slots__ = ("mode", "size", "xsize", "ysize", "type", "bands", "pixelsize", "linesize", "buf",
-                 "palette", "readonly", "plan", "cells", "layout", "cview", "__weakref__")
+class ImagingCore(Core):
+    """`Core` makes and frees images, and has `mode`, `size`, `buf`, `plan`, `like()` and their kind."""
 
-    def __init__(self, mode: str, size: tuple[int, int], zero: bool = True, buf: Buffer | None = None,
-                 plan=None):
-        try:
-            self.type, self.bands, px = MODES[mode]
-        except KeyError:
-            raise ValueError("unrecognized image mode") from None
-        x, y = size
-        if x < 0 or y < 0:
-            raise ValueError("bad image size")
-        if x > (2**31 - 1) // 4 - 1:
-            raise MemoryError
-        self.mode, self.xsize, self.ysize, self.size = mode, x, y, (x, y)
-        self.pixelsize, self.linesize = px, x * px
-        self.palette = Palette("RGB") if mode in ("P", "PA") else None
-        self.readonly = 0
-        self.plan = plan  # work not done yet; `buf` is missing until someone asks for it
-        if plan is None:
-            self.buf = Buffer(x * px * y, zero) if buf is None else buf
-        self.cells = None  # views for single-pixel access, made on first use
-        self.layout = storage.describe(x * px, y) if storage.watching else None
-
-    def __getattr__(self, name):
-        if name == "buf" and self.plan is not None:
-            return planner.run(self)
-        raise AttributeError(f"'ImagingCore' object has no attribute {name!r}")
+    __slots__ = () if connector is None else ("__weakref__",)
 
     def force(self) -> None:
         """Does whatever work has been put off."""
@@ -90,18 +48,9 @@ class ImagingCore:
 
     # -- memory ---------------------------------------------------------------
     @property
-    def nbytes(self) -> int:
-        return self.linesize * self.ysize
-
-    @property
     def swapped(self) -> bool:
         """Whether 16-bit pixels are stored high byte first."""
         return self.mode == "I;16B"
-
-    @property
-    def rptr(self) -> int:
-        """Address for reading."""
-        return self.buf.ptr
 
     def wptr(self) -> int:
         """Address for writing in place. Splits from any copy that shares the buffer."""
@@ -137,22 +86,9 @@ class ImagingCore:
         self.buf.shares -= 1
         self._switch(buf)
 
-    def like(self, mode: str | None = None, size: tuple[int, int] | None = None) -> ImagingCore:
-        """A new image to write a result into. Its pixels start undefined."""
-        return ImagingCore(mode or self.mode, size or self.size, zero=False)
-
     def view(self) -> memoryview:
         """Read-only bytes of the whole raster. Valid while this image is alive and unwritten."""
         return memoryview((ctypes.c_char * self.nbytes).from_address(self.buf.ptr)).cast("B").toreadonly()
-
-    def __del__(self):
-        plan = getattr(self, "plan", None)
-        if plan is not None:
-            plan.drop()
-            return
-        buf = getattr(self, "buf", None)
-        if buf is not None:
-            buf.shares -= 1
 
     # -- the few things every domain needs ------------------------------------
     def copy(self) -> ImagingCore:
@@ -176,6 +112,17 @@ class ImagingCore:
         from .cstruct import capsule
 
         return capsule(self)
+
+
+def by_connector(*names: str) -> None:
+    """`Core` has these in C for the usual case. Ours take the rest, under the name `py_...`."""
+    if connector is not None:
+        for name in names:
+            setattr(ImagingCore, "py_" + name, ImagingCore.__dict__[name])
+            delattr(ImagingCore, name)
+
+
+by_connector("copy", "wptr")
 
 
 def new(mode: str, size: tuple[int, int]) -> ImagingCore:

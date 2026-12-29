@@ -23,8 +23,7 @@ def map_buffer(target, size, codec: str, offset: int, args) -> ImagingCore:
     offset, stride, ystep = index(offset), index(stride), index(ystep)
     px = 1 if mode in ("L", "P") else 2 if mode.startswith("I;16") else 4
     try:
-        view = memoryview(target)
-        view.release()
+        pin = Pinned(target)
     except TypeError:
         raise TypeError("expected string or buffer") from None
     row = w * px
@@ -33,7 +32,6 @@ def map_buffer(target, size, codec: str, offset: int, args) -> ImagingCore:
         raise MemoryError("Integer overflow in ysize")
     if offset > _MAX - h * stride:
         raise MemoryError("Integer overflow in offset")
-    pin = Pinned(target)
     if offset + h * stride > pin.nbytes:
         raise ValueError("buffer is not large enough")
     if mode not in MODES:

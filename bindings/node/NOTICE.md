@@ -10,4 +10,5 @@ What we changed:
 - `lib/utility.mjs` reports the versions of this package instead of those of libvips' libraries.
 - `scripts/build.mjs` is sharp's script that makes `dist/` from `lib/`.
 
-`src/addon.c` is ours. No code from libvips or from sharp's C++ addon is included.
+`src/addon.c` is ours. No code from libvips or from sharp's C++ addon is included, but the engine follows libvips
+(LGPL 2.1 or later) closely, with its source at hand. See `THIRD_PARTY.md` in the repository for what that leaves open.
