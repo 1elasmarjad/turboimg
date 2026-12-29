@@ -8,6 +8,7 @@ from .pointers import Pinned, raw_bytes
 from .webpfile import Broken, Demux, Frame, Short, headers
 
 _HEAD = lib.ti_webp_headroom()
+_HEAD_LOSSLESS = lib.ti_webp_lossless_headroom()
 
 
 def decode_frame(b: bytes, base: int, f: Frame) -> Buffer | None:
@@ -17,17 +18,17 @@ def decode_frame(b: bytes, base: int, f: Frame) -> Buffer | None:
     except (Broken, Short):
         return None
     w, h, at = f.width, f.height, info.image
-    if info.lossless:
-        out = Buffer(w * h * 4)
-        ok = lib.ti_webp_lossless_decode(base + at, f.end - at, w, h, 0, out.unread(), w * h * 4)
-        return out if ok == OK else None
-    n = (h + _HEAD) * w * 4
+    head = _HEAD_LOSSLESS if info.lossless else _HEAD
+    n = (h + head) * w * 4
     room = Buffer(n)
-    a0, a1 = info.alph or (0, 0)
-    ok = lib.ti_webp_lossy_decode(base + at, f.end - at, base + a0, a1 - a0, w, h, room.unread(), n)
+    if info.lossless:
+        ok = lib.ti_webp_lossless_decode(base + at, f.end - at, w, h, 0, room.unread(), n)
+    else:
+        a0, a1 = info.alph or (0, 0)
+        ok = lib.ti_webp_lossy_decode(base + at, f.end - at, base + a0, a1 - a0, w, h, room.unread(), n)
     if ok != OK:
         return None
-    out = room.part(_HEAD * w * 4, w * h * 4)
+    out = room.part(head * w * 4, w * h * 4)
     out.shares = 1  # nobody else sees the rest of `room`, so writing in place is fine
     return out
 

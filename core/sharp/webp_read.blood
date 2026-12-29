@@ -39,35 +39,43 @@ priv fn webp_spot(d: [u8], from: u64, to: u64) -> WebpSpot fails { Fault } {
     fail webp_bad()
 }
 
+/// What follows the first `room` bytes, which the decoders use as scratch.
+priv fn webp_below(all: [u8], room: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let px = std.Vec.zeroed_u8(all.len() - room)
+    let step = turboimg.par.chunk_bytes(4096, px.len() / 4096 + 1, 1, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut px[..], step) { i, mut band =>
+        let from = all[room + i * step..room + i * step + band.len()]
+        let _ = std.slice.copy_bytes(mut band[..], from)
+    }
+    px
+}
+
 /// One picture as RGBA, `w` by `h`. Anything but its own size goes through libwebp's scaler.
 priv fn webp_picture(d: [u8], s: WebpSpot, w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Fault } {
     let data = d[s.from..s.to]
     let same = w == s.w && h == s.h
     if !s.lossy {
-        let px: Vec<u8> = Vec.filled(s.w * s.h * 4, 0)
+        let top = turboimg.webp.VP8L_HEADROOM * s.w * 4
+        let px: Vec<u8> = Vec.filled(top + s.w * s.h * 4, 0)
         let solid = (data[4] >> 4) & 1 == 0
         let kind = if solid { turboimg.webp.VP8L_RGBX } else { turboimg.webp.VP8L_RGBA }
         if !turboimg.webp.vp8l_decode(data, s.w, s.h, kind, mut px[..]) { fail webp_bad() }
-        if same { return px }
-        return webp_fit_pixels(move px, s.w, s.h, w, h, solid)
+        let only = webp_below(px, top)
+        if same { return only }
+        return webp_fit_pixels(move only, s.w, s.h, w, h, solid)
     }
     let alpha: Vec<u8> = []
     if s.alpha_from > 0 {
-        alpha = Vec.filled(s.w * s.h, 0)
-        if !turboimg.webp.alph_decode(d[s.alpha_from..s.alpha_to], s.w, s.h, mut alpha[..]) { fail webp_bad() }
+        let top = turboimg.webp.VP8L_HEADROOM * s.w
+        let all = std.Vec.zeroed_u8(top + s.w * s.h)
+        if !turboimg.webp.alph_decode(d[s.alpha_from..s.alpha_to], s.w, s.h, mut all[..]) { fail webp_bad() }
+        alpha = webp_below(all, top)
     }
     let room = turboimg.webp.VP8_HEADROOM * s.w * 4
     let out: Vec<u8> = Vec.filled(room + s.w * s.h * 4, 0)
     if same {
         if !turboimg.webp.vp8_decode(data, s.w, s.h, alpha.view_of(), mut out[..]) { fail webp_bad() }
-        let px: Vec<u8> = Vec.filled(s.w * s.h * 4, 0)
-        let src = out.view_of()
-        let step = turboimg.par.chunk_bytes(s.w * 4, s.h, 1, std.tasks.Tasks.width())
-        std.tasks.par_for_chunks_mut(mut px[..], step) { i, mut band =>
-            let from = src[room + i * step..room + i * step + band.len()]
-            let _ = std.slice.copy_bytes(mut band[..], from)
-        }
-        return px
+        return webp_below(out, room)
     }
     // Much smaller pictures don't show block edges, so libwebp spares itself smoothing them.
     let smooth = w >= s.w * 3 / 4 || h >= s.h * 3 / 4

@@ -1,7 +1,7 @@
 /// WebP's lossless format: its bit reader and prefix codes.
 ///
-/// A code table is an 8-bit root followed by its second levels. An entry is `value << 16 | bits`; in a
-/// root entry with more than 8 bits, `value` is where the second level starts, counted from the root.
+/// A code table is a root indexed by a few bits, followed by its second levels. An entry is
+/// `value << 16 | bits`; in a root entry with more bits than index the root, `value` is where the second level starts, counted from the root.
 namespace turboimg.webp
 
 /// Where the reader stands. `end` is where the data stops: reading past it only shows afterwards, so
@@ -18,7 +18,11 @@ pub const VP8L_PAD: u64 = 64
 pub struct Vp8lCodes {
     tables: Vec<u32>
     groups: Vec<u32>
+    /// Bits that index the roots of green, red and blue. Alpha and distances take `VP8L_ROOT`.
+    root: u64
 }
+
+pub const VP8L_ROOT: u64 = 8
 
 /// Words per group: five table offsets, the literal's fixed bits, and how much of it is fixed.
 pub const VP8L_GROUP: u64 = 8
@@ -27,6 +31,8 @@ pub const VP8L_FIXED_NONE: u32 = 0
 pub const VP8L_FIXED_RBA: u32 = 1
 /// Every pixel is the same and takes no bits.
 pub const VP8L_FIXED_ALL: u32 = 2
+/// Alpha never changes.
+pub const VP8L_FIXED_A: u32 = 3
 
 priv const VP8L_ORDER: [u64; 19] = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
 
@@ -140,21 +146,25 @@ pub fn vp8l_table(lens: [u8], root_bits: u64, mut out: Vec<u32>) -> bool {
     true
 }
 
-/// The table entry for the code at the bottom of `w`: `symbol << 16 | length`.
+/// The entry of `table` for the code at the bottom of `w`: `symbol << 16 | length`.
 @inline(always)
 @overflow(wrap)
-pub fn vp8l_entry(tables: [u32], t: u64, w: u64) -> u32 {
-    let e = tables[t + (w & 255)]
+pub fn vp8l_entry(table: [u32], w: u64, root: u64) -> u32 { vp8l_second(table, w, root, table[w & ((1u64 << root) - 1)]) }
+
+/// The same when the root's entry is known.
+@inline(always)
+@overflow(wrap)
+pub fn vp8l_second(table: [u32], w: u64, root: u64, e: u32) -> u32 {
     let n = (e & 255).to_u64()
-    if n <= 8 { return e }
-    tables[t + (e >> 16).to_u64() + ((w >> 8) & ((1u64 << (n - 8)) - 1))] + 8
+    if n <= root { return e }
+    table[(e >> 16).to_u64() + ((w >> root) & ((1u64 << (n - root)) - 1))] + root.to_u32()
 }
 
 /// One symbol out of the table at `t`.
 @inline(always)
 @overflow(wrap)
 pub fn vp8l_symbol(data: [u8], tables: [u32], t: u64, mut r: Vp8lBits) -> u64 {
-    let e = vp8l_entry(tables, t, vp8l_peek(data, r))
+    let e = vp8l_entry(tables[t..], vp8l_peek(data, r), VP8L_ROOT)
     r.bit += (e & 255).to_u64()
     (e >> 16).to_u64()
 }
@@ -205,7 +215,7 @@ priv fn vp8l_coded_lengths(data: [u8], mut r: Vp8lBits, mut lens: [u8]) -> bool 
 
 /// Reads one prefix code and appends its table.
 @overflow(wrap)
-priv fn vp8l_read_code(data: [u8], mut r: Vp8lBits, alphabet: u64, mut lens: Vec<u8>, mut out: Vec<u32>) -> bool {
+priv fn vp8l_read_code(data: [u8], mut r: Vp8lBits, alphabet: u64, root: u64, mut lens: Vec<u8>, mut out: Vec<u32>) -> bool {
     // A simple code can name a symbol past a small alphabet; such a symbol just doesn't count.
     std.slice.fill(mut lens[0..std.num.max(alphabet, 256)], 0)
     if vp8l_read(data, mut r, 1) == 1 {
@@ -219,13 +229,15 @@ priv fn vp8l_read_code(data: [u8], mut r: Vp8lBits, alphabet: u64, mut lens: Vec
         }
     } else if !vp8l_coded_lengths(data, mut r, mut lens[0..alphabet]) { return false }
     if vp8l_overrun(r) { return false }
-    vp8l_table(lens[0..alphabet], 8, mut out)
+    vp8l_table(lens[0..alphabet], root, mut out)
 }
 
 /// Reads `count` groups of codes. `keep[i]` says where group `i` goes; the ones marked `u32.MAX` are
-/// never used, so they are only checked.
+/// never used, so they are only checked. `pixels` is how many there are to decode: with many a group,
+/// larger tables pay for themselves by missing less.
 @overflow(wrap)
-pub fn vp8l_read_groups(data: [u8], mut r: Vp8lBits, cache_bits: u64, keep: [u32], used: u64) -> Option<Vp8lCodes> {
+pub fn vp8l_read_groups(data: [u8], mut r: Vp8lBits, cache_bits: u64, keep: [u32], used: u64, pixels: u64) -> Option<Vp8lCodes> {
+    let root = if pixels / 4096 > used { 10 } else { VP8L_ROOT }
     let green = 280 + (if cache_bits > 0 { 1u64 << cache_bits } else { 0 })
     let sizes = [green, 256, 256, 256, 40]
     let lens: Vec<u8> = Vec.new()
@@ -238,7 +250,7 @@ pub fn vp8l_read_groups(data: [u8], mut r: Vp8lBits, cache_bits: u64, keep: [u32
         let at = [0u32; 5]
         for j in 0..5u64 {
             at[j] = tables.len().to_u32()
-            if !vp8l_read_code(data, mut r, sizes[j], mut lens, mut tables) { return .None }
+            if !vp8l_read_code(data, mut r, sizes[j], if j < 3 { root } else { VP8L_ROOT }, mut lens, mut tables) { return .None }
         }
         if to == 0xffff_ffff {
             tables.truncate(start)
@@ -255,16 +267,20 @@ pub fn vp8l_read_groups(data: [u8], mut r: Vp8lBits, cache_bits: u64, keep: [u32
             let fixed = g0 & 255 == 0 && tables[at[4].to_u64()] & 255 == 0 && g0 >> 16 < 256
             groups[g + 5] = if fixed { arb | ((g0 >> 16) << 8) } else { arb }
             groups[g + 6] = if fixed { VP8L_FIXED_ALL } else { VP8L_FIXED_RBA }
+        } else if a0 & 255 == 0 {
+            groups[g + 5] = (a0 >> 16) << 24
+            groups[g + 6] = VP8L_FIXED_A
         }
     }
-    .Some(Vp8lCodes { tables, groups })
+    .Some(Vp8lCodes { tables, groups, root })
 }
 
 /// Whether green alone varies, in every group: such an image is read a byte at a time by libwebp.
 pub fn vp8l_only_green(codes: Vp8lCodes) -> bool {
     let g = VP8L_GROUP
     while g <= codes.groups.len() {
-        if codes.groups[g - VP8L_GROUP + 6] == VP8L_FIXED_NONE { return false }
+        let fixed = codes.groups[g - VP8L_GROUP + 6]
+        if fixed != VP8L_FIXED_RBA && fixed != VP8L_FIXED_ALL { return false }
         g += VP8L_GROUP
     }
     true
