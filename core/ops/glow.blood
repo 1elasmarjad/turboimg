@@ -1,0 +1,8 @@
+/// The last step of a glow: a blurred copy, made brighter or darker, screened over the picture it came from.
+namespace turboimg.ops
+
+/// `gain` is in 256ths. Scaling and screening in one pass saves writing the scaled copy out.
+@inline(never)
+priv fn glow_run(mut d: [u8], a: [u8], blurred: [u8], gain: u16) {
+    zip_bytes(mut d, a, blurred, { x, y => screen(x.to_u16(), std.num.min(mulhi(y.to_u16() << 8, gain), 255)) })
+}

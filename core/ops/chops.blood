@@ -20,7 +20,9 @@ pub const CHOP_SUBTRACT_MODULO: u32 = 11
 pub const CHOP_SOFT_LIGHT: u32 = 12
 pub const CHOP_HARD_LIGHT: u32 = 13
 pub const CHOP_OVERLAY: u32 = 14
-pub const CHOP_COUNT: u32 = 15
+/// `offset` is how strong the glow is, in 256ths.
+pub const CHOP_GLOW: u32 = 15
+pub const CHOP_COUNT: u32 = 16
 
 /// Two rasters with the same row size and their own strides.
 @derive(Copy)
@@ -32,7 +34,7 @@ pub struct Pair {
     h: u64
 }
 
-/// `scale` and `offset` only matter to add and subtract.
+/// `scale` and `offset` only matter to add, subtract and glow.
 @derive(Copy)
 pub struct ChopArgs {
     op: u32
@@ -193,6 +195,7 @@ priv fn chop_run(c: ChopArgs, mut d: [u8], a: [u8], b: [u8]) {
         CHOP_SOFT_LIGHT => soft_run(mut d, a, b)
         CHOP_HARD_LIGHT => light_run(mut d, b, a)
         CHOP_OVERLAY => light_run(mut d, a, b)
+        CHOP_GLOW => glow_run(mut d, a, b, std.num.clamp(c.offset, 0, 65535).to_u16())
         _ => simple_run(c.op, mut d, a, b)
     }
 }
@@ -201,7 +204,7 @@ priv fn chop_run(c: ChopArgs, mut d: [u8], a: [u8], b: [u8]) {
 priv fn chop_cost(c: ChopArgs) -> u64 {
     match c.op {
         CHOP_ADD | CHOP_SUBTRACT => if c.scale == 1.0 { 2 } else { 8 }
-        CHOP_MULTIPLY | CHOP_SCREEN | CHOP_SOFT_LIGHT | CHOP_HARD_LIGHT | CHOP_OVERLAY => 4
+        CHOP_MULTIPLY | CHOP_SCREEN | CHOP_SOFT_LIGHT | CHOP_HARD_LIGHT | CHOP_OVERLAY | CHOP_GLOW => 4
         _ => 1
     }
 }

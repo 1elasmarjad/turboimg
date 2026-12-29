@@ -109,12 +109,3 @@ static PyObject *core_paste(PyObject *self, PyObject *const *args, Py_ssize_t n)
 slow:
     return by_python(self, PY_PASTE, args, n);
 }
-
-/* small(the class of images, Python's `fill`) */
-static PyObject *small(PyObject *self, PyObject *args) {
-    (void)self;
-    if (!PyArg_ParseTuple(args, "OO", &image_type, &slow_fill)) return NULL;
-    Py_IncRef(image_type);
-    Py_IncRef(slow_fill);
-    return keep(NONE);
-}

@@ -166,6 +166,9 @@ class RawDecoder:
         self._skip = 0  # padding still to come before the next row
         self._errcode = 0
 
+    def row_bytes(self, width: int) -> int:
+        return row_bytes(self._rawmode, self._bits, width)
+
     def setimage(self, im, extents=None) -> None:
         x0, y0, x1, y1 = tile_box(im, extents)
         if self._im is not None:

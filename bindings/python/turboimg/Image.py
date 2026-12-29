@@ -2057,7 +2057,10 @@ class Image:
             raise ValueError(msg)
 
         if mode != "F":
-            flatLut = [round(i) for i in flatLut]
+            try:  # whole numbers from 0 to 255, as most tables are, need no rounding
+                flatLut = bytes(flatLut) if isinstance(flatLut, (list, tuple, bytes)) else [round(i) for i in flatLut]
+            except (TypeError, ValueError):
+                flatLut = [round(i) for i in flatLut]
         return self._new(self.im.point(flatLut, mode))
 
     def putalpha(self, alpha: Image | int) -> None:
@@ -3380,7 +3383,7 @@ def frombuffer(
         if args == ():
             args = mode, 0, 1
         if args[0] in _MAPMODES:
-            im = new(mode, (0, 0))
+            im = Image() if mode == args[0] else new(mode, (0, 0))
             im = im._new(core.map_buffer(data, size, decoder_name, 0, args))
             if mode == "P":
                 from . import ImagePalette

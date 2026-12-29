@@ -103,6 +103,21 @@ def test_many_colours(cells):
     check(a, b, 256, 0, 200000)
 
 
+@pytest.mark.parametrize("spread", [2, 6, 20, 60])
+def test_uneven_many_colours(spread):
+    """Lopsided clouds of colours: boxes end up thin, touch the edges of the cube and hold single cells."""
+    rng = np.random.default_rng(spread)
+    w, h = size = (1100, 900)
+    y, x = np.mgrid[0:h, 0:w]
+    base = np.stack([255 * x / w, 128 + 127 * np.sin(y / 90), 255 * (x * y) / (w * h)], -1)
+    base[:200] = rng.integers(0, 256, 3)
+    noise = rng.normal(0, spread, base.shape) * rng.choice([0.1, 1, 3], (h, w, 1))
+    a, b = pair("RGB", size, np.clip(base + noise, 0, 255).astype(np.uint8))
+    for colours in (1, 2, 3, 17, 100, 255, 256):
+        check(a, b, colours, 0)
+    check(a, b, 256, 0, 100000)
+
+
 def test_random():
     rng = np.random.default_rng(3)
     for _ in range(150):

@@ -8,7 +8,7 @@ from struct import Struct
 
 from . import storage, view
 from .buffers import Buffer
-from .image import FLOAT32, I16, INT32, ImagingCore
+from .image import FLOAT32, I16, INT32, ImagingCore, by_connector
 from .native import check, lib
 from .view import window
 
@@ -200,3 +200,4 @@ def install(cls, module) -> None:
     cls.reduce = reduce
     cls.transpose = transpose
     cls.transform = transform
+    by_connector("resize")

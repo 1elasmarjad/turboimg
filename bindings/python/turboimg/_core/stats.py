@@ -14,7 +14,7 @@ from ctypes import byref, c_double, c_float, c_int32, c_uint8, c_uint32, c_uint6
 
 from . import plan as planner
 from .buffers import Buffer
-from .image import FLOAT32, I16, INT32, UINT8, ImagingCore
+from .image import FLOAT32, I16, INT32, UINT8, ImagingCore, by_connector
 from .native import check, lib
 
 
@@ -68,6 +68,11 @@ def _chop(a, b, op, scale=1.0, offset=0, bilevel=False):
     check(lib.ti_chop(op, scale, offset, a.buf.ptr, a.nbytes, a.linesize, b.buf.ptr, b.nbytes, b.linesize,
                       out.linesize, out.ysize, out.buf.ptr, out.nbytes))
     return out
+
+
+def screen_glow(self, blurred, gain: int):
+    """`blurred`, scaled by `gain` / 256, screened over this image. Not in Pillow; see `effects.py`."""
+    return _chop(self, blurred, 15, offset=gain)
 
 
 def _binary_chop(name, op, bilevel=False):
@@ -363,7 +368,8 @@ def install(cls, module) -> None:
         setattr(cls, "chop_" + name, _binary_chop(name, op))
     for name, op in (("and", 7), ("or", 8), ("xor", 9)):
         setattr(cls, "chop_" + name, _binary_chop(name, op, bilevel=True))
-    for f in (histogram, entropy, getbbox, getprojection, getextrema, band_extrema, getcolors, effect_spread):
+    for f in (histogram, entropy, getbbox, getprojection, getextrema, band_extrema, getcolors, effect_spread, screen_glow):
         setattr(cls, f.__name__, f)
+    by_connector("getbbox", "getcolors")
     for f in (blend, alpha_composite, effect_mandelbrot, effect_noise, linear_gradient, radial_gradient):
         setattr(module, f.__name__, f)

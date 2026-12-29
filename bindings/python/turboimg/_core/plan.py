@@ -5,7 +5,7 @@ another image's bytes. A look-up of a look-up is one look-up; so is a blend with
 blend of two look-ups over the same pixels. `invert`, a tone curve and two enhancements in a row then
 cost one pass over memory, which is what such simple steps spend their time on.
 
-Crops, flips and quarter turns wait too; `view.py` has those.
+Crops, flips and quarter turns wait too; `view.py` has those. `plancolor.py` has chains of other colour steps.
 
 Reading `im.buf` runs the plan (`run` below), so other code never sees the difference.
 Combined tables come from the kernels that would have done the work, run once over every byte value.
@@ -22,8 +22,8 @@ from . import storage
 from .buffers import Buffer, copy
 from .native import check, lib
 
-_RAMP = bytes(range(256))
-_IDENTITY = _RAMP * 4
+RAMP = bytes(range(256))
+_IDENTITY = RAMP * 4
 _WORTH = 1 << 16 if os.environ.get("TURBOIMG_PLAN") != "0" else 1 << 62  # smaller images are done sooner than planned
 _running = threading.RLock()
 
@@ -43,6 +43,13 @@ class Plan:
         if self.source is not None:
             self.source.shares -= 1
             self.source = None
+
+
+class Steps:
+    """Base of the chains in `plancolor`, which run under locks of their own."""
+
+    __slots__ = ()
+    tables = None
 
 
 def worth(nbytes: int) -> bool:
@@ -67,6 +74,8 @@ def look_up(im, tables: bytes, mode: str):
     """`im` through `tables` (1024 bytes) as a planned image, or None to do it now."""
     if im.nbytes < _WORTH:
         return None
+    if isinstance(im.plan, Steps):
+        return im.plan.look_up(im, tables, mode)
     seen = _look(im)
     if seen is None:
         return None
@@ -77,7 +86,7 @@ def look_up(im, tables: bytes, mode: str):
 
 
 def invert(im):
-    return look_up(im, _RAMP[::-1] * 4, im.mode)
+    return look_up(im, RAMP[::-1] * 4, im.mode)
 
 
 def combine(a, b, kernel):
@@ -133,6 +142,9 @@ def _fill(im, ptr: int, word: int) -> None:
 
 def run(im) -> Buffer:
     """Does the planned work and gives `im` its buffer."""
+    plan = im.plan
+    if isinstance(plan, Steps):
+        return plan.run(im)
     with _running:
         plan = im.plan
         if plan is None:  # another thread was first

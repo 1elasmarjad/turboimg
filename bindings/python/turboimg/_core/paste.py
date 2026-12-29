@@ -4,11 +4,11 @@ from __future__ import annotations
 from operator import index
 
 from . import plan as planner
-from . import view
+from . import plancolor, view
 from .access import getink
 from .buffers import Buffer
 from .image import I16, MODES, UINT8, ImagingCore, by_connector
-from .native import check, connector, lib
+from .native import address, check, connector, lib
 
 # Kinds from `core/ops/blend.blood`.
 _COPY, _BITS, _L, _ALPHA, _PREMULTIPLIED, _L_OVER_ALPHA = range(6)
@@ -272,6 +272,9 @@ def getband(self, band: int) -> ImagingCore:
     if self.type == UINT8 and self.bands == 1 and index(band) == 0:
         return self.copy()
     band = _check_band(self, band)
+    later = plancolor.band(self, _band_byte(self, band))
+    if later is not None:
+        return later
     out = self.like("L")
     if out.nbytes:
         check(lib.ti_split(self.buf.ptr, self.nbytes, out.nbytes, 1, out.nbytes, _band_byte(self, band), out.buf.ptr, out.nbytes))
@@ -283,6 +286,9 @@ def split(self) -> tuple[ImagingCore, ...]:
         raise ValueError("image has wrong mode")
     if self.bands == 1:
         return (self.copy(),)
+    later = plancolor.split(self)
+    if later is not None:
+        return later
     n = self.xsize * self.ysize
     if not n:
         return tuple(self.like("L") for _ in range(self.bands))
@@ -375,6 +381,9 @@ def merge(mode: str, *bands) -> ImagingCore:
         if first.mode != mode:
             raise ValueError("images do not match")
         return first.copy()
+    later = plancolor.merge(first, mode, bands)
+    if later is not None:
+        return _with_palette(later, first)
     out = _with_palette(first.like(mode), first)
     n = first.xsize * first.ysize
     if n:
@@ -387,8 +396,8 @@ def merge(mode: str, *bands) -> ImagingCore:
 def install(cls, module) -> None:
     for f in (paste, crop, expand, offset, getband, split, putband, fillband, setalpha):
         setattr(cls, f.__name__, f)
-    by_connector("crop", "paste")
+    by_connector("crop", "paste", "split")
     module.fill, module.merge = fill, merge
     if connector is not None:
-        connector.small(cls, fill)
+        connector.small(cls, fill, *map(address, ("ti_bbox", "ti_getcolors", "ti_split", "ti_nearest")))
         module.fill = connector.fill
