@@ -47,7 +47,7 @@ pub fn stored(mut out: Vec<u8>, keep: Keep) {
 }
 
 /// Encode an 8-bit picture of 1, 3 or 4 bands (four mean CMYK, three RGB).
-pub fn write_jpeg(im: Img, how: JpegHow, keep: Keep, mut room: Room) -> Vec<u8> needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
+pub fn write_jpeg(im: Img, how: JpegHow, keep: Keep, mut room: Room) -> Vec<u8> needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg_encode.Inner } fails { Fault } {
     if im.loose > 0 { return jpeg_file(im.b.view_of(), im.w, im.h, im.loose, turboimg.jpeg_encode.IN_RGB, how, keep, mut room)? }
     if im.bands != 3 {
         let space = if im.bands == 4 { turboimg.jpeg_encode.IN_CMYK_INV } else { turboimg.jpeg_encode.IN_GREY }
@@ -88,7 +88,7 @@ pub fn widen_rgb_row(s: [u8], mut out: [u8]) {
 
 /// Encode pixels in rows `stride` bytes apart, laid out as `space` says, one of the encoder's `IN_` numbers. The scans come from the
 /// engine's own encoder; the markers in front of them are written here, as libjpeg and libvips order them.
-pub fn jpeg_file(src: [u8], w: u64, h: u64, stride: u64, space: i32, how: JpegHow, keep: Keep, mut room: Room) -> Vec<u8> needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
+pub fn jpeg_file(src: [u8], w: u64, h: u64, stride: u64, space: i32, how: JpegHow, keep: Keep, mut room: Room) -> Vec<u8> needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg_encode.Inner } fails { Fault } {
     let colour = space == turboimg.jpeg_encode.IN_RGB || space == turboimg.jpeg_encode.IN_YCC
     let (base_y, base_c) = if how.table == 0 { (LUMA, CHROMA) } else { extra_table(how.table) }
     let tables: Vec<u16> = []
@@ -191,7 +191,7 @@ pub fn shift_to_8(move im: Img) -> Img needs { std.tasks.Tasks } {
     cast(move im, .U8)
 }
 
-pub fn save_jpeg(move im: Img, o: Opts, keep: Keep, mut room: Room) -> Vec<u8> needs { std.tasks.Tasks, turboimg.sharp.Inks, turboimg.asm.Kernels } fails { Fault } {
+pub fn save_jpeg(move im: Img, o: Opts, keep: Keep, mut room: Room) -> Vec<u8> needs { std.tasks.Tasks, turboimg.sharp.Inks, turboimg.asm.Kernels, turboimg.jpeg_encode.Inner } fails { Fault } {
     let how = JpegHow {
         quality: o.int("jpegQuality", 80).to_u64(),
         progressive: o.on("jpegProgressive", false),

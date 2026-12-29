@@ -166,7 +166,7 @@ priv fn too_big(j: Job, most: u64, name: str) fails { Fault } {
     if j.im.w > most || h > most { fail Fault { msg: "Processed image is too large for the $name format" } }
 }
 
-pub fn save(move j: Job, o: Opts, mut room: Room) -> Reply needs { std.tasks.Tasks, turboimg.sharp.Inks, turboimg.asm.Kernels } fails { Fault } {
+pub fn save(move j: Job, o: Opts, mut room: Room) -> Reply needs { std.tasks.Tasks, turboimg.sharp.Inks, turboimg.asm.Kernels, turboimg.jpeg_encode.Inner } fails { Fault } {
     let format = pick_format(o, j.head.kind)?
     let keep = keepsakes(o, j)
     let w = j.im.w

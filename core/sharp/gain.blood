@@ -202,7 +202,7 @@ priv fn xmp_facts(d: [u8]) -> Option<GainFacts> {
 }
 
 /// Decode the gain map that `head` found in `d`.
-pub fn open_gain(d: [u8], head: Head) -> Gain needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
+pub fn open_gain(d: [u8], head: Head) -> Gain needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } fails { Fault } {
     let map = d[head.gain_at..head.gain_at + head.gain_len]
     let h = head_jpeg(map, false)?
     let by = (head.w.to_f32() / h.w.to_f32()).round_ties_even().to_u64()

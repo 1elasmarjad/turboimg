@@ -172,11 +172,7 @@ class LibTiffEncoder(WholeEncoder):
                 c = lzma.LZMACompressor(lzma.FORMAT_XZ, lzma.CHECK_NONE, filters=chain)
                 return c.compress(data) + c.flush()
         else:
-            from compression import zstd
-
-            def press(data):
-                c = zstd.ZstdCompressor(level=9)
-                return c.compress(data) + c.flush()
+            from .zstd import compress as press
         parts, at = [], 0
         for n in sizes:
             part = press(view[at:at + n])

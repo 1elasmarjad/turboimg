@@ -61,6 +61,7 @@ typedef struct {
     uint8_t *ptr;
     void *raw;       /* what to free, or NULL when `owner` has the memory */
     PyObject *owner;
+    PyObject *waiting; /* images that will read this later, see _core/view.py */
     Py_ssize_t nbytes, shares; /* shares: how many images point here */
     int slot;        /* place in the pool, 0 for small blocks */
     char stable;     /* 0 when someone else can write this memory */
@@ -174,6 +175,7 @@ static void block_free(PyObject *self) {
     }
     if (b->leased) ((Block *)b->owner)->shares--;
     drop(&b->owner);
+    drop(&b->waiting);
     free_object(self);
 }
 
@@ -233,7 +235,7 @@ static PyMethodDef block_methods[] = {
     {"part", block_part, METH_VARARGS, "A window onto this buffer. Whoever writes first gets their own copy."}, {0}};
 static PyMemberDef block_members[] = {
     {"nbytes", M_SIZE, offsetof(Block, nbytes), READ_ONLY, NULL}, {"shares", M_SIZE, offsetof(Block, shares), 0, NULL},
-    {"stable", M_BOOL, offsetof(Block, stable), 0, NULL}, {0}};
+    {"stable", M_BOOL, offsetof(Block, stable), 0, NULL}, {"waiting", M_OBJECT, offsetof(Block, waiting), 0, NULL}, {0}};
 /* Something may be hung on a block that has none; a borrowed one's owner stays. */
 static PyObject *block_get_owner(PyObject *self, void *x) {
     Block *b = (Block *)self;

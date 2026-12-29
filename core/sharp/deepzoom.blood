@@ -202,7 +202,7 @@ priv fn dz_tile_name(how: DzHow, floors: [DzFloor], at: u64, tx: u64, ty: u64, b
     }
 }
 
-priv fn dz_encode(move im: Img, how: DzHow, o: Opts, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks, turboimg.sharp.Inks, turboimg.asm.Kernels } fails { Fault } {
+priv fn dz_encode(move im: Img, how: DzHow, o: Opts, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks, turboimg.sharp.Inks, turboimg.asm.Kernels, turboimg.jpeg_encode.Inner } fails { Fault } {
     if how.format == "webp" { return save_webp(move im, o, keep)? }
     if how.format == "jpeg" { return save_jpeg(move im, o, keep, mut Room.new())? }
     // Palettes and low bit depths are not offered for tiles.
@@ -211,7 +211,7 @@ priv fn dz_encode(move im: Img, how: DzHow, o: Opts, keep: Keep) -> Vec<u8> need
     write_png(settle_for(move im, deep, 4), png, keep)
 }
 
-priv fn dz_tile(move im: Img, how: DzHow, o: Opts, keep: Keep) -> DzTile needs { std.tasks.Tasks, turboimg.asm.Kernels } {
+priv fn dz_tile(move im: Img, how: DzHow, o: Opts, keep: Keep) -> DzTile needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg_encode.Inner } {
     if how.blank >= 0 && dz_blank(im, how.ink.view_of(), how.blank) { return DzTile { data: [], bad: "" } }
     provide { DzNoInks } {
         try { DzTile { data: dz_encode(move im, how, o, keep)?, bad: "" } } catch {
@@ -238,7 +238,7 @@ priv fn dz_grow(move im: Img, how: DzHow, centre: bool) -> (Img, DzArea) needs {
 }
 
 /// Cut a picture into its pyramid. `name` is what the files are called after.
-pub fn deep_zoom(move im: Img, o: Opts, keep: Keep, name: str) -> Vec<Packed> needs { std.tasks.Tasks, turboimg.sharp.Inks, turboimg.asm.Kernels } fails { Fault } {
+pub fn deep_zoom(move im: Img, o: Opts, keep: Keep, name: str) -> Vec<Packed> needs { std.tasks.Tasks, turboimg.sharp.Inks, turboimg.asm.Kernels, turboimg.jpeg_encode.Inner } fails { Fault } {
     im = turn(move im, o.int("tileAngle", 0))
     let how = dz_how(o, im.bands)?
     if im.space == .Cmyk && how.format != "jpeg" { im = convert(move im, .Srgb) }

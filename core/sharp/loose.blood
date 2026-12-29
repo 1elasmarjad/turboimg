@@ -26,7 +26,7 @@ pub fn calm_before(o: Opts, input: Opts, has_icc: bool) -> bool {
 }
 
 /// A whole JPEG file, packed.
-pub fn jpeg_tight(d: [u8], bands: u64, care: Care) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
+pub fn jpeg_tight(d: [u8], bands: u64, care: Care) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } fails { Fault } {
     let room = Room.new()
     tight(jpeg_pixels(d, 1, bands, care, mut room)?, mut room)
 }

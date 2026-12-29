@@ -37,7 +37,7 @@ pub fn pack_rgb_row(src: [u8], mut dst: [u8]) {
 /// Decode at 1/`shrink` size. libjpeg rounds a shrunk size up and fills the part-pixel edge with
 /// guesses, so the last row and column are dropped as libvips does. `bands` is 1, 3, or 4 for CMYK, whose
 /// inks files store upside down whether or not they say so.
-pub fn jpeg_pixels(d: [u8], shrink: u64, bands: u64, care: Care, mut room: Room) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
+pub fn jpeg_pixels(d: [u8], shrink: u64, bands: u64, care: Care, mut room: Room) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } fails { Fault } {
     let h = turboimg.jpeg.new_header()
     if turboimg.jpeg.open_image(d, mut h) != turboimg.OK {
         fail Fault { msg: if h.sof && h.w > 0 { "VipsJpeg: premature end of JPEG image" } else { "VipsJpeg: Unsupported or damaged JPEG file" } }

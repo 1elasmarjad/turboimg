@@ -1,0 +1,42 @@
+/// Doubles to ints and floats the way C casts them.
+namespace turboimg.geo
+
+/// C's `(int)` cast on x86: everything out of range, and NaN, gives the lowest int.
+@inline(always)
+pub fn c_int(v: f64) -> i32 { if v >= 2147483648.0 || v != v { std.i32.MIN } else { v.to_i32() } }
+
+@inline(always)
+pub fn round_up(v: f64) -> i32 { c_int(if v >= 0.0 { v + 0.5 } else { v - 0.5 }) }
+
+/// `c_int` on four lanes, still as doubles. Blood's own cast saturates, which keeps loops from vectorizing.
+@inline(always)
+pub fn c_whole4(v: simd<f64, 4>) -> simd<f64, 4> {
+    let a = v.to_array()
+    let r = std.simd.f64x4.from_array([a[0].trunc(), a[1].trunc(), a[2].trunc(), a[3].trunc()])
+    let low = std.simd.f64x4.splat(-2147483648.0)
+    std.simd.f64x4.select((r >= low) & (r < std.simd.f64x4.splat(2147483648.0)), r, low)
+}
+
+/// `round_up` on four lanes, still as doubles.
+@inline(always)
+pub fn round_whole4(v: simd<f64, 4>) -> simd<f64, 4> {
+    c_whole4(v + std.simd.f64x4.select(v >= std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(0.5), std.simd.f64x4.splat(-0.5)))
+}
+
+/// Doubles that hold whole numbers, as ints: adding 1.5 * 2^52 leaves the number in the low bits.
+@inline(always)
+pub fn ints_of4(v: simd<f64, 4>) -> simd<i32, 4> {
+    let bytes = [0u8; 32]
+    (v + std.simd.f64x4.splat(6755399441055744.0)).store(mut bytes, 0)
+    let a = std.simd.i32x8.load(bytes, 0).to_array()
+    std.simd.i32x4.from_array([a[0], a[2], a[4], a[6]])
+}
+
+@inline(always)
+pub fn round_up4(v: simd<f64, 4>) -> simd<i32, 4> { ints_of4(round_whole4(v)) }
+
+@inline(always)
+pub fn to_float4(v: simd<f64, 4>) -> simd<f32, 4> {
+    let c = v.to_array()
+    std.simd.f32x4.from_array([c[0].to_f32(), c[1].to_f32(), c[2].to_f32(), c[3].to_f32()])
+}

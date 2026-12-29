@@ -91,7 +91,7 @@ pub fn to_space(move im: Img, o: Opts) -> Img needs { std.tasks.Tasks, turboimg.
     convert(move im, s)
 }
 
-pub fn extra_input(o: Opts, main: [u8], aux: [u8], table: [u64]) -> (Img, Head) needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
+pub fn extra_input(o: Opts, main: [u8], aux: [u8], table: [u64]) -> (Img, Head) needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } fails { Fault } {
     let l = look(o, main, aux, table)?
     let room = Room.new()
     let im = tight(load(o, l, 1.0, main, aux, table, mut room)?, mut room)
@@ -99,7 +99,7 @@ pub fn extra_input(o: Opts, main: [u8], aux: [u8], table: [u64]) -> (Img, Head) 
 }
 
 /// Everything up to the output colour space.
-pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Job needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks, turboimg.geo.Vnni } fails { Fault } {
+pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Job needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks, turboimg.geo.Vnni, turboimg.jpeg.Inner } fails { Fault } {
     let began = std.perf.now_ns()
     let input = o.child("input") ?? Opts { d: [] }
     let joined = o.children("join")

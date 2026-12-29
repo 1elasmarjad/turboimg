@@ -3,13 +3,15 @@ namespace turboimg.jpeg
 
 /// Returns a status and how many rows of `dst` were written. See `ti_jpeg_decode` for the arguments.
 pub fn decode_image(src: [u8], space: u32, out: u32, scale: u32, fancy: bool, w: u64, rows: u64, stride: u64,
-    mut words: [u32], mut layers: [u64], mut coefs: [i16], mut dst: [u8]) -> (i32, u64) needs { std.tasks.Tasks, turboimg.asm.Kernels } {
+    mut words: [u32], mut layers: [u64], mut coefs: [i16], mut dst: [u8]) -> (i32, u64) needs { std.tasks.Tasks, Inner, turboimg.asm.Kernels } {
     let h = new_header()
     let st = open_image(src, mut h)
     if st != turboimg.OK { return (st, 0) }
     if h.lossless { return decode_lossless(src, mut h, space, out, w, rows, stride, mut coefs, mut dst) }
     if words.len() > 0 {
-        let s = new_sparse()
+        if h.arith { return (turboimg.TOO_SMALL, 0) }
+        let t = new_tables()
+        let c = no_cuts()
         let l = no_layers()
         if h.many {
             // The shape of the plan decides what gets read; the quantisers are known after that.
@@ -23,8 +25,8 @@ pub fn decode_image(src: [u8], space: u32, out: u32, scale: u32, fancy: bool, w:
         let (st2, p) = make_plan(h, space, out, scale, fancy)
         if st2 != turboimg.OK { return (st2, 0) }
         if p.w > w || p.w * p.px > stride || p.h > rows { return (turboimg.MALFORMED, 0) }
-        if !h.many && !fast_image(src, mut h, mut words, mut s) { return (turboimg.TOO_SMALL, 0) }
-        render_sparse(words, s, layers, l, h, p, p.h, stride, mut dst)
+        if !h.many && !cut_scan(src, mut h, mut words, mut t, mut c) { return (turboimg.TOO_SMALL, 0) }
+        if !run_flow(src, c, t, l, h, p, mut words, layers, stride, mut dst) { return (turboimg.TOO_SMALL, 0) }
         return (if p.h < rows { turboimg.TRUNCATED } else { turboimg.OK }, p.h)
     }
     let all = h.blocks * 64

@@ -61,10 +61,11 @@ def address(name: str) -> int:
 def _bind(name: str, release: bool = True):
     """The export through the connector if it can take it, else through ctypes."""
     ret, args = FUNCS[name]
-    whole = not any(a in (ctypes.c_float, ctypes.c_double) for a in (ret, *args))
+    kinds = "".join({ctypes.c_float: "f", ctypes.c_double: "d"}.get(a, "i") for a in args)
+    floats = len(kinds) - kinds.count("i")
     f = getattr(_dll, name)
-    if connector is not None and whole and len(args) <= 24:
-        return connector.bind(address(name), len(args), ret in _WIDE, release)
+    if connector is not None and len(args) <= 24 and floats <= 8 and ret not in (ctypes.c_float, ctypes.c_double):
+        return connector.bind(address(name), kinds, ret in _WIDE, release)
     if not release:
         f = getattr(ctypes.PyDLL(_PATH, handle=_dll._handle), name)
     f.restype, f.argtypes = ret, args

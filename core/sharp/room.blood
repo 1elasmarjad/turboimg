@@ -19,18 +19,23 @@ pub struct Room {
 
 pub fn Room.new() -> Room { Room { picture: [], wide: [], notes: [], store: [], tokens: [], bits: [], bytes: [] } }
 
+/// Bytes each buffer takes up. All but pixels are made for the worst case, and a photograph never touches some
+/// nine tenths of them, which costs address space but no memory. They count for a quarter.
+priv fn Room.sizes(r: Room) -> [u64; 7] {
+    [r.picture.len(), r.wide.len(), r.notes.len(), r.store.len(), r.tokens.len(), r.bits.len() * 2, r.bytes.len() / 4]
+}
+
 pub fn Room.size(r: Room) -> u64 {
-    r.picture.len() + r.wide.len() + r.bytes.len() + (r.notes.len() + r.store.len() + r.tokens.len()) * 4 + r.bits.len() * 8
+    let sum: u64 = 0
+    for n in r.sizes() { sum += n }
+    sum
 }
 
 /// Let go of the biggest buffers until what is left holds no more than `most` bytes, and say how much that is.
 /// Small jobs then still find theirs warm after a big one.
 pub fn Room.trim(mut r: Room, most: u64) -> u64 {
     while r.size() > most {
-        let big = [
-            r.picture.len(), r.wide.len(), r.notes.len() * 4, r.store.len() * 4, r.tokens.len() * 4, r.bits.len() * 8,
-            r.bytes.len(),
-        ]
+        let big = r.sizes()
         let at: u64 = 0
         for i in 1..big.len() { if big[i] > big[at] { at = i } }
         match at {
