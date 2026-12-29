@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 import operator
 
+from .buffers import Buffer
 from .image import FLOAT32, INT32, UINT8
 from .native import BAD_MODE, check, lib
 
@@ -14,7 +15,7 @@ _BLUR_ERRORS = {
     -11: "radius must be >= 0",
     -12: "radius too large",
 }
-# Below this a blur runs on the calling thread and has no use for a scratch image.
+# Below this the engine's own work space is as cheap as a pooled buffer.
 _SCRATCH_MIN = 1 << 13
 
 
@@ -48,9 +49,10 @@ def _blur(self, fn, *args):
         return out
     usable = self.mode in _BLUR_MODES
     n, stride, h, px = (self.nbytes, self.linesize, self.ysize, self.pixelsize) if usable else (0, 0, 0, 1)
-    scratch = self.like() if n > _SCRATCH_MIN else None
+    room = (stride + (self.xsize // 540 + 1) * 192) * (h + 32) if n > _SCRATCH_MIN else 0  # see blur_scratch in core/ops/blur.blood
+    scratch = Buffer(room) if room else None
     status = fn(
-        self.buf.ptr, n, stride, h, px, *args, out.buf.ptr, out.buf.ptr, n, scratch.buf.ptr if scratch else 0, n if scratch else 0)
+        self.buf.ptr, n, stride, h, px, *args, out.buf.ptr, out.buf.ptr, n, scratch.ptr if scratch else 0, room)
     if status in _BLUR_ERRORS:
         raise ValueError(_BLUR_ERRORS[status])
     check(status if usable else BAD_MODE)

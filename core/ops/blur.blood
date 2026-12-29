@@ -3,11 +3,14 @@
 /// order is fixed. The passes along one line are not: each line takes all of them while in cache.
 namespace turboimg.ops
 
-/// Width of a task's columns: a multiple of the 24- and 32-byte cells rows are written in. Every row of a
-/// strip is on another page, so narrow strips spend their time on address translation.
+/// Bytes of a row that the columns step takes at a time: a multiple of the 24- and 32-byte cells rows are
+/// written in, and of 32 one-byte pixels.
 priv const STRIP: u64 = 192
 /// Rows blurred along x at a time.
 priv const BAND: u64 = 32
+/// Pixels along a line that one task blurs, or a little more. Two buffers of this many vectors fit the
+/// first-level cache.
+priv const PIECE: u64 = 540
 
 /// One direction's work.
 @derive(Copy)
@@ -35,8 +38,16 @@ priv struct Plan {
     sharpen: Sharpen
 }
 
-/// Bytes in a row between the two directions.
-priv fn Plan.row(p: Plan) -> u64 { if p.packed { p.stride / 4 * 3 } else { p.stride } }
+/// Lines are cut into pieces, each blurred with some pixels beyond its ends: a running sum that starts late is
+/// exact as soon as its window no longer touches the cut, one `radius + 1` per pass.
+priv fn blur_margin(a: BoxAxis, passes: u64) -> u64 { passes * (a.w.radius + 1) }
+
+/// Pixels per piece, a multiple of `unit`, for lines of `n` pixels. Margins are repeated work, so pieces grow
+/// with them.
+priv fn piece_len(n: u64, margin: u64, unit: u64) -> u64 {
+    let pieces = std.num.max(1, std.num.min((n + PIECE / 2) / PIECE, n / 12 / margin))
+    ((n - 1) / pieces / unit + 1) * unit
+}
 
 /// Two buffers for `sets` runs of `n` vectors; passes go back and forth between them. Runs start at
 /// different offsets within a page, and the odd total size keeps the buffers apart too: a load that
@@ -65,33 +76,35 @@ priv fn Work.blur(mut k: Work, i: u64, n: u64, w: BoxWeights, passes: u64) -> bo
     in_b
 }
 
-/// Blurs rows `y0..y0 + sink.rows` of `src` along x into `out`. Returns false if `p.packed` was
-/// wrong about a fourth byte; the output is then useless.
-priv fn blur_rows(src: [u8], y0: u64, p: Plan, sink: Sink, mut out: [u8]) -> bool {
-    let n = p.stride / p.px
-    let k = Work.new((p.stride + 31) / 32 * (32 / p.px), if p.packed && sink.rows > 24 { 3 } else { 1 })
+/// Blurs `rows` rows of `src` along x, starting with row `y0`, and writes `sink.width` bytes of each to `out`,
+/// starting with pixel `x0`, a multiple of 32. Returns false if `p.packed` was wrong about a fourth byte; the
+/// output is then useless.
+priv fn blur_rows(src: [u8], y0: u64, rows: u64, x0: u64, p: Plan, sink: Sink, mut out: [u8]) -> bool {
+    let margin = blur_margin(p.xa, p.passes)
+    let from = x0.saturating_sub(margin) / 32 * 32
+    let x1 = x0 + sink.width / (if sink.packed { 3 } else { p.px })
+    let n = std.num.min(p.stride / p.px, x1 + margin) - from
+    let len = n * p.px
+    let skip = x0 - from
+    let k = Work.new((n + 31) / 32 * 32, if p.packed && rows > 24 { 3 } else { 1 })
     let y: u64 = 0
-    while p.packed && sink.rows - y > 24 {
-        let rows = std.num.min(32, sink.rows - y)
-        if !rows_to_sets(src, (y0 + y) * p.stride, p.stride, rows, p.fourth, k.pitch, mut k.a) { return false }
+    while p.packed && rows - y > 24 {
+        let count = std.num.min(32, rows - y)
+        if !rows_to_sets(src, (y0 + y) * p.stride + from * 4, p.stride, len, count, p.fourth, k.pitch, mut k.a) { return false }
         let in_b = false
         for s in 0..3 { in_b = k.blur(s, n, p.xa.w, p.passes) }
-        sets_to_rows(if in_b { k.b } else { k.a }, k.pitch, y, rows, sink, mut out)
-        y += rows
+        sets_to_rows(if in_b { k.b } else { k.a }, k.pitch, skip, y, count, sink, mut out)
+        y += count
     }
     let group = 32 / p.px
-    while y < sink.rows {
-        let rows = std.num.min(group, sink.rows - y)
-        if p.packed {
-            for i in 0..rows {
-                let at = (y0 + y + i) * p.stride
-                if !fourth_is(src[at..at + p.stride], p.fourth) { return false }
-            }
-        }
-        rows_to_lines(src, (y0 + y) * p.stride, p.stride, rows, p.px, 0, mut k.a)
-        if k.blur(0, n, p.xa.w, p.passes) { std.mem.swap(mut k.a, mut k.b) }
-        lines_to_rows(k.a, y, rows, p.px, sink, mut out)
-        y += rows
+    while y < rows {
+        let count = std.num.min(group, rows - y)
+        let at = (y0 + y) * p.stride + from * p.px
+        if p.packed { for i in 0..count { if !fourth_is(src[at + i * p.stride..at + i * p.stride + len], p.fourth) { return false } } }
+        rows_to_lines(src, at, p.stride, len, count, p.px, 0, mut k.a)
+        let in_b = k.blur(0, n, p.xa.w, p.passes)
+        lines_to_rows(if in_b { k.b } else { k.a }, skip, y, count, p.px, sink, mut out)
+        y += count
     }
     true
 }
@@ -108,47 +121,59 @@ priv fn fourth_is(row: [u8], fourth: u32) -> bool {
     !bad
 }
 
-/// Writes one blurred row, or a run of one, to `out`. `line` holds 3 bytes a pixel if `p.packed`. `old` holds
-/// the same pixels of the source, for `p.sharpen`.
-@inline
-priv fn finish_row(line: [u8], p: Plan, old: [u8], mut out: [u8]) {
-    if p.packed { widen3(line, mut out, p.fourth) } else { let _ = std.slice.copy_bytes(mut out, line[0..out.len()]) }
-    if p.sharpen.on { sharpen_run(old, p.sharpen, mut out) }
-}
-
 /// memcpy to an address. Strips of columns can't be cut out of an image as slices.
 pub shareable extern service RawCopy {
     fn put(to: u64, from: [u8]) -> u64 = "memcpy"
 }
 
-/// Blurs the strip that starts at byte `x` of every row, for `blur_columns`, and writes it to the image at
-/// address `out`.
-priv fn blur_strip(rows: [u8], row: u64, block: u64, x: u64, p: Plan, src: [u8], mut k: Work, out: u64) needs { RawCopy } {
-    let n = std.num.min(STRIP, row - x)
+/// Where a strip's rows are: blocks of [[BAND]] rows `block` bytes apart, whose rows are `step` bytes apart.
+@derive(Copy)
+priv struct StripAt {
+    at: u64
+    block: u64
+    step: u64
+}
+
+/// Blurs rows `y0..y1` of a strip along y and writes them to the image at address `out`. The strip is `n`
+/// bytes wide and starts at byte `x` of an image row. `rows` is a copy of it or the image.
+priv fn blur_strip(rows: [u8], from: StripAt, y0: u64, y1: u64, x: u64, n: u64, p: Plan, src: [u8], mut k: Work, out: u64) needs { RawCopy } {
+    let margin = blur_margin(p.ya, p.passes)
+    let first = y0.saturating_sub(margin)
+    let h = std.num.min(p.h, y1 + margin) - first
     let columns = (n + 31) / 32
-    let y: u64 = 0
-    while y < p.h {
-        let count = std.num.min(block, p.h - y)
-        strip_to_lines(rows, y * row + x * count, if block == 1 { row } else { n }, n, count, y, k.pitch, mut k.a)
+    let y = first
+    while y < first + h {
+        let count = std.num.min(BAND - y % BAND, first + h - y)
+        strip_to_lines(rows, from.at + y / BAND * from.block + y % BAND * from.step, from.step, n, count, y - first, k.pitch, mut k.a)
         y += count
     }
     let in_b = false
-    for c in 0..columns { in_b = k.blur(c, p.h, p.ya.w, p.passes) }
-    let line = [0u8; 384]
-    let piece = [0u8; 512]
-    let to = if p.packed { x / 3 * 4 } else { x }
+    for c in 0..columns { in_b = k.blur(c, h, p.ya.w, p.passes) }
+    let line = [0u8; 256]
+    let piece = [0u8; 256]
     let size = if p.packed { n / 3 * 4 } else { n }
-    for y in 0..p.h {
-        if in_b { line_of_strip(k.b, k.pitch, y, columns, mut line) } else { line_of_strip(k.a, k.pitch, y, columns, mut line) }
-        let at = y * p.stride + to
-        finish_row(line, p, src[at..at + size], mut piece[0..size])
+    let lines = if in_b { k.b } else { k.a }
+    for y in y0..y1 {
+        let at = y * p.stride + x
+        if p.packed && n == STRIP { widen_columns(lines, k.pitch, y - first, columns, p.fourth, mut piece) }
+        else {
+            line_of_strip(lines, k.pitch, y - first, columns, mut line)
+            if p.packed { widen3(line, mut piece[0..size], p.fourth) } else { let _ = std.slice.copy_bytes(mut piece[0..size], line[0..size]) }
+        }
+        if p.sharpen.on { sharpen_run(src[at..at + size], p.sharpen, mut piece[0..size]) }
         let _ = RawCopy.put(out + at, piece[0..size])
     }
 }
 
+/// Bytes that `box_blur` wants as scratch space for an image of `h` rows of `stride` bytes, whatever its mode.
+pub fn blur_scratch(stride: u64, h: u64, px: u64) -> u64 {
+    // Every piece is rounded up to whole strips, and the rows to whole bands.
+    (stride + (stride / px / PIECE + 1) * STRIP) * (h + BAND)
+}
+
 /// `passes` box passes along x, then along y, from `src` to the equally large image at address `out`, which
-/// must not overlap the others. `scratch` is empty or as large. Without it, large radii repeat work in rows
-/// that neighbouring threads share, and `passes` must be small. `sharpen` needs `ya.on`.
+/// must not overlap the others and is `dst` as well. `scratch` holds [[blur_scratch]] bytes. `sharpen` needs
+/// `ya.on`.
 pub fn box_blur(
     src: [u8], stride: u64, h: u64, px: u64, xa: BoxAxis, ya: BoxAxis, passes: u64, sharpen: Sharpen,
     out: u64, mut dst: [u8], mut scratch: [u8],
@@ -168,52 +193,69 @@ priv fn fourth_likely(src: [u8], stride: u64, h: u64, fourth: u32) -> bool {
 
 /// Returns false if `p.packed` was wrong.
 priv fn blur_with(src: [u8], p: Plan, out: u64, mut dst: [u8], mut scratch: [u8]) -> bool needs { std.tasks.Tasks, RawCopy } {
-    let total = p.stride * p.h
     let width = std.tasks.Tasks.width()
     let cost = 200 + p.passes * 60
     if !p.xa.on {
-        blur_columns(src, p.stride, 1, p, src, filter_rows(p.stride, p.h, cost, width) >= p.h, out)
+        blur_columns(src, StripAt { at: 0, block: p.stride * BAND, step: p.stride }, STRIP, STRIP, p, src, filter_rows(p.stride, p.h, cost, width) >= p.h, out)
         return true
     }
     let wrong = std.sync.Atomic.new(false)
     if !p.ya.on {
         let rows = filter_rows(p.stride, p.h, cost, width)
         let step = (rows + BAND - 1) / BAND * BAND
-        std.tasks.par_for_chunks_mut(mut dst[0..total], step * p.stride) { i, mut band =>
-            let sink = Sink { rows: band.len() / p.stride, width: p.stride, strip: p.stride, packed: false }
-            if !wrong.load(std.sync.Ordering.Relaxed) && !blur_rows(src, i * step, p, sink, mut band) {
+        let sink = Sink { rows: step, width: p.stride, strip: p.stride, packed: false }
+        std.tasks.par_for_chunks_mut(mut dst[0..p.stride * p.h], step * p.stride) { i, mut band =>
+            if !wrong.load(std.sync.Ordering.Relaxed) && !blur_rows(src, i * step, band.len() / p.stride, 0, p, sink, mut band) {
                 wrong.store(true, std.sync.Ordering.Relaxed)
             }
             if p.packed { set_fourth(mut band, p.fourth) }
         }
         return !wrong.load(std.sync.Ordering.Relaxed)
     }
-    // Rows go to `scratch` in blocks, each cut into the strips that the columns are then taken from.
-    let row = p.row()
-    let rows = filter_rows(p.stride, p.h, cost * 2, width)
-    let block = if rows >= p.h { p.h } else { BAND }
-    std.tasks.par_for_chunks_mut(mut scratch[0..row * p.h], block * row) { i, mut band =>
-        let sink = Sink { rows: band.len() / row, width: row, strip: STRIP, packed: p.packed }
-        if !wrong.load(std.sync.Ordering.Relaxed) && !blur_rows(src, i * block, p, sink, mut band) {
-            wrong.store(true, std.sync.Ordering.Relaxed)
+    // The image is cut into tiles, `BAND` rows high. Tiles go to `scratch` blurred along x: first all that
+    // start at the left edge, from top to bottom, then the next column of tiles. In a tile, strips follow
+    // one another, so the columns step finds each strip in one place.
+    let row = if p.packed { p.stride / 4 * 3 } else { p.stride }
+    let unit = if p.packed { 3 } else { p.px }
+    let tile = piece_len(p.stride / p.px, blur_margin(p.xa, p.passes), STRIP / unit) * unit
+    let high = (p.h + BAND - 1) / BAND
+    let size = tile * BAND
+    let alone = filter_rows(p.stride, p.h, cost * 2, width) >= p.h
+    let total = ((row + tile - 1) / tile) * high * size
+    std.tasks.par_for_chunks_mut(mut scratch[0..total], if alone { total } else { size }) { c, mut part =>
+        for j in 0..part.len() / size {
+            if wrong.load(std.sync.Ordering.Relaxed) { return }
+            let i = c + j
+            let x = i / high * tile
+            let y = i % high * BAND
+            let sink = Sink { rows: BAND, width: std.num.min(tile, row - x), strip: STRIP, packed: p.packed }
+            if !blur_rows(src, y, std.num.min(BAND, p.h - y), x / unit, p, sink, mut part[j * size..(j + 1) * size]) {
+                wrong.store(true, std.sync.Ordering.Relaxed)
+            }
         }
     }
     if wrong.load(std.sync.Ordering.Relaxed) { return false }
-    let tail = p.h / block * block
-    blur_columns(scratch, row, block, p, src, rows >= p.h, out)
+    blur_columns(scratch, StripAt { at: 0, block: size, step: STRIP }, tile, high * size, p, src, alone, out)
     true
 }
 
-/// The passes along y. `rows` holds `row` bytes for each row of the image, in blocks of `block` rows that are cut
-/// into strips. Every worker takes strips until none are left and keeps its buffers.
-priv fn blur_columns(rows: [u8], row: u64, block: u64, p: Plan, src: [u8], alone: bool, out: u64) needs { std.tasks.Tasks, RawCopy } {
+/// The passes along y. A tile column is `tile` bytes wide and starts `next_tile` bytes after the one before;
+/// `first` is its first strip. Every worker takes pieces of strips until none are left and keeps its buffers.
+priv fn blur_columns(rows: [u8], first: StripAt, tile: u64, next_tile: u64, p: Plan, src: [u8], alone: bool, out: u64) needs { std.tasks.Tasks, RawCopy } {
+    let row = if p.packed { p.stride / 4 * 3 } else { p.stride }
     let strips = (row + STRIP - 1) / STRIP
+    let margin = blur_margin(p.ya, p.passes)
+    let tall = piece_len(p.h, margin, 1)
+    let jobs = strips * ((p.h + tall - 1) / tall)
     let next = std.sync.Atomic.new(0u64)
-    std.tasks.parallel_for(if alone { 1 } else { std.num.min(strips, std.tasks.Tasks.width()) }) { _ =>
-        let k = Work.new(p.h, STRIP / 32)
+    std.tasks.parallel_for(if alone { 1 } else { std.num.min(jobs, std.tasks.Tasks.width()) }) { _ =>
+        let k = Work.new(std.num.min(p.h, tall + margin * 2), STRIP / 32)
         let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
-        while i < strips {
-            blur_strip(rows, row, block, i * STRIP, p, src, mut k, out)
+        while i < jobs {
+            let x = i % strips * STRIP
+            let y = i / strips * tall
+            let from = StripAt { at: x / tile * next_tile + x % tile * BAND, ..first }
+            blur_strip(rows, from, y, std.num.min(p.h, y + tall), if p.packed { x / 3 * 4 } else { x }, std.num.min(STRIP, row - x), p, src, mut k, out)
             i = next.fetch_add(1, std.sync.Ordering.Relaxed)
         }
     }
