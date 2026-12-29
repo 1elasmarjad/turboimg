@@ -125,6 +125,11 @@ fn decode_fast(src: [u8], c: Coded, tcp: Tcp, k: Block, how: Tccp, planes: u32, 
     decode_ht(t.code, len1, len2, passes, planes, k.numbps, (how.sty & STY_VSC) != 0, skew, k.w.to_u64(), k.h.to_u64(), mut s, mut t.data)
 }
 
+/// Bit planes to read, with those a region of interest adds. OpenJPEG lets a bad header wrap this around.
+@inline(always)
+@overflow(wrap)
+fn planes_of(k: Block, how: Tccp) -> i32 { (how.roishift + k.numbps).to_i32() }
+
 /// Decodes the blocks of the first `res` resolutions. False if any of them can't be.
 pub fn decode_blocks(src: [u8], coded: Coded, tcp: Tcp, mut t: Tile, comp: u64, res: u64, mut out: Slots) -> bool needs { std.tasks.Tasks } {
     let c = t.comps[comp]
@@ -140,7 +145,7 @@ pub fn decode_blocks(src: [u8], coded: Coded, tcp: Tcp, mut t: Tile, comp: u64, 
             let band = t.bands[k.band + b]
             for i in band.block0..band.block0 + band.blocks {
                 let s = t.blocks[i]
-                if !fast && how.roishift + s.numbps >= 31 && (how.roishift + s.numbps).to_i32() >= 31 { return false }
+                if !fast && planes_of(s, how) >= 31 { return false }
                 if s.first_chunk == NO_NODE || s.w == 0 || s.h == 0 { continue }
                 most = std.num.max(most, s.w.to_u64() * s.h.to_u64())
                 list.push(i.to_u32())
