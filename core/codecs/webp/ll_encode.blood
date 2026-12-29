@@ -57,8 +57,9 @@ priv fn ll_coarsen(move img: Vec<u32>, fine: LlTiles) -> (Vec<u32>, u64) {
 
 /// How to divide and search an image of `w` by `n / w` pixels with tiles `1 << bits` high.
 @overflow(wrap)
-priv fn ll_plan(w: u64, n: u64, bits: u64, how: LlHow) -> LlBands needs { std.tasks.Tasks } {
-    let want = std.num.min(std.num.max(n / (std.tasks.Tasks.width() * 2), 32768), 1 << 19)
+priv fn ll_plan(w: u64, n: u64, bits: u64, how: LlHow) -> LlBands {
+    // A fixed number of bands, not one that follows the threads: where bands end shows in the file.
+    let want = std.num.min(std.num.max(n / 48, 32768), 1 << 19)
     let tall = w << bits
     let size = std.num.min((want + tall - 1) / tall * tall, (n + tall - 1) / tall * tall)
     let q = how.quality
