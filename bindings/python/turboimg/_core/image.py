@@ -13,7 +13,7 @@ import ctypes
 from operator import index
 
 from . import plan as planner
-from . import storage
+from . import storage, view
 from .buffers import Buffer, copy
 from .modes import FLOAT32, I16, INT32, MODES, UINT8, Palette
 from .native import address, connector
@@ -55,6 +55,8 @@ class ImagingCore(Core):
     def wptr(self) -> int:
         """Address for writing in place. Splits from any copy that shares the buffer."""
         buf = self.buf
+        if buf.shares > 1 and buf.waiting is not None:
+            view.settle(buf)
         if buf.shares > 1:
             new = Buffer(self.nbytes)
             copy(new.ptr, buf.ptr, self.nbytes)

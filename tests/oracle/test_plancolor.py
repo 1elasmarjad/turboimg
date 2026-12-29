@@ -38,7 +38,7 @@ def chain(Image, Ops, mode, seed):
     pool, seen = [start], []
     for _ in range(rng.randrange(3, 12)):
         im = rng.choice(pool[-3:])
-        k = rng.randrange(10)
+        k = rng.randrange(12)
         if k <= 2:
             pool.append(im.convert(rng.choice(TARGETS[im.mode]), dither=0) if im.mode in TARGETS else im)
         elif k == 3 and im.mode in ("L", "RGB", "RGBA", "LA", "CMYK", "YCbCr", "HSV"):
@@ -58,7 +58,7 @@ def chain(Image, Ops, mode, seed):
                 if rng.random() < 0.4:
                     bands[i] = bands[i].point(table(rng, 1))
                 elif rng.random() < 0.2:
-                    bands[i] = Image.new("L", SIZE, rng.randrange(256))
+                    bands[i] = Image.new("L", im.size, rng.randrange(256))
             if rng.random() < 0.7:
                 rng.shuffle(bands)
             pool.append(Image.merge(im.mode, bands))
@@ -70,7 +70,12 @@ def chain(Image, Ops, mode, seed):
             if rng.random() < 0.5:
                 pixels[x, y] = v if n == 1 else (v,) * n
             elif im.mode in ("L", "RGB"):
-                im.putpixel((x, y), v if im.mode == "L" else (v, 1, 2))
+                im.putpixel((x % im.width, y % im.height), v if im.mode == "L" else (v, 1, 2))
+        elif k == 10:
+            pool.append(im.transpose(rng.randrange(7)))
+        elif k == 11 and min(im.size) > 200:
+            x, y = rng.randrange(20), rng.randrange(20)
+            pool.append(im.crop((x, y, im.width - rng.randrange(20), im.height - y)))
     return [(im.mode, im.size, im.tobytes()) for im in pool], seen
 
 

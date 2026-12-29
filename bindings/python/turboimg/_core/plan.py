@@ -1,9 +1,11 @@
 """Puts work off until someone needs the pixels, so chained steps can be combined or skipped.
 
-`plancolor` adds chains of other colour steps. Two kinds of image wait here: one that is a single colour, and one that is a table look-up over
+Two kinds of image can wait: one that is a single colour, and one that is a table look-up over
 another image's bytes. A look-up of a look-up is one look-up; so is a blend with a plain colour, or a
 blend of two look-ups over the same pixels. `invert`, a tone curve and two enhancements in a row then
 cost one pass over memory, which is what such simple steps spend their time on.
+
+Crops, flips and quarter turns wait too; `view.py` has those. `plancolor.py` has chains of other colour steps.
 
 Reading `im.buf` runs the plan (`run` below), so other code never sees the difference.
 Combined tables come from the kernels that would have done the work, run once over every byte value.
@@ -42,6 +44,13 @@ class Plan:
             self.source = None
 
 
+class Steps:
+    """Base of the chains in `plancolor`, which run under locks of their own."""
+
+    __slots__ = ()
+    tables = None
+
+
 def worth(nbytes: int) -> bool:
     return nbytes >= _WORTH
 
@@ -54,8 +63,8 @@ def solid(word: int) -> Plan:
 def _look(im):
     """What `im` is made of: (source or None, tables), or None if its bytes can change under us."""
     plan = im.plan
-    if plan is not None:
-        return None if plan.tables is None else (plan.source, plan.tables)
+    if plan is not None and plan.tables is not None:
+        return plan.source, plan.tables
     return (im.buf, _IDENTITY) if im.buf.stable else None
 
 
@@ -63,7 +72,7 @@ def look_up(im, tables: bytes, mode: str):
     """`im` through `tables` (1024 bytes) as a planned image, or None to do it now."""
     if im.nbytes < _WORTH:
         return None
-    if im.plan is not None and im.plan.tables is None:
+    if isinstance(im.plan, Steps):
         return im.plan.look_up(im, tables, mode)
     seen = _look(im)
     if seen is None:
@@ -132,12 +141,14 @@ def _fill(im, ptr: int, word: int) -> None:
 def run(im) -> Buffer:
     """Does the planned work and gives `im` its buffer."""
     plan = im.plan
-    if plan is not None and plan.tables is None:  # a chain of other steps, see `plancolor`
+    if isinstance(plan, Steps):
         return plan.run(im)
     with _running:
         plan = im.plan
         if plan is None:  # another thread was first
             return im.buf
+        if plan.tables is None:
+            return plan.run(im)
         n = im.nbytes
         buf = Buffer(n)
         source, tables = plan.source, plan.tables

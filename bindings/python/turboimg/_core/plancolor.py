@@ -27,11 +27,10 @@ _WORTH = 1 << 20  # smaller images stay in the cache between steps, so there is 
 _held: dict[int, int] = {}  # what each waiting chain keeps alive beyond the size of its result
 
 
-class Chain:
+class Chain(planner.Steps):
     """`steps` are (kind, op, table) over the pixels of `source`. `siblings` are the other bands of a split."""
 
     __slots__ = ("source", "steps", "siblings", "lock", "used")
-    tables = None  # tells `plan` that this isn't one of its own
 
     def __init__(self, source: Buffer, steps: tuple, extra: int, siblings=None):
         source.shares += 1
@@ -61,7 +60,10 @@ class Chain:
 
     def look_up(self, im, tables: bytes, mode: str):
         step = (LUT, _BYTES, tables[:256]) if im.pixelsize == 1 else (LUT, _BANDS, tables)
-        source, steps = _made_of(im)
+        seen = _made_of(im)
+        if seen is None:
+            return None
+        source, steps = seen
         return _wait(im, mode, source, _join(steps, step))
 
 
@@ -117,16 +119,16 @@ def _join(steps: tuple, step: tuple) -> tuple:
 def _made_of(im):
     """(source, steps) to build on, or None if that can't wait."""
     plan = im.plan
-    if plan is None:
+    if plan is None or plan.tables is None:
+        source = plan.source if isinstance(plan, Chain) else None
+        if source is not None and not plan.used and len(plan.steps) <= 12:
+            plan.used = True
+            return source, plan.steps
         return (im.buf, ()) if im.buf.stable else None
-    if plan.tables is None:
-        if plan.used or len(plan.steps) > 12:
-            return im.buf, ()
-        plan.used = True
-        return plan.source, plan.steps
-    if plan.source is None:
+    source = plan.source  # read once: another thread may be running the plan
+    if source is None:
         return None
-    return plan.source, ((LUT, _BYTES, plan.tables[:256]) if im.pixelsize == 1 else (LUT, _BANDS, plan.tables),)
+    return source, ((LUT, _BYTES, plan.tables[:256]) if im.pixelsize == 1 else (LUT, _BANDS, plan.tables),)
 
 
 def _worth(im) -> bool:
@@ -226,12 +228,15 @@ def merge(first, mode: str, bands):
             tables.append(plan.tables[:256])
             plain = False
             continue
+        if not isinstance(plan, Chain):
+            return None
         steps = plan.steps
         if steps[0][0] != BAND or len(steps) > 2 or (len(steps) == 2 and steps[1][0] != LUT):
             return None
-        if source is not None and plan.source is not source:
+        held = plan.source  # None if another thread has just run it
+        if held is None or source is not None and held is not source:
             return None
-        source = plan.source
+        source = held
         picks.append(steps[0][1])
         tables.append(steps[1][2] if len(steps) == 2 else planner.RAMP)
         plain = plain and len(steps) == 1

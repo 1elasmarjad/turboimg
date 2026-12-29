@@ -41,14 +41,14 @@ priv fn mirror_row(src: [u8], px: u64, mut dst: [u8]) {
 }
 
 /// Copies rows, mirrored if `across`, bottom row first if `down`.
-priv fn flip(src: [u8], w: u64, h: u64, px: u64, across: bool, down: bool, mut dst: [u8]) needs { std.tasks.Tasks } {
+priv fn flip(src: [u8], line: u64, w: u64, h: u64, px: u64, across: bool, down: bool, mut dst: [u8]) needs { std.tasks.Tasks } {
     let stride = w * px
     let step = std.num.max(1, stride * rows_each(h, stride * h / 20, 3, std.tasks.Tasks.width()))
     std.tasks.par_for_chunks_mut(mut dst[0..stride * h], step) { c, mut band =>
         let first = c * step / stride
         for i in 0..band.len() / stride {
             let y = if down { h - 1 - first - i } else { first + i }
-            let row = src[y * stride..(y + 1) * stride]
+            let row = src[y * line..y * line + stride]
             let (from, to) = (i * stride, (i + 1) * stride)
             if !across { std.slice.copy_bytes(mut band[from..to], row) }
             else if px == 4 { mirror_row(row, 4, mut band[from..to]) }
@@ -61,7 +61,7 @@ priv fn flip(src: [u8], w: u64, h: u64, px: u64, across: bool, down: bool, mut d
 /// How a turn walks the source: output row `r` is column `r`, or `w - 1 - r` if `right`; output column
 /// `k` is row `k`, or `h - 1 - k` if `up`.
 @derive(Copy)
-priv struct Turn { w: u64, h: u64, right: bool, up: bool }
+priv struct Turn { w: u64, h: u64, line: u64, right: bool, up: bool }
 
 @inline(always)
 priv fn half32(src: [u8], a: u64, b: u64) -> simd<i32, 8> {
@@ -157,7 +157,6 @@ priv fn i32_as_u16(v: simd<i32, 8>) -> simd<u16, 16> {
 /// Fills output rows `first..` (the whole of `band`) of a turn.
 @inline(always)
 priv fn turn_band(src: [u8], t: Turn, px: u64, first: u64, mut band: [u8]) {
-    let stride = t.w * px
     let pitch = t.h * px
     let n = band.len() / pitch
     let cols: u64 = if px == 1 { 16 } else { 8 }
@@ -175,7 +174,7 @@ priv fn turn_band(src: [u8], t: Turn, px: u64, first: u64, mut band: [u8]) {
             while k < k1 {
                 let rows = [0u64; 16]
                 let to = [0u64; 16]
-                for i in 0..deep { rows[i] = (if t.up { t.h - 1 - k - i } else { k + i }) * stride + col * px }
+                for i in 0..deep { rows[i] = (if t.up { t.h - 1 - k - i } else { k + i }) * t.line + col * px }
                 for i in 0..cols { to[i] = (if t.right { r + cols - 1 - i } else { r + i }) * pitch + k * px }
                 if px == 4 { tile4(src, rows, mut band, to) }
                 else if px == 2 { tile2(src, rows, mut band, to) }
@@ -189,19 +188,19 @@ priv fn turn_band(src: [u8], t: Turn, px: u64, first: u64, mut band: [u8]) {
     for r in 0..n {
         let col = if t.right { t.w - 1 - first - r } else { first + r }
         for k in (if r < wide_n { tall_h } else { 0 })..t.h {
-            let at = (if t.up { t.h - 1 - k } else { k }) * stride + col * px
+            let at = (if t.up { t.h - 1 - k } else { k }) * t.line + col * px
             for b in 0..px { band[r * pitch + k * px + b] = src[at + b] }
         }
     }
 }
 
-/// Applies one of Pillow's seven operations to pixels of `px` bytes (1, 2 or 4).
-pub fn transpose(src: [u8], w: u64, h: u64, px: u64, op: u32, mut dst: [u8]) needs { std.tasks.Tasks } {
+/// Applies one of Pillow's seven operations to pixels of `px` bytes (1, 2 or 4). Source rows are `line` bytes apart.
+pub fn transpose(src: [u8], line: u64, w: u64, h: u64, px: u64, op: u32, mut dst: [u8]) needs { std.tasks.Tasks } {
     if !turns(op) {
-        flip(src, w, h, px, op != FLIP_TOP_BOTTOM, op != FLIP_LEFT_RIGHT, mut dst)
+        flip(src, line, w, h, px, op != FLIP_TOP_BOTTOM, op != FLIP_LEFT_RIGHT, mut dst)
         return
     }
-    let t = Turn { w, h, right: op == ROTATE_90 || op == TRANSVERSE, up: op == ROTATE_270 || op == TRANSVERSE }
+    let t = Turn { w, h, line, right: op == ROTATE_90 || op == TRANSVERSE, up: op == ROTATE_270 || op == TRANSVERSE }
     let pitch = h * px
     let rows = (rows_each(w, pitch * w / 12, 3, std.tasks.Tasks.width()) + 15) / 16 * 16
     std.tasks.par_for_chunks_mut(mut dst[0..pitch * w], rows * pitch) { c, mut band =>
