@@ -32,3 +32,12 @@ def poster(P, im):
 def fade(P, im):
     im = im.point([round(255 * (i / 255) ** 0.8) for i in range(256)] * 3)
     return P.Image.blend(im, P.Image.new("RGB", im.size, "white"), 0.35)
+
+
+@case("chains", "glow", photo)
+def glow(P, im):
+    if P.name == "turboimg":
+        from turboimg.effects import glow
+
+        return glow(im, 12)
+    return P.ImageChops.screen(im, im.filter(P.ImageFilter.GaussianBlur(12)))
