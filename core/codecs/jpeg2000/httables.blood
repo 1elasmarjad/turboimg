@@ -1,4 +1,4 @@
-/// Tables of the high-throughput block coder's variable length codes, from OpenJPEG (BSD-2-Clause, see NOTICE).
+/// Tables of the high-throughput block coder's variable length codes, from OpenJPEG (BSD-2-Clause, see licenses/openjpeg.txt).
 ///
 /// Indexed by the context times 128 plus the next seven bits. An entry holds the code's length (3 bits),
 /// whether a prefix follows (1), the quad's significant samples (4), and two sets of 4 bits about which of

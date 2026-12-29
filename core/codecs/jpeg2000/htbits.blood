@@ -1,6 +1,6 @@
 /// The bit streams of a high-throughput code block, which run through its bytes in both directions.
 ///
-/// Ported from OpenJPEG's `ht_dec.c` (BSD-2-Clause, see NOTICE).
+/// Ported from OpenJPEG's `ht_dec.c` (BSD-2-Clause, see licenses/openjpeg.txt).
 namespace turboimg.j2k
 
 /// A stream of bits, 64 of them at hand.

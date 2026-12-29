@@ -1,7 +1,7 @@
 /// How much squared error a coded bit removes, by the seven bits of the magnitude from that plane down.
 ///
 /// The rate control picks where to cut each code block from these sums, so they are OpenJPEG's tables
-/// (BSD-2-Clause, see NOTICE), in units of 1/8192.
+/// (BSD-2-Clause, see licenses/openjpeg.txt), in units of 1/8192.
 namespace turboimg.j2k
 
 /// A coefficient becoming significant.

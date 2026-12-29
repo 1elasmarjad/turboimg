@@ -1,6 +1,6 @@
 /// Decoding a high-throughput (Part 15) code block.
 ///
-/// Ported from OpenJPEG's `ht_dec.c` (BSD-2-Clause, see NOTICE), whose sample layout it keeps: a sign on top
+/// Ported from OpenJPEG's `ht_dec.c` (BSD-2-Clause, see licenses/openjpeg.txt), whose sample layout it keeps: a sign on top
 /// and the magnitude at twice its value. The first pass codes quads of 2 by 2 samples; the two optional ones
 /// work on stripes of four rows, eight columns to a word of flags.
 namespace turboimg.j2k

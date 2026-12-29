@@ -1,6 +1,6 @@
 /// What a JPEG 2000 codestream says about its image, and the constants every stage shares.
 ///
-/// This decoder and encoder are ported from OpenJPEG 2.5.4 (BSD-2-Clause, see NOTICE), because Pillow is
+/// This decoder and encoder are ported from OpenJPEG 2.5.4 (BSD-2-Clause, see licenses/openjpeg.txt), because Pillow is
 /// built on it: the same files have to be accepted, and come out as the same pixels.
 namespace turboimg.j2k
 
