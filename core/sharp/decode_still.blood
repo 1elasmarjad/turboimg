@@ -106,6 +106,10 @@ priv fn png_extras(d: [u8]) -> PngExtras {
     e
 }
 
+/// Threads for inflating one stream in several places at once. That costs about twice the work of doing it
+/// in order, so a job that shares the machine with others leaves the cores to them.
+priv fn guessing_threads(share: u64) -> u64 { if share < 8 { std.num.min(share, 3) } else { share } }
+
 /// The samples of a PNG, 8 or 16 bits each, exactly as wide as the file's own colour type, and
 /// whether some never arrived.
 priv fn png_samples(d: [u8], h: Head, first: u64, stored: u64, care: Care, mut room: Room) -> (Vec<u8>, bool) needs { std.tasks.Tasks } fails { Fault } {
@@ -132,9 +136,13 @@ priv fn png_samples(d: [u8], h: Head, first: u64, stored: u64, care: Care, mut r
     at_least(mut raw, size + 64, 0u8)
     let have = size
     let scratch = std.mem.replace(mut room.bytes, [])
-    let need = turboimg.deflate.parallel_scratch(real, size)
-    at_least(mut scratch, need, 0u8)
-    if !turboimg.deflate.inflate_parallel(packed.view_of(), real, mut scratch[..need], mut raw[..size + 64], size) {
+    let done = false
+    provide { turboimg.par.UpTo(guessing_threads(std.tasks.Tasks.width())) } {
+        let need = turboimg.deflate.parallel_scratch(real, size)
+        at_least(mut scratch, need, 0u8)
+        done = turboimg.deflate.inflate_parallel(packed.view_of(), real, mut scratch[..need], mut raw[..size + 64], size)
+    }
+    if !done {
         let r = turboimg.deflate.Resume.new()
         let t = turboimg.deflate.Tables.new()
         let used: u64 = 0
