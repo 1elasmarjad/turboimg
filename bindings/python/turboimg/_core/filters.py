@@ -33,12 +33,12 @@ def _float(x) -> float:
     return ctypes.c_float(x).value
 
 
-def _pair(x, convert):
+def _pair(x):
     if not isinstance(x, (tuple, list)):
         raise TypeError(f"argument 1 must be 2-item tuple, not {type(x).__name__}")
     if len(x) != 2:
         raise TypeError(f"argument 1 must be tuple of length 2, not {len(x)}")
-    return convert(x[0]), convert(x[1])
+    return x
 
 
 # -- blur --------------------------------------------------------------------------
@@ -59,31 +59,34 @@ def _blur(self, fn, *args):
     return out
 
 
+# Floats travel in arrays: the connector only passes integers and addresses.
+_ONE, _TWO = ctypes.c_float * 1, ctypes.c_float * 2
+
+
 def gaussian_blur(self, radius, passes=3):
-    return _blur(self, lib.ti_blur, *_pair(radius, _float), _int(passes), True)
+    return _blur(self, lib.ti_blur, _TWO(*_pair(radius)), 2, _int(passes), True)
 
 
 def box_blur(self, radius, n=1):
-    return _blur(self, lib.ti_blur, *_pair(radius, _float), _int(n), False)
+    return _blur(self, lib.ti_blur, _TWO(*_pair(radius)), 2, _int(n), False)
 
 
 def unsharp_mask(self, radius, percent, threshold):
-    return _blur(self, lib.ti_unsharp, _float(radius), _int(percent), _int(threshold))
+    return _blur(self, lib.ti_unsharp, _ONE(radius), 1, _int(percent), _int(threshold))
 
 
 # -- convolution -------------------------------------------------------------------
-def _floats(x, length: int):
+def _floats(x, length: int, *more):
     if not (hasattr(type(x), "__getitem__") and hasattr(type(x), "__len__")) or isinstance(x, dict):
         raise TypeError("argument must be a sequence")
     if len(x) != length:
         raise ValueError("bad kernel size")
-    return (ctypes.c_float * length)(*x)
+    return (ctypes.c_float * (length + len(more)))(*x, *more)
 
 
 def filter(self, size, divisor, offset, kernel):
-    w, h = _pair(size, _int)
-    divisor, offset = _float(divisor), _float(offset)
-    k = _floats(kernel, w * h)
+    w, h = map(_int, _pair(size))
+    k = _floats(kernel, w * h, _float(divisor), _float(offset))
     if self.type == FLOAT32:
         raise ValueError("image has wrong mode")
     if self.xsize < w or self.ysize < h:
@@ -94,7 +97,7 @@ def filter(self, size, divisor, offset, kernel):
     n = self.nbytes
     check(lib.ti_convolve(
         self.buf.ptr, n, self.linesize, self.ysize, self.pixelsize, self.bands if self.type == UINT8 else 0,
-        self.mode == "I;16B", w, k, len(k), divisor, offset, out.buf.ptr, n))
+        self.mode == "I;16B", w, k, len(k), out.buf.ptr, n))
     return out
 
 

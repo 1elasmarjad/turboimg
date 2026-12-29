@@ -66,8 +66,8 @@ priv struct Work {
 }
 
 priv fn Work.new(n: u64, sets: u64) -> Work {
-    let pitch = (n * 32 + 4095) / 4096 * 4096 + 1024
-    let bytes = pitch * sets - 1024 + 2048 - 128
+    let pitch = if n <= 64 { n * 32 + 64 } else { (n * 32 + 4095) / 4096 * 4096 + 1024 }
+    let bytes = pitch * sets + 896
     Work { pitch, a: std.Vec.zeroed_u8(bytes), b: std.Vec.zeroed_u8(bytes) }
 }
 
@@ -301,7 +301,7 @@ priv fn blur_columns(rows: [u8], first: StripAt, tile: u64, next_tile: u64, p: P
     let jobs = strips * ((p.h + tall - 1) / tall)
     let next = std.sync.Atomic.new(0u64)
     std.tasks.parallel_for(if alone { 1 } else { std.num.min(jobs, std.tasks.Tasks.width()) }) { _ =>
-        let k = Work.new(std.num.min(p.h, tall + margin * 2), STRIP / 32)
+        let k = Work.new(std.num.min(p.h, tall + margin * 2), std.num.min(row + 31, STRIP) / 32)
         let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
         while i < jobs {
             let x = i % strips * STRIP

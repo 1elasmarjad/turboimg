@@ -12,14 +12,15 @@ priv fn blur_status(xr: f32, yr: f32, passes: i32) -> i32 {
 /// Whether `h` rows of `stride` bytes fit in `len`.
 priv fn filter_fits(stride: u64, h: u64, len: u64) -> bool { h == 0 || stride <= len / h }
 
-/// `gaussian`: the radii are standard deviations. `scratch` may be empty; see `turboimg.ops.box_blur`.
-/// Returns 2 when the result is in `scratch` instead of `dst`.
+/// `radii` holds the one along x and the one along y; with `gaussian` they are standard deviations.
+/// `scratch` may be empty, but then a big image costs an allocation; see `turboimg.ops.blur_scratch`.
 @export("ti_blur")
 pub fn ti_blur(
-    src: [u8], stride: u64, h: u64, px: u64, xr: f32, yr: f32, passes: i32, gaussian: bool, mut dst: [u8], mut scratch: [u8],
+    src: [u8], stride: u64, h: u64, px: u64, radii: [f32], passes: i32, gaussian: bool, mut dst: [u8], mut scratch: [u8],
 ) -> i32 {
-    let x = if gaussian { turboimg.ops.gaussian_box_radius(xr, passes) } else { xr }
-    let y = if gaussian { turboimg.ops.gaussian_box_radius(yr, passes) } else { yr }
+    if radii.len() != 2 { return turboimg.BAD_ARG }
+    let x = if gaussian { turboimg.ops.gaussian_box_radius(radii[0], passes) } else { radii[0] }
+    let y = if gaussian { turboimg.ops.gaussian_box_radius(radii[1], passes) } else { radii[1] }
     let plain = turboimg.ops.Sharpen { on: false, percent: 0, threshold: 0 }
     provide { std.tasks.PoolTasks, turboimg.ops.RawCopy } { blur(src, stride, h, px, x, y, passes, plain, mut dst, mut scratch) }
 }
@@ -27,9 +28,10 @@ pub fn ti_blur(
 /// An unsharp mask over a three-pass Gaussian. Results as for `ti_blur`.
 @export("ti_unsharp")
 pub fn ti_unsharp(
-    src: [u8], stride: u64, h: u64, px: u64, radius: f32, percent: i32, threshold: i32, mut dst: [u8], mut scratch: [u8],
+    src: [u8], stride: u64, h: u64, px: u64, radius: [f32], percent: i32, threshold: i32, mut dst: [u8], mut scratch: [u8],
 ) -> i32 {
-    let r = turboimg.ops.gaussian_box_radius(radius, 3)
+    if radius.len() != 1 { return turboimg.BAD_ARG }
+    let r = turboimg.ops.gaussian_box_radius(radius[0], 3)
     let sharpen = turboimg.ops.Sharpen { on: true, percent, threshold }
     provide { std.tasks.PoolTasks, turboimg.ops.RawCopy } { blur(src, stride, h, px, r, r, 3, sharpen, mut dst, mut scratch) }
 }
@@ -58,13 +60,15 @@ priv fn blur(
 
 /// Convolution with a `size * size` kernel, 3 or 5, over an image at least that large. `bands` counts the
 /// channels of an 8-bit image; for 16- and 32-bit integers pass 0 and `px`, with `big` for big-endian.
-/// Weights are divided by `divisor`, results get `offset` and round half up.
+/// `kernel` holds the weights, then a divisor for them, then an offset for the results, which round half up.
 @export("ti_convolve")
 pub fn ti_convolve(
     src: [u8], stride: u64, h: u64, px: u64, bands: u32, big: bool, size: u64, kernel: [f32],
-    divisor: f32, offset: f32, mut dst: [u8],
+    mut dst: [u8],
 ) -> i32 {
-    if (size != 3 && size != 5) || kernel.len() < size * size { return turboimg.BAD_ARG }
+    if (size != 3 && size != 5) || kernel.len() != size * size + 2 { return turboimg.BAD_ARG }
+    let divisor = kernel[size * size]
+    let offset = kernel[size * size + 1]
     let cells: turboimg.ops.Cells = match (px, bands) {
         (1, 1) => .Bytes
         (4, 2) => .Bytes
