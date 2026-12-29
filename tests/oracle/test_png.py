@@ -100,7 +100,7 @@ def agree(data, what=""):
         assert a == b, (what, truncated)
 
 
-@pytest.mark.parametrize("path", FILES, ids=[f[len(os.path.commonpath(ROOTS)) + 1:] for f in FILES])
+@pytest.mark.parametrize("path", FILES, ids=[os.path.relpath(f, next(r for r in ROOTS if f.startswith(r))) for f in FILES])
 def test_reads_every_file(path):
     agree(path, path)
     with open(path, "rb") as f:

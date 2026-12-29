@@ -53,12 +53,17 @@ jobs:
           git clone -q --depth 1 -b $env:PILLOW_VERSION https://github.com/python-pillow/Pillow "$env:RUNNER_TEMP\pillow-src"
           "PILLOW_SRC=$env:RUNNER_TEMP\pillow-src" >> $env:GITHUB_ENV
           "PYTHONPATH=$PWD\bindings\python" >> $env:GITHUB_ENV
-      - run: powershell -ExecutionPolicy Bypass -File tools\windows\build.ps1
+      - id: build # the steps after it all run, so one failure doesn't hide the next
+        run: powershell -ExecutionPolicy Bypass -File tools\windows\build.ps1
       - run: python -m pytest -q -n 4 tests/oracle tests/test_expected.py
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
       - run: python tests/run_pillow_suite.py -n 4 --timeout 120
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
       - uses: actions/setup-node@v4
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         with: { node-version: 22 }
       - name: The Node package and sharp's tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           powershell -ExecutionPolicy Bypass -File tools\windows\build_node.ps1
           git clone -q --depth 1 -b "v$env:SHARP_VERSION" https://github.com/lovell/sharp "$env:RUNNER_TEMP\sharp-src"
