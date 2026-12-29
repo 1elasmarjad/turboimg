@@ -37,11 +37,12 @@ case "$cmd" in
   fb-bench) export TI_FALLBACK=1; exec flock /tmp/turboimg-bench.lock "$PY" "$@" ;;
   node-build)
     "$0" build "$@"
-    mkdir -p bindings/node/build
+    out="bindings/node/build/$(node -p 'process.platform + "-" + process.arch')"
+    mkdir -p "$out"
     cc -O2 -Wall -Wextra -shared -fPIC -I"$(dirname "$(readlink -f "$(command -v node)")")/../include/node" \
-      -DNAPI_VERSION=8 bindings/node/src/addon.c -o bindings/node/build/turboimg.node -ldl
-    cp build/libturboimg.so bindings/node/build/libturboimg.so.new
-    mv bindings/node/build/libturboimg.so.new bindings/node/build/libturboimg.so
+      -DNAPI_VERSION=8 bindings/node/src/addon.c -o "$out/turboimg.node" -ldl
+    cp build/libturboimg.so "$out/libturboimg.so.new"
+    mv "$out/libturboimg.so.new" "$out/libturboimg.so"
     [ -d bindings/node/node_modules ] || (cd bindings/node && npm install --omit=dev --ignore-scripts --no-package-lock --no-audit --no-fund)
     node bindings/node/scripts/build.mjs ;;
   sharp)

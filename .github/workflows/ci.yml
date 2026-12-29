@@ -56,3 +56,12 @@ jobs:
       - run: powershell -ExecutionPolicy Bypass -File tools\windows\build.ps1
       - run: python -m pytest -q -n 4 tests/oracle tests/test_expected.py
       - run: python tests/run_pillow_suite.py -n 4 --timeout 120
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: The Node package and sharp's tests
+        run: |
+          powershell -ExecutionPolicy Bypass -File tools\windows\build_node.ps1
+          git clone -q --depth 1 -b "v$env:SHARP_VERSION" https://github.com/lovell/sharp "$env:RUNNER_TEMP\sharp-src"
+          npm install --prefix build\sharp-tests --ignore-scripts --no-audit --no-fund "@img/colour@1" detect-libc@2 exif-reader@2 icc@4 semver@7 yauzl@3
+          $env:SHARP_SRC = "$env:RUNNER_TEMP\sharp-src"; $env:SHARP_TEST_MODULES = "$PWD\build\sharp-tests\node_modules"
+          node tests/run_sharp_suite.mjs

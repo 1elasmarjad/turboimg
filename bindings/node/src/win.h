@@ -8,6 +8,7 @@
 #define MAX_PATH 260
 #define CP_UTF8 65001
 #define ENOENT 2
+#define EINVAL 22
 #define SEEK_SET 0
 #define SEEK_END 2
 #define GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT 2

@@ -22,12 +22,13 @@ $calls = [regex]::Matches($source, '\b(napi_\w+)\s*\(') | ForEach-Object { $_.Gr
 Set-Content -Encoding ascii "$libs\node.def" (@("LIBRARY node.exe", "EXPORTS") + $calls)
 & llvm-dlltool -m i386:x86-64 -d "$libs\node.def" -l "$libs\node.lib"
 if ($LASTEXITCODE) { throw "llvm-dlltool failed for node.exe" }
-New-Item -ItemType Directory -Force bindings\node\build | Out-Null
+$out = "bindings\node\build\win32-x64"
+New-Item -ItemType Directory -Force $out | Out-Null
 & clang --target=x86_64-pc-windows-msvc -O2 -Wall -Wextra -DNAPI_VERSION=8 "-I$Headers" -fuse-ld=lld -shared -nostdlib `
-    "-Wl,-entry:_DllMainCRTStartup" bindings\node\src\addon.c "$libs\msvcrt.lib" "$libs\node.lib" "$libs\ucrt.lib" "$libs\kernel32.lib" -o bindings\node\build\turboimg.node
+    "-Wl,-entry:_DllMainCRTStartup" bindings\node\src\addon.c "$libs\msvcrt.lib" "$libs\node.lib" "$libs\ucrt.lib" "$libs\kernel32.lib" -o "$out\turboimg.node"
 if ($LASTEXITCODE) { throw "addon.c failed" }
-Copy-Item -Force build\turboimg.dll bindings\node\build\turboimg.dll
-Remove-Item -Force -ErrorAction Ignore bindings\node\build\turboimg.lib
+Copy-Item -Force build\turboimg.dll "$out\turboimg.dll"
+Remove-Item -Force -ErrorAction Ignore "$out\turboimg.lib"
 if (-not (Test-Path bindings\node\node_modules)) {
     Push-Location bindings\node
     & npm install --omit=dev --ignore-scripts --no-package-lock --no-audit --no-fund
