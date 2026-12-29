@@ -1,0 +1,61 @@
+/// Colour straight from the JPEG decoder: four bytes a pixel, the last without meaning, rows a little longer
+/// than the picture.
+///
+/// Packing such a picture to three bytes costs about as much as shrinking it, and the JPEG encoder wants four
+/// bytes again. So it stays loose as long as only a resize lies ahead. Only this file, the resize and the
+/// encoder know the layout; before anything else touches the picture it goes through `tight`.
+namespace turboimg.sharp
+
+/// Pack the picture if it is loose. Its memory goes back to the room.
+pub fn tight(move im: Img, mut room: Room) -> Img needs { std.tasks.Tasks } {
+    if im.loose == 0 { return im }
+    let out = Img.of_u8(im.w, im.h, 3, im.space, pack_rgb(im.b.view_of(), im.loose / 4, im.w, im.h))
+    out.cut_short = im.cut_short
+    room.picture = move im.b
+    out
+}
+
+/// Whether nothing the caller asked for happens between decoding and resizing.
+pub fn calm_before(o: Opts, input: Opts, has_icc: bool) -> bool {
+    if o.text("colourspacePipeline", "last") != "last" { return false }
+    if o.on("rotateBefore", false) || o.on("orientBefore", false) || o.on("greyscale", false) { return false }
+    if o.num("trimThreshold", -1.0) >= 0.0 || o.int("topOffsetPre", -1) != -1 || o.num("gamma", 0.0) != 0.0 { return false }
+    if o.on("keepGainMap", false) || o.on("withGainMap", false) { return false }
+    let keeps = o.int("keepMetadata", 0) & 8 != 0 && o.text("withIccProfile", "").len() == 0
+    !has_icc || keeps || input.on("ignoreIcc", false)
+}
+
+/// A whole JPEG file, packed.
+pub fn jpeg_tight(d: [u8], bands: u64, care: Care) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
+    let room = Room.new()
+    tight(jpeg_pixels(d, 1, bands, care, mut room)?, mut room)
+}
+
+/// Options that leave the pixels alone once the picture has its size.
+priv const HARMLESS: [str; 21] = [
+    "input", "width", "height", "canvas", "position", "kernel", "withoutEnlargement", "withoutReduction", "fastShrinkOnLoad", "formatOut", "fileOut",
+    "keepMetadata", "withExif", "withExifMerge", "withXmp", "timeoutSeconds", "resizeBackground", "rotationBackground", "extendBackground",
+    "affineBackground", "flattenBackground",
+]
+
+/// Whether nothing happens between resizing and encoding, provided the size is then right. Only options that
+/// were changed get here, so anything not known to be harmless counts as work.
+pub fn calm_after(o: Opts, input: Opts) -> bool {
+    if input.on("autoOrient", false) { return false }
+    for key in o.keys() {
+        if key.starts_with("jpeg") || key.starts_with("withMetadata") || key == "pdfBackground" { continue }
+        if key == "tint" && o.nums("tint")[0] < 0.0 { continue }
+        let known = false
+        for h in HARMLESS { if h == key { known = true; break } }
+        if !known { return false }
+    }
+    true
+}
+
+/// Shrink a loose picture into another one. `None` if this resize is of another kind.
+pub fn shrink_loose(im: Img, hs: f64, vs: f64, kernel: Kernel) -> Option<Img> needs { std.tasks.Tasks } {
+    if kernel == .Nearest || hs < 1.0 || vs < 1.0 { return .None }
+    let ax = Axis.plan(im.w, std.num.min(hs, im.w.to_f64()), kernel, im.w)
+    let ay = Axis.plan(im.h, std.num.min(vs, im.h.to_f64()), kernel, VIPS_ROWS)
+    .Some(shrink(im, ax, ay))
+}

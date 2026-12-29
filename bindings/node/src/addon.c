@@ -21,16 +21,57 @@
 #endif
 
 typedef int32_t (*run_fn)(uint32_t kind, uint32_t crowd, const uint8_t *opts, size_t opts_len, const uint8_t *main, size_t main_len,
-                          const uint8_t *aux, size_t aux_len, const uint64_t *table, size_t table_len, const uint8_t *inks, size_t inks_len, uint64_t *out, size_t out_len);
+                          const uint8_t *aux, size_t aux_len, const uint64_t *table, size_t table_len, const uint8_t *inks, size_t inks_len, uint64_t memory,
+                          uint64_t *out, size_t out_len);
 typedef int32_t (*take_fn)(uint64_t handle, uint8_t *data, size_t data_len, uint8_t *json, size_t json_len, uint8_t *blobs, size_t blobs_len);
+
+typedef uint64_t (*memory_new_fn)(void);
+typedef uint64_t (*memory_trim_fn)(uint64_t memory, uint64_t most);
+typedef int32_t (*memory_drop_fn)(uint64_t memory);
 
 static run_fn engine_run;
 static take_fn engine_take;
+static memory_new_fn engine_memory_new;
+static memory_trim_fn engine_memory_trim;
+static memory_drop_fn engine_memory_drop;
 static char load_error[512];
 
 /* The profile for CMYK pictures without one. A file, mapped once; pages nobody needs are never read. */
 static const uint8_t *inks;
 static size_t inks_len;
+
+/* Buffers of finished jobs, kept for the next ones, since fresh memory is slow to touch for the first time.
+   They hold no more than `keep_most` bytes together, which sharp.cache() sets. */
+#define SHELF 16
+static atomic_ullong shelf[SHELF];
+static atomic_ullong kept;
+static atomic_ullong keep_most = 50 * 1024 * 1024;
+
+static uint64_t borrow_memory(void) {
+  for (int i = 0; i < SHELF; i++) {
+    uint64_t m = atomic_exchange(&shelf[i], 0);
+    if (!m) continue;
+    atomic_fetch_sub(&kept, engine_memory_trim(m, UINT64_MAX));
+    return m;
+  }
+  return engine_memory_new();
+}
+
+static void return_memory(uint64_t m) {
+  if (!m) return;
+  uint64_t most = atomic_load(&keep_most), others = atomic_load(&kept);
+  uint64_t size = engine_memory_trim(m, others < most ? most - others : 0);
+  /* Counted before it is on the shelf, since the next job may take it at once. */
+  atomic_fetch_add(&kept, size);
+  if (size) {
+    for (int i = 0; i < SHELF; i++) {
+      unsigned long long empty = 0;
+      if (atomic_compare_exchange_strong(&shelf[i], &empty, m)) return;
+    }
+  }
+  atomic_fetch_sub(&kept, size);
+  engine_memory_drop(m);
+}
 
 /* Jobs waiting for a worker thread, and jobs on one. */
 static atomic_int waiting, working;
@@ -89,6 +130,9 @@ static int load_engine(void) {
   }
   engine_run = (run_fn)(void *)GetProcAddress(lib, "ti_sharp_run");
   engine_take = (take_fn)(void *)GetProcAddress(lib, "ti_sharp_take");
+  engine_memory_new = (memory_new_fn)(void *)GetProcAddress(lib, "ti_sharp_memory_new");
+  engine_memory_trim = (memory_trim_fn)(void *)GetProcAddress(lib, "ti_sharp_memory_trim");
+  engine_memory_drop = (memory_drop_fn)(void *)GetProcAddress(lib, "ti_sharp_memory_drop");
 #else
   char path[4096];
   Dl_info info;
@@ -108,8 +152,11 @@ static int load_engine(void) {
   }
   engine_run = (run_fn)dlsym(lib, "ti_sharp_run");
   engine_take = (take_fn)dlsym(lib, "ti_sharp_take");
+  engine_memory_new = (memory_new_fn)dlsym(lib, "ti_sharp_memory_new");
+  engine_memory_trim = (memory_trim_fn)dlsym(lib, "ti_sharp_memory_trim");
+  engine_memory_drop = (memory_drop_fn)dlsym(lib, "ti_sharp_memory_drop");
 #endif
-  if (!engine_run || !engine_take) {
+  if (!engine_run || !engine_take || !engine_memory_new || !engine_memory_trim || !engine_memory_drop) {
     snprintf(load_error, sizeof load_error, "the turboimg library is out of date");
     return 0;
   }
@@ -295,8 +342,10 @@ static void do_job(job_t *job) {
     aux = joined;
   }
   input_t *first = job->n_inputs ? &job->inputs[0] : NULL;
+  uint64_t memory = job->kind == 0 ? borrow_memory() : 0;
   int32_t status = engine_run(job->kind, crowd(), job->opts, job->opts_len, first && first->len ? first->data : nothing, first ? first->len : 0, aux, aux_len, table,
-                              job->n_inputs ? job->n_inputs * 3 : 3, inks ? inks : nothing, inks_len, out, 5);
+                              job->n_inputs ? job->n_inputs * 3 : 3, inks ? inks : nothing, inks_len, memory, out, 5);
+  return_memory(memory);
   if (status != 1) {
     snprintf(job->error, sizeof job->error, "The image could not be processed (engine status %d)", (int)status);
     goto done;

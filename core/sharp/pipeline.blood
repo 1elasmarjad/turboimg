@@ -93,12 +93,13 @@ pub fn to_space(move im: Img, o: Opts) -> Img needs { std.tasks.Tasks, turboimg.
 
 pub fn extra_input(o: Opts, main: [u8], aux: [u8], table: [u64]) -> (Img, Head) needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
     let l = look(o, main, aux, table)?
-    let im = load(o, l, 1.0, main, aux, table)?
+    let room = Room.new()
+    let im = tight(load(o, l, 1.0, main, aux, table, mut room)?, mut room)
     (move im, move l.head)
 }
 
 /// Everything up to the output colour space.
-pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks } fails { Fault } {
+pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Job needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.sharp.Inks } fails { Fault } {
     let began = std.perf.now_ns()
     let input = o.child("input") ?? Opts { d: [] }
     let joined = o.children("join")
@@ -148,8 +149,9 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.task
     }
     let im = match move ready {
         .Some(done) => move done,
-        .None => load(input, l, shrink, main, aux, table)?,
+        .None => load(input, l, shrink, main, aux, table, mut room)?,
     }
+    if im.loose > 0 && !calm_before(o, input, l.head.icc.len() > 0) { im = tight(move im, mut room) }
     on_time(o, began, 25)?
     if shrink > 1.0 && l.head.gain_len > 0 {
         // libvips decodes such a file at a smaller size as if it had no gain map, and then finds more in it.
@@ -271,6 +273,18 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Job needs { std.task
     let was = j.im.fmt
     j.premultiplied = (late || j.im.has_alpha()) && (resizing || soft != 0.0 || kernel.is_some() || sharp != 0.0)
     if j.premultiplied && !late { j.im = if j.im.is8() { premultiply_bytes(move j.im) } else { cast(premultiply(move j.im), was) } }
+    if resizing && j.im.loose > 0 {
+        match shrink_loose(j.im, hs, vs, Kernel.parse(o.text("kernel", "lanczos3"))) {
+            .Some(small) => {
+                room.picture = std.mem.replace(mut j.im.b, [])
+                j.im = move small
+                resizing = false
+            },
+            .None => {},
+        }
+    }
+    let fits = (tw <= 0 || j.im.w.to_i64() == tw) && (th <= 0 || j.im.h.to_i64() == th)
+    if resizing || !fits || !calm_after(o, input) { j.im = tight(move j.im, mut room) }
     if resizing {
         j.im = resize(move j.im, 1.0 / hs, 1.0 / vs, Kernel.parse(o.text("kernel", "lanczos3")))?
         if kept { j.gain.im = resize(move j.gain.im, 1.0 / hs, 1.0 / vs, Kernel.parse(o.text("kernel", "lanczos3")))? }

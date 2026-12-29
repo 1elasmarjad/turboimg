@@ -123,7 +123,7 @@ priv fn block_of(data: [u8], w: u64, h: u64, unit: u64, x0: u64, y0: u64, bw: u6
     out
 }
 
-priv fn pack_block(move b: Vec<u8>, how: TiffHow, im: Img, bw: u64, bh: u64, size: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+priv fn pack_block(move b: Vec<u8>, how: TiffHow, im: Img, bw: u64, bh: u64, size: u64) -> Vec<u8> needs { std.tasks.Tasks, turboimg.asm.Kernels } {
     if how.bits < 8 { b = pack_low(b.view_of(), bw, bh, how.bits) }
     let row = b.len() / bh
     if how.predictor > 1 { predict(mut b[..], row, im.bands, size, how.predictor == 3) }
@@ -140,7 +140,8 @@ priv fn pack_block(move b: Vec<u8>, how: TiffHow, im: Img, bw: u64, bh: u64, siz
         7 => {
             let part = Img.of_u8(bw, bh, im.bands, im.space, move b)
             let j = JpegHow { quality: how.quality, progressive: false, half_chroma: how.quality < 90, optimise: true, table: 0, size: (0, 0) }
-            write_jpeg(part, j, Keep.none())
+            // Only a picture too wide for JPEG fails, and `save` turns those away.
+            try { write_jpeg(part, j, Keep.none(), mut Room.new())? } catch { Fault { msg: _ } => [] }
         },
         _ => move b,
     }
@@ -155,7 +156,7 @@ priv fn photometric(im: Img, how: TiffHow) -> (u64, u64) {
 }
 
 /// Append one page: its strips or tiles, then its directory.
-priv fn write_page(mut t: TiffOut, im: Img, data: [u8], how: TiffHow, keep: Keep, kind: u64, page: u64) needs { std.tasks.Tasks } {
+priv fn write_page(mut t: TiffOut, im: Img, data: [u8], how: TiffHow, keep: Keep, kind: u64, page: u64) needs { std.tasks.Tasks, turboimg.asm.Kernels } {
     let w = im.w
     let h = im.h
     let size = im.fmt.bytes()
@@ -307,7 +308,7 @@ priv fn tiff_coding(name: str) -> u64 fails { Fault } {
 }
 
 /// `vips_cast` to the bytes of a file, or fewer bits when the caller asks for them.
-pub fn save_tiff(move im: Img, o: Opts, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks, turboimg.sharp.Inks } fails { Fault } {
+pub fn save_tiff(move im: Img, o: Opts, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks, turboimg.sharp.Inks, turboimg.asm.Kernels } fails { Fault } {
     let coding = tiff_coding(o.text("tiffCompression", "jpeg"))?
     let predictor: u64 = match o.text("tiffPredictor", "horizontal") { "none" => 1, "float" => 3, _ => 2 }
     let q = o.int("tiffQuality", 80).to_u64()
@@ -374,12 +375,12 @@ priv fn page_of(im: Img, p: u64, page_h: u64) -> Img {
 }
 
 /// One page, then smaller and smaller copies until one fits in a tile.
-priv fn write_levels(mut t: TiffOut, move page: Img, how: TiffHow, keep: Keep, kind: u64, number: u64, pyramid: bool) needs { std.tasks.Tasks } {
+priv fn write_levels(mut t: TiffOut, move page: Img, how: TiffHow, keep: Keep, kind: u64, number: u64, pyramid: bool) needs { std.tasks.Tasks, turboimg.asm.Kernels } {
     let level = kind
     while true {
         let more = pyramid && (page.w > how.bw || page.h > how.bh) && page.w > 1 && page.h > 1
         let next = if more { box_halve(page) } else { Img.of_u8(0, 0, 1, .Bw, []) }
-        let head = Img { w: page.w, h: page.h, bands: page.bands, fmt: page.fmt, space: page.space, b: [], f: [], cut_short: false }
+        let head = Img { w: page.w, h: page.h, bands: page.bands, fmt: page.fmt, space: page.space, b: [], f: [], cut_short: false, loose: 0 }
         let data = tiff_bytes(move page, how.bits)
         write_page(mut t, head, data.view_of(), how, keep, level, number)
         page = move next

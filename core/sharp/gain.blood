@@ -208,7 +208,7 @@ pub fn open_gain(d: [u8], head: Head) -> Gain needs { std.tasks.Tasks, turboimg.
     let by = (head.w.to_f32() / h.w.to_f32()).round_ties_even().to_u64()
     Gain {
         on: true,
-        im: jpeg_pixels(map, 1, h.bands, Care { strict: false })?,
+        im: jpeg_tight(map, h.bands, Care { strict: false })?,
         by: std.num.max(by, 1),
         facts: gain_facts(map) ?? GainFacts.plain(),
     }

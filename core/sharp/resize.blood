@@ -4,9 +4,9 @@
 /// rows is ever held between them. Both 8-bit passes sum pairs of samples with 16-bit weights.
 namespace turboimg.sharp
 
-/// Shrink to `ax.to` by `ay.to`.
-pub fn shrink(move im: Img, ax: Axis, ay: Axis) -> Img needs { std.tasks.Tasks } {
-    let bands = im.bands
+/// Shrink to `ax.to` by `ay.to`. A loose picture stays loose.
+pub fn shrink(im: Img, ax: Axis, ay: Axis) -> Img needs { std.tasks.Tasks } {
+    let bands = if im.loose > 0 { 4 } else { im.bands }
     let out_n = ax.to * ay.to * bands
     let cost = (ax.box + ax.points + 1) * 2 + (im.w / ax.to + 1) * (ay.points + ay.box)
     let step = turboimg.par.chunk_bytes(ax.to * bands, ay.to, cost, std.tasks.Tasks.width())
@@ -14,11 +14,14 @@ pub fn shrink(move im: Img, ax: Axis, ay: Axis) -> Img needs { std.tasks.Tasks }
         let table = if bands == 3 || bands == 4 { quad_table(ax) } else { [] }
         let quads = table.view_of()
         let src = im.b.view_of()
+        let stride = if im.loose > 0 { im.loose } else { im.w * bands }
         let out: Vec<u8> = Vec.filled(out_n, 0)
         std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
-            strip_u8(src, bands, ax, ay, quads, i * step / (ax.to * bands), mut band)
+            strip_u8(src, stride, bands, ax, ay, quads, i * step / (ax.to * bands), mut band)
         }
-        return Img.of_u8(ax.to, ay.to, bands, im.space, move out)
+        let small = Img.of_u8(ax.to, ay.to, im.bands, im.space, move out)
+        if im.loose > 0 { small.loose = ax.to * 4 }
+        return small
     }
     let src = im.f.view_of()
     let out: Vec<f32> = Vec.filled(out_n, 0.0)
@@ -75,7 +78,7 @@ priv fn quad_table(ax: Axis) -> Vec<i16> {
     out
 }
 
-priv fn strip_u8(src: [u8], bands: u64, ax: Axis, ay: Axis, quads: [i16], first: u64, mut out: [u8]) {
+priv fn strip_u8(src: [u8], stride: u64, bands: u64, ax: Axis, ay: Axis, quads: [i16], first: u64, mut out: [u8]) {
     let row_in = ax.from * bands
     let row_out = ax.to * bands
     let rows = out.len() / row_out
@@ -85,11 +88,12 @@ priv fn strip_u8(src: [u8], bands: u64, ax: Axis, ay: Axis, quads: [i16], first:
         boxed = Vec.filled((hi - lo) * row_in, 0)
         let sums: Vec<u32> = Vec.filled(row_in, 0)
         for y in lo..hi {
-            box_rows(src, row_in, y * ay.box, ay.box, ay.from, mut sums[..], mut boxed[(y - lo) * row_in..(y - lo + 1) * row_in])
+            box_rows(src, stride, y * ay.box, ay.box, ay.from, mut sums[..], mut boxed[(y - lo) * row_in..(y - lo + 1) * row_in])
         }
     }
     let base = if ay.box > 1 { boxed.view_of() } else { src }
     let base_row = if ay.box > 1 { lo } else { 0 }
+    let step = if ay.box > 1 { row_in } else { stride }
     let tall: Vec<u8> = Vec.filled(row_in, 0)
     let pad = ax.points * bands
     // Room for the taps that hang off each end, plus what a vector load may read past them.
@@ -100,12 +104,12 @@ priv fn strip_u8(src: [u8], bands: u64, ax: Axis, ay: Axis, quads: [i16], first:
         if ay.points > 0 {
             for k in 0..ay.points {
                 let line = std.num.clamp(ay.start[oy].to_i64() + k.to_i64(), 0, (ay.mid - 1).to_i64()).to_u64()
-                offs[k] = (line - base_row) * row_in
+                offs[k] = (line - base_row) * step
             }
             let p = ay.phase[oy].to_u64() * ay.points
             sum_rows(base, offs.view_of(), ay.fixed[p..p + ay.points], mut tall[..])
         } else {
-            std.slice.copy_bytes(mut tall[..], base[(oy - base_row) * row_in..(oy - base_row + 1) * row_in])
+            std.slice.copy_bytes(mut tall[..], base[(oy - base_row) * step..(oy - base_row) * step + row_in])
         }
         let line = tall.view_of()
         if ax.points == 0 {
@@ -146,7 +150,7 @@ priv fn box_rows(src: [u8], stride: u64, y: u64, n: u64, h: u64, mut sums: [u32]
     for i in 0..sums.len() { sums[i] = 0 }
     for k in 0..n {
         let line = std.num.min(y + k, h - 1) * stride
-        add_row(src[line..line + stride], mut sums)
+        add_row(src[line..line + sums.len()], mut sums)
     }
     let mult = box_mult(n)
     let amend = (n / 2).to_u32()

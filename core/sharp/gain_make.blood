@@ -3,10 +3,10 @@
 namespace turboimg.sharp
 
 /// Write a picture together with the gain map it brought, changed the same way as the picture was.
-pub fn save_kept_gain(move im: Img, move g: Gain, o: Opts, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks, turboimg.sharp.Inks } fails { Fault } {
+pub fn save_kept_gain(move im: Img, move g: Gain, o: Opts, keep: Keep, mut room: Room) -> Vec<u8> needs { std.tasks.Tasks, turboimg.sharp.Inks, turboimg.asm.Kernels } fails { Fault } {
     let q = o.int("jpegQuality", 80).to_u64()
     // sharp hands on the quality and nothing else, so the picture gets the encoder's other defaults.
-    let base = write_jpeg(for_jpeg(move im), JpegHow { quality: q, progressive: false, half_chroma: q < 90, optimise: false, table: 0, size: (0, 0) }, Keep.none())
+    let base = write_jpeg(for_jpeg(move im), JpegHow { quality: q, progressive: false, half_chroma: q < 90, optimise: false, table: 0, size: (0, 0) }, Keep.none(), mut room)?
     let map = write_jpeg(g.im, JpegHow {
         quality: q,
         progressive: false,
@@ -14,7 +14,7 @@ pub fn save_kept_gain(move im: Img, move g: Gain, o: Opts, keep: Keep) -> Vec<u8
         optimise: o.on("jpegOptimiseCoding", true) || o.on("jpegTrellisQuantisation", false),
         table: o.int("jpegQuantisationTable", 0).to_u64(),
         size: (0, 0),
-    }, Keep.none())
+    }, Keep.none(), mut room)?
     let k = Keep.none()
     k.exif = keep.exif.clone()
     k.iptc = keep.iptc.clone()
@@ -233,7 +233,7 @@ priv fn pad_map(m: Img) -> Img {
 }
 
 /// Write a picture in linear light, which may be brighter than white, as an UltraHDR JPEG.
-pub fn save_new_gain(move im: Img, o: Opts, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks, turboimg.sharp.Inks } fails { Fault } {
+pub fn save_new_gain(move im: Img, o: Opts, keep: Keep, mut room: Room) -> Vec<u8> needs { std.tasks.Tasks, turboimg.sharp.Inks, turboimg.asm.Kernels } fails { Fault } {
     let w = im.w
     let h = im.h
     if im.bands < 3 { fail Fault { msg: "uhdrsave: not enough bands" } }
@@ -250,9 +250,9 @@ pub fn save_new_gain(move im: Img, o: Opts, keep: Keep) -> Vec<u8> needs { std.t
     }
     let map = new_map(im, plain.view_of(), by)
     let how = JpegHow { quality: q, progressive: false, half_chroma: false, optimise: false, table: 0, size: (w, h) }
-    let base = write_jpeg(gain_planes(plain.view_of(), w, h), how, Keep.none())
+    let base = write_jpeg(gain_planes(plain.view_of(), w, h), how, Keep.none(), mut room)?
     how.size = (map.w, map.h)
-    let tail = write_jpeg(pad_map(map), how, Keep.none())
+    let tail = write_jpeg(pad_map(map), how, Keep.none(), mut room)?
     let jfif = b"\xff\xe0\0\x10JFIF\0\x01\x01\0\0\x01\0\x01\0\0"
     // The map is a file of its own, with a profile and a word on who made it.
     let second: Vec<u8> = [255, 0xd8]

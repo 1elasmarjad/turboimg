@@ -79,9 +79,9 @@ priv fn gif_pixels(d: [u8], h: Head, page: u64, pages: u64) -> Img needs { std.t
 
 /// Decode `pages` pages from `page` on, one above the other. A JPEG or a WebP can come out 1/`shrink` the
 /// size, a JPEG only by whole numbers.
-pub fn pixels(d: [u8], h: Head, page: u64, pages: u64, shrink: f64, care: Care) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
+pub fn pixels(d: [u8], h: Head, page: u64, pages: u64, shrink: f64, care: Care, mut room: Room) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
     match h.kind {
-        .Jpeg => jpeg_pixels(d, shrink.to_u64(), h.bands, care)?,
+        .Jpeg => jpeg_pixels(d, shrink.to_u64(), h.bands, care, mut room)?,
         .Png => png_pixels(d, h, care)?,
         .Webp => webp_pixels(d, h, page, pages, shrink)?,
         .Gif => gif_pixels(d, h, page, pages)?,

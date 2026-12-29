@@ -39,7 +39,7 @@ priv struct Back { ia: f64, ib: f64, ic: f64, id: f64, idx: f64, idy: f64, left:
 priv const AFFINE_TILE: u64 = 128
 
 /// How many rows it resizes in one go, with positions added up afresh in each.
-priv const VIPS_ROWS: u64 = 10
+pub const VIPS_ROWS: u64 = 10
 
 /// Catmull-Rom weights for 65 sub-pixel positions.
 priv fn catmull() -> Vec<f64> {
@@ -315,7 +315,7 @@ pub fn resize(move im: Img, hscale: f64, vscale: f64, kernel: Kernel) -> Img nee
     if hs < 1.0 || vs < 1.0 {
         let ax = Axis.plan(im.w, std.num.max(1.0, 1.0 / hs), kernel, im.w)
         let ay = Axis.plan(im.h, std.num.max(1.0, 1.0 / vs), kernel, VIPS_ROWS)
-        im = shrink(move im, ax, ay)
+        im = shrink(im, ax, ay)
     }
     if hs <= 1.0 && vs <= 1.0 { return im }
     let sx = std.num.max(hs, 1.0)
