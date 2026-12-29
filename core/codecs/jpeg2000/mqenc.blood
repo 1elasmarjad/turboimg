@@ -47,15 +47,14 @@ pub fn mq_run(syms: [u8], mut m0: MqOut, mut buf: [u8; 32768], mut cx: [u64; 32]
         let s = cx[y & 31]
         let q = s & MQ_TOP
         let rest = a - q
-        let rare = ((s >> 16) ^ (y >> 7)) & 1
+        let rare = ((s >> 2) ^ (y >> 7)) & 1
+        // The next state doesn't wait for the shift: contexts repeat, and this is the longest chain.
+        cx[y & 31] = MQ_STEPS[(s + 2 * rare + ((rest >> 63) ^ 1)) & 511]
         let small: u64 = if rest < q { 1 } else { 0 }
         let swap = small != rare
         let wide = if swap { q } else { rest }
         m.c += (if swap { 0 } else { q >> 48 }).to_u32()
         let n = wide.leading_zeros()
-        let same: u64 = if n == 0 { 16 } else { 0 }
-        let pick: u64 = if rare != 0 { 8 } else { same }
-        cx[y & 31] = MQ_STEPS[(s >> pick) & 127]
         a = wide << n
         let k = n.to_u32()
         if k >= m.ct {
