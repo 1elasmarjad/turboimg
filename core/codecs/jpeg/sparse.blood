@@ -13,7 +13,6 @@ pub fn sparse_row(words: [u32], pieces: [Piece], r: Regions, h: Header, p: Plan,
         let run = [0u64; 88]
         let comp = [0u32; 10]
         let n: u64 = 0
-        let tiny = false
         for i in 0..h.scan_n {
             let ci = h.scan[i] & 3
             let c = p.comps[ci]
@@ -30,11 +29,10 @@ pub fn sparse_row(words: [u32], pieces: [Piece], r: Regions, h: Header, p: Plan,
                     run[s + 1] = fh * c.size
                     run[s + 2] = c.stride
                     run[s + 3] = ci.to_u64() * 128
-                    run[s + 5] = c.q[0].to_u16().to_u64() | (c.size << 32)
+                    run[s + 5] = c.q[0].to_i32().to_u32().to_u64() | (c.size << 32)
                     run[s + 6] = count
                     run[s + 7] = if c.size == 8 { FULL | (1u64 << 32) } else if c.size == 4 { HALF } else { QUARTER }
                     if count > 0 && run[s] + run[s + 1] * (count - 1) + c.stride * (c.size - 1) + c.size > planes.len() { return }
-                    if c.size == 1 { tiny = true }
                     comp[n] = ci
                     n += 1
                 }
@@ -51,38 +49,8 @@ pub fn sparse_row(words: [u32], pieces: [Piece], r: Regions, h: Header, p: Plan,
             run[1] = to - from
             run[2] = from - first
             for j in 0..n { run[RUN * (j + 1) + 4] = q.base[comp[j]].to_u32().to_u64() }
-            if tiny { fill_tiny(words, mut run, tabs, mut b, mut planes) } else { fill_blocks(words, mut run, tabs, mut b, mut planes) }
+            fill_blocks(words, mut run, tabs, mut b, mut planes)
         }
     }
     flush(mut b, mut planes)
-}
-
-/// `fill` for pictures at an eighth of their size, where some blocks shrink to a single sample.
-@overflow(wrap)
-fn fill_tiny(words: [u32], mut run: [u64], tabs: [i32; 544], mut b: Batch, mut planes: [u8]) needs { turboimg.asm.Kernels } {
-    let pos = run[0]
-    for _ in 0..run[1] {
-        for j in 0..run[7] {
-            let s = RUN * (j + 1)
-            let head = words[pos]
-            let n = (head & 0xffff).to_u64()
-            if run[2] < run[s + 6] {
-                let dc = ((head.to_i32() >> 16) + run[s + 4].to_i32()).to_i16()
-                let q0 = (run[s + 5] & 0xffff_ffff).to_u16().to_i16()
-                if (run[s + 5] >> 32) == 1 { planes[run[s]] = idct1(dc, q0) } else {
-                    let blk = [0i16; 65]
-                    blk[0] = dc * q0
-                    for i in 0..n { let w = words[pos + 1 + i]; blk[NATURAL[w & 127]] = ((w.to_i32() >> 16) * tabs[run[s + 3] + (w & 127).to_u64()]).to_i16() }
-                    if b.n >= BATCH { flush(mut b, mut planes) }
-                    let from = b.n * 64
-                    for i in 0..64u64 { b.blks[from + i] = blk[i] }
-                    b.n += 1
-                    enqueue(mut b.q, QUARTER, from, run[s], run[s + 2])
-                }
-            }
-            pos += 1 + ((n + 3) & ~3u64)
-            run[s] += run[s + 1]
-        }
-        run[2] += 1
-    }
 }

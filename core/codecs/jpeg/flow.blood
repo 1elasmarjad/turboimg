@@ -260,8 +260,8 @@ fn work(j: Job, c: Cuts, t: FastTables, b: Board, l: Layers, h: Header, p: Plan,
     }
 }
 
-/// Runs `work` on `n` threads. Waking one costs its waker several microseconds, so the caller wakes just one
-/// and starts; that one wakes the leaders of a few squads, and they the rest.
+/// Runs `work` on `n` threads. Waking one costs the caller several microseconds, but letting those already
+/// awake wake the others was no faster.
 fn crew(j: Job, c: Cuts, t: FastTables, b: Board, l: Layers, h: Header, p: Plan, tabs: [i32; 544], n: u64) needs { std.tasks.Tasks, Inner, turboimg.asm.Kernels } {
     if n <= 1 { work(j, c, t, b, l, h, p, tabs); return }
     std.tasks.parallel_for(n) { _ => work(j, c, t, b, l, h, p, tabs) }
@@ -274,8 +274,7 @@ pub fn run_flow(src: [u8], c: Cuts, t: FastTables, l: Layers, h: Header, p: Plan
     let parts = if l.on { 0 } else { c.at.len() - 1 }
     let single = h.scan_n == 1 && !l.on
     let one = h.scan[0] & 3
-    let px = p.w * p.h
-    let step = band_rows(h.mcu_h, px, width)
+    let step = band_rows(h, p, width)
     let bands = div_up(h.mcu_h, step)
     let seam = seam_bytes(p)
     let need = parts * c.r.len

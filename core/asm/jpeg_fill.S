@@ -57,6 +57,8 @@ KERNEL ti_x86_fill
     add eax, [r14 + 32]
     movsx eax, ax
     imul eax, [r14 + 40]
+    cmp dword ptr [r14 + 44], 1
+    je 51f
     test r15d, r15d
     jz 5f
 3:
@@ -166,6 +168,20 @@ KERNEL ti_x86_fill
     mov [r10 + rax], r11w
     add rdi, 4
     jmp 8b
+
+51: /* One sample, from the average alone. Too large a value wraps round in libjpeg's table of 1024. */
+    add eax, 4
+    shl eax, 19
+    sar eax, 22
+    xor r10d, r10d
+    add eax, 128
+    cmovs eax, r10d
+    mov r10d, 255
+    cmp eax, r10d
+    cmovg eax, r10d
+    mov r10, [r14]
+    mov [r9 + r10], al
+    jmp 7b
 
 9:
     sub rdi, [rsp + 40]

@@ -28,58 +28,56 @@ pub fn new_batch() -> Batch { Batch { blks: [0; 4160], n: 0, q: [0; 800] } }
 
 const ONES: [i16; 64] = [1; 64]
 
-fn run_whole(corner: bool, blks: [i16], mut q: [u64], mut dst: [u8]) needs { turboimg.asm.Kernels } {
+/// Transforms the blocks in queue `which`.
+fn run_queue(which: u64, blks: [i16], mut q: [u64], mut dst: [u8]) needs { turboimg.asm.Kernels } {
     let n = q[0]
     q[0] = 0
     if n == 0 || n > BATCH || q.len() < QUEUE { return }
+    let size: u64 = if which == HALF { 4 } else if which == QUARTER { 2 } else { 8 }
     for i in 0..n {
         let s = q[Q_STRIDE + i]
-        if q[Q_FROM + i] + 64 > blks.len() || s > 0xffff_ffff || dst.len() < s * 7 + 8 || q[Q_AT + i] > dst.len() - (s * 7 + 8) { return }
+        let span = s * (size - 1) + size
+        if q[Q_FROM + i] + 64 > blks.len() || s > 0xffff_ffff || dst.len() < span || q[Q_AT + i] > dst.len() - span { return }
     }
     // An odd block out is done twice.
     q[Q_FROM + n] = q[Q_FROM + n - 1]
     q[Q_AT + n] = q[Q_AT + n - 1]
     q[Q_STRIDE + n] = q[Q_STRIDE + n - 1]
     let pairs = (n + 1) / 2
-    let done = if corner { turboimg.asm.Kernels.idct_corner(blks, q[Q_FROM..Q_AT], q[Q_AT..Q_STRIDE], q[Q_STRIDE..QUEUE], pairs, mut dst) }
-        else { turboimg.asm.Kernels.idct_full(blks, q[Q_FROM..Q_AT], q[Q_AT..Q_STRIDE], q[Q_STRIDE..QUEUE], pairs, mut dst) }
-    if done == 0 { for i in 0..n { let f = q[Q_FROM + i]; idct8(blks[f..f + 64], ONES, 64, mut dst, q[Q_AT + i], q[Q_STRIDE + i]) } }
-    for i in 0..n { redo_wild(blks, q[Q_FROM + i], q[Q_AT + i], q[Q_STRIDE + i], mut dst) }
+    let from = q[Q_FROM..Q_AT]
+    let at = q[Q_AT..Q_STRIDE]
+    let stride = q[Q_STRIDE..QUEUE]
+    let done = if which == CORNER { turboimg.asm.Kernels.idct_corner(blks, from, at, stride, pairs, mut dst) }
+        else if which == FULL { turboimg.asm.Kernels.idct_full(blks, from, at, stride, pairs, mut dst) }
+        else if which == HALF { turboimg.asm.Kernels.idct_half(blks, from, at, stride, pairs, mut dst) }
+        else { turboimg.asm.Kernels.idct_quarter(blks, from, at, stride, pairs, mut dst) }
+    for i in 0..n {
+        let blk = blks[from[i]..from[i] + 64]
+        if done == 0 {
+            if size == 8 { idct8(blk, ONES, 64, mut dst, at[i], stride[i]) } else if size == 4 { idct4(blk, ONES, mut dst, at[i], stride[i]) } else { idct2(blk, ONES, mut dst, at[i], stride[i]) }
+        }
+        if size > 2 { redo_wild(blk, size, at[i], stride[i], mut dst) }
+    }
 }
 
 /// Blocks with values in their first row alone go through a shortcut of libjpeg's that shifts in 16 bits.
 /// Damaged files have values so large that this wraps, and the kernels don't, so such blocks are done again.
 @inline(always)
 @overflow(wrap)
-fn redo_wild(blks: [i16], from: u64, to: u64, stride: u64, mut dst: [u8]) {
-    if from + 64 > blks.len() { return }
-    let row = std.simd.i16x8.load_slice(blks, from)
+fn redo_wild(blk: [i16], size: u64, to: u64, stride: u64, mut dst: [u8]) {
+    let row = std.simd.i16x8.load_slice(blk, 0)
     let two = std.simd.i16x8.splat(2)
-    if std.simd.boolx8.any(((row << two) >> two) != row) { idct8_first_row(blks[from..from + 64], mut dst, to, stride) }
+    if std.simd.boolx8.any(((row << two) >> two) != row) { redo_row(blk, size, to, stride, mut dst) }
 }
 
-fn idct8_first_row(blk: [i16], mut dst: [u8], to: u64, stride: u64) {
+fn redo_row(blk: [i16], size: u64, to: u64, stride: u64, mut dst: [u8]) {
     for i in 8..64u64 { if blk[i] != 0 { return } }
-    idct8(blk, ONES, 63, mut dst, to, stride)
-}
-
-fn run_small(size: u64, blks: [i16], mut q: [u64], mut dst: [u8]) {
-    let n = q[0]
-    q[0] = 0
-    if n > BATCH || q.len() < QUEUE { return }
-    for i in 0..n {
-        let f = q[Q_FROM + i]
-        if f + 64 > blks.len() { return }
-        if size == 4 { idct4(blks[f..f + 64], ONES, mut dst, q[Q_AT + i], q[Q_STRIDE + i]) } else { idct2(blks[f..f + 64], ONES, mut dst, q[Q_AT + i], q[Q_STRIDE + i]) }
-    }
+    if size == 8 { idct8(blk, ONES, 63, mut dst, to, stride) } else { idct4(blk, ONES, mut dst, to, stride) }
 }
 
 /// Transforms everything that is waiting.
 pub fn flush(mut b: Batch, mut planes: [u8]) needs { turboimg.asm.Kernels } {
-    run_whole(false, b.blks, mut b.q[FULL * QUEUE..(FULL + 1) * QUEUE], mut planes)
-    run_whole(true, b.blks, mut b.q[CORNER * QUEUE..(CORNER + 1) * QUEUE], mut planes)
-    run_small(4, b.blks, mut b.q[HALF * QUEUE..(HALF + 1) * QUEUE], mut planes)
-    run_small(2, b.blks, mut b.q[QUARTER * QUEUE..(QUARTER + 1) * QUEUE], mut planes)
+    for w in 0..4u64 { run_queue(w, b.blks, mut b.q[w * QUEUE..(w + 1) * QUEUE], mut planes) }
     b.n = 0
 }
 
@@ -139,8 +137,10 @@ fn fill_twin(words: [u32], mut run: [u64], tabs: [i32], mut b: Batch, mut planes
             let head = words[pos]
             let n = (head & 0xffff).to_u64()
             let size = run[s + 5] >> 32
-            if run[2] < run[s + 6] {
-                let dc = (((head.to_i32() >> 16) + run[s + 4].to_i32()).to_i16().to_i32() * (run[s + 5] & 0xffff_ffff).to_i32()).to_i16()
+            if run[2] < run[s + 6] && size == 1 {
+                planes[run[s]] = idct1(((head.to_i32() >> 16) + run[s + 4].to_i32()).to_i16(), (run[s + 5] & 0xffff).to_u16().to_i16())
+            } else if run[2] < run[s + 6] {
+                let dc = (((head.to_i32() >> 16) + run[s + 4].to_i32()).to_i16().to_i32() * (run[s + 5] & 0xffff_ffff).to_u32().to_i32()).to_i16()
                 if n != 0 || !add_flat(dc, size, run[s], run[s + 2], mut planes) {
                     let from = b.n * 64
                     for i in 0..64u64 { b.blks[from + i] = 0 }

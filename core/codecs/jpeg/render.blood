@@ -178,17 +178,20 @@ fn dense_row(coefs: [i16], h: Header, p: Plan, k: u64, edge: bool, smooth: bool,
     }
 }
 
-/// MCU rows per band: enough bands to share out evenly, few enough that repeated chroma stays cheap.
-pub fn band_rows(mcu_h: u64, px: u64, width: u64) -> u64 {
-    if width <= 1 || px < 100_000 { return std.num.max(1, mcu_h) }
-    let bands = std.num.min(width * 2, px / 32_768 + 1)
-    std.num.max(1, div_up(mcu_h, bands))
+/// MCU rows per band: enough bands to share out evenly, few enough that their edges stay cheap. A block costs
+/// about as much as 32 pixels on top of the ones it gives, which is what counts for pictures scaled down.
+pub fn band_rows(h: Header, p: Plan, width: u64) -> u64 {
+    let blocks: u64 = 0
+    for i in 0..p.n { if p.comps[i].needed { blocks += h.comps[i].wb * h.comps[i].hb } }
+    let work = p.w * p.h + blocks * 32
+    if width <= 1 || work < 170_000 { return std.num.max(1, h.mcu_h) }
+    std.num.max(1, div_up(h.mcu_h, std.num.min(width * 2, work / 57_344 + 1)))
 }
 
 /// Renders the first `rows` rows from dense coefficients. `dst` holds rows `stride` bytes apart.
 pub fn render_dense(coefs: [i16], h: Header, p: Plan, rows: u64, stride: u64, mut dst: [u8]) needs { std.tasks.Tasks, turboimg.asm.Kernels } {
     let smooth = smoothing_wanted(h)
-    let step = band_rows(h.mcu_h, p.w * p.h, std.tasks.Tasks.width())
+    let step = band_rows(h, p, std.tasks.Tasks.width())
     let end = std.num.min(dst.len(), rows * stride)
     std.tasks.par_for_chunks_mut(mut dst[0..end], step * p.rows * stride) { b, mut band =>
         let w = new_work(p)

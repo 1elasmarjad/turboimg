@@ -22,6 +22,7 @@ import time
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 GROUPS = {
     "idct": ["ti_x86_idct_full", "ti_x86_idct_corner"],
+    "small": ["ti_x86_idct_half", "ti_x86_idct_quarter"],
     "color": ["ti_x86_ycc_h2v2", "ti_x86_ycc_h2v1", "ti_x86_ycc_h1v1", "ti_x86_zip4"],
     "fdct": ["ti_x86_fdct_row"],
     "split": ["ti_x86_split_420", "ti_x86_split_422", "ti_x86_split_444", "ti_x86_unzip4"],
