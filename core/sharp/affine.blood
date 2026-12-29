@@ -32,7 +32,14 @@ pub struct Affine {
 
 /// The inverse map, plus where the output rectangle starts.
 @derive(Copy)
-priv struct Back { ia: f64, ib: f64, ic: f64, id: f64, x0: f64, y0: f64, left: f64, top: f64, w: i64, h: i64 }
+priv struct Back { ia: f64, ib: f64, ic: f64, id: f64, idx: f64, idy: f64, left: f64, top: f64, odx: f64, ody: f64, w: i64, h: i64 }
+
+/// libvips works a turned picture out in tiles this wide, adding up positions afresh in each. That
+/// decides which way a sample falls that lies exactly between two pixels.
+priv const AFFINE_TILE: u64 = 128
+
+/// How many rows it resizes in one go, with positions added up afresh in each.
+priv const VIPS_ROWS: u64 = 10
 
 /// Catmull-Rom weights for 65 sub-pixel positions.
 priv fn catmull() -> Vec<f64> {
@@ -80,15 +87,19 @@ pub fn affine(move im: Img, m: Affine, ink: [f32], premultiplied: bool) -> Img n
     let padded = embed(im, edge.to_i64(), edge.to_i64(), im.w + win + 1, im.h + win + 1, m.extend, ink)
     let undo = padded.has_alpha() && !premultiplied
     if undo { padded = premultiply(move padded) }
+    // The order of the sums below is libvips' too: the last bits of a position decide ties.
+    let over = 1.0 / det
     let back = Back {
-        ia: m.d / det,
-        ib: -m.b / det,
-        ic: -m.c / det,
-        id: m.a / det,
-        x0: off.to_f64() + 1.0 - m.idx,
-        y0: off.to_f64() + 1.0 - m.idy,
-        left: left - m.odx,
-        top: top - m.ody,
+        ia: over * m.d,
+        ib: -over * m.b,
+        ic: -over * m.c,
+        id: over * m.a,
+        idx: m.idx - 1.0,
+        idy: m.idy - 1.0,
+        left,
+        top,
+        odx: m.odx,
+        ody: m.ody,
         w: src_w,
         h: src_h,
     }
@@ -119,6 +130,7 @@ priv fn sample(move im: Img, b: Back, how: Interp, off: i64, w: u64, h: u64, ink
     let cut: Vec<i32> = []
     for v in table { cut.push((v * 4096.0).trunc().to_i32()) }
     let fixed = cut.view_of()
+    let tile = if b.ib == 0.0 && b.ic == 0.0 { w } else { AFFINE_TILE }
     let slow = how == .Vsqbs || how == .Lbb || how == .Nohalo
     let fmt = im.fmt
     if slow { im = cast(move im, .F32) }
@@ -131,7 +143,11 @@ priv fn sample(move im: Img, b: Back, how: Interp, off: i64, w: u64, h: u64, ink
         let step = turboimg.par.chunk_bytes(row, h, 32, std.tasks.Tasks.width())
         std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
             for y in 0..band.len() / row {
-                map_row_u8(src, sw, bands, b, how, off, fixed, bg, (i * step / row + y).to_f64(), mut band[y * row..(y + 1) * row])
+                for t in 0..(w + tile - 1) / tile {
+                    let from = t * tile
+                    let to = std.num.min(from + tile, w)
+                    map_row_u8(src, sw, bands, b, how, off, fixed, bg, from, (i * step / row + y).to_f64(), mut band[y * row + from * bands..y * row + to * bands])
+                }
             }
         }
         return Img.of_u8(w, h, bands, im.space, move out)
@@ -143,7 +159,11 @@ priv fn sample(move im: Img, b: Back, how: Interp, off: i64, w: u64, h: u64, ink
     let step = turboimg.par.chunk_bytes(row, h, 32, std.tasks.Tasks.width())
     std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
         for y in 0..band.len() / row {
-            map_row_f32(src, sw, bands, b, how, off, real, ink, (i * step / row + y).to_f64(), mut band[y * row..(y + 1) * row])
+            for t in 0..(w + tile - 1) / tile {
+                let from = t * tile
+                let to = std.num.min(from + tile, w)
+                map_row_f32(src, sw, bands, b, how, off, whole, real, ink, from, (i * step / row + y).to_f64(), mut band[y * row + from * bands..y * row + to * bands])
+            }
         }
         if whole {
             for k in 0..band.len() { band[k] = std.num.clamp((band[k] + 0.5).floor(), lo, hi) }
@@ -153,10 +173,11 @@ priv fn sample(move im: Img, b: Back, how: Interp, off: i64, w: u64, h: u64, ink
 }
 
 @overflow(wrap)
-priv fn map_row_u8(src: [u8], sw: u64, bands: u64, b: Back, how: Interp, off: i64, fixed: [i32], bg: [u8], y: f64, mut out: [u8]) {
-    let oy = y + b.top
-    let x = b.ia * b.left + b.ib * oy + b.x0
-    let yy = b.ic * b.left + b.id * oy + b.y0
+priv fn map_row_u8(src: [u8], sw: u64, bands: u64, b: Back, how: Interp, off: i64, fixed: [i32], bg: [u8], x_from: u64, y: f64, mut out: [u8]) {
+    let ox = x_from.to_f64() + b.left - b.odx
+    let oy = y + b.top - b.ody
+    let x = b.ia * ox + b.ib * oy - b.idx + off.to_f64()
+    let yy = b.ic * ox + b.id * oy - b.idy + off.to_f64()
     let row = sw * bands
     for i in 0..out.len() / bands {
         let fx = x.floor().to_i64()
@@ -214,10 +235,11 @@ priv fn map_row_u8(src: [u8], sw: u64, bands: u64, b: Back, how: Interp, off: i6
     }
 }
 
-priv fn map_row_f32(src: [f32], sw: u64, bands: u64, b: Back, how: Interp, off: i64, real: [f64], ink: [f32], y: f64, mut out: [f32]) {
-    let oy = y + b.top
-    let x = b.ia * b.left + b.ib * oy + b.x0
-    let yy = b.ic * b.left + b.id * oy + b.y0
+priv fn map_row_f32(src: [f32], sw: u64, bands: u64, b: Back, how: Interp, off: i64, whole: bool, real: [f64], ink: [f32], x_from: u64, y: f64, mut out: [f32]) {
+    let ox = x_from.to_f64() + b.left - b.odx
+    let oy = y + b.top - b.ody
+    let x = b.ia * ox + b.ib * oy - b.idx + off.to_f64()
+    let yy = b.ic * ox + b.id * oy - b.idy + off.to_f64()
     let row = sw * bands
     for i in 0..out.len() / bands {
         let fx = x.floor().to_i64()
@@ -261,7 +283,13 @@ priv fn map_row_f32(src: [f32], sw: u64, bands: u64, b: Back, how: Interp, off: 
                     out[o + k] = s.to_f32()
                 }
             },
-            _ => { for k in 0..bands { out[o + k] = smooth_at(src, row, bands, how, x, yy, k).to_f32() } },
+            _ => {
+                for k in 0..bands {
+                    let v = smooth_at(src, row, bands, how, x, yy, k)
+                    // Rounded here, for 32 bits would push some samples just under a half up to it.
+                    out[o + k] = if whole { (if v < 0.0 { -(0.5 - v).trunc() } else { (v + 0.5).trunc() }).to_f32() } else { v.to_f32() }
+                }
+            },
         }
         x += b.ia
         yy += b.ic
@@ -285,8 +313,8 @@ pub fn resize(move im: Img, hscale: f64, vscale: f64, kernel: Kernel) -> Img nee
     hs = std.num.max(hs, 1.0 / im.w.to_f64())
     vs = std.num.max(vs, 1.0 / im.h.to_f64())
     if hs < 1.0 || vs < 1.0 {
-        let ax = Axis.plan(im.w, std.num.max(1.0, 1.0 / hs), kernel)
-        let ay = Axis.plan(im.h, std.num.max(1.0, 1.0 / vs), kernel)
+        let ax = Axis.plan(im.w, std.num.max(1.0, 1.0 / hs), kernel, im.w)
+        let ay = Axis.plan(im.h, std.num.max(1.0, 1.0 / vs), kernel, VIPS_ROWS)
         im = shrink(move im, ax, ay)
     }
     if hs <= 1.0 && vs <= 1.0 { return im }

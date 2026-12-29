@@ -155,40 +155,30 @@ priv fn convert_row(mut src: [f32], n: u64, from: Space, to: Space, g: Gamma, sc
     let nc = from.colours()
     let mc = to.colours()
     let w = src.len() / n
-    // 8 and 16 bit RGB differ by a shift, not by light.
-    let shift_up = (from == .Srgb || from == .Bw) && to == .Rgb16
-    let shift_down = (from == .Rgb16 || from == .Grey16) && to == .Srgb
-    let spread = (from == .Bw && to == .Srgb) || (from == .Grey16 && to == .Rgb16)
+    // RGB of 8 and of 16 bits and HSV turn into each other by shifts, not by way of light. A shift takes
+    // the alpha along; everywhere else that is scaled.
+    let plain = (from == .Srgb || from == .Bw || from == .Hsv || from == .Rgb16 || from == .Grey16)
+        && (to == .Srgb || to == .Rgb16 || to == .Hsv)
+    let up = plain && to == .Rgb16 && !from.is16()
+    let down = plain && to != .Rgb16 && from.is16()
     for x in 0..w {
         let s = x * n
         let d = x * m
-        for k in nc..n { dst[d + mc + k - nc] = src[s + k] * scale }
+        for k in nc..n {
+            let v = src[s + k]
+            dst[d + mc + k - nc] = if up { up16(v) } else if down { (v / 256.0).trunc() } else { v * scale }
+        }
         let p0 = src[s]
         let p1 = if nc > 1 { src[s + 1] } else { p0 }
         let p2 = if nc > 1 { src[s + 2] } else { p0 }
-        if spread {
-            dst[d] = p0
-            dst[d + 1] = p1
-            dst[d + 2] = p2
-            continue
-        }
-        if shift_up {
-            dst[d] = up16(p0)
-            dst[d + 1] = up16(p1)
-            dst[d + 2] = up16(p2)
-            continue
-        }
-        if shift_down {
-            dst[d] = (p0 / 256.0).trunc()
-            dst[d + 1] = (p1 / 256.0).trunc()
-            dst[d + 2] = (p2 / 256.0).trunc()
-            continue
-        }
-        if from == .Srgb && to == .Hsv {
-            let (a, b, c) = rgb_to_hsv(p0, p1, p2)
-            dst[d] = a
-            dst[d + 1] = b
-            dst[d + 2] = c
+        if plain {
+            let v = if from == .Hsv { hsv_to_rgb(p0, p1, p2) } else { (p0, p1, p2) }
+            if up { v = (up16(v.0), up16(v.1), up16(v.2)) }
+            if down { v = ((v.0 / 256.0).trunc(), (v.1 / 256.0).trunc(), (v.2 / 256.0).trunc()) }
+            if to == .Hsv { v = rgb_to_hsv(v.0, v.1, v.2) }
+            dst[d] = v.0
+            dst[d + 1] = v.1
+            dst[d + 2] = v.2
             continue
         }
         let p3 = if nc > 3 { src[s + 3] } else { 0.0 }
@@ -406,8 +396,8 @@ priv fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
         if g < r { (g - b, 0.0f32) } else { (b - r, 85.0f32) }
     }
     let delta = top - low
-    let h = if delta == 0.0 { 0.0 } else { (42.5 * (diff / delta) + base).trunc() }
-    (h, (delta * 255.0 / top).trunc(), top)
+    let h = if delta == 0.0 { 0.0f64 } else { (42.5 * (diff / delta).to_f64() + base.to_f64()).trunc() }
+    (h.to_f32(), (delta.to_f64() * 255.0 / top.to_f64()).trunc().to_f32(), top)
 }
 
 priv fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {

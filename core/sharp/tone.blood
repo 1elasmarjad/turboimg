@@ -22,7 +22,7 @@ pub fn gamma(move im: Img, exponent: f64) -> Img needs { std.tasks.Tasks } {
     if im.is8() {
         let table: Vec<u8> = []
         let scale = 255.0f64.pow(1.0 / exponent) / 255.0
-        for i in 0..256u64 { table.push(trunc_u8((i.to_f64().pow(1.0 / exponent) * (1.0 / scale)).to_f32())) }
+        for i in 0..256u64 { table.push(trunc_u8(i.to_f64().pow(1.0 / exponent).to_f32() * (1.0 / scale).to_f32())) }
         return apply_table(move im, table.view_of(), skip)
     }
     let top: f64 = match im.fmt {
@@ -40,7 +40,7 @@ pub fn gamma(move im: Img, exponent: f64) -> Img needs { std.tasks.Tasks } {
     std.tasks.par_for_chunks_mut(mut im.f[..], step) { i, mut band =>
         let _ = i
         for k in 0..band.len() {
-            if k % n != last { band[k] = (band[k].to_f64().pow(1.0 / exponent) / scale).to_f32() }
+            if k % n != last { band[k] = band[k].to_f64().pow(1.0 / exponent).to_f32() * (1.0 / scale).to_f32() }
         }
     }
     settle(mut im.f, im.fmt)
@@ -71,7 +71,8 @@ pub fn negate(move im: Img, alpha: bool) -> Img needs { std.tasks.Tasks } {
     im
 }
 
-/// `sample * a + b`, one pair per band or one for all.
+/// `sample * a + b`, one pair per band or one for all. libvips works in 32 bits when one pair does for
+/// every band and in 64 when not, and cuts down to whole numbers from there.
 pub fn linear(move im: Img, a: [f64], b: [f64], fmt: Fmt) -> Img needs { std.tasks.Tasks } {
     let n = im.bands
     let w = im.w
@@ -79,13 +80,24 @@ pub fn linear(move im: Img, a: [f64], b: [f64], fmt: Fmt) -> Img needs { std.tas
     let space = im.space
     let f = floats(move im)
     let step = turboimg.par.chunk_bytes(w * n, h, 8, std.tasks.Tasks.width())
+    if a.len() == 1 && b.len() == 1 {
+        let one = a[0].to_f32()
+        let plus = b[0].to_f32()
+        std.tasks.par_for_chunks_mut(mut f[..], step) { i, mut band =>
+            let _ = i
+            for k in 0..band.len() { band[k] = band[k] * one + plus }
+        }
+        return from_floats(w, h, n, fmt, space, move f)
+    }
+    let whole = fmt.is_int()
     std.tasks.par_for_chunks_mut(mut f[..], step) { i, mut band =>
         let _ = i
         for k in 0..band.len() {
             let c = k % n
             let x = if a.len() == 0 { 1.0 } else { a[std.num.min(c, a.len() - 1)] }
             let y = if b.len() == 0 { 0.0 } else { b[std.num.min(c, b.len() - 1)] }
-            band[k] = (band[k].to_f64() * x + y).to_f32()
+            let v = band[k].to_f64() * x + y
+            band[k] = if whole { v.trunc().to_f32() } else { v.to_f32() }
         }
     }
     from_floats(w, h, n, fmt, space, move f)
@@ -204,11 +216,12 @@ pub fn normalise(move im: Img, lower: i64, upper: i64) -> Img needs { std.tasks.
     let hi = if upper == 100 { high.trunc() } else { percentile(hist, top, count, upper) }
     if (hi - lo).abs() <= 1.0 { return im }
     let f = 100.0 / (hi - lo).to_f64()
-    let a = -(lo.to_f64() * f)
+    let a = (-(lo.to_f64() * f)).to_f32()
+    let by = f.to_f32()
     let step = turboimg.par.chunk_bytes(lab.w * n, lab.h, 4, std.tasks.Tasks.width())
     std.tasks.par_for_chunks_mut(mut lab.f[..], step) { i, mut band =>
         let _ = i
-        for p in 0..band.len() / n { band[p * n] = (band[p * n].to_f64() * f + a).to_f32() }
+        for p in 0..band.len() / n { band[p * n] = band[p * n] * by + a }
     }
     let has = im.has_alpha()
     let out = convert(move lab, back)
