@@ -51,6 +51,8 @@ jobs:
           ./install.ps1 -Version $env:BLOOD_VERSION
           pip install "pillow==$env:PILLOW_VERSION" numpy pytest pytest-xdist pytest-timeout packaging olefile defusedxml pyarrow
           git clone -q --depth 1 -b $env:PILLOW_VERSION https://github.com/python-pillow/Pillow "$env:RUNNER_TEMP\pillow-src"
+          git clone -q --depth 1 https://github.com/python-pillow/test-images "$env:RUNNER_TEMP\test-images"
+          Copy-Item -Recurse "$env:RUNNER_TEMP\test-images\*" "$env:RUNNER_TEMP\pillow-src\Tests\images"
           "PILLOW_SRC=$env:RUNNER_TEMP\pillow-src" >> $env:GITHUB_ENV
           "PYTHONPATH=$PWD\bindings\python" >> $env:GITHUB_ENV
       - id: build # the steps after it all run, so one failure doesn't hide the next
