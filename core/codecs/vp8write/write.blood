@@ -2,7 +2,7 @@
 /// segments by how busy they are, choose modes by error against bits, then fit the coefficient
 /// probabilities to the picture. Rows of macroblocks are coded in parallel, each a little behind the one
 /// above, since a macroblock needs its neighbours to the left, above, and above to the right.
-namespace turboimg.sharp
+namespace turboimg.vp8
 
 @derive(Copy)
 pub struct VpHow {
@@ -20,6 +20,11 @@ pub struct VpHow {
     pub hush: bool,
     /// Find the smoothing filter's strength by trying.
     pub try_smooth: bool = false,
+}
+
+priv fn put16(mut out: Vec<u8>, v: u64) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
 }
 
 priv struct VPlan { segs: Vec<VSeg>, map: Vec<u8>, dq_uv_dc: i32, dq_uv_ac: i32 }
@@ -394,8 +399,8 @@ priv fn pack_frame(frame: VFrame, all: [Vec<VMb>], w: u64, h: u64) -> Vec<u8> ne
     let tag = 16 | (parts[0].len() << 5)
     for i in 0..3u64 { out.push(((tag >> (i * 8)) & 255).to_u8()) }
     out.push_bytes(b"\x9d\x01\x2a")
-    wr16(mut out, w, false)
-    wr16(mut out, h, false)
+    put16(mut out, w)
+    put16(mut out, h)
     out.push_bytes(parts[0].view_of())
     for i in 1..parts.len() - 1 {
         for k in 0..3u64 { out.push(((parts[i].len() >> (k * 8)) & 255).to_u8()) }

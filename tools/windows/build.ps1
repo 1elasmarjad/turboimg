@@ -1,7 +1,8 @@
 # Builds turboimg.dll on Windows with only Blood and LLVM installed.
 #   powershell -ExecutionPolicy Bypass -File tools\windows\build.ps1
+# That is the Python package, whose engine leaves out core/sharp (see tools/stage.py). build_node.ps1 passes -Node.
 # Import libraries come from this machine's own system DLLs, so no Windows SDK is needed.
-param([string]$Out = "build\turboimg.dll")
+param([switch]$Node)
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path "$PSScriptRoot\..\..").Path
 Set-Location $root
@@ -37,10 +38,20 @@ foreach ($empty in "oldnames", "vcruntime", "libcmt", "uuid", "legacy_stdio_defi
     }
 }
 $env:LIB = $libs
-& blood build turboimg --emit cdylib --emit-header build\turboimg.h -o $Out
-if ($LASTEXITCODE) { throw "blood build failed" }
-python tools\genabi.py build\turboimg.h bindings\python\turboimg\_abi.py bindings\node\lib\abi.json
-Copy-Item -Force $Out bindings\python\turboimg\turboimg.dll
+if ($Node) {
+    & blood build turboimg --emit cdylib --emit-header build\turboimg-node.h -o build\turboimg-node.dll
+    if ($LASTEXITCODE) { throw "blood build failed" }
+    python tools\genabi.py build\turboimg-node.h - bindings\node\lib\abi.json
+    return
+}
+python tools\stage.py | Out-Null
+Push-Location build\python-engine
+& blood build turboimg --emit cdylib --emit-header "$root\build\turboimg.h" -o "$root\build\turboimg.dll"
+$failed = $LASTEXITCODE
+Pop-Location
+if ($failed) { throw "blood build failed" }
+python tools\genabi.py build\turboimg.h bindings\python\turboimg\_abi.py -
+Copy-Item -Force build\turboimg.dll bindings\python\turboimg\turboimg.dll
 
 # The connector uses only Python's stable ABI, so its import library can be written from the source.
 $source = Get-Content -Raw bindings\python\src\python_abi.h

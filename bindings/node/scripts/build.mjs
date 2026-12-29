@@ -129,3 +129,10 @@ await fs.writeFile(new URL("index.d.cts", distDir), typeDefsCjs);
 
 const typeDefsEsm = typeDefsToEsm(typeDefsCjs);
 await fs.writeFile(new URL("index.d.mts", distDir), typeDefsEsm);
+
+// The package carries the licence of everyone whose work is in it.
+const licences = new URL("../licenses/", import.meta.url);
+await fs.rm(licences, { force: true, recursive: true });
+await fs.cp(new URL("../../../licenses/", import.meta.url), licences, { recursive: true });
+await fs.cp(new URL("../../../LICENSE", import.meta.url), new URL("turboimg.txt", licences));
+await fs.cp(new URL("../../../THIRD_PARTY.md", import.meta.url), new URL("THIRD_PARTY.md", licences));

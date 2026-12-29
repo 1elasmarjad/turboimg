@@ -4,7 +4,7 @@
 /// The first is libwebp's `sharp YUV` idea. Halving chroma and doubling it again changes how bright
 /// each pixel looks, so luma and chroma are nudged, a few rounds, until what a decoder will show is as
 /// bright and as coloured as the original.
-namespace turboimg.sharp
+namespace turboimg.vp8
 
 const DEEP: i32 = 1023
 const ROUNDS: u64 = 4

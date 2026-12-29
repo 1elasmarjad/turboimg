@@ -1,6 +1,6 @@
 /// Chooses how to code one macroblock: tries each prediction, and keeps the one with the best trade
 /// between error and bits. The rules and weights are libwebp's, at its usual effort.
-namespace turboimg.sharp
+namespace turboimg.vp8
 
 /// Settings shared by the macroblocks of one segment.
 @derive(Copy)

@@ -5,7 +5,7 @@ param([string]$Headers = "build\node-headers")
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path "$PSScriptRoot\..\..").Path
 Set-Location $root
-& "$PSScriptRoot\build.ps1"
+& "$PSScriptRoot\build.ps1" -Node
 $libs = "$root\build\winlib"
 if (-not (Test-Path "$Headers\node_api.h")) {
     $version = & node --version
@@ -27,7 +27,7 @@ New-Item -ItemType Directory -Force $out | Out-Null
 & clang --target=x86_64-pc-windows-msvc -O2 -Wall -Wextra -DNAPI_VERSION=8 "-I$Headers" -fuse-ld=lld -shared -nostdlib `
     "-Wl,-entry:_DllMainCRTStartup" bindings\node\src\addon.c "$libs\msvcrt.lib" "$libs\node.lib" "$libs\ucrt.lib" "$libs\kernel32.lib" -o "$out\turboimg.node"
 if ($LASTEXITCODE) { throw "addon.c failed" }
-Copy-Item -Force build\turboimg.dll "$out\turboimg.dll"
+Copy-Item -Force build\turboimg-node.dll "$out\turboimg.dll"
 Remove-Item -Force -ErrorAction Ignore "$out\turboimg.lib"
 if (-not (Test-Path bindings\node\node_modules)) {
     Push-Location bindings\node

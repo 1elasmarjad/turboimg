@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build and test driver. Runs on Linux; from Windows use `tools/w <args>` (goes through WSL).
-#   dev.sh build            build/libturboimg.so + header + python ABI table
+#   dev.sh build            the Python package in place: the engine without core/sharp (see tools/stage.py)
 #   dev.sh check | test [blood test args]
 #   dev.sh py ARGS...       python with turboimg importable
 #   dev.sh oracle [pytest args]     our kernels against real Pillow
@@ -20,8 +20,10 @@ cmd="${1:-build}"; shift || true
 case "$cmd" in
   build)
     mkdir -p build
-    blood build turboimg --emit cdylib --emit-header build/turboimg.h -o build/libturboimg.so "$@"
-    python3 tools/genabi.py build/turboimg.h bindings/python/turboimg/_abi.py bindings/node/lib/abi.json
+    root="$PWD"
+    python3 tools/stage.py > /dev/null
+    (cd build/python-engine && blood build turboimg --emit cdylib --emit-header "$root/build/turboimg.h" -o "$root/build/libturboimg.so" "$@")
+    python3 tools/genabi.py build/turboimg.h bindings/python/turboimg/_abi.py -
     "${CC:-clang}" -O2 -Wall -Wextra -shared -fPIC -fvisibility=hidden -fno-strict-aliasing \
       bindings/python/src/connector.c -o build/_connector.abi3.so
     mv build/_connector.abi3.so bindings/python/turboimg/_connector.abi3.so
@@ -36,12 +38,14 @@ case "$cmd" in
   fb-oracle) [ $# -gt 0 ] || set -- tests/oracle; TI_FALLBACK=1 exec "$PY" -m pytest -q -p no:cacheprovider "$@" ;;
   fb-bench) export TI_FALLBACK=1; exec flock /tmp/turboimg-bench.lock "$PY" "$@" ;;
   node-build)
-    "$0" build "$@"
+    mkdir -p build
+    blood build turboimg --emit cdylib --emit-header build/turboimg-node.h -o build/libturboimg-node.so "$@"
+    python3 tools/genabi.py build/turboimg-node.h - bindings/node/lib/abi.json
     out="bindings/node/build/$(node -p 'process.platform + "-" + process.arch')"
     mkdir -p "$out"
     cc -O2 -Wall -Wextra -shared -fPIC -I"$(dirname "$(readlink -f "$(command -v node)")")/../include/node" \
       -DNAPI_VERSION=8 bindings/node/src/addon.c -o "$out/turboimg.node" -ldl
-    cp build/libturboimg.so "$out/libturboimg.so.new"
+    cp build/libturboimg-node.so "$out/libturboimg.so.new"
     mv "$out/libturboimg.so.new" "$out/libturboimg.so"
     [ -d bindings/node/node_modules ] || (cd bindings/node && npm install --omit=dev --ignore-scripts --no-package-lock --no-audit --no-fund)
     node bindings/node/scripts/build.mjs ;;

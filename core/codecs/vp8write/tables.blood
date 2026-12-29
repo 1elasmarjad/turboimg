@@ -1,5 +1,5 @@
 /// Numbers fixed by the VP8 format (RFC 6386).
-namespace turboimg.sharp
+namespace turboimg.vp8
 
 /// The chance that each coefficient probability is replaced: by block type, band, context, branch.
 pub const VP_UPDATE: [u8; 1056] = [

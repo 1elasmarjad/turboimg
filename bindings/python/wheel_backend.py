@@ -46,12 +46,17 @@ def _build_engine() -> None:
     subprocess.check_call(cmd, cwd=ROOT)
 
 
+# Whose licence texts go in the wheel: everyone THIRD_PARTY.md names, except for core/sharp, which this engine leaves out.
+LICENCES = ("blood", "ijg", "libjpeg-turbo", "libtiff", "libwebp", "libwebp-patents", "mozjpeg", "openjpeg", "pillow", "zlib")
+
+
 def _metadata() -> tuple[str, str, list]:
     project = tomllib.loads((HERE / "pyproject.toml").read_text("utf-8"))["project"]
-    notices = sorted(p for pattern in project["license-files"] for p in HERE.glob(pattern))
+    notices = [ROOT / "LICENSE", *(ROOT / f"licenses/{name}.txt" for name in LICENCES)]
     lines = [
         "Metadata-Version: 2.4", f"Name: {project['name']}", f"Version: {project['version']}",
         f"Summary: {project['description']}", f"Requires-Python: {project['requires-python']}",
+        f"License-Expression: {project['license']}",
         f"Keywords: {','.join(project['keywords'])}", *(f"Project-URL: {k}, {u}" for k, u in project["urls"].items()),
         *(f"Classifier: {c}" for c in project["classifiers"]), *(f"License-File: {p.name}" for p in notices),
         "Description-Content-Type: text/markdown", "",

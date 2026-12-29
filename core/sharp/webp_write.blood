@@ -3,10 +3,10 @@
 namespace turboimg.sharp
 
 /// `mixed` lets every frame of an animation be lossy or lossless, whichever is smaller.
-priv struct WebpHow { vp: VpHow, lossless: bool, mixed: bool, near: u64, alpha: i64, exact: bool }
+priv struct WebpHow { vp: turboimg.vp8.VpHow, lossless: bool, mixed: bool, near: u64, alpha: i64, exact: bool }
 
 priv fn webp_how(o: Opts) -> WebpHow {
-    let vp = VpHow { quality: o.num("webpQuality", 80.0), effort: o.int("webpEffort", 4).to_u64(), shift: 50.0, smooth: 60, sharpness: 0, segments: 4, crisp: o.on("webpSmartSubsample", false), hush: !o.on("webpExact", false), try_smooth: o.on("webpSmartDeblock", false) }
+    let vp = turboimg.vp8.VpHow { quality: o.num("webpQuality", 80.0), effort: o.int("webpEffort", 4).to_u64(), shift: 50.0, smooth: 60, sharpness: 0, segments: 4, crisp: o.on("webpSmartSubsample", false), hush: !o.on("webpExact", false), try_smooth: o.on("webpSmartDeblock", false) }
     match o.text("webpPreset", "default") {
         "picture" => { vp.shift = 80.0; vp.sharpness = 4; vp.smooth = 35 },
         "photo" => { vp.shift = 80.0; vp.sharpness = 3; vp.smooth = 30 },
@@ -87,7 +87,7 @@ priv fn frame_chunks(move px: Vec<u8>, w: u64, h: u64, bands: u64, how: WebpHow)
     }
     let vp = how.vp
     vp.hush = vp.hush && clear
-    let frame = write_vp8(px.view_of(), w, h, bands, vp)
+    let frame = turboimg.vp8.write_vp8(px.view_of(), w, h, bands, vp)
     if frame.len() == 0 { fail Fault { msg: "webpsave: unable to encode" } }
     riff(mut out, b"VP8 ", frame.view_of())
     (move out, clear)

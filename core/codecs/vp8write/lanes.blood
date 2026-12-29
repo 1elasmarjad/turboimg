@@ -3,7 +3,7 @@
 /// A `Grid` holds one coefficient position per vector and one block per lane, so transforms need no
 /// shuffling: the eight blocks are parts of a macroblock, or one block under eight prediction modes.
 /// The transforms are those of the format; the weights and rounding are libwebp's.
-namespace turboimg.sharp
+namespace turboimg.vp8
 
 @derive(Copy)
 pub struct Grid { pub v: [simd<i32, 8>; 16] }

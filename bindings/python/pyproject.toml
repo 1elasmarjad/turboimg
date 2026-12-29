@@ -10,7 +10,7 @@ description = "Fast image processing for Python with Pillow's API, on a multithr
 keywords = ["image", "image-processing", "pillow", "pil", "resize", "thumbnail", "jpeg", "png", "webp", "gif", "tiff", "simd"]
 readme = "README.md"
 requires-python = ">=3.11"
-license-files = ["LICENSE*", "NOTICE*"]
+license = "MIT AND MIT-CMU"
 classifiers = [
   "Programming Language :: Python :: 3",
   "Operating System :: POSIX :: Linux",

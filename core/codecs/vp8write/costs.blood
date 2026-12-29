@@ -1,5 +1,5 @@
 /// What VP8 symbols cost in bits, and the arithmetic coder that writes them.
-namespace turboimg.sharp
+namespace turboimg.vp8
 
 /// Cost tables for one set of probabilities, in 1/256 bit.
 pub struct VCosts {

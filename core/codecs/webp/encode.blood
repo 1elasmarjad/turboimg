@@ -1,6 +1,6 @@
 /// Writing pictures: the chunks' contents only. Python puts the container around them.
 ///
-/// Lossy frames come from `core/sharp/vp8_write.blood`, which sharp's front end uses as well, and
+/// Lossy frames come from `core/codecs/vp8write/`, which sharp's front end uses as well, and
 /// lossless ones from `ll_encode.blood`. Both decode to the right pixels, but neither writes the same bytes
 /// as libwebp.
 namespace turboimg.webp
@@ -221,7 +221,7 @@ pub fn webp_lossy(px: [u8], w: u64, h: u64, alpha: bool, exact: bool, how: WebpH
 priv const WEBP_TINY: u64 = 4096
 
 priv fn webp_frame(px: [u8], w: u64, h: u64, alpha: bool, exact: bool, how: WebpHow) -> Vec<u8> needs { std.tasks.Tasks } {
-    turboimg.sharp.write_vp8(px, w, h, 4, turboimg.sharp.VpHow {
+    turboimg.vp8.write_vp8(px, w, h, 4, turboimg.vp8.VpHow {
         quality: how.quality, effort: how.method, shift: 50.0, smooth: how.smooth, sharpness: 0, segments: 4,
         crisp: false, hush: alpha && !exact,
     })

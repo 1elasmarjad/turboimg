@@ -9,7 +9,7 @@
     "directory": "bindings/node"
   },
   "sharpVersion": "0.35.6",
-  "license": "Apache-2.0",
+  "license": "MIT AND Apache-2.0",
   "type": "commonjs",
   "main": "./dist/index.cjs",
   "module": "./dist/index.mjs",
@@ -34,7 +34,8 @@
     "build/*/turboimg.dll",
     "lib/index.d.ts",
     "lib/profiles",
-    "NOTICE.md"
+    "NOTICE.md",
+    "licenses"
   ],
   "scripts": {
     "build": "../../tools/dev.sh node-build"

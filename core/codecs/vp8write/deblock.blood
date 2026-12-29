@@ -1,7 +1,7 @@
 /// `smartDeblock`: how strongly a reader should smooth block edges, found by trying. Every macroblock is
 /// smoothed at a range of strengths and each segment keeps the one that looks most like the original,
 /// judged by structural similarity. Only edges inside a macroblock are tried, as in libwebp.
-namespace turboimg.sharp
+namespace turboimg.vp8
 
 /// Weighted sums over a 7 by 7 window of two blocks.
 @derive(Copy)

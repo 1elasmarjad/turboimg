@@ -1,5 +1,4 @@
-# A `v*` tag builds the packages and attaches them to a GitHub release. Publishing to PyPI and npm
-# stays manual until the project owns those names; the wheels are ready for `twine upload`.
+# A `v*` tag builds the packages and attaches them to a GitHub release. RELEASING.md has the steps from there.
 name: release
 on:
   push:
@@ -16,10 +15,10 @@ jobs:
         os: [ubuntu-22.04, windows-2025] # the older Ubuntu keeps the glibc requirement low
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with: { python-version: "3.13" }
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with: { node-version: 22 }
       - name: Install Blood (Linux)
         if: runner.os == 'Linux'
@@ -35,7 +34,7 @@ jobs:
         run: |
           Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile install.ps1
           ./install.ps1 -Version $env:BLOOD_VERSION
-      - run: python -m pip wheel --no-deps -w dist ./bindings/python
+      - run: python -m pip wheel --no-deps -w dist ./bindings/python && python -m pip install twine && python -m twine check --strict dist/*.whl
       - name: The wheel works away from the checkout
         shell: bash
         run: |
@@ -48,18 +47,18 @@ jobs:
       - name: Node addon (Windows)
         if: runner.os == 'Windows'
         run: powershell -ExecutionPolicy Bypass -File tools\windows\build_node.ps1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: "dist-${{ matrix.os }}", path: dist }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: "node-${{ matrix.os }}", path: bindings/node/build }
   npm: # one package that holds the binaries of every platform
     needs: build
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with: { node-version: 22 }
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with: { path: bindings/node/build, pattern: "node-*", merge-multiple: true }
       - run: node bindings/node/scripts/build.mjs && mkdir -p dist && npm pack ./bindings/node --pack-destination dist
       - name: The package works away from the checkout
@@ -67,7 +66,7 @@ jobs:
           mkdir "$RUNNER_TEMP/try" && cp dist/*.tgz "$RUNNER_TEMP/try/turboimg.tgz" && cd "$RUNNER_TEMP/try"
           npm init -y > /dev/null && npm install --no-audit --no-fund ./turboimg.tgz
           node -e 'require("turboimg")({create:{width:9,height:9,channels:3,background:"red"}}).resize(3).png().toBuffer().then((b) => require("turboimg")(b).metadata()).then((m) => { if (m.width !== 3) process.exit(1) })'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: dist-npm, path: dist }
   release:
     needs: [build, npm]
@@ -76,7 +75,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with: { path: dist, pattern: "dist-*", merge-multiple: true }
       - env: { GH_TOKEN: "${{ github.token }}" }
-        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "turboimg ${GITHUB_REF_NAME#v}" --notes-file CHANGELOG.md

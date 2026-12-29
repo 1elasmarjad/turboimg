@@ -48,7 +48,7 @@ await sharp("photo.jpg").resize(800).webp().toFile("small.webp");
 
 ## Install
 
-You need 64-bit Linux or Windows, a CPU with AVX2 (Intel since 2013, AMD since 2015), Python 3.11 or newer or Node.js 20.9 or
+You need 64-bit Linux (glibc 2.34 or newer, such as Ubuntu 22.04 or Debian 12) or Windows, a CPU with AVX2 (Intel since 2013, AMD since 2015), Python 3.11 or newer or Node.js 20.9 or
 newer, and the [build tools](#build-and-test).
 
 ```sh
@@ -180,7 +180,7 @@ You need [Blood](https://github.com/anomalyco/blood) 0.0.26 and Clang 18 or newe
 
 ```sh
 tools/dev.sh build            # Linux: the engine and the Python package, in place
-tools/dev.sh node-build       # Linux: also the Node package
+tools/dev.sh node-build       # Linux: the Node package, in place
 tools/dev.sh oracle           # compares turboimg with the installed Pillow, byte for byte
 tools/dev.sh pillow           # Pillow's own tests; PILLOW_SRC names a checkout of Pillow 13.0.0
 tools/dev.sh sharp            # sharp's own tests; SHARP_SRC names a checkout of sharp 0.35.6
@@ -193,4 +193,4 @@ On Windows, `tools\windows\build.ps1` and `tools\windows\build_node.ps1` need Bl
 ## Licence
 
 MIT, with parts from Pillow (MIT-CMU) and sharp (Apache 2.0). [`THIRD_PARTY.md`](THIRD_PARTY.md) lists whose work this builds
-on, and one open question about libvips and the Node package that needs an answer before a release.
+on, and what to know about libvips and HDR gain maps if you use the Node package.

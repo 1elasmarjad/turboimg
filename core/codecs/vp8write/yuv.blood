@@ -1,6 +1,6 @@
 /// Turns RGB into the three planes VP8 codes, as libwebp does: chroma is averaged in linear light, so
 /// thin coloured lines keep their brightness.
-namespace turboimg.sharp
+namespace turboimg.vp8
 
 /// Planes padded to whole macroblocks by repeating the last row and column.
 pub struct VPlanes { pub mw: u64, pub mh: u64, pub y: Vec<u8>, pub uv: Vec<u8> }
