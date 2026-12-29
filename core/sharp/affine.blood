@@ -39,7 +39,7 @@ priv struct Back { ia: f64, ib: f64, ic: f64, id: f64, idx: f64, idy: f64, left:
 priv const AFFINE_TILE: u64 = 128
 
 /// How many rows it resizes in one go, with positions added up afresh in each.
-pub const VIPS_ROWS: u64 = 10
+priv const VIPS_ROWS: u64 = 10
 
 /// Catmull-Rom weights for 65 sub-pixel positions.
 priv fn catmull() -> Vec<f64> {
@@ -296,6 +296,14 @@ priv fn map_row_f32(src: [f32], sw: u64, bands: u64, b: Back, how: Interp, off: 
     }
 }
 
+/// Both axes of a picture that keeps `hs` of its width and `vs` of its height, at least one pixel each. A scale
+/// above 1 leaves its axis alone.
+pub fn shrink_plan(w: u64, h: u64, hs: f64, vs: f64, kernel: Kernel) -> (Axis, Axis) {
+    let across = std.num.max(hs, 1.0 / w.to_f64())
+    let down = std.num.max(vs, 1.0 / h.to_f64())
+    (Axis.plan(w, std.num.max(1.0, 1.0 / across), kernel, w), Axis.plan(h, std.num.max(1.0, 1.0 / down), kernel, VIPS_ROWS))
+}
+
 /// Resize as `vips_resize` does, shrinking with `kernel` and enlarging with the matching interpolator.
 /// Alpha must already be multiplied in.
 pub fn resize(move im: Img, hscale: f64, vscale: f64, kernel: Kernel) -> Img needs { std.tasks.Tasks, turboimg.geo.Vnni } fails { Fault } {
@@ -310,11 +318,8 @@ pub fn resize(move im: Img, hscale: f64, vscale: f64, kernel: Kernel) -> Img nee
             vs *= ny
         }
     }
-    hs = std.num.max(hs, 1.0 / im.w.to_f64())
-    vs = std.num.max(vs, 1.0 / im.h.to_f64())
     if hs < 1.0 || vs < 1.0 {
-        let ax = Axis.plan(im.w, std.num.max(1.0, 1.0 / hs), kernel, im.w)
-        let ay = Axis.plan(im.h, std.num.max(1.0, 1.0 / vs), kernel, VIPS_ROWS)
+        let (ax, ay) = shrink_plan(im.w, im.h, hs, vs, kernel)
         im = shrink(im, move ax, move ay)
     }
     if hs <= 1.0 && vs <= 1.0 { return im }

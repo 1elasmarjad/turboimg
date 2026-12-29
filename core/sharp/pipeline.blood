@@ -275,7 +275,7 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Job 
     if j.premultiplied && !late { j.im = if j.im.is8() { premultiply_bytes(move j.im) } else { cast(premultiply(move j.im), was) } }
     if resizing {
         let how = Kernel.parse(o.text("kernel", "lanczos3"))
-        match shrink_only(j.im, hs, vs, how) {
+        match shrink_only(j.im, 1.0 / hs, 1.0 / vs, how) {
             .Some(small) => {
                 room.back(std.mem.replace(mut j.im.b, []))
                 j.im = move small

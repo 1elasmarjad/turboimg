@@ -51,10 +51,10 @@ pub fn calm_after(o: Opts) -> bool {
     true
 }
 
-/// Shrink an 8-bit picture into a new one, loose if it was. `None` if this resize is of another kind.
+/// Shrink an 8-bit picture by keeping `hs` of its width and `vs` of its height, loose if it was. `None` if
+/// this resize is of another kind.
 pub fn shrink_only(im: Img, hs: f64, vs: f64, kernel: Kernel) -> Option<Img> needs { std.tasks.Tasks, turboimg.geo.Vnni } {
-    if !im.is8() || kernel == .Nearest || hs < 1.0 || vs < 1.0 { return .None }
-    let ax = Axis.plan(im.w, std.num.min(hs, im.w.to_f64()), kernel, im.w)
-    let ay = Axis.plan(im.h, std.num.min(vs, im.h.to_f64()), kernel, VIPS_ROWS)
+    if !im.is8() || kernel == .Nearest || hs > 1.0 || vs > 1.0 { return .None }
+    let (ax, ay) = shrink_plan(im.w, im.h, hs, vs, kernel)
     .Some(shrink(im, move ax, move ay))
 }
