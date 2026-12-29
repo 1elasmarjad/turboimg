@@ -11,8 +11,8 @@ from itertools import chain, repeat
 from ._core.buffers import Buffer
 from ._core.cstruct import ImageStruct
 from ._core.image import UINT8, ImagingCore
-from ._core.native import check, lib
-from ._core.stats import long_list
+from ._core.native import check, connector, lib
+from ._core.stats import long_list, quietly
 
 _LUT_SIZE = 512
 _is_capsule = ctypes.pythonapi.PyCapsule_IsValid
@@ -85,6 +85,8 @@ def _positions(src: Buffer, w: int, h: int) -> list[tuple[int, int]]:
         return []
     xs = Buffer(n * 4)
     check(lib.ti_positions(src.ptr, w * h, w, xs.ptr, n, counts, h, ctypes.byref(total), 1))
+    if connector is not None:
+        return quietly(lambda: connector.positions(xs.ptr, ctypes.addressof(counts), w, h, n), n)
     columns = memoryview((c_uint32 * n).from_address(xs.ptr)).cast("B").cast("I").tolist()
     return long_list(zip(columns, chain.from_iterable(map(repeat, range(h), counts))), n)
 
