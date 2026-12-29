@@ -33,12 +33,36 @@ pub fn chunk_bytes(stride: u64, h: u64, cost: u64, width: u64) -> u64 {
     std.num.max(1, stride * rows_per_chunk(stride, h, cost, width))
 }
 
-/// Tasks on at most 8 threads, for kernels that do little more than move memory. Those 8 already use
-/// all the bandwidth there is; the other 16 of this machine's threads only cost wakes.
+/// Threads that `bytes` of plain memory traffic keep busy. Workers sleep between Python calls, so each
+/// one a small job wakes costs more than it brings: 1080p steps run best on 4. Past 32 MB the job is
+/// DRAM's, and 8 threads use all of its bandwidth.
+pub fn light_threads(bytes: u64) -> u64 { if bytes < 33_554_432 { 4 } else { 8 } }
+
+/// Outputs from this size on don't fit the last cache together with their source, so kernels write them
+/// around it: they fill `STREAM_BLOCK` bytes at a time and send those off with [[stream]].
+pub const STREAM_BYTES: u64 = 33_554_432
+
+/// Fits L1 with room for the source.
+pub const STREAM_BLOCK: u64 = 16384
+
+/// Copies a finished block to its place without reading that place into the cache first.
+@inline
+pub fn stream(block: [u8], mut dst: [u8]) needs { turboimg.asm.Kernels } {
+    if block.len() == dst.len() && turboimg.asm.Kernels.stream(block, mut dst, block.len()) == 1 { return }
+    let _ = std.slice.copy_bytes(mut dst, block)
+}
+
+/// Tasks on at most `n` threads, for kernels that do little more than move memory.
 ///
 /// ```blood
-/// provide { std.tasks.PoolTasks } { provide { turboimg.par.LightTasks } { .. } }
+/// provide { std.tasks.PoolTasks } { provide { turboimg.par.UpTo(turboimg.par.light_threads(bytes)) } { .. } }
 /// ```
+pub layer UpTo(n: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.num.min(std.tasks.Tasks.width(), n) }
+    ..
+}
+
+/// `UpTo(8)`, for kernels that also compute a little.
 pub layer LightTasks: std.tasks.Tasks needs { std.tasks.Tasks } {
     fn width() -> u64 { std.num.min(std.tasks.Tasks.width(), 8) }
     ..

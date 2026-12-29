@@ -113,7 +113,7 @@ priv fn quantize_uses_of(s: [u8]) -> Vec<u64> {
 }
 
 /// Quantizes a one-byte image whose bytes stand for the `RGBx` entries of `colours`.
-pub fn quantize_bytes(s: [u8], colours: [u8], method: u32, entries: u64, rounds: u64, mut dst: [u8]) -> Vec<u32> needs { std.tasks.Tasks } {
+pub fn quantize_bytes(s: [u8], colours: [u8], method: u32, entries: u64, rounds: u64, mut dst: [u8]) -> Vec<u32> needs { std.tasks.Tasks, turboimg.asm.Kernels } {
     let colour = std.Vec.from_fn<u32>(256, { v => std.bytes.load_u32_le(colours, v * 4) & 0xff_ffff })
     let step = turboimg.par.chunk_bytes(BLOCK, (s.len() + BLOCK - 1) / BLOCK, 4, std.tasks.Tasks.width())
     let at = std.Vec.from_fn<u64>((s.len() + step - 1) / step, { i => i * step })

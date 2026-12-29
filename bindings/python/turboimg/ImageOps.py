@@ -58,7 +58,10 @@ def _color(
     return color
 
 
-def _lut(image: Image.Image, lut: list[int], palette: bool = False) -> Image.Image:
+_INVERT = bytes(range(255, -1, -1))
+
+
+def _lut(image: Image.Image, lut: list[int] | bytes, palette: bool = False) -> Image.Image:
     if image.mode == "P":
         if not palette:
             # The lookup table was built from the palette indexes, not colors
@@ -685,8 +688,7 @@ def invert(image: Image.Image) -> Image.Image:
     :param image: The image to invert.
     :return: An image.
     """
-    lut = list(range(255, -1, -1))
-    return image.point(lut) if image.mode == "1" else _lut(image, lut, palette=True)
+    return image.point(_INVERT) if image.mode == "1" else _lut(image, _INVERT, palette=True)
 
 
 def mirror(image: Image.Image) -> Image.Image:

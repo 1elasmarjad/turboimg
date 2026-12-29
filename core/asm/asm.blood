@@ -11,6 +11,10 @@ pub shareable extern service Kernels {
     fn ycc_h2v1(@ptr planes: [u8], @ptr row: [u64], @ptr mut dst: [u8]) -> u64 = "ti_x86_ycc_h2v1";
     fn ycc_h1v1(@ptr y: [u8], @ptr cb: [u8], @ptr cr: [u8], @ptr mut dst: [u8], pixels: u64) -> u64 = "ti_x86_ycc_h1v1";
     fn zip4(@ptr a: [u8], @ptr b: [u8], @ptr c: [u8], @ptr d: [u8], @ptr mut dst: [u8], pixels: u64) -> u64 = "ti_x86_zip4";
+    fn stream(@ptr src: [u8], @ptr mut dst: [u8], bytes: u64) -> u64 = "ti_x86_stream";
+    fn split_bands(@ptr src: [u8], base: u64, @ptr at: [u64], blocks: u64, which: u64) -> u64 = "ti_x86_split_bands";
+    fn address(@ptr mut p: [u8]) -> u64 = "ti_x86_address";
+    fn lut(@ptr src: [u8], @ptr mut dst: [u8], blocks: u64, @ptr tables: [u8]) -> u64 = "ti_x86_lut";
     fn split_420(@ptr row0: [u8], @ptr row1: [u8], @ptr mut planes: [u8], @ptr at: [u64], pixels: u64) -> u64 = "ti_x86_split_420";
     fn split_422(@ptr row: [u8], @ptr mut planes: [u8], @ptr at: [u64], pixels: u64) -> u64 = "ti_x86_split_422";
     fn split_444(@ptr row: [u8], @ptr mut planes: [u8], @ptr at: [u64], pixels: u64) -> u64 = "ti_x86_split_444";

@@ -16,7 +16,9 @@ pub fn ti_paste(kind: u32, px: u64, src: [u8], src_stride: u64, mask: [u8], mask
     if px != 1 && px != 2 && px != 4 { return turboimg.BAD_ARG }
     if !covers(src.len(), src_stride, w * px, h) || !covers(dst.len(), dst_stride, w * px, h) { return turboimg.BAD_ARG }
     if kind != 0 && !covers(mask.len(), mask_stride, w * turboimg.ops.mask_step(kind), h) { return turboimg.BAD_ARG }
-    provide { std.tasks.PoolTasks } { turboimg.ops.paste(kind, px, src, src_stride, mask, mask_stride, mut dst, dst_stride, w, h) }
+    provide { std.tasks.PoolTasks } {
+        provide { turboimg.par.UpTo(if kind == 0 { turboimg.par.light_threads(w * px * h * 2) } else { 8 }) } { turboimg.ops.paste(kind, px, src, src_stride, mask, mask_stride, mut dst, dst_stride, w, h) }
+    }
     turboimg.OK
 }
 
@@ -28,7 +30,9 @@ pub fn ti_fill(kind: u32, px: u64, word: u32, mask: [u8], mask_stride: u64, mut 
     if px != 1 && px != 2 && px != 4 { return turboimg.BAD_ARG }
     if !covers(dst.len(), dst_stride, w * px, h) { return turboimg.BAD_ARG }
     if kind != 0 && !covers(mask.len(), mask_stride, w * turboimg.ops.mask_step(kind), h) { return turboimg.BAD_ARG }
-    provide { std.tasks.PoolTasks } { turboimg.ops.fill(kind, px, word, mask, mask_stride, mut dst, dst_stride, w, h) }
+    provide { std.tasks.PoolTasks } {
+        provide { turboimg.par.UpTo(if kind == 0 { turboimg.par.light_threads(w * px * h) } else { 8 }) } { turboimg.ops.fill(kind, px, word, mask, mask_stride, mut dst, dst_stride, w, h) }
+    }
     turboimg.OK
 }
 
@@ -39,7 +43,9 @@ pub fn ti_split(src: [u8], n: u64, planes: u64, gap: u64, picks: u32, mut dst: [
     if n == 0 { return turboimg.OK }
     if planes == 0 || planes > 4 || (picks & 0xfcfcfcfc) != 0 { return turboimg.BAD_ARG }
     if n >= 0x1000000000000 || gap >= 0x1000000000000 || gap < n || src.len() < n * 4 || dst.len() < gap * (planes - 1) + n { return turboimg.BAD_ARG }
-    provide { std.tasks.PoolTasks } { turboimg.ops.split_bands(src[0..n * 4], n, planes, gap, picks, mut dst) }
+    provide { std.tasks.PoolTasks, turboimg.asm.Kernels } {
+        provide { turboimg.par.UpTo(turboimg.par.light_threads(n * (planes + 4))) } { turboimg.ops.split_bands(src[0..n * 4], n, planes, gap, picks, mut dst) }
+    }
     turboimg.OK
 }
 
@@ -49,7 +55,9 @@ pub fn ti_merge(a: [u8], b: [u8], c: [u8], d: [u8], planes: u64, n: u64, mut dst
     if n == 0 { return turboimg.OK }
     if planes < 2 || planes > 4 || n >= 0x1000000000000 || dst.len() < n * 4 { return turboimg.BAD_ARG }
     if a.len() < n || b.len() < n || (planes > 2 && c.len() < n) || (planes > 3 && d.len() < n) { return turboimg.BAD_ARG }
-    provide { std.tasks.PoolTasks } { turboimg.ops.merge_bands(a, b, c, d, planes, n, mut dst) }
+    provide { std.tasks.PoolTasks, turboimg.asm.Kernels } {
+        provide { turboimg.par.UpTo(turboimg.par.light_threads(n * (planes + 4))) } { turboimg.ops.merge_bands(a, b, c, d, planes, n, mut dst) }
+    }
     turboimg.OK
 }
 
@@ -58,7 +66,9 @@ pub fn ti_merge(a: [u8], b: [u8], c: [u8], d: [u8], planes: u64, n: u64, mut dst
 pub fn ti_put_band(src: [u8], band: u64, n: u64, mut dst: [u8]) -> i32 {
     if n == 0 { return turboimg.OK }
     if band > 3 || n >= 0x1000000000000 || src.len() < n || dst.len() < n * 4 { return turboimg.BAD_ARG }
-    provide { std.tasks.PoolTasks } { turboimg.ops.put_band(mut dst, band, src, n) }
+    provide { std.tasks.PoolTasks } {
+        provide { turboimg.par.UpTo(turboimg.par.light_threads(n * 5)) } { turboimg.ops.put_band(mut dst, band, src, n) }
+    }
     turboimg.OK
 }
 
@@ -68,7 +78,9 @@ pub fn ti_set_bits(src: [u8], mut dst: [u8], keep: u32, set: u32) -> i32 {
     if dst.len() == 0 { return turboimg.OK }
     if dst.len() % 4 != 0 || (src.len() != 0 && src.len() != dst.len()) { return turboimg.BAD_ARG }
     provide { std.tasks.PoolTasks } {
-        if src.len() == 0 { turboimg.ops.set_bits_inplace(mut dst, keep, set) } else { turboimg.ops.set_bits(src, mut dst, keep, set) }
+        provide { turboimg.par.UpTo(turboimg.par.light_threads(dst.len() * 2)) } {
+            if src.len() == 0 { turboimg.ops.set_bits_inplace(mut dst, keep, set) } else { turboimg.ops.set_bits(src, mut dst, keep, set) }
+        }
     }
     turboimg.OK
 }

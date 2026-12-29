@@ -163,27 +163,111 @@ priv fn lut_fourth(table: [u8]) -> LutFourth {
     if same { .Same } else if identity { .Identity } else if opaque { .Opaque } else { .Other }
 }
 
+/// `(and, xor)` when each of the tables is `(v & a) ^ b` for some `a` and `b`: inverting, posterizing,
+/// constant and untouched bands. One table stands for all four bytes.
+priv fn lut_bits(table: [u8]) -> Option<(u32, u32)> {
+    let and: u32 = 0
+    let xor: u32 = 0
+    for k in 0..4u64 {
+        let t = if table.len() < 1024 { table[0..256] } else { table[k * 256..k * 256 + 256] }
+        let b = t[0]
+        let a: u8 = 0
+        for bit in 0..8u32 { a |= (t[1u64 << bit] ^ b) & (1u8 << bit.to_u8()) }
+        let odd: u8 = 0
+        for i in 0..256u64 { odd |= t[i] ^ ((i.to_u8() & a) ^ b) }
+        if odd != 0 { return .None }
+        and |= a.to_u32() << (k * 8).to_u32()
+        xor |= b.to_u32() << (k * 8).to_u32()
+    }
+    .Some((and, xor))
+}
+
+/// The rows and masks `ti_x86_lut` wants: each row XORed with the one before it in its half.
+priv fn lut_rows(table: [u8], rest: LutFourth) -> [u8; 608] {
+    let t: [u8; 608] = [0; 608]
+    for i in 0..256u64 {
+        let v = table[i] ^ (if i % 128 >= 16 { table[i - 16] } else { 0 })
+        t[i / 16 * 32 + i % 16] = v
+        t[i / 16 * 32 + 16 + i % 16] = v
+    }
+    for i in 0..32u64 {
+        let fourth = i % 4 == 3
+        t[512 + i] = if fourth && (rest is .Identity || rest is .Opaque) { 0 } else { 255 }
+        t[544 + i] = if fourth && rest is .Identity { 255 } else { 0 }
+        t[576 + i] = if fourth && rest is .Opaque { 255 } else { 0 }
+    }
+    t
+}
+
+/// Runs the kernel over whole blocks of 32 bytes and says how many bytes that did. `big` outputs go
+/// around the cache.
+priv fn lut_rows_run(rows: [u8; 608], s: [u8], mut d: [u8], big: bool) -> u64 needs { turboimg.asm.Kernels } {
+    if big {
+        let block: [u8; 16384] = [0; 16384]
+        let at: u64 = 0
+        while at + turboimg.par.STREAM_BLOCK <= d.len() {
+            let to = at + turboimg.par.STREAM_BLOCK
+            if turboimg.asm.Kernels.lut(s[at..to], mut block, turboimg.par.STREAM_BLOCK / 32, rows) != 1 { return 0 }
+            turboimg.par.stream(block, mut d[at..to])
+            at = to
+        }
+        return at
+    }
+    let blocks = std.num.min(s.len(), d.len()) / 32
+    if turboimg.asm.Kernels.lut(s, mut d, blocks, rows) == 1 { blocks * 32 } else { 0 }
+}
+
+priv fn lut_masked(s: [u8], mut d: [u8], step: u64, and: u32, xor: u32) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut d, step) { i, mut band =>
+        let part = s[i * step..i * step + band.len()]
+        let a = cs_u8_of_u32(cs_u32x8(and))
+        let x = cs_u8_of_u32(cs_u32x8(xor))
+        let at: u64 = 0
+        while at + 32 <= band.len() {
+            ((std.simd.u8x32.load(part, at) & a) ^ x).store(mut band, at)
+            at += 32
+        }
+        while at < band.len() {
+            let sh = ((at & 3) * 8).to_u32()
+            band[at] = (part[at] & ((and >> sh) & 255).to_u8()) ^ ((xor >> sh) & 255).to_u8()
+            at += 1
+        }
+    }
+}
+
 /// Looks up whole pixels. The slices must hold them, and `table` the size `lut_sizes` gives.
-pub fn lut_apply(kind: Lut, table: [u8], s: [u8], mut d: [u8]) needs { std.tasks.Tasks } {
+pub fn lut_apply(kind: Lut, table: [u8], s: [u8], mut d: [u8]) needs { std.tasks.Tasks, turboimg.asm.Kernels } {
     let (spx, dpx, _) = lut_sizes(kind)
     if d.len() == 0 { return }
     let step = px_chunk(d.len() / dpx, spx, dpx, match kind { .Bands => 2, _ => 1 })
+    if kind is .Bands || kind is .Bytes {
+        if lut_bits(table) is .Some((and, xor)) { lut_masked(s, mut d, step, and, xor); return }
+    }
+    let big = d.len() >= turboimg.par.STREAM_BYTES
     let rest = match kind { .Bands => lut_fourth(table), _ => LutFourth.Other }
+    let rows = if kind is .Bands || kind is .Bytes { lut_rows(table, rest) } else { [0u8; 608] }
     std.tasks.par_for_chunks_mut(mut d, step) { i, mut band =>
         let from = i * step / dpx * spx
         let part = s[from..from + band.len() / dpx * spx]
         match kind {
-            .Bytes => bytes_run(table, part, mut band),
+            .Bytes => {
+                let done = lut_rows_run(rows, part, mut band, big)
+                let end = band.len()
+                bytes_run(table, part[done..part.len()], mut band[done..end])
+            },
             .Wide => wide_run(table, part, mut band),
             .FirstToByte => first_byte_run(table, part, mut band),
             .FirstToWide => first_run(table, part, mut band, 0),
             .FirstKeepAlpha => first_run(table, part, mut band, ALPHA),
             .Deep => deep_run(table, part, mut band),
             .Bands => match rest {
-                .Same => color_run(table, part, mut band, 0, 0),
-                .Identity => color_run(table, part, mut band, ALPHA, 0),
-                .Opaque => color_run(table, part, mut band, 0, ALPHA),
                 .Other => bands_run(table, part, mut band),
+                _ => {
+                    let done = lut_rows_run(rows, part, mut band, big)
+                    let end = band.len()
+                    let (keep, set) = match rest { .Identity => (ALPHA, 0u32), .Opaque => (0u32, ALPHA), _ => (0u32, 0u32) }
+                    color_run(table, part[done..part.len()], mut band[done..end], keep, set)
+                },
             },
         }
     }
