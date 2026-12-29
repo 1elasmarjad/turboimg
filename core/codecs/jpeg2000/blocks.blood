@@ -41,7 +41,9 @@ pub fn grid_of(t: Tile, comp: u64, res: u64) -> Grid {
         for b in 0..k.bands {
             let band = t.bands[k.band + b]
             let at = g.rows.len()
-            for j in 0..k.ph {
+            // An empty subband has no precincts of its own.
+            let ph = if band.x1 > band.x0 && band.y1 > band.y0 { k.ph } else { 0 }
+            for j in 0..ph {
                 let first = t.precs[band.prec + j * k.pw]
                 for q in 0..first.ch {
                     let row = BlockRow { y0: 0, y1: 0, first: g.order.len().to_u32(), count: 0 }
