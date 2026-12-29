@@ -13,100 +13,113 @@ pub fn ll_minus_green(mut px: [u32]) needs { std.tasks.Tasks } {
     }
 }
 
-/// A tile's colours, split up. Holds the largest tile the search looks at.
-priv struct LlTile { r: [i16; 4096], g: [i16; 4096], b: [i16; 4096], n: u64 }
+/// A tile's colours, split up, as far as the search looks at them.
+priv struct LlTile { r: [i16; 1032], g: [i16; 1032], b: [i16; 1032], n: u64 }
+
+priv fn ll_tile() -> LlTile { LlTile { r: [0; 1032], g: [0; 1032], b: [0; 1032], n: 0 } }
 
 @inline(always)
 @overflow(wrap)
 priv fn ll_signed(v: u32) -> i16 { (v & 255).to_u8().to_i8().to_i16() }
 
-/// Large tiles are judged on some of their rows.
 @overflow(wrap)
-priv fn ll_split(px: [u32], w: u64, h: u64, t: LlTiles, tx: u64, ty: u64, mut c: LlTile) {
-    let x0 = tx << t.bits
+priv fn ll_split(px: [u32], w: u64, h: u64, t: LlTiles, k: u64, mut c: LlTile) {
+    let x0 = (k % t.across) << t.bits
     let x1 = std.num.min(x0 + (1 << t.bits), w)
-    let y1 = std.num.min((ty + 1) << t.bits, h)
-    let step = if t.bits > 5 { 1u64 << (2 * (t.bits - 5)) } else if t.bits == 5 { 2 } else { 1 }
-    let y = ty << t.bits
+    let y = (k / t.across) << t.bits
+    let y1 = std.num.min(y + (1 << t.bits), h)
+    let step = ll_row_step(t)
     let n: u64 = 0
-    while y < y1 {
+    while y < y1 && n + (x1 - x0) <= LL_SEEN {
         for v in px[y * w + x0..y * w + x1] {
-            c.r[n & 4095] = ll_signed(v >> 16)
-            c.g[n & 4095] = ll_signed(v >> 8)
-            c.b[n & 4095] = ll_signed(v)
+            c.r[n & 1023] = ll_signed(v >> 16)
+            c.g[n & 1023] = ll_signed(v >> 8)
+            c.b[n & 1023] = ll_signed(v)
             n += 1
         }
         y += step
     }
-    c.n = std.num.min(n, 4096)
+    c.n = n
 }
 
-/// Counts `v - (a * m >> 5) - (b * k >> 5)`, as bytes.
-@inline(never)
+/// `v - (a * m >> 5) - (b * k >> 5)`, as bytes.
+@inline(always)
 @overflow(wrap)
-priv fn ll_tint(v: [i16; 4096], a: [i16; 4096], m: i32, b: [i16; 4096], k: i32, n: u64) -> [u32; 256] {
-    let out = [0u8; 4096]
+priv fn ll_tint(v: [i16; 1032], a: [i16; 1032], m: i32, b: [i16; 1032], k: i32, n: u64, mut out: [u8; 1032]) {
     let mm = m.to_i16()
     let kk = k.to_i16()
-    for i in 0..(n + 15) & 0x1ff0 { out[i & 4095] = (v[i & 4095] - ((a[i & 4095] * mm) >> 5) - ((b[i & 4095] * kk) >> 5)).to_u8() }
-    let h = [0u32; 256]
-    for i in 0..n { h[out[i & 4095].to_u64()] += 1 }
-    h
-}
-
-/// `h` in bits, by itself and at the rates of the other tiles.
-@inline
-priv fn ll_tint_price(h: [u32; 256], rates: [[f32; 256]], which: u64) -> f32 {
-    (if rates.len() == 0 { ll_entropy(h, 0, [], 0, 256) } else { ll_fair_price(h, 0, rates[which]) }) - ll_leaning(h, 0, 3.0, 2.4)
+    let i: u64 = 0
+    while i < n && i + 16 <= 1032 {
+        for j in i..i + 16 { out[j] = (v[j] - ((a[j] * mm) >> 5) - ((b[j] * kk) >> 5)).to_u8() }
+        i += 16
+    }
 }
 
 /// The multipliers of a tile: green to red, green to blue, red to blue, in 1/32.
 @derive(Copy)
 priv struct LlTint { gr: i32 = 0, gb: i32 = 0, rb: i32 = 0 }
 
-/// Looks for the best multipliers in ever smaller steps, as libwebp does. `rates` has red, then blue.
+/// 3 bits off for a multiplier that is 0 or the same as in the tile beside.
+@inline(always)
 @overflow(wrap)
-priv fn ll_tint_search(c: LlTile, rates: [[f32; 256]], beside: LlTint, quality: u64) -> LlTint {
+priv fn ll_habit(v: i32, beside: i32) -> i32 { (if v == 0 { 3072 } else { 0 }) + (if v == beside { 3072 } else { 0 }) }
+
+@inline(always)
+@overflow(wrap)
+priv fn ll_byte(v: i32) -> bool { v >= -128 && v <= 127 }
+
+/// Looks for the best multipliers in ever smaller steps, as libwebp does, two at a time.
+@overflow(wrap)
+priv fn ll_tint_search(c: LlTile, j: LlJudge, beside: LlTint, quality: u64) -> LlTint {
     let z = LlTint {}
-    let best = std.f32.MAX
-    let tries = 4 + (7 * quality >> 8)
-    for i in 0..tries + 1 {
-        let center = z.gr
-        let step = if i == 0 { 0i32 } else { 32i32 >> (i - 1).to_i32() }
-        for s in 0..2i32 {
-            let m = center + if s == 0 { -step } else { step }
-            if m < -128 || m > 127 || (s == 1 && step == 0) { continue }
-            let p = ll_tint_price(ll_tint(c.r, c.g, m, c.g, 0, c.n), rates, 0)
-            if m == beside.gr { p -= 3.0 }
-            if m == 0 { p -= 3.0 }
-            if p < best {
-                best = p
-                z.gr = m
-            }
+    let a = [0u8; 1032]
+    let b = [0u8; 1032]
+    ll_tint(c.r, c.g, 0, c.g, 0, c.n, mut a)
+    ll_tint(c.b, c.g, 0, c.r, 0, c.n, mut b)
+    let best = ll_weigh_two(j, 1, a, a, c.n).0 - ll_habit(0, beside.gr)
+    for i in 0..4 + (7 * quality >> 8) {
+        let step = 32i32 >> i.to_i32()
+        let low = z.gr - step
+        let high = z.gr + step
+        ll_tint(c.r, c.g, low, c.g, 0, c.n, mut a)
+        ll_tint(c.r, c.g, high, c.g, 0, c.n, mut b)
+        let (p, q) = ll_weigh_two(j, 1, a, b, c.n)
+        p -= ll_habit(low, beside.gr)
+        q -= ll_habit(high, beside.gr)
+        if ll_byte(low) && p < best {
+            best = p
+            z.gr = low
+        }
+        if ll_byte(high) && q < best {
+            best = q
+            z.gr = high
         }
     }
     let steps = [16i32, 16, 8, 4, 2, 2, 2]
     let ways = [(0i32, -1i32), (0, 1), (-1, 0), (1, 0), (-1, -1), (-1, 1), (1, -1), (1, 1)]
     let rounds: u64 = if quality < 25 { 1 } else if quality > 50 { 7 } else { 4 }
-    best = ll_tint_price(ll_tint(c.b, c.g, 0, c.r, 0, c.n), rates, 1) - 6.0 - (if beside.gb == 0 { 3.0 } else { 0.0 }) - (if beside.rb == 0 { 3.0 } else { 0.0 })
+    ll_tint(c.b, c.g, 0, c.r, 0, c.n, mut b)
+    best = ll_weigh_two(j, 3, b, b, c.n).0 - ll_habit(0, beside.gb) - ll_habit(0, beside.rb)
     for i in 0..rounds {
         let from = z
-        for (dg, dr) in ways {
-            let gb = from.gb + dg * steps[i]
-            let rb = from.rb + dr * steps[i]
-            if gb < -128 || gb > 127 || rb < -128 || rb > 127 { continue }
-            let p = ll_tint_price(ll_tint(c.b, c.g, gb, c.r, rb, c.n), rates, 1)
-            if gb == beside.gb { p -= 3.0 }
-            if rb == beside.rb { p -= 3.0 }
-            if gb == 0 { p -= 3.0 }
-            if rb == 0 { p -= 3.0 }
-            if p < best {
-                best = p
-                z.gb = gb
-                z.rb = rb
+        for k in 0..4u64 {
+            let gb = [from.gb + ways[k * 2].0 * steps[i], from.gb + ways[k * 2 + 1].0 * steps[i]]
+            let rb = [from.rb + ways[k * 2].1 * steps[i], from.rb + ways[k * 2 + 1].1 * steps[i]]
+            ll_tint(c.b, c.g, gb[0], c.r, rb[0], c.n, mut a)
+            ll_tint(c.b, c.g, gb[1], c.r, rb[1], c.n, mut b)
+            let (p, q) = ll_weigh_two(j, 3, a, b, c.n)
+            let cost = [p, q]
+            for s in 0..2u64 {
+                let v = cost[s] - ll_habit(gb[s], beside.gb) - ll_habit(rb[s], beside.rb)
+                if ll_byte(gb[s]) && ll_byte(rb[s]) && v < best {
+                    best = v
+                    z.gb = gb[s]
+                    z.rb = rb[s]
+                }
             }
         }
-        if steps[i] == 2 && z.gb == 0 && z.rb == 0 { break }
+        // Nothing nearby helped, so smaller steps are all that is left; the same step again would find nothing.
+        if steps[i] == 2 && z.gb == from.gb && z.rb == from.rb { break }
     }
     z
 }
@@ -116,32 +129,34 @@ priv fn ll_tint_search(c: LlTile, rates: [[f32; 256]], beside: LlTint, quality: 
 @overflow(wrap)
 pub fn ll_choose_tints(px: [u32], w: u64, h: u64, t: LlTiles, quality: u64) -> Vec<u32> needs { std.tasks.Tasks } {
     let all = t.across * t.down
-    let rates: Vec<[f32; 256]> = Vec.new()
+    let judge = ll_judge([], 3.0, 2.4)
     for want in LL_SAMPLES {
         let few = std.num.min(all, want)
         let ids = ll_ids(few)
         let samples = std.tasks.par_map_dynamic(ids, 1, { i =>
-            let k = i * all / few
-            let c = LlTile { r: [0; 4096], g: [0; 4096], b: [0; 4096], n: 0 }
-            ll_split(px, w, h, t, k % t.across, k / t.across, mut c)
-            let z = ll_tint_search(c, rates, LlTint {}, quality)
-            let v: Vec<u32> = Vec.with_capacity(512)
-            for x in ll_tint(c.r, c.g, z.gr, c.g, 0, c.n) { v.push(x) }
-            for x in ll_tint(c.b, c.g, z.gb, c.r, z.rb, c.n) { v.push(x) }
+            let c = ll_tile()
+            ll_split(px, w, h, t, i * all / few, mut c)
+            let z = ll_tint_search(c, judge, LlTint {}, quality)
+            let v: Vec<u32> = ll_words(1024)
+            let a = [0u8; 1032]
+            ll_tint(c.r, c.g, z.gr, c.g, 0, c.n, mut a)
+            for x in a[0..c.n] { v[256 + x.to_u64()] += 1 }
+            ll_tint(c.b, c.g, z.gb, c.r, z.rb, c.n, mut a)
+            for x in a[0..c.n] { v[768 + x.to_u64()] += 1 }
             v
         })
-        let prior: Vec<u32> = ll_words(512)
-        for s in samples { for k in 0..512u64 { prior[k] += s[k] } }
-        rates.clear()
-        for p in 0..2u64 { rates.push(ll_going_rate(prior, p * 256)) }
+        let prior: Vec<u32> = ll_words(1024)
+        for s in samples { for k in 0..1024u64 { prior[k] += s[k] } }
+        judge = ll_judge(prior, 3.0, 2.4)
+        if few == all { break }
     }
     let out: Vec<u32> = ll_words(all)
     std.tasks.par_for_chunks_mut(mut out[..], t.across) { ty, mut line =>
-        let c = LlTile { r: [0; 4096], g: [0; 4096], b: [0; 4096], n: 0 }
+        let c = ll_tile()
         let beside = LlTint {}
         for tx in 0..line.len() {
-            ll_split(px, w, h, t, tx, ty, mut c)
-            beside = ll_tint_search(c, rates, beside, quality)
+            ll_split(px, w, h, t, ty * t.across + tx, mut c)
+            beside = ll_tint_search(c, judge, beside, quality)
             line[tx] = 0xff00_0000 | ((beside.rb & 255) << 16 | (beside.gb & 255) << 8 | (beside.gr & 255)).to_u32()
         }
     }

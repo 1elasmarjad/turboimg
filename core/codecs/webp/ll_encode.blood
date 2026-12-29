@@ -370,6 +370,13 @@ priv fn ll_put_plan(mut out: LlBits, src: [u32], w: u64, h: u64, colors: [u32], 
 /// A whole lossless image after its header. `px` is `A << 24 | R << 16 | G << 8 | B` with eight spare.
 /// From method 5 on, other plans are tried as well: all of them for method 6 and quality 100, as in libwebp.
 pub fn ll_encode(mut out: LlBits, px: [u32], w: u64, h: u64, how: LlHow) needs { std.tasks.Tasks } {
+    if w * h <= LL_TINY { provide { turboimg.par.LoneTask } { ll_try_plans(mut out, px, w, h, how) } } else { ll_try_plans(mut out, px, w, h, how) }
+}
+
+/// Images one core is done with before others wake up.
+priv const LL_TINY: u64 = 8192
+
+priv fn ll_try_plans(mut out: LlBits, px: [u32], w: u64, h: u64, how: LlHow) needs { std.tasks.Tasks } {
     let colors = ll_colors(px[0..w * h])
     let first = ll_guess_plan(px, w, h, colors.len(), 5)
     let plans: Vec<LlPlan> = []
