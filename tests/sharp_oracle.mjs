@@ -182,6 +182,13 @@ for (const p of [TABLES, XCMYK]) {
   add(`tables from ${n} to p3`, async (s) => s(await make()).withIccProfile('p3'));
 }
 
+// What each output format makes of each kind of picture. The real sharp reads both files back.
+for (const [n, f] of Object.entries({ jpg: SMALL, grey: PNG, rgba: RGBA, png16: PNG16, cmyk: NOICC, clear: at('d.png'), 'grey alpha': at('bgbn4a08.png'), 'grey alpha 16': at('bggn4a16.png'), 'alpha 16': at('16-bit-grey-alpha.png'), lab: at('cielab-dagams.tiff'), gif: at('grey-plus-alpha.gif') })) {
+  for (const [kind, options] of [['jpeg'], ['png'], ['webp', { lossless: true }], ['tiff'], ['tiff', { compression: 'none' }], ['tiff', { compression: 'lzw' }], ['tiff', { compression: 'deflate', tile: true }]]) {
+    add(`save ${n} as ${kind} ${options ? Object.values(options)[0] : ''}`.trim(), async (s) => real(await s(f).toFormat(kind, options).toBuffer()));
+  }
+}
+
 const words = process.argv.slice(2);
 const all = words.includes('--all') && words.splice(words.indexOf('--all'), 1);
 const views = { char: Int8Array, uchar: Uint8Array, short: Int16Array, ushort: Uint16Array, int: Int32Array, uint: Uint32Array, float: Float32Array, double: Float64Array };

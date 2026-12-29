@@ -312,11 +312,7 @@ pub fn save_tiff(move im: Img, o: Opts, keep: Keep) -> Vec<u8> needs { std.tasks
     let coding = tiff_coding(o.text("tiffCompression", "jpeg"))?
     let predictor: u64 = match o.text("tiffPredictor", "horizontal") { "none" => 1, "float" => 3, _ => 2 }
     let q = o.int("tiffQuality", 80).to_u64()
-    if coding == 7 {
-        im = shift_to_8(move im)
-        if im.space != .Cmyk && im.space != .Bw && im.space != .Srgb && im.space != .Rgb && im.space != .Multi { im = convert(move im, .Srgb) }
-        if im.bands == 2 { im = take_bands(im, 0, 1, .Bw) } else if im.bands > 3 { im = take_bands(im, 0, 3, im.space) }
-    }
+    if coding == 7 { im = for_jpeg(move im) }
     if predictor == 3 { im = cast(move im, .F32) }
     let bits = o.int("tiffBitdepth", 0).to_u64()
     let small = im.is8() && im.bands == 1 && (bits == 1 || bits == 2 || bits == 4) && coding != 7
