@@ -10,6 +10,7 @@ import pytest
 import turboimg.Image as OurImage
 from parity import MODES, both, same
 from test_paste import attempt, whole
+from turboimg._core import storage
 
 real, ours = RealImage.core, OurImage.core
 ACCESS_MODES = MODES + ("I;16B", "I;16L")
@@ -248,6 +249,9 @@ def test_storage_settings():
             core.set_block_size(16 << 20)
             core.set_blocks_max(0)
             core.clear_cache()
+        # Reading the statistics turns waiting images off for good, which later tests are about.
+        storage._counting = False
+        storage._update()
     for core in (real, ours):
         assert not core.new("L", (3, 3)).isblock()
         assert core.new_block("L", (3, 3)).isblock()
