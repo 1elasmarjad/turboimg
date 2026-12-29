@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import c_char_p, c_int64, c_void_p, py_object
+from functools import cache
 from operator import index
 
 from . import storage
 from .buffers import Buffer, Lease
 from .image import FLOAT32, I16, INT32, MODES, ImagingCore
-from .native import check, lib
+from .native import check, connector, lib
 from .pointers import Pinned
 
 _MAX = 2**63 - 1
@@ -141,8 +142,11 @@ _BANDS = {
 }
 
 
+_FORMATS = {INT32: b"i", FLOAT32: b"f", I16: b"s"}
+
+
 def _format(im) -> bytes:
-    return {INT32: b"i", FLOAT32: b"f", I16: b"s"}.get(im.type, b"C")
+    return _FORMATS.get(im.type, b"C")
 
 
 def _check_layout(im) -> None:
@@ -150,14 +154,20 @@ def _check_layout(im) -> None:
         raise ValueError("Image rows are not contiguous in memory.")
 
 
+@cache
+def _metadata(bands) -> bytes:
+    """Arrow's form of {"image": {"bands": [...]}}."""
+    names = ", ".join(f'"{b}"' for b in bands)
+    value = f'{{"bands": [{names}]}}'.encode()
+    size = [n.to_bytes(4, "little") for n in (1, 5, len(value))]
+    return size[0] + size[1] + b"image" + size[2] + value
+
+
 def _schema(fmt: bytes, name: bytes, bands=None, child=None) -> ArrowSchema:
     s = ArrowSchema(format=fmt, name=name)
     text = children = None
     if bands:
-        names = ", ".join(f'"{b}"' for b in bands)
-        value = f'{{"bands": [{names}]}}'.encode()
-        size = [n.to_bytes(4, "little") for n in (1, 5, len(value))]
-        text = ctypes.create_string_buffer(size[0] + size[1] + b"image" + size[2] + value)
+        text = ctypes.create_string_buffer(_metadata(bands))
         s.metadata = ctypes.addressof(text)
     if child is not None:
         children = (ctypes.POINTER(ArrowSchema) * 1)(ctypes.pointer(child))
@@ -170,6 +180,10 @@ def _schema(fmt: bytes, name: bytes, bands=None, child=None) -> ArrowSchema:
 def arrow_c_schema(self):
     _check_layout(self)
     bands = _BANDS.get(self.mode, self.mode)
+    if connector is not None:
+        if self.bands == 1:
+            return connector.arrow_schema(_format(self), bands[0].encode(), _metadata(bands[:1]), False)
+        return connector.arrow_schema(b"C", self.mode.encode(), _metadata(bands), True)
     if self.bands == 1:
         s = _schema(_format(self), bands[0].encode(), bands[:1])
     else:
@@ -197,6 +211,8 @@ def arrow_c_array(self, requested_schema=None):
         ptr, keep = self.buf.ptr, Lease(self.buf)
     else:
         ptr, keep = self.buf.ptr, self.buf
+    if connector is not None:
+        return connector.arrow_array(ptr, n, self.bands > 1, keep)
     if self.bands == 1:
         a = _array(n, [None, ptr if n else None], keep)
     else:
@@ -204,28 +220,38 @@ def arrow_c_array(self, requested_schema=None):
     return _capsule(a, _ARRAY, _destroy_array)
 
 
-def new_arrow(mode: str, size, schema_capsule, array_capsule) -> ImagingCore:
+def _look(schema_capsule, array_capsule):
+    """What `new_arrow` needs to know. `connector.arrow_look` is the same in C."""
     schema = ArrowSchema.from_address(_pointer(schema_capsule, _SCHEMA))
     outer = ArrowArray.from_address(_pointer(array_capsule, _ARRAY))
-    im = ImagingCore(mode, (index(size[0]), index(size[1])), zero=False)
-    n, fmt, own = im.xsize * im.ysize, schema.format, _format(im)
-    four = im.pixelsize == 4
-    if ((fmt == b"I" and four and im.bands >= 2) or (fmt == own and im.bands == 1)) and n == outer.length:
-        width = im.pixelsize
-    elif (
-        fmt == b"+w:4" and four and schema.n_children > 0 and schema.children
-        and schema.children[0].contents.format == b"C" and own == b"C" and n == outer.length
-        and outer.n_children == 1 and outer.children and outer.children[0].contents.length == 4 * n
-    ) or (fmt == b"C" and four and schema.n_children == 0 and own == b"C" and outer.length == 4 * n):
+    first = schema.children[0].contents.format if schema.n_children > 0 and schema.children else None
+    child = outer.children[0].contents if outer.n_children == 1 and outer.children else None
+    a = child or outer
+    return (schema.format, first, schema.n_children, outer.length, outer.n_children, child.length if child else -1,
+            a.n_buffers, (a.buffers[1] or 0) if a.n_buffers == 2 else 0, a.offset)
+
+
+def new_arrow(mode: str, size, schema_capsule, array_capsule) -> ImagingCore:
+    look = _look if connector is None else connector.arrow_look
+    fmt, first, nested, length, arrays, inner, buffers, data, offset = look(schema_capsule, array_capsule)
+    w, h = index(size[0]), index(size[1])
+    if w < 0 or h < 0:
+        raise ValueError("bad image size")
+    if mode not in MODES:
+        raise ValueError("unrecognized image mode")
+    kind, bands, px = MODES[mode]
+    own, n = _FORMATS.get(kind, b"C"), w * h
+    if ((fmt == b"I" and px == 4 and bands >= 2) or (fmt == own and bands == 1)) and n == length:
+        width = px
+    elif (fmt == b"+w:4" and px == 4 and first == b"C" and own == b"C" and n == length and arrays == 1 and inner == 4 * n) or (
+            fmt == b"C" and px == 4 and nested == 0 and own == b"C" and length == 4 * n):
         width = 1
     else:
+        ImagingCore(mode, (w, h), zero=False)  # an impossible size is the first complaint
         raise ValueError("Invalid Arrow array mode or size mismatch")
-    a = outer.children[0].contents if outer.n_children == 1 else outer
-    data = a.buffers[1] if a.n_buffers == 2 else None
     if not data:
         raise ValueError("Arrow Array, exactly 2 buffers required")
-    im.buf.shares -= 1
-    im._switch(Buffer.borrowed(data + width * a.offset, im.nbytes, array_capsule))
+    im = ImagingCore(mode, (w, h), buf=Buffer.borrowed(data + width * offset, n * px, array_capsule))
     im.readonly = 1
     im.layout = storage.TIGHT
     return im

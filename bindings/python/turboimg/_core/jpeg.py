@@ -150,7 +150,11 @@ class ImagingDecoder:
         elif self.direct:
             ptr, stride, target = im.wptr() + y0 * im.linesize + x0 * im.pixelsize, im.linesize, None
         else:
-            stride = w * (4 if self.out < 7 else info[2])
+            stride = w * 4
+            if self.out == 7:  # as many samples as the file has, in rows the raw codec reads: more can't fit
+                stride = self.raw.row_bytes(w)
+                if -(-info[0] // max(1, self.scale)) * info[2] > stride:
+                    return MALFORMED
             target = ctypes.create_string_buffer(stride * h)
             ptr = ctypes.addressof(target)
         room = stride * (h - 1) + (im.xsize - x0) * im.pixelsize if self.direct else len(target)
