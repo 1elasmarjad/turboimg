@@ -1,0 +1,87 @@
+/// One band of MCU rows, from settled coefficients to pixels.
+///
+/// Where upsampling looks at chroma from the row above and below, the first and last pixel rows of a band
+/// need its neighbours. Rather than decode those rows twice, each band leaves its outermost samples at the
+/// seam, and whichever of the two comes second paints the two pixel rows there.
+namespace turboimg.jpeg
+
+/// Bytes one seam takes: the last sample row above it and the first one below, for every component.
+pub fn seam_bytes(p: Plan) -> u64 {
+    if !p.context { return 0 }
+    let n: u64 = 0
+    for i in 0..p.n { if p.comps[i].needed { n += 2 * p.comps[i].stride } }
+    n
+}
+
+/// Moves sample rows between the ring and seam `s`, the one above MCU row `k`. `side` 0 is above it, 1 below.
+fn seam_rows(j: Job, p: Plan, s: u64, k: u64, side: u64, save: bool, mut planes: [u8]) -> bool needs { Inner } {
+    let to = j.seams_at + s * j.seam
+    for i in 0..p.n {
+        let c = p.comps[i]
+        if !c.needed { continue }
+        let at = ring(c, k * c.rows + side - 1) - ROW_LEFT
+        let there = to + side * c.stride
+        let st = if save { Inner.put(planes[at..at + c.stride], there, c.stride) } else { Inner.get(there, c.stride, mut planes[at..at + c.stride]) }
+        if st != turboimg.OK { return false }
+        to += 2 * c.stride
+    }
+    true
+}
+
+/// Paints pixel rows `from..to` of the image.
+fn emit(j: Job, p: Plan, from: u64, to: u64, mut w: Work) -> bool needs { Inner } {
+    if from >= to { return true }
+    let at = from * j.stride
+    let end = std.num.min(j.dst_len, to * j.stride)
+    if at >= end { return false }
+    let n = w.planes.len()
+    let m = w.rows.len()
+    let s = w.sums.len()
+    Inner.emit(p, mut w.planes.slice_mut(0, n), mut w.rows.slice_mut(0, m), w.row, mut w.sums.slice_mut(0, s), w.solid.view_of(), from, to, j.stride, j.dst_at + at, end - at) == turboimg.OK
+}
+
+/// Leaves this band's side of seam `s` there, and paints across it if the other side is there already.
+fn close_seam(j: Job, b: Board, p: Plan, s: u64, k: u64, side: u64, mut w: Work) -> bool needs { Inner } {
+    let n = w.planes.len()
+    if !seam_rows(j, p, s, k, side, true, mut w.planes.slice_mut(0, n)) { return false }
+    if b.seams[s].fetch_add(1, .AcqRel) == 0 { return true }
+    if !seam_rows(j, p, s, k, 1 - side, false, mut w.planes.slice_mut(0, n)) { return false }
+    emit(j, p, k * p.rows - 1, k * p.rows + 1, mut w)
+}
+
+/// The settled pieces that MCUs `from..to` come from.
+fn pieces_for(b: Board, c: Cuts, parts: u64, from: u64, to: u64) -> Vec<Piece> {
+    let out = Vec.with_capacity<Piece>(16)
+    let i: u64 = 0
+    while i + 1 < parts {
+        let p = piece_at(b, i, c.r)
+        if p.first + p.count > from { break }
+        i += 1
+    }
+    while i < parts {
+        let p = piece_at(b, i, c.r)
+        out.push(p)
+        if p.first + p.count >= to { break }
+        i += 1
+    }
+    out
+}
+
+fn paint(j: Job, c: Cuts, b: Board, l: Layers, h: Header, p: Plan, tabs: [i32; 544], band: u64, mut w: Work) -> bool needs { Inner, turboimg.asm.Kernels } {
+    let bat = new_batch()
+    let k0 = band * j.step
+    let k1 = std.num.min(k0 + j.step, h.mcu_h)
+    let pieces = pieces_for(b, c, j.parts, k0 * j.across, std.num.min(c.mcus, k1 * j.across))
+    let ctx = if p.context { 1u64 } else { 0u64 }
+    let done = k0 * p.rows + (if k0 > 0 { ctx } else { 0u64 })
+    let n = w.planes.len()
+    for k in k0..k1 {
+        if l.on { layered_row(j.words, j.second, l, h, p, tabs, k, mut bat, mut w.planes.slice_mut(0, n)) }
+        else { sparse_row(j.words, pieces.view_of(), c.r, h, p, tabs, k, mut bat, mut w.planes.slice_mut(0, n)) }
+        if k == k0 && k0 > 0 && p.context && !close_seam(j, b, p, band - 1, k0, 1, mut w) { return false }
+        let to = if k + 1 == h.mcu_h { p.h } else { (k + 1) * p.rows - ctx }
+        if !emit(j, p, done, to, mut w) { return false }
+        done = to
+    }
+    k1 == h.mcu_h || !p.context || close_seam(j, b, p, band, k1, 0, mut w)
+}

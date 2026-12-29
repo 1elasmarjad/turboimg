@@ -16,7 +16,7 @@ priv layer SharpShare(most: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
     ..
 }
 
-priv fn answer(kind: u32, crowd: u64, opts: [u8], main: [u8], aux: [u8], table: [u64]) -> turboimg.sharp.Reply needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { turboimg.sharp.Fault } {
+priv fn answer(kind: u32, crowd: u64, opts: [u8], main: [u8], aux: [u8], table: [u64]) -> turboimg.sharp.Reply needs { std.tasks.Tasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } fails { turboimg.sharp.Fault } {
     let o = turboimg.sharp.Opts { d: turboimg.sharp.copy_bytes(opts) }
     if kind == RUN {
         let most = std.num.max(1, std.tasks.Tasks.width() / crowd)
@@ -44,7 +44,7 @@ priv fn answer(kind: u32, crowd: u64, opts: [u8], main: [u8], aux: [u8], table: 
 @export("ti_sharp_run")
 pub fn ti_sharp_run(kind: u32, crowd: u32, opts: [u8], main: [u8], aux: [u8], table: [u64], mut out: [u64]) -> i32 {
     if kind > DISTANCE || crowd == 0 || out.len() < 4 { return turboimg.BAD_ARG }
-    let reply = provide { std.tasks.PoolTasks, turboimg.asm.Kernels } {
+    let reply = provide { std.tasks.PoolTasks, turboimg.asm.Kernels, turboimg.jpeg.Inner } {
         try { answer(kind, crowd.to_u64(), opts, main, aux, table)? } catch {
             turboimg.sharp.Fault { msg } => {
                 let i = turboimg.sharp.Info.new()

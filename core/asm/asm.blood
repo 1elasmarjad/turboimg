@@ -7,6 +7,8 @@ namespace turboimg.asm
 pub shareable extern service Kernels {
     fn idct_full(@ptr blks: [i16], @ptr from: [u64], @ptr at: [u64], @ptr stride: [u64], pairs: u64, @ptr mut dst: [u8]) -> u64 = "ti_x86_idct_full";
     fn idct_corner(@ptr blks: [i16], @ptr from: [u64], @ptr at: [u64], @ptr stride: [u64], pairs: u64, @ptr mut dst: [u8]) -> u64 = "ti_x86_idct_corner";
+    fn idct_half(@ptr blks: [i16], @ptr from: [u64], @ptr at: [u64], @ptr stride: [u64], pairs: u64, @ptr mut dst: [u8]) -> u64 = "ti_x86_idct_half";
+    fn idct_quarter(@ptr blks: [i16], @ptr from: [u64], @ptr at: [u64], @ptr stride: [u64], pairs: u64, @ptr mut dst: [u8]) -> u64 = "ti_x86_idct_quarter";
     fn ycc_h2v2(@ptr planes: [u8], @ptr row: [u64], @ptr mut dst: [u8]) -> u64 = "ti_x86_ycc_h2v2";
     fn ycc_h2v1(@ptr planes: [u8], @ptr row: [u64], @ptr mut dst: [u8]) -> u64 = "ti_x86_ycc_h2v1";
     fn ycc_h1v1(@ptr y: [u8], @ptr cb: [u8], @ptr cr: [u8], @ptr mut dst: [u8], pixels: u64) -> u64 = "ti_x86_ycc_h1v1";
@@ -17,4 +19,7 @@ pub shareable extern service Kernels {
     fn unzip4(@ptr row: [u8], @ptr mut planes: [u8], @ptr at: [u64], pixels: u64, flip: u64) -> u64 = "ti_x86_unzip4";
     fn fdct_row(@ptr src: [u8], stride: u64, pairs: u64, @ptr q: [u16], @ptr mut coefs: [i16], @ptr mut masks: [u64]) -> u64 = "ti_x86_fdct_row";
     fn refine(@ptr bytes: [u8], @ptr codes: [u32], @ptr given: [u64], @ptr mut sets: [u64], blocks: u64, @ptr mut status: [u64]) -> u64 = "ti_x86_refine";
+    fn fill(@ptr words: [u32], @ptr mut run: [u64], @ptr tabs: [i32], @ptr mut blks: [i16], @ptr mut queues: [u64], @ptr mut planes: [u8]) -> u64 = "ti_x86_fill";
+    fn pack(@ptr coefs: [i16], @ptr masks: [u64], @ptr mut run: [u64], @ptr joined: [u32], @ptr mut out: [u64]) -> u64 = "ti_x86_pack";
+    fn rest(rounds: u64) -> u64 = "ti_x86_rest";
 }
