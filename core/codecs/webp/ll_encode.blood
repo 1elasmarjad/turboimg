@@ -31,13 +31,11 @@ priv fn ll_tile_bits(w: u64, h: u64, bits: u64, most: u64) -> u64 {
 
 /// Merges tiles for as long as every four neighbours agree. Returns the new image and its tile bits.
 @overflow(wrap)
-priv fn ll_coarsen(move img: Vec<u32>, w: u64, h: u64, bits: u64) -> (Vec<u32>, u64) {
-    let b = bits
+priv fn ll_coarsen(move img: Vec<u32>, fine: LlTiles) -> (Vec<u32>, u64) {
+    let t = fine
     let now: Vec<u32> = move img
-    while b < 9 {
-        let t = ll_tiles(w, h, b)
-        if t.across * t.down <= 1 { break }
-        let half = ll_tiles(w, h, b + 1)
+    while t.bits < 9 && t.across * t.down > 1 {
+        let half = LlTiles { bits: t.bits + 1, across: (t.across + 1) >> 1, down: (t.down + 1) >> 1 }
         let same = true
         for y in 0..t.down {
             for x in 0..t.across {
@@ -52,9 +50,9 @@ priv fn ll_coarsen(move img: Vec<u32>, w: u64, h: u64, bits: u64) -> (Vec<u32>, 
         let next: Vec<u32> = Vec.with_capacity(half.across * half.down)
         for y in 0..half.down { for x in 0..half.across { next.push(now[y * 2 * t.across + x * 2]) } }
         now = move next
-        b += 1
+        t = half
     }
-    (now, b)
+    (now, t.bits)
 }
 
 /// How to divide and search an image of `w` by `n / w` pixels with tiles `1 << bits` high.
@@ -221,24 +219,42 @@ pub fn ll_put_main(mut out: LlBits, px: [u32], w: u64, h: u64, bits: u64, most: 
     }
     let row = ll_green_room(cache) + LL_REST
     let t = ll_tiles(w, h, fine)
-    let whole = how.method == 0
-    let counts = if whole { ll_total(px, steps, near, b, cache) } else { ll_count(px, steps, near, b, t, cache) }
-    let g = if whole { LlGroups { tag: ll_words(1), counts: move counts, n: 1, row } } else { ll_group(move counts, row, 2, std.num.min(std.num.max(n / 1024, 16), 256)) }
-    if g.n == 1 { g.tag = ll_words(1) }
+    let whole = ll_words(1)
+    if how.method == 0 {
+        ll_put_body(mut out, px, steps, near, b, t, LlGroups { tag: move whole, counts: ll_total(px, steps, near, b, cache), n: 1, row }, cache, how)
+        return
+    }
+    let g = ll_group(ll_count(px, steps, near, b, t, cache), row, 2, std.num.min(std.num.max(n / 1024, 16), 256))
+    if g.n > 1 && all < LL_FEW {
+        // Small files are quickly written both ways, and there the image that names the groups weighs most.
+        let one = LlBits {}
+        ll_put_body(mut one, px, steps, near, b, t, LlGroups { tag: move whole, counts: ll_total(px, steps, near, b, cache), n: 1, row }, cache, how)
+        let many = LlBits {}
+        ll_put_body(mut many, px, steps, near, b, t, move g, cache, how)
+        ll_append(mut out, if ll_length(one) < ll_length(many) { one } else { many })
+    } else { ll_put_body(mut out, px, steps, near, b, t, move g, cache, how) }
+}
+
+/// The groups of codes, which tile has which, and the pixels.
+@overflow(wrap)
+priv fn ll_put_body(mut out: LlBits, px: [u32], steps: Vec<Vec<u32>>, near: [u8; 128], b: LlBands, t: LlTiles, move g: LlGroups, cache: u64, how: LlHow) needs { std.tasks.Tasks } {
     ll_put(mut out, if cache > 0 { 1 } else { 0 }, 1)
     if cache > 0 { ll_put(mut out, cache, 4) }
+    let tag: Vec<u32> = ll_words(1)
     if g.n > 1 {
         let img: Vec<u32> = Vec.with_capacity(g.tag.len())
         for v in g.tag { img.push(0xff00_0000 | (v << 8)) }
-        let (small, coarse) = ll_coarsen(move img, w, h, fine)
-        let s = ll_tiles(w, h, coarse)
+        let (small, coarse) = ll_coarsen(move img, t)
+        let s = ll_tiles(b.w, b.n / b.w, coarse)
         ll_put(mut out, 1, 1)
         ll_put(mut out, coarse - 2, 3)
         ll_put_small(mut out, small, s.across, s.down, how)
+        tag = ll_words(g.tag.len())
+        for k in 0..tag.len() { tag[k] = g.tag[k] }
     } else { ll_put(mut out, 0, 1) }
     let symbols = LL_GREEN + if cache > 0 { 1u64 << cache } else { 0 }
     let codes = ll_put_groups(mut out, mut g, symbols)
-    ll_put_pixels(mut out, px, steps, near, b, t, g.tag, codes, cache)
+    ll_put_pixels(mut out, px, steps, near, b, t, tag, codes, cache)
 }
 
 /// What to do to the pixels before coding them.
@@ -332,7 +348,7 @@ priv fn ll_put_plan(mut out: LlBits, src: [u32], w: u64, h: u64, colors: [u32], 
         let clear = !how.exact && !plan.palette && ll_any_clear(px[0..wide * h])
         let modes: Vec<u32> = if how.method == 0 { Vec.filled(t.across * t.down, 0xff00_0b00) } else { ll_choose_modes(px, wide, h, t, clear) }
         px = if clear { ll_predict_clear(mut px[..], wide, h, modes, t) } else { ll_predict(px, wide, h, modes, t) }
-        let (img, b) = ll_coarsen(move modes, wide, h, tb)
+        let (img, b) = ll_coarsen(move modes, t)
         let s = ll_tiles(wide, h, b)
         ll_put(mut out, 1, 3)
         ll_put(mut out, b - 2, 3)
@@ -341,7 +357,7 @@ priv fn ll_put_plan(mut out: LlBits, src: [u32], w: u64, h: u64, colors: [u32], 
     if plan.tint && how.method > 0 {
         let tints = ll_choose_tints(px, wide, h, t, how.quality)
         ll_untint(mut px[0..wide * h], wide, tints, t)
-        let (img, b) = ll_coarsen(move tints, wide, h, tb)
+        let (img, b) = ll_coarsen(move tints, t)
         let s = ll_tiles(wide, h, b)
         ll_put(mut out, 1 | 1 << 1, 3)
         ll_put(mut out, b - 2, 3)
@@ -352,9 +368,30 @@ priv fn ll_put_plan(mut out: LlBits, src: [u32], w: u64, h: u64, colors: [u32], 
 }
 
 /// A whole lossless image after its header. `px` is `A << 24 | R << 16 | G << 8 | B` with eight spare.
+/// From method 5 on, other plans are tried as well: all of them for method 6 and quality 100, as in libwebp.
 pub fn ll_encode(mut out: LlBits, px: [u32], w: u64, h: u64, how: LlHow) needs { std.tasks.Tasks } {
     let colors = ll_colors(px[0..w * h])
-    let plan = ll_guess_plan(px, w, h, colors.len(), 5)
-    ll_put_plan(mut out, px, w, h, colors, plan, 10, how)
+    let first = ll_guess_plan(px, w, h, colors.len(), 5)
+    let plans: Vec<LlPlan> = []
+    if how.method >= 5 && how.quality >= 75 && first.palette { plans.push(LlPlan { predict: true, ..first }) }
+    if how.method == 6 && how.quality == 100 {
+        for green in [false, true] {
+            for predict in [false, true] { plans.push(LlPlan { palette: false, green, predict, tint: predict }) }
+        }
+        if colors.len() > 0 && !first.palette { plans.push(LlPlan { palette: true }) }
+    }
+    if plans.len() == 0 {
+        ll_put_plan(mut out, px, w, h, colors, first, 10, how)
+    } else {
+        let best = LlBits {}
+        ll_put_plan(mut best, px, w, h, colors, first, 10, how)
+        for p in plans {
+            if p.palette == first.palette && p.green == first.green && p.predict == first.predict { continue }
+            let next = LlBits {}
+            ll_put_plan(mut next, px, w, h, colors, p, 10, how)
+            if ll_length(next) < ll_length(best) { best = move next }
+        }
+        ll_append(mut out, best)
+    }
     ll_close(mut out)
 }

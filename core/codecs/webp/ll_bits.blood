@@ -66,6 +66,16 @@ pub fn ll_join(mut b: LlBits, data: [u8], n: u64) {
     if n & 7 != 0 { ll_put(mut b, data[whole].to_u64() & ((1 << (n & 7)) - 1), n & 7) }
 }
 
+/// Bits written so far.
+@inline
+pub fn ll_length(b: LlBits) -> u64 { b.bytes.len() * 8 + b.n }
+
+/// Everything `more` has, after what is there.
+pub fn ll_append(mut b: LlBits, more: LlBits) {
+    ll_join(mut b, more.bytes, more.bytes.len() * 8)
+    ll_put(mut b, more.acc, more.n)
+}
+
 /// The last byte, filled up with zeros.
 pub fn ll_close(mut b: LlBits) { if b.n > 0 { ll_put(mut b, 0, 8 - b.n) } }
 
