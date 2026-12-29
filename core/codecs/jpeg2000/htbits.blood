@@ -1,0 +1,146 @@
+/// The bit streams of a high-throughput code block, which run through its bytes in both directions.
+///
+/// Ported from OpenJPEG's `ht_dec.c` (BSD-2-Clause, see NOTICE).
+namespace turboimg.j2k
+
+/// A stream of bits, 64 of them at hand.
+@derive(Copy)
+pub struct HtBits {
+    tmp: u64,
+    bits: u32,
+    /// The next byte, and how many are left.
+    pos: i64,
+    size: i64,
+    unstuff: bool,
+    /// What comes after the end of a forward stream: 0 or 0xff.
+    fill: u32,
+}
+
+@inline(always)
+fn ht_byte(d: [u8], at: i64) -> u32 { if at >= 0 && at.to_u64() < d.len() { d[at.to_u64()].to_u32() } else { 0 } }
+
+/// Starts a stream that runs forward. A zero is stuffed on top of the byte after a 0xff.
+pub fn ht_forward(at: i64, size: i64, fill: u32) -> HtBits {
+    HtBits { tmp: 0, bits: 0, pos: at, size: size, unstuff: false, fill: fill }
+}
+
+@inline(always)
+@overflow(wrap)
+fn ht_need_forward(d: [u8], mut b: HtBits) -> u32 {
+    while b.bits < 32 {
+        let v = if b.size > 0 { ht_byte(d, b.pos) } else { b.fill }
+        b.pos += 1
+        b.size -= 1
+        b.tmp |= v.to_u64() << b.bits
+        b.bits += if b.unstuff { 7 } else { 8 }
+        b.unstuff = v == 0xff
+    }
+    b.tmp.to_u32()
+}
+
+/// Takes `n` bits away, at most 32.
+@inline(always)
+@overflow(wrap)
+fn ht_take(mut b: HtBits, n: u32) -> u32 {
+    let k = std.num.min(n, b.bits)
+    b.tmp >>= k
+    b.bits -= k
+    b.tmp.to_u32()
+}
+
+/// The code lengths' stream: it runs backward from the end of the first segment, sharing a byte with `scup`.
+@overflow(wrap)
+pub fn ht_vlc(d: [u8], lcup: i64, scup: i64) -> HtBits {
+    let v = ht_byte(d, lcup - 2)
+    let first = v >> 4
+    HtBits {
+        tmp: first.to_u64(), bits: if (first & 7) == 7 { 3 } else { 4 }, pos: lcup - 3, size: scup - 2, unstuff: (v | 15) > 0x8f, fill: 0,
+    }
+}
+
+/// The refinement stream, backward from the end of the second segment.
+pub fn ht_refine(end: i64, size: i64) -> HtBits { HtBits { tmp: 0, bits: 0, pos: end - 1, size: size, unstuff: true, fill: 0 } }
+
+@inline(always)
+@overflow(wrap)
+fn ht_need_backward(d: [u8], mut b: HtBits) -> u32 {
+    while b.bits < 32 {
+        let v = if b.size > 0 { ht_byte(d, b.pos) } else { 0 }
+        b.pos -= 1
+        b.size -= 1
+        b.tmp |= v.to_u64() << b.bits
+        b.bits += if b.unstuff && (v & 0x7f) == 0x7f { 7 } else { 8 }
+        b.unstuff = v > 0x8f
+    }
+    b.tmp.to_u32()
+}
+
+/// The adaptive run lengths that say which quads are empty.
+@derive(Copy)
+pub struct HtRuns {
+    pos: i64,
+    size: i64,
+    last: u32,
+    ct: u32,
+    k: u32,
+    /// Quads until the next event, times two, less one when the run ends in one.
+    run: i32,
+}
+
+const RUN_BITS: [u8; 16] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 5, 5, 5, 5]
+
+@inline(always)
+@overflow(wrap)
+fn ht_run_bit(d: [u8], mut m: HtRuns) -> u32 {
+    if m.ct == 0 {
+        let v: u32 = if m.size > 0 { ht_byte(d, m.pos) } else { 0xff }
+        if m.size == 1 { v |= 15 }
+        m.ct = if m.last == 0xff { 7 } else { 8 }
+        m.last = v
+        m.pos += 1
+        m.size -= 1
+    }
+    m.ct -= 1
+    (m.last >> m.ct) & 1
+}
+
+@overflow(wrap)
+fn ht_next_run(d: [u8], mut m: HtRuns) {
+    let n = RUN_BITS[m.k & 15].to_u32()
+    if ht_run_bit(d, mut m) != 0 {
+        m.k = std.num.min(m.k + 1, 12)
+        m.run = ((1i32 << n.to_i32()) - 1) << 1
+        return
+    }
+    let v: i32 = 0
+    for _ in 0..n { v = (v << 1) | ht_run_bit(d, mut m).to_i32() }
+    m.k = if m.k > 0 { m.k - 1 } else { 0 }
+    m.run = (v << 1) + 1
+}
+
+/// Whether the first `n` bytes of the run lengths are possible: none above 0x8f may follow a 0xff.
+pub fn ht_runs_start(d: [u8], at: i64, size: i64, n: u64) -> bool {
+    let after = false
+    for i in 0..n.to_i64() {
+        let v = ht_byte(d, at + std.num.min(i, size))
+        if after && v > 0x8f { return false }
+        after = i >= size || v == 0xff || (i == size - 1 && (v | 15) == 0xff)
+    }
+    true
+}
+
+pub fn ht_runs(d: [u8], lcup: i64, scup: i64) -> HtRuns {
+    let m = HtRuns { pos: lcup - scup, size: scup - 1, last: 0, ct: 0, k: 0, run: 0 }
+    ht_next_run(d, mut m)
+    m
+}
+
+/// Whether the next event of the run length coder is a one.
+@inline(always)
+@overflow(wrap)
+fn ht_event(d: [u8], mut m: HtRuns) -> bool {
+    m.run -= 2
+    let hit = m.run == -1
+    if m.run < 0 { ht_next_run(d, mut m) }
+    hit
+}

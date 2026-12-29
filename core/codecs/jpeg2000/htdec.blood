@@ -1,0 +1,281 @@
+/// Decoding a high-throughput (Part 15) code block.
+///
+/// Ported from OpenJPEG's `ht_dec.c` (BSD-2-Clause, see NOTICE), whose sample layout it keeps: a sign on top
+/// and the magnitude at twice its value. The first pass codes quads of 2 by 2 samples; the two optional ones
+/// work on stripes of four rows, eight columns to a word of flags.
+namespace turboimg.j2k
+
+/// Two stripes' significance and their neighbours still to be tested, in turns, and what the row of quads
+/// above says about each column.
+pub struct HtState {
+    sig: [u32; 512],
+    near: [u32; 512],
+    line: [u8; 1024],
+    px: [u32; 4096],
+}
+
+pub fn new_ht() -> HtState { HtState { sig: [0; 512], near: [0; 512], line: [0; 1024], px: [0; 4096] } }
+
+const PREFIXES: [u8; 8] = [183, 33, 66, 33, 103, 33, 66, 33]
+
+/// Reads the exponent bounds of two quads; returns how many bits that takes.
+@overflow(wrap)
+fn ht_bounds(v0: u32, mode: u32, first: bool, mut u: [u32; 2]) -> u32 {
+    u[0] = 1
+    u[1] = 1
+    if mode == 0 { return 0 }
+    let v = v0
+    if mode <= 2 {
+        let e = PREFIXES[v & 7].to_u32()
+        v >>= e & 3
+        let more = (e >> 2) & 7
+        u[(mode - 1) & 1] = (e >> 5) + (v & ((1u32 << more) - 1)) + 1
+        return (e & 3) + more
+    }
+    let a = PREFIXES[v & 7].to_u32()
+    v >>= a & 3
+    let used = a & 3
+    let ma = (a >> 2) & 7
+    if first && mode == 3 && used > 2 {
+        u[1] = (v & 1) + 2
+        v >>= 1
+        u[0] = (a >> 5) + (v & ((1u32 << ma) - 1)) + 1
+        return used + 1 + ma
+    }
+    let b = PREFIXES[v & 7].to_u32()
+    v >>= b & 3
+    used += b & 3
+    let mb = (b >> 2) & 7
+    let plus: u32 = if mode == 4 { 3 } else { 1 }
+    u[0] = (a >> 5) + (v & ((1u32 << ma) - 1)) + plus
+    v >>= ma
+    u[1] = (b >> 5) + (v & ((1u32 << mb) - 1)) + plus
+    used + ma + mb
+}
+
+/// Reads one quad's samples into `px` and notes their exponents.
+@inline(always)
+@overflow(wrap)
+fn ht_quad(d: [u8], mut m: HtBits, q: u32, bound: u32, p: u32, mut s: HtState, at: u64, w: u64, col: u64) {
+    for i in 0..4u32 {
+        if (q & (0x10u32 << i)) == 0 { continue }
+        let v = ht_need_forward(d, mut m)
+        let n = bound - ((q >> (12 + i)) & 1)
+        let _ = ht_take(mut m, n)
+        let e = (v & ((1u32 << (n & 31)) - 1)) | (((q >> (8 + i)) & 1) << (n & 31)) | 1
+        s.px[(at + (i >> 1).to_u64() + (i & 1).to_u64() * w) & 4095] = (v << 31) | ((e + 2) << ((p - 1) & 31))
+        if (i & 1) == 0 { continue }
+        let c = (col + (i >> 1).to_u64()) & 1023
+        s.line[c] = (0x80 | std.num.max((s.line[c] & 0x7f).to_u32(), 32 - e.leading_zeros())).to_u8()
+    }
+}
+
+/// Decodes the rows `y` and `y + 1`. False when the code can't be right.
+@overflow(wrap)
+fn ht_quad_row(d: [u8], mut s: HtState, w: u64, h: u64, y: u64, p: u32, most: u32, mut runs: HtRuns, mut vlc: HtBits, mut mag: HtBits) -> bool {
+    let first = y == 0
+    let stripe = ((y >> 2) & 1) * 132
+    let c: u32 = 0
+    let left = s.line[0].to_u32()
+    s.line[0] = 0
+    let x: u64 = 0
+    while x < w {
+        let col = x / 2
+        let mid = if first { 0 } else { s.line[(col + 1) & 1023].to_u32() }
+        let right = if first { 0 } else { s.line[(col + 2) & 1023].to_u32() }
+        if !first { c |= (left >> 7) | ((mid >> 5) & 4) }
+        let v = ht_need_backward(d, mut vlc)
+        let q: [u32; 2] = [0, 0]
+        q[0] = (if first { QUADS_FIRST[((c << 7) | (v & 127)) & 1023] } else { QUADS_OTHER[((c << 7) | (v & 127)) & 1023] }).to_u32()
+        if c == 0 && !ht_event(d, mut runs) { q[0] = 0 }
+        c = if first { ((q[0] >> 4) & 1) | ((q[0] >> 5) & 7) } else { ((q[0] >> 5) & 2) | ((q[0] >> 6) & 2) }
+        v = ht_take(mut vlc, q[0] & 7)
+        if x + 2 < w {
+            if !first { c |= (mid >> 7) | ((right >> 5) & 4) }
+            q[1] = (if first { QUADS_FIRST[((c << 7) | (v & 127)) & 1023] } else { QUADS_OTHER[((c << 7) | (v & 127)) & 1023] }).to_u32()
+            if c == 0 && !ht_event(d, mut runs) { q[1] = 0 }
+            c = if first { ((q[1] >> 4) & 1) | ((q[1] >> 5) & 7) } else { ((q[1] >> 5) & 2) | ((q[1] >> 6) & 2) }
+            v = ht_take(mut vlc, q[1] & 7)
+        }
+        let both = ((q[0] >> 4) & 3) | ((q[0] >> 2) & 0x30) | ((q[1] & 0x30) << 4) | ((q[1] & 0xc0) << 6)
+        s.sig[(stripe + x / 8) & 511] |= both << ((y & 2) | ((x & 4) << 2)).to_u32()
+        let mode = ((q[0] >> 3) & 1) | ((q[1] >> 2) & 2)
+        if first && mode == 3 && ht_event(d, mut runs) { mode = 4 }
+        let u: [u32; 2] = [0, 0]
+        let used = ht_bounds(v, mode, first, mut u)
+        if !first {
+            let a = (q[0] >> 4) & 15
+            let b = (q[1] >> 4) & 15
+            let ea = std.num.max(left & 127, mid & 127)
+            let eb = std.num.max(mid & 127, right & 127)
+            if (a & (a - 1)) != 0 && ea > 2 { u[0] += ea - 2 }
+            if (b & (b - 1)) != 0 && eb > 2 { u[1] += eb - 2 }
+        }
+        let _ = ht_take(mut vlc, used)
+        if u[0] > most || u[1] > most { return false }
+        let inside: u32 = 0xff
+        if x + 4 > w { inside >>= ((x + 4 - w) * 2).to_u32() }
+        if y + 1 >= h { inside &= 0x55 }
+        if ((((q[0] >> 4) & 15) | (q[1] & 0xf0)) & ~inside) != 0 { return false }
+        left = right
+        s.line[(col + 1) & 1023] = 0
+        s.line[(col + 2) & 1023] = 0
+        let at = y * w + x
+        ht_quad(d, mut mag, q[0], u[0], p, mut s, at, w, col)
+        ht_quad(d, mut mag, q[1], u[1], p, mut s, at + 2, w, col + 1)
+        x += 4
+    }
+    true
+}
+
+/// One more bit for every sample of a stripe that the first pass found.
+@overflow(wrap)
+fn ht_refine_stripe(d: [u8], mut s: HtState, w: u64, y: u64, p: u32, mut b: HtBits) {
+    let stripe = ((y >> 2) & 1) * 132
+    let i: u64 = 0
+    while i < w {
+        let todo = s.sig[(stripe + i / 8) & 511]
+        let v = ht_need_backward(d, mut b)
+        let n = todo.popcount()
+        while todo != 0 {
+            let k = todo.trailing_zeros()
+            let at = (y * w + i + (k >> 2).to_u64() + (k & 3).to_u64() * w) & 4095
+            s.px[at] = (s.px[at] ^ ((1 - (v & 1)) << ((p - 1) & 31))) | (1u32 << ((p - 2) & 31))
+            v >>= 1
+            todo &= todo - 1
+        }
+        let _ = ht_take(mut b, n)
+        i += 8
+    }
+}
+
+/// Finds a stripe's samples that lie next to significant ones of the same stripe.
+@overflow(wrap)
+fn ht_mark_near(mut s: HtState, w: u64, y: u64) {
+    let stripe = ((y >> 2) & 1) * 132
+    let prev: u32 = 0
+    for i in 0..(w + 7) / 8 {
+        let v = s.sig[(stripe + i) & 511]
+        let t = v | (prev >> 28) | (v << 4) | (v >> 4) | (s.sig[(stripe + i + 1) & 511] << 28)
+        prev = v
+        s.near[(stripe + i) & 511] = (t | ((t & 0x7777_7777) << 1) | ((t & 0xeeee_eeee) >> 1)) & ~v
+    }
+}
+
+/// Adds those next to the top row of the stripe below.
+@overflow(wrap)
+fn ht_mark_above(mut s: HtState, w: u64, y: u64, causal: bool) {
+    let stripe = ((y >> 2) & 1) * 132
+    let below = 132 - stripe
+    let prev: u32 = 0
+    for i in 0..(w + 7) / 8 {
+        let v = s.sig[(below + i) & 511]
+        let t = v | (prev >> 28) | (v << 4) | (v >> 4) | (s.sig[(below + i + 1) & 511] << 28)
+        prev = v
+        if !causal { s.near[(stripe + i) & 511] |= (t & 0x1111_1111) << 3 }
+        s.near[(stripe + i) & 511] &= ~s.sig[(stripe + i) & 511]
+    }
+}
+
+const REACH: [u8; 4] = [0x32, 0x74, 0xe8, 0xc0]
+
+/// Tests the samples next to significant ones, column by column, and tells the stripe below.
+@overflow(wrap)
+fn ht_test_stripe(d: [u8], mut s: HtState, w: u64, y: u64, inside: u32, p: u32, mut b: HtBits) {
+    let stripe = ((y >> 2) & 1) * 132
+    let below = 132 - stripe
+    let i: u64 = 0
+    while i < w {
+        let k = i / 8
+        let near = s.near[(stripe + k) & 511] & inside
+        let had = s.sig[(stripe + k) & 511]
+        let fresh: u32 = 0
+        if near != 0 {
+            for half in 0..2u32 {
+                let v = ht_need_forward(d, mut b)
+                let used: u32 = 0
+                let to = std.num.min(w - i, (half * 4 + 4).to_u64()).to_u32()
+                for j in half * 4..to {
+                    for r in 0..4u32 {
+                        let bit = 1u32 << (j * 4 + r)
+                        if (near & bit) == 0 { continue }
+                        if (v & 1) != 0 {
+                            fresh |= bit
+                            near |= (REACH[r].to_u32() << (j * 4)) & ~had & inside
+                        }
+                        v >>= 1
+                        used += 1
+                    }
+                }
+                for j in half * 4..to {
+                    for r in 0..4u32 {
+                        if (fresh & (1u32 << (j * 4 + r))) == 0 { continue }
+                        let at = (y * w + i + j.to_u64() + r.to_u64() * w) & 4095
+                        s.px[at] |= ((v & 1) << 31) | (3u32 << ((p - 2) & 31))
+                        v >>= 1
+                        used += 1
+                    }
+                }
+                let _ = ht_take(mut b, used)
+            }
+            let t = fresh >> 28
+            t |= ((t & 14) >> 1) | ((t & 7) << 1)
+            s.near[(stripe + k + 1) & 511] |= t & ~s.sig[(stripe + k + 1) & 511]
+        }
+        let u = ((fresh | had) & 0x8888_8888) >> 3
+        if i > 0 { s.near[(below + k - 1) & 511] |= (u << 28) & ~s.sig[(below + k - 1) & 511] }
+        s.near[(below + k) & 511] |= (u | (u << 4) | (u >> 4)) & ~s.sig[(below + k) & 511]
+        s.near[(below + k + 1) & 511] |= (u >> 28) & ~s.sig[(below + k + 1) & 511]
+        i += 8
+    }
+}
+
+/// Decodes a block of `w` by `h` from `d`, whose first `len1` bytes are the first pass and the next `len2`
+/// the other two. `planes` is how many bit planes its band has, `p` how many of them the block uses. `skew` is
+/// how far `d` starts from an address OpenJPEG would call aligned: it checks more or fewer bytes by that. The
+/// result goes to `out`, at twice its values. False when OpenJPEG would refuse it.
+@overflow(wrap)
+pub fn decode_ht(d: [u8], len1: i64, len2: i64, passes0: u32, planes: u32, p: u32, causal: bool, skew: u64, w: u64, h: u64, mut s: HtState, mut out: [i32; 4096]) -> bool {
+    let zeros = planes + 1 - p
+    let passes = if passes0 > 1 && len2 == 0 { 1 } else { passes0 }
+    if passes > 3 || planes > 30 || zeros > planes { return false }
+    if zeros == planes { passes = std.num.min(passes, 1) }
+    if len1 < 2 || len1 + len2 > d.len().to_i64() { return false }
+    let scup = ((ht_byte(d, len1 - 1) << 4) + (ht_byte(d, len1 - 2) & 15)).to_i64()
+    if scup < 2 || scup > len1 || scup > 4079 { return false }
+    if !ht_runs_start(d, len1 - scup, scup - 1, 4 - ((skew + (len1 - scup).to_u64()) & 3)) { return false }
+    for i in 0..w * h { s.px[i & 4095] = 0 }
+    for i in 0..264 { s.sig[i & 511] = 0; s.near[i & 511] = 0 }
+    for i in 0..w / 2 + 4 { s.line[i & 1023] = 0 }
+    let runs = ht_runs(d, len1, scup)
+    let vlc = ht_vlc(d, len1, scup)
+    let mag = ht_forward(0, len1 - scup, 0xff)
+    let probe = ht_forward(len1, len2, 0)
+    let more = ht_refine(len1 + len2, len2)
+    let y: u64 = 0
+    while y < h {
+        if !ht_quad_row(d, mut s, w, h, y, p, zeros + 1, mut runs, mut vlc, mut mag) { return false }
+        y += 2
+        if passes < 2 || ((y & 3) != 0 && y < h) { continue }
+        // A stripe is complete. The one before it can be tested now that all its neighbours are known.
+        let top = (y - 1) & ~3u64
+        if passes > 2 { ht_refine_stripe(d, mut s, w, top, p, mut more) }
+        ht_mark_near(mut s, w, top)
+        if top >= 4 {
+            ht_mark_above(mut s, w, top - 4, causal)
+            ht_test_stripe(d, mut s, w, top - 4, 0xffff_ffff, p, mut probe)
+            let old = (((top - 4) >> 2) & 1) * 132
+            for i in 0..(w + 7) / 8 + 1 { s.sig[(old + i) & 511] = 0 }
+        }
+        if y >= h {
+            let left = (h - top).to_u32()
+            ht_test_stripe(d, mut s, w, top, if left >= 4 { 0xffff_ffff } else { ((1u32 << left) - 1) * 0x1111_1111 }, p, mut probe)
+        }
+    }
+    for i in 0..w * h {
+        let v = s.px[i & 4095]
+        let m = (v & 0x7fff_ffff).to_i32()
+        out[i & 4095] = if (v >> 31) != 0 { 0 - m } else { m }
+    }
+    true
+}

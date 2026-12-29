@@ -91,12 +91,48 @@ fn lower_region(mut px: [i32], shift: u32) {
     }
 }
 
+/// Decodes a high-throughput block into `t.data`.
+@inline(never)
+fn decode_fast(src: [u8], c: Coded, tcp: Tcp, k: Block, how: Tccp, planes: u32, mut t: T1, mut any: bool) -> bool {
+    any = false
+    if how.roishift != 0 { return false }
+    if planes == 0 || k.first_chunk == NO_NODE || k.first_seg == NO_NODE { return true }
+    any = true
+    // OpenJPEG reads a lone chunk in place, in a copy of the tile's data.
+    let skew: u64 = 0
+    if c.chunks[k.first_chunk].next == NO_NODE {
+        let at = c.chunks[k.first_chunk].at
+        for i in 0..tcp.data.len() {
+            let s = tcp.data[i]
+            if at >= s.at && at < s.at + s.len { skew += at - s.at; break }
+            skew += s.len
+        }
+    }
+    t.code.clear()
+    let q = k.first_chunk
+    while q != NO_NODE {
+        let u = c.chunks[q]
+        t.code.push_bytes(src[u.at..u.at + u.len.to_u64()])
+        q = u.next
+    }
+    let a = c.segs[k.first_seg]
+    let passes = a.kept
+    let len2: i64 = 0
+    if a.next != NO_NODE { passes += c.segs[a.next].kept; len2 = c.segs[a.next].len.to_i64() }
+    let len1 = if passes > 0 { a.len.to_i64() } else { 0 }
+    if passes < 2 { len2 = 0 }
+    let s = new_ht()
+    decode_ht(t.code, len1, len2, passes, planes, k.numbps, (how.sty & STY_VSC) != 0, skew, k.w.to_u64(), k.h.to_u64(), mut s, mut t.data)
+}
+
 /// Decodes the blocks of the first `res` resolutions. False if any of them can't be.
 pub fn decode_blocks(src: [u8], coded: Coded, tcp: Tcp, mut t: Tile, comp: u64, res: u64, mut out: Slots) -> bool needs { std.tasks.Tasks } {
     let c = t.comps[comp]
     let how = tcp.comps[comp]
+    let fast = (how.sty & STY_HT) != 0
     let list: Vec<u32> = []
     let orient: Vec<u8> = []
+    let planes: Vec<u32> = []
     let most: u64 = 0
     for r in 0..res {
         let k = t.res[c.res + r]
@@ -104,11 +140,12 @@ pub fn decode_blocks(src: [u8], coded: Coded, tcp: Tcp, mut t: Tile, comp: u64, 
             let band = t.bands[k.band + b]
             for i in band.block0..band.block0 + band.blocks {
                 let s = t.blocks[i]
-                if how.roishift + s.numbps >= 31 && (how.roishift + s.numbps).to_i32() >= 31 { return false }
+                if !fast && how.roishift + s.numbps >= 31 && (how.roishift + s.numbps).to_i32() >= 31 { return false }
                 if s.first_chunk == NO_NODE || s.w == 0 || s.h == 0 { continue }
                 most = std.num.max(most, s.w.to_u64() * s.h.to_u64())
                 list.push(i.to_u32())
                 orient.push(band.orient.to_u8())
+                planes.push(band.numbps)
             }
         }
     }
@@ -128,7 +165,8 @@ pub fn decode_blocks(src: [u8], coded: Coded, tcp: Tcp, mut t: Tile, comp: u64, 
             let k = blocks[list[q]]
             let any = false
             let size = k.w.to_u64() * k.h.to_u64()
-            let ok = decode_block(src, coded, k, orient[q].to_u32(), how.sty, how.roishift, mut t1, mut any)
+            let ok = if fast { decode_fast(src, coded, tcp, k, how, planes[q], mut t1, mut any) }
+                else { decode_block(src, coded, k, orient[q].to_u32(), how.sty, how.roishift, mut t1, mut any) }
             if ok && any {
                 std.slice.copy_from(mut px[j * slot..j * slot + size], t1.data[0..size])
                 if how.roishift != 0 { lower_region(mut px[j * slot..j * slot + size], how.roishift) }
