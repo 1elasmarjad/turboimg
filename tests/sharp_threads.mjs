@@ -26,6 +26,7 @@ const jobs = {
   'png palette': () => sharp(JPG).resize(1500).png({ palette: true }),
   'png alpha': () => sharp(OVER).png(),
   jpeg: () => sharp(JPG).jpeg(),
+  'tiles in a zip': () => sharp(JPG).tile(),
   'jpeg mozjpeg': () => sharp(JPG).resize(1500).jpeg({ mozjpeg: true }),
   'jpeg progressive': () => sharp(JPG).jpeg({ progressive: true, chromaSubsampling: '4:4:4' }),
   webp: () => sharp(JPG).webp(),

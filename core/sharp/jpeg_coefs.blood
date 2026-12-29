@@ -261,9 +261,11 @@ pub fn jpeg_coefs(im: Img, luma: [u16; 64], chroma: [u16; 64], half_chroma: bool
                 for b in 0..bands { stretch(mut planes[(b * tall + y) * wide..(b * tall + y + 1) * wide], w, wide) }
             }
             if f == 2 {
+                // Below the picture, libjpeg repeats the last row of averages, not of pixels.
+                let last = std.num.min((h + 1) / 2 - 1 - top / 2, 7)
                 for b in 0..2 {
                     for y in 0..8 {
-                        let a = ((b + 1) * tall + y * 2) * wide
+                        let a = ((b + 1) * tall + std.num.min(y, last) * 2) * wide
                         halve(planes[a..a + wide], planes[a + wide..a + wide * 2], mcu_w * 8, mut small[(b * 8 + y) * wide..(b * 8 + y + 1) * wide])
                     }
                 }

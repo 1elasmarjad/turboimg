@@ -2,7 +2,8 @@
 namespace turboimg.sharp
 
 /// What goes back to JavaScript: the file, a JSON object, and any binary fields it points to.
-pub struct Reply { pub data: Vec<u8>, pub json: Vec<u8>, pub blobs: Vec<u8> }
+/// With `tree` the data is a list of files, see `pack_list`.
+pub struct Reply { pub data: Vec<u8>, pub json: Vec<u8>, pub blobs: Vec<u8>, pub tree: bool }
 
 /// The metadata a writer may store. Fields the caller did not ask to keep are empty.
 pub struct Keep {
@@ -57,7 +58,7 @@ priv fn pick_format(o: Opts, from: Kind) -> str fails { Fault } {
     let file = o.text("fileOut", "")
     if file.len() == 0 {
         if asked == "input" { return from.nick() }
-        for ok in ["jpeg", "png", "webp", "gif", "tiff", "raw"] {
+        for ok in ["jpeg", "png", "webp", "gif", "tiff", "raw", "dz"] {
             if asked == ok { return asked }
         }
         fail Fault { msg: "Unsupported output format $asked" }
@@ -65,7 +66,7 @@ priv fn pick_format(o: Opts, from: Kind) -> str fails { Fault } {
     let pick = if asked == "input" { format_of(file) } else { asked }
     if pick == "" { pick = from.nick() }
     if pick == "v" || pick == "vips" { return "v" }
-    for ok in ["jpeg", "png", "webp", "gif", "tiff"] {
+    for ok in ["jpeg", "png", "webp", "gif", "tiff", "dz"] {
         if pick == ok { return pick }
     }
     fail Fault { msg: "Unsupported output format $file" }
@@ -140,6 +141,15 @@ priv fn fresh_exif(o: Opts, j: Job, k: Keep) -> Vec<u8> {
     e.write()
 }
 
+/// The name a pyramid's files are called after: the caller's, or the output file's without `.zip`.
+priv fn pyramid_name(o: Opts) -> str {
+    let name = o.text("tileBasename", "")
+    if name.len() == 0 { name = o.text("tileName", "untitled") }
+    let cut: u64 = if ends(name, [".zip", ".szi"]) { 4 } else if ends(name, [".dz"]) { 3 } else { 0 }
+    if cut == 0 { return name }
+    std.text.from_utf8_slice(std.bytes.of_str(name)[0..name.len() - cut]) ?? "untitled"
+}
+
 priv fn too_big(j: Job, most: u64, name: str) fails { Fault } {
     let h = if j.pages > 1 { j.page_h } else { j.im.h }
     if j.im.w > most || h > most { fail Fault { msg: "Processed image is too large for the $name format" } }
@@ -169,7 +179,19 @@ pub fn save(move j: Job, o: Opts) -> Reply needs { std.tasks.Tasks, turboimg.sha
         info.int("pages", j.pages.to_i64())
     }
     let data: Vec<u8> = []
-    if format == "raw" {
+    let tree = false
+    let sized = true
+    if format == "dz" {
+        let file = o.text("fileOut", "")
+        let zip = file.len() == 0 || ends(file, [".zip", ".szi"])
+        sized = zip
+        keep.pages = 1
+        keep.page_h = 0
+        let files = deep_zoom(move j.im, o, keep, pyramid_name(o))?
+        tree = !zip && o.text("tileContainer", "fs") != "zip"
+        data = if tree { pack_list(files) } else { pack_zip(files)? }
+        if o.text("tileFormat", "last") == "jpeg" { alpha = false }
+    } else if format == "raw" {
         if o.on("greyscale", false) || j.im.space == .Bw {
             if bands > 1 { j.im = take_bands(j.im, 0, 1, .Bw) }
             bands = 1
@@ -198,7 +220,7 @@ pub fn save(move j: Job, o: Opts) -> Reply needs { std.tasks.Tasks, turboimg.sha
     }
     info.int("channels", bands.to_i64())
     info.flag("hasAlpha", alpha)
-    info.int("size", data.len().to_i64())
+    if sized { info.int("size", data.len().to_i64()) }
     let (json, blobs) = info.finish()
-    Reply { data: move data, json: std.bytes.of_str(json), blobs: move blobs }
+    Reply { data: move data, json: std.bytes.of_str(json), blobs: move blobs, tree }
 }

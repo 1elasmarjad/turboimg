@@ -65,6 +65,8 @@ typedef struct {
   /* The answer. */
   uint8_t *data, *json, *blobs;
   size_t data_len, json_len, blobs_len;
+  /* The data is a list of files, to go next to out_path. */
+  int tree;
   char error[512];
   napi_ref keep, callback;
   napi_async_work work;
@@ -186,21 +188,82 @@ static napi_value set_inks(napi_env env, napi_callback_info info) {
   return none;
 }
 
-static void write_file(job_t *job) {
+static void write_file(job_t *job, const char *path, const uint8_t *data, size_t len) {
 #ifdef _WIN32
   wchar_t wide[4096];
-  MultiByteToWideChar(CP_UTF8, 0, job->out_path, -1, wide, 4096);
+  MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, 4096);
   FILE *f = _wfopen(wide, L"wb");
 #else
-  FILE *f = fopen(job->out_path, "wb");
+  FILE *f = fopen(path, "wb");
 #endif
   if (!f) {
-    snprintf(job->error, sizeof job->error, "%s: unable to open for write\nunix error: %s", job->out_path, strerror(errno));
+    snprintf(job->error, sizeof job->error, "%s: unable to open for write\nunix error: %s", path, strerror(errno));
     return;
   }
-  size_t done = fwrite(job->data, 1, job->data_len, f);
-  if (fclose(f) != 0 || done != job->data_len)
-    snprintf(job->error, sizeof job->error, "%s: write error\nunix error: %s", job->out_path, strerror(errno));
+  size_t done = fwrite(data, 1, len, f);
+  if (fclose(f) != 0 || done != len)
+    snprintf(job->error, sizeof job->error, "%s: write error\nunix error: %s", path, strerror(errno));
+}
+
+static int is_slash(char c) {
+#ifdef _WIN32
+  if (c == '\\') return 1;
+#endif
+  return c == '/';
+}
+
+/* Makes every folder on the way to a file. */
+static void make_folders(char *path) {
+  for (char *p = path + 1; *p; p++) {
+    if (!is_slash(*p)) continue;
+    char was = *p;
+    *p = 0;
+#ifdef _WIN32
+    wchar_t wide[4096];
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, 4096);
+    CreateDirectoryW(wide, NULL);
+#else
+    mkdir(path, 0777);
+#endif
+    *p = was;
+  }
+}
+
+/* Writes a list of files into the folder of out_path. Each is: length of the name (4 bytes), the
+   name, length of the data (8 bytes), the data. A folder that can't be made shows when its file
+   can't be opened. */
+static void write_tree(job_t *job) {
+  size_t folder = strlen(job->out_path), at = 0, last = 0;
+  while (folder && !is_slash(job->out_path[folder - 1])) folder--;
+  char *path = NULL;
+  while (at + 4 <= job->data_len && !job->error[0]) {
+    uint32_t name;
+    uint64_t size;
+    memcpy(&name, job->data + at, 4);
+    at += 4;
+    if (name > job->data_len - at || job->data_len - at - name < 8) break;
+    char *next = malloc(folder + name + 1);
+    if (!next) {
+      snprintf(job->error, sizeof job->error, "Out of memory");
+      break;
+    }
+    memcpy(next, job->out_path, folder);
+    memcpy(next + folder, job->data + at, name);
+    next[folder + name] = 0;
+    at += name;
+    memcpy(&size, job->data + at, 8);
+    at += 8;
+    size_t dir = folder + name;
+    while (dir && !is_slash(next[dir - 1])) dir--;
+    if (!path || dir != last || memcmp(path, next, dir) != 0) make_folders(next);
+    free(path);
+    path = next;
+    last = dir;
+    if (size > job->data_len - at) break;
+    write_file(job, path, job->data + at, (size_t)size);
+    at += (size_t)size;
+  }
+  free(path);
 }
 
 static uint8_t *room(size_t n) { return n ? malloc(n) : nothing; }
@@ -212,7 +275,7 @@ static void do_job(job_t *job) {
   uint8_t *joined = NULL;
   const uint8_t *aux = nothing;
   size_t aux_len = 0, at = 0;
-  uint64_t out[4] = {0};
+  uint64_t out[5] = {0};
   if (!table) goto no_memory;
   for (uint32_t i = 0; i < job->n_inputs; i++) {
     read_input(&job->inputs[i]);
@@ -233,7 +296,7 @@ static void do_job(job_t *job) {
   }
   input_t *first = job->n_inputs ? &job->inputs[0] : NULL;
   int32_t status = engine_run(job->kind, crowd(), job->opts, job->opts_len, first && first->len ? first->data : nothing, first ? first->len : 0, aux, aux_len, table,
-                              job->n_inputs ? job->n_inputs * 3 : 3, inks ? inks : nothing, inks_len, out, 4);
+                              job->n_inputs ? job->n_inputs * 3 : 3, inks ? inks : nothing, inks_len, out, 5);
   if (status != 1) {
     snprintf(job->error, sizeof job->error, "The image could not be processed (engine status %d)", (int)status);
     goto done;
@@ -241,14 +304,17 @@ static void do_job(job_t *job) {
   job->data_len = out[1];
   job->json_len = out[2];
   job->blobs_len = out[3];
+  job->tree = (int)out[4];
   job->data = room(job->data_len);
   job->json = room(job->json_len);
   job->blobs = room(job->blobs_len);
   if (!job->data || !job->json || !job->blobs) goto no_memory;
   if (engine_take(out[0], job->data, job->data_len, job->json, job->json_len, job->blobs, job->blobs_len) != 1)
     snprintf(job->error, sizeof job->error, "The image could not be processed (lost answer)");
+  else if (job->out_path && job->tree)
+    write_tree(job);
   else if (job->out_path && job->data_len)
-    write_file(job);
+    write_file(job, job->out_path, job->data, job->data_len);
   goto done;
 no_memory:
   snprintf(job->error, sizeof job->error, "Out of memory");

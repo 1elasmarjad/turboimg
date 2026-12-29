@@ -137,6 +137,8 @@ const format = () => {
     input: { file: true, buffer: false, stream: false, fileSuffix: ['.v', '.vips'] },
     output: { file: true, buffer: false, stream: false }
   };
+  // Pyramids of tiles can only be written.
+  formats.dz.output = { file: true, buffer: true, stream: true };
   formats.raw = {
     id: 'raw',
     input: { file: false, buffer: true, stream: true },

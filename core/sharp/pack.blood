@@ -1,0 +1,142 @@
+/// Many files in one answer: a ZIP file, or a plain list that the caller writes to disk.
+/// Also the small text files that go with a tile pyramid.
+namespace turboimg.sharp
+
+pub struct Packed { pub name: str, pub data: Vec<u8> }
+
+pub fn Packed.text(name: str, text: str) -> Packed { Packed { name: name.clone(), data: std.bytes.of_str(text) } }
+
+priv fn put_le(mut out: Vec<u8>, v: u64, bytes: u64) {
+    for i in 0..bytes { out.push(((v >> (i * 8)) & 255).to_u8()) }
+}
+
+/// For each file: length of its name (4 bytes), the name, length of its data (8 bytes), the data.
+pub fn pack_list(files: Vec<Packed>) -> Vec<u8> {
+    let size: u64 = 0
+    for f in files { size += 12 + f.name.len() + f.data.len() }
+    let out: Vec<u8> = Vec.with_capacity<u8>(size)
+    for f in files {
+        put_le(mut out, f.name.len(), 4)
+        out.push_bytes(std.bytes.of_str(f.name).view_of())
+        put_le(mut out, f.data.len(), 8)
+        out.push_bytes(f.data.view_of())
+    }
+    out
+}
+
+priv fn zip_facts(mut out: Vec<u8>, crc: u32, size: u64, name: u64, plain: bool) {
+    // Names outside ASCII are marked as UTF-8. Tiles are compressed already, so they are only stored.
+    put_le(mut out, if plain { 0 } else { 0x800 }, 2)
+    put_le(mut out, 0, 2)
+    // 1 January 1980, the oldest date there is: the same picture always gives the same file.
+    put_le(mut out, 0, 2)
+    put_le(mut out, 0x21, 2)
+    put_le(mut out, crc.to_u64(), 4)
+    put_le(mut out, size, 4)
+    put_le(mut out, size, 4)
+    put_le(mut out, name, 2)
+    put_le(mut out, 0, 2)
+}
+
+pub fn pack_zip(files: Vec<Packed>) -> Vec<u8> fails { Fault } {
+    let size: u64 = 0
+    for f in files { size += f.data.len() + 2 * f.name.len() + 76 }
+    if size >= 0xffff_0000 { fail Fault { msg: "dzsave: a ZIP container over 4 GB is not supported" } }
+    let out: Vec<u8> = Vec.with_capacity<u8>(size + 98)
+    let list: Vec<u8> = []
+    for f in files {
+        let at = out.len()
+        let crc = std.hash.crc32(f.data.view_of())
+        let name = std.bytes.of_str(f.name)
+        let plain = true
+        for c in name { if c > 127 { plain = false } }
+        put_le(mut out, 0x04034b50, 4)
+        put_le(mut out, 20, 2)
+        zip_facts(mut out, crc, f.data.len(), name.len(), plain)
+        out.push_bytes(name.view_of())
+        out.push_bytes(f.data.view_of())
+        put_le(mut list, 0x02014b50, 4)
+        put_le(mut list, 0x0314, 2)
+        put_le(mut list, 20, 2)
+        zip_facts(mut list, crc, f.data.len(), name.len(), plain)
+        put_le(mut list, 0, 6)
+        // An ordinary file that its owner and group may write.
+        put_le(mut list, 0o100664 << 16, 4)
+        put_le(mut list, at, 4)
+        list.push_bytes(name.view_of())
+    }
+    let start = out.len()
+    let n = files.len()
+    out.push_bytes(list.view_of())
+    if n >= 0xffff {
+        // The old ending counts to 65535; a longer list needs the newer one before it.
+        let here = out.len()
+        put_le(mut out, 0x06064b50, 4)
+        put_le(mut out, 44, 8)
+        put_le(mut out, 0x032d, 2)
+        put_le(mut out, 45, 2)
+        put_le(mut out, 0, 8)
+        put_le(mut out, n, 8)
+        put_le(mut out, n, 8)
+        put_le(mut out, list.len(), 8)
+        put_le(mut out, start, 8)
+        put_le(mut out, 0x07064b50, 4)
+        put_le(mut out, 0, 4)
+        put_le(mut out, here, 8)
+        put_le(mut out, 1, 4)
+    }
+    put_le(mut out, 0x06054b50, 4)
+    put_le(mut out, 0, 4)
+    put_le(mut out, std.num.min(n, 0xffff), 2)
+    put_le(mut out, std.num.min(n, 0xffff), 2)
+    put_le(mut out, list.len(), 4)
+    put_le(mut out, start, 4)
+    put_le(mut out, 0, 2)
+    out
+}
+
+pub fn dzi_text(ext: str, overlap: u64, size: u64, w: u64, h: u64) -> str {
+    let format = std.text.replace(ext, ".", "")
+    let s: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    s.push("<Image xmlns=\"http://schemas.microsoft.com/deepzoom/2008\"\n  Format=\"$format\"\n  Overlap=\"$overlap\"\n  TileSize=\"$size\"\n  >\n")
+    s.push("  <Size \n    Height=\"$h\"\n    Width=\"$w\"\n  />\n</Image>\n")
+    s
+}
+
+pub fn zoomify_text(w: u64, h: u64, tiles: u64, size: u64) -> str {
+    "<IMAGE_PROPERTIES WIDTH=\"$w\" HEIGHT=\"$h\" NUMTILES=\"$tiles\" NUMIMAGES=\"1\" VERSION=\"1.8\" TILESIZE=\"$size\" />\n"
+}
+
+pub fn iiif_text(third: bool, id: str, ext: str, floors: u64, size: u64, w: u64, h: u64) -> str {
+    let format = std.text.replace(ext, ".", "")
+    let s: str = "{\n"
+    if third {
+        s.push("  \"@context\": \"http://iiif.io/api/image/3/context.json\",\n  \"id\": \"$id\",\n  \"type\": \"ImageService3\",\n  \"profile\": \"level0\",\n")
+    } else {
+        s.push("  \"@context\": \"http://iiif.io/api/image/2/context.json\",\n  \"@id\": \"$id\",\n  \"profile\": [\n    \"http://iiif.io/api/image/2/level0.json\",\n")
+        s.push("    {\n      \"formats\": [\n        \"$format\"\n      ],\n      \"qualities\": [\n        \"default\"\n      ]\n    }\n  ],\n")
+    }
+    s.push("  \"protocol\": \"http://iiif.io/api/image\",\n  \"tiles\": [\n    {\n      \"scaleFactors\": [\n")
+    for i in 0..floors {
+        let factor = 1u64 << i
+        let comma = if i + 1 < floors { "," } else { "" }
+        s.push("        $factor$comma\n")
+    }
+    s.push("      ],\n      \"width\": $size\n    }\n  ],\n  \"width\": $w,\n  \"height\": $h\n}\n")
+    s
+}
+
+/// What libvips notes down about the picture, without the date: that would make every file different.
+pub fn properties_text(w: u64, h: u64, bands: u64, xres: f64, yres: f64) -> str {
+    let s: str = "<?xml version=\"1.0\"?>\n<image xmlns=\"http://www.vips.ecs.soton.ac.uk//dzsave\" version=\"8.18.8\">\n  <properties>\n"
+    for one in [("width", w), ("height", h), ("bands", bands), ("xoffset", 0), ("yoffset", 0)] {
+        let (key, v) = one
+        s.push("    <property>\n      <name>$key</name>\n      <value type=\"gint\">$v</value>\n    </property>\n")
+    }
+    for one in [("xres", xres), ("yres", yres)] {
+        let (key, v) = one
+        s.push("    <property>\n      <name>$key</name>\n      <value type=\"gdouble\">$v</value>\n    </property>\n")
+    }
+    s.push("  </properties>\n</image>\n")
+    s
+}

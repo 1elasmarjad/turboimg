@@ -39,29 +39,30 @@ priv fn answer(kind: u32, crowd: u64, opts: [u8], main: [u8], aux: [u8], table: 
         turboimg.sharp.distance(o, main, aux, table)?
     }
     let (json, blobs) = info.finish()
-    turboimg.sharp.Reply { data: [], json: std.bytes.of_str(json), blobs: move blobs }
+    turboimg.sharp.Reply { data: [], json: std.bytes.of_str(json), blobs: move blobs, tree: false }
 }
 
-/// Run one job, one of `crowd` at work at this moment. `opts` is the options blob, `main` the bytes of the first input, `aux` those of all
-/// others, `table` three numbers for each input. `inks` is the profile for CMYK pictures without one, or
-/// empty. `out` gets a handle and the sizes of the data, the
-/// JSON and the blobs. A job that fails in an ordinary way still answers OK, with the reason in the JSON.
+/// Run one job, one of `crowd` at work at this moment. `opts` is the options blob, `main` the bytes of
+/// the first input, `aux` those of all others, `table` three numbers for each input. `inks` is the
+/// profile for CMYK pictures without one, or empty. `out` gets a handle, the sizes of the data, the JSON
+/// and the blobs, and 1 if the data is a list of files instead of one. A job that fails in an ordinary way still answers OK, with the reason in the JSON.
 @export("ti_sharp_run")
 pub fn ti_sharp_run(kind: u32, crowd: u32, opts: [u8], main: [u8], aux: [u8], table: [u64], inks: [u8], mut out: [u64]) -> i32 {
-    if kind > DISTANCE || crowd == 0 || out.len() < 4 { return turboimg.BAD_ARG }
+    if kind > DISTANCE || crowd == 0 || out.len() < 5 { return turboimg.BAD_ARG }
     let reply = provide { std.tasks.PoolTasks, turboimg.asm.Kernels, SharpInks(inks) } {
         try { answer(kind, crowd.to_u64(), opts, main, aux, table)? } catch {
             turboimg.sharp.Fault { msg } => {
                 let i = turboimg.sharp.Info.new()
                 i.text("error", msg)
                 let (json, blobs) = i.finish()
-                turboimg.sharp.Reply { data: [], json: std.bytes.of_str(json), blobs: move blobs }
+                turboimg.sharp.Reply { data: [], json: std.bytes.of_str(json), blobs: move blobs, tree: false }
             },
         }
     }
     out[1] = reply.data.len()
     out[2] = reply.json.len()
     out[3] = reply.blobs.len()
+    out[4] = if reply.tree { 1 } else { 0 }
     match std.hot.try_box_new_shared(move reply) {
         .Ok(handle) => { out[0] = handle; turboimg.OK },
         .Err(_) => turboimg.TOO_SMALL,

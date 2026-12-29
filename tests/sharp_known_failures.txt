@@ -17,8 +17,6 @@ avif.js: AVIF with non-zero primary item uses it as default page
 metadata.js: AVIF
 rotate.js: Shrink-on-load with autoOrient
 
-## Only matrix ICC profiles are supported, not CMYK or table ones
-
 ## SVG is not supported
 composite.js: cutout via dest-in
 svg.js: Convert SVG to PNG at default 72DPI
