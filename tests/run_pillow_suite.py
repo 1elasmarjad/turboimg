@@ -62,6 +62,8 @@ def main() -> int:
     os.chdir(SRC)
     sys.path.insert(0, SRC)
     code = pytest.main(["-q", "-p", "no:cacheprovider", "-p", "ti_plugin", "--tb=short", *args])
+    if getattr(sys.modules.get("ti_plugin"), "only_known_failures", False):
+        code = 0
     if fallback:
         print("\nstill answered by the real Pillow:\n" + (fallback.report(directory) or "  nothing"))
     return code

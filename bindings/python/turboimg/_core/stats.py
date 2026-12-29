@@ -8,6 +8,7 @@ import gc
 import itertools
 import math
 import operator
+import struct
 from array import array
 from ctypes import byref, c_double, c_float, c_int32, c_uint8, c_uint32, c_uint64
 
@@ -190,6 +191,7 @@ _BYTES3 = 0x00FFFFFF
 
 
 _U32x2, _U32x4, _Bytes8 = c_uint32 * 2, c_uint32 * 4, c_uint8 * 8
+_four = struct.Struct("4I").unpack
 
 
 def getbbox(self, alpha_only=1):
@@ -205,7 +207,7 @@ def getbbox(self, alpha_only=1):
         mask = 0xFF000000
     out = _U32x4()
     check(lib.ti_bbox(self.buf.ptr, size, self.linesize, self.ysize, self.pixelsize, mask, out, 4))
-    left, top, right, bottom = out
+    left, top, right, bottom = _four(out)
     return (left, top, right, bottom) if bottom else None
 
 

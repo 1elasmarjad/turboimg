@@ -17,7 +17,7 @@ from itertools import chain
 from operator import index
 
 from .buffers import Buffer, Lease
-from .image import FLOAT32, I16, INT32, UINT8
+from .image import FLOAT32, I16, INT32, UINT8, by_connector
 from .native import check, connector, lib
 from .pointers import Pinned, PyBufferStruct
 from .raw import find_packer
@@ -422,6 +422,9 @@ def item(self, i: int):
 
 def iterate(self):
     view = shared_view(self)
+    if connector is not None and not self.swapped:
+        kind = self.bands if self.type == UINT8 else {I16: 5, INT32: 6, FLOAT32: 7}[self.type]
+        return connector.Pixels(connector.look(view)[0], self.xsize * self.ysize, kind, view)
     if self.bands > 1:
         # `zip` builds the tuples about 1.5 times as fast as `struct.iter_unpack`.
         return zip(*(bytes(view[i::4]) for i in ((0, 3) if self.bands == 2 else range(self.bands))))
@@ -591,6 +594,4 @@ def install(cls, module) -> None:
     cls.__len__, cls.__getitem__, cls.__iter__ = length, item, iterate
     for part in (storage, palettes, paste, foreign):
         part.install(cls, module)
-    if connector is not None:
-        im = cls("L", (1, 1))
-        connector.learn(im, cls.__basicsize__, im.buf, Buffer.__basicsize__)
+    by_connector("getpixel", "putpixel")

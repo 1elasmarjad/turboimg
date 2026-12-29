@@ -48,7 +48,7 @@ def _address(x) -> int:
 
 
 if connector is not None:
-    connector.setup(type(ctypes.c_char * 1), _address)
+    connector.setup(type(ctypes.c_char * 1), type(ctypes.byref(ctypes.c_int())), _address)
 
 _WIDE = (ctypes.c_uint64, ctypes.c_size_t, ctypes.c_void_p)
 

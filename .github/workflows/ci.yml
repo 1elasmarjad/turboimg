@@ -32,6 +32,7 @@ jobs:
           echo "SHARP_SRC=$RUNNER_TEMP/sharp-src" >> "$GITHUB_ENV"
       - run: tools/dev.sh build
       - run: tools/dev.sh oracle -n 4
+      - run: tools/dev.sh py -m pytest -q tests/test_expected.py
       - run: tools/dev.sh pillow -n 4 --timeout 120
       - run: tools/dev.sh py fuzz/fuzz.py --seconds 40
       - run: tools/dev.sh node-build && tools/dev.sh sharp
@@ -47,8 +48,9 @@ jobs:
           Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile install.ps1
           ./install.ps1 -Version $env:BLOOD_VERSION
           pip install "pillow==$env:PILLOW_VERSION" numpy pytest pytest-xdist pytest-timeout packaging
+          git clone -q --depth 1 -b $env:PILLOW_VERSION https://github.com/python-pillow/Pillow "$env:RUNNER_TEMP\pillow-src"
+          "PILLOW_SRC=$env:RUNNER_TEMP\pillow-src" >> $env:GITHUB_ENV
+          "PYTHONPATH=$PWD\bindings\python" >> $env:GITHUB_ENV
       - run: powershell -ExecutionPolicy Bypass -File tools\windows\build.ps1
-      - shell: pwsh
-        run: |
-          $env:PYTHONPATH = "$PWD\bindings\python"
-          python -m pytest -q -n 4 tests/oracle
+      - run: python -m pytest -q -n 4 tests/oracle tests/test_expected.py
+      - run: python tests/run_pillow_suite.py -n 4 --timeout 120
