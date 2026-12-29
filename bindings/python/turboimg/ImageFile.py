@@ -425,7 +425,7 @@ class ImageFile(Image.Image, metaclass=abc.ABCMeta):
                                     )
                                     raise OSError(msg)
 
-                            b, s = b + s if b else s, None
+                            b, s = b"".join((b, s)) if b else s, None
                             n, err_code = decoder.decode(b)
                             if n < 0:
                                 break

@@ -112,22 +112,26 @@ def map_frames(fn, frames):
         return list(pool.map(fn, frames))
 
 
-def draw(canvas, frame, box, clear):
+def draw(canvas, frame, box, clear, pixels=None):
     """Paints the box of an `L` or `P` frame onto an RGB or RGBA canvas, in place. False when the two
-    don't fit that description."""
+    don't fit that description. `pixels` is the address of the box's own pixels, if they aren't in `frame`."""
     if canvas.pixelsize != 4 or canvas.mode not in ("RGB", "RGBA") or frame.mode not in ("L", "P"):
         return False
     if canvas.size != frame.size or (clear is not None and not 0 <= clear < 256):
         return False
     if frame.palette is not None:
         lut = (ctypes.c_uint32 * 256).from_buffer_copy(frame.palette.data)
-        for i in range(256):
-            lut[i] |= 0xFF000000
     else:
         lut = _GREY
     x0, y0, x1, y1 = box
+    w, h = frame.size
+    line = w if pixels is None else x1 - x0
+    if not 0 <= x0 < x1 <= w or not 0 <= y0 < y1 <= h:
+        return False
+    if pixels is None:
+        pixels = frame.buf.ptr + y0 * w + x0
     check(lib.ti_frame_draw(
-        frame.buf.ptr, frame.nbytes, frame.xsize, frame.ysize, x0, y0, x1, y1, lut, 256,
+        pixels, line * (y1 - y0 - 1) + x1 - x0, line, w, h, x0, y0, x1, y1, lut, 256,
         256 if clear is None else clear, canvas.wptr(), canvas.nbytes))
     return True
 
