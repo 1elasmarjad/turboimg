@@ -49,6 +49,32 @@ pub fn ti_lut(kind: u32, src: [u8], n: u64, mut dst: [u8], table: [u8]) -> i32 {
     turboimg.OK
 }
 
+/// Runs several steps over `n` pixels in one pass. A step is three numbers in `steps`: its kind and op,
+/// see `turboimg.ops.pipeline`, and where its table starts in `tables`.
+@export("ti_pipeline")
+pub fn ti_pipeline(src: [u8], n: u64, steps: [u32], tables: [u8], mut dst: [u8]) -> i32 {
+    if steps.len() == 0 || steps.len() % 3 != 0 || steps.len() > 48 { return turboimg.BAD_ARG }
+    let list: Vec<turboimg.ops.PipeStep> = []
+    let px: u64 = 0
+    for i in 0..steps.len() / 3 {
+        let at = steps[i * 3 + 2].to_u64()
+        if at > tables.len() { return turboimg.BAD_ARG }
+        let s = match turboimg.ops.pipe_step(steps[i * 3], steps[i * 3 + 1], tables[at..tables.len()]) {
+            .Some(v) => v,
+            .None => { return turboimg.BAD_ARG },
+        }
+        if (i > 0 && s.spx != px) || (i == 0 && n > src.len() / s.spx) { return turboimg.BAD_ARG }
+        px = s.dpx
+        list.push(s)
+    }
+    if n > dst.len() / px { return turboimg.BAD_ARG }
+    let spx = list[0].spx
+    provide { std.tasks.PoolTasks, turboimg.asm.Kernels } {
+        provide { turboimg.par.LightTasks } { turboimg.ops.pipeline(list, src[0..n * spx], mut dst[0..n * px]) }
+    }
+    turboimg.OK
+}
+
 /// `point_transform` on `I` (kind 0), `F` (1) or `I;16` (2) pixels.
 @export("ti_point_transform")
 pub fn ti_point_transform(kind: u32, src: [u8], n: u64, mut dst: [u8], scale: f64, offset: f64) -> i32 {

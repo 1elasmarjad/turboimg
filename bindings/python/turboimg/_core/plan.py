@@ -1,6 +1,6 @@
 """Puts work off until someone needs the pixels, so chained steps can be combined or skipped.
 
-Two kinds of image can wait: one that is a single colour, and one that is a table look-up over
+`plancolor` adds chains of other colour steps. Two kinds of image wait here: one that is a single colour, and one that is a table look-up over
 another image's bytes. A look-up of a look-up is one look-up; so is a blend with a plain colour, or a
 blend of two look-ups over the same pixels. `invert`, a tone curve and two enhancements in a row then
 cost one pass over memory, which is what such simple steps spend their time on.
@@ -19,8 +19,8 @@ import threading
 from .buffers import Buffer, copy
 from .native import check, lib
 
-_RAMP = bytes(range(256))
-_IDENTITY = _RAMP * 4
+RAMP = bytes(range(256))
+_IDENTITY = RAMP * 4
 _WORTH = 1 << 16 if os.environ.get("TURBOIMG_PLAN") != "0" else 1 << 62  # smaller images are done sooner than planned
 _running = threading.RLock()
 
@@ -55,7 +55,7 @@ def _look(im):
     """What `im` is made of: (source or None, tables), or None if its bytes can change under us."""
     plan = im.plan
     if plan is not None:
-        return plan.source, plan.tables
+        return None if plan.tables is None else (plan.source, plan.tables)
     return (im.buf, _IDENTITY) if im.buf.stable else None
 
 
@@ -63,6 +63,8 @@ def look_up(im, tables: bytes, mode: str):
     """`im` through `tables` (1024 bytes) as a planned image, or None to do it now."""
     if im.nbytes < _WORTH:
         return None
+    if im.plan is not None and im.plan.tables is None:
+        return im.plan.look_up(im, tables, mode)
     seen = _look(im)
     if seen is None:
         return None
@@ -73,7 +75,7 @@ def look_up(im, tables: bytes, mode: str):
 
 
 def invert(im):
-    return look_up(im, _RAMP[::-1] * 4, im.mode)
+    return look_up(im, RAMP[::-1] * 4, im.mode)
 
 
 def combine(a, b, kernel):
@@ -129,6 +131,9 @@ def _fill(im, ptr: int, word: int) -> None:
 
 def run(im) -> Buffer:
     """Does the planned work and gives `im` its buffer."""
+    plan = im.plan
+    if plan is not None and plan.tables is None:  # a chain of other steps, see `plancolor`
+        return plan.run(im)
     with _running:
         plan = im.plan
         if plan is None:  # another thread was first
