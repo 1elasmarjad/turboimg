@@ -3,7 +3,7 @@
 One image engine in [Blood](https://github.com/anomalyco/blood), with two front ends: a drop-in Pillow
 (`bindings/python/turboimg`) and a drop-in sharp (`bindings/node`). Two goals, in this order:
 
-1. **Same results.** Output matches Pillow 13.0.0 byte for byte, and the upstream tests pass.
+1. **Same results.** Output matches Pillow 13.0.0 byte for byte (files from our own deflate and WebP compressors excepted), and the upstream tests pass.
 2. **As fast as this machine allows.** The target is 100x Pillow. Say what you measured, never what you hope.
 
 ## Layout

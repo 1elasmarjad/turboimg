@@ -40,7 +40,7 @@ def main():
     data = [json.load(open(f)) for f in files]
     if "--readme" in sys.argv:
         text = open(README, encoding="utf-8").read()
-        new = re.sub(r"(<!-- pillow table -->\n).*?(\n<!-- end -->)", lambda m: m[1] + table(data[0]) + m[2], text, flags=re.S)
+        new = re.sub(r"(<!-- pillow table -->\n).*?(<!-- end -->)", lambda m: m[1] + table(data[0]) + "\n" + m[2], text, flags=re.S)
         open(README, "w", encoding="utf-8", newline="\n").write(new)
         return
     if len(data) == 2:

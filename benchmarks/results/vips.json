@@ -1,0 +1,72 @@
+{
+ "size": "1920x1080",
+ "libvips": "8.18.0",
+ "rows": [
+  {
+   "job": "jpg > pixels",
+   "pillow_ms": 5.5436050752177835,
+   "pyvips_ms": 6.28631457220763,
+   "turboimg_ms": 0.9882310405373573
+  },
+  {
+   "job": "png > pixels",
+   "pillow_ms": 26.247779023833573,
+   "pyvips_ms": 26.181585039012134,
+   "turboimg_ms": 2.6267749490216374
+  },
+  {
+   "job": "webp > pixels",
+   "pillow_ms": 12.089040945284069,
+   "pyvips_ms": 21.433120011352003,
+   "turboimg_ms": 4.492552485316992
+  },
+  {
+   "job": "jpg > thumb > jpg",
+   "pillow_ms": 7.564379135146737,
+   "pyvips_ms": 6.706065614707768,
+   "turboimg_ms": 1.3408304657787085
+  },
+  {
+   "job": "jpg > half > jpg",
+   "pillow_ms": 21.51098649483174,
+   "pyvips_ms": 11.242124484851956,
+   "turboimg_ms": 1.5144185163080692
+  },
+  {
+   "job": "jpg > half > webp",
+   "pillow_ms": 45.21755245514214,
+   "pyvips_ms": 34.105541999451816,
+   "turboimg_ms": 6.506430916488171
+  },
+  {
+   "job": "png > half > png",
+   "pillow_ms": 218.96953345276415,
+   "pyvips_ms": 60.14837964903563,
+   "turboimg_ms": 3.95235454197973
+  },
+  {
+   "job": "jpg > blur > jpg",
+   "pillow_ms": 38.68251899257302,
+   "pyvips_ms": 11.986644007265568,
+   "turboimg_ms": 2.1774570923298597
+  },
+  {
+   "job": "jpg > turn > jpg",
+   "pillow_ms": 8.964986656792462,
+   "pyvips_ms": 11.440943460911512,
+   "turboimg_ms": 1.6429934184998274
+  },
+  {
+   "job": "jpg > grey > jpg",
+   "pillow_ms": 7.447940297424793,
+   "pyvips_ms": 8.756486931815743,
+   "turboimg_ms": 1.3845505891367793
+  },
+  {
+   "job": "jpg > invert > jpg",
+   "pillow_ms": 9.262223029509187,
+   "pyvips_ms": 8.601244073361158,
+   "turboimg_ms": 1.5174821019172668
+  }
+ ]
+}
