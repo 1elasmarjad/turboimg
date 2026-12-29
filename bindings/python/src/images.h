@@ -15,6 +15,9 @@ static int watching;
 
 static PyObject *s_drop, *s_copy;
 static PyObject *byte_ints[256], *byte_mode; /* 0 to 255, and "L" */
+enum { BYTE_STEP = 32 };
+static int bytes_even; /* whether those ints lie side by side, BYTE_STEP bytes apart: an address then tells the value */
+static int lasting;    /* whether they live for good, so that counting references to them is no use */
 static ptrdiff_t at_items; /* where a tuple's items start (3.14 moved them), 0 while unknown */
 #define ITEM(t, i) (at_items ? ((PyObject **)((char *)(t) + at_items))[i] : PyTuple_GetItem(t, i))
 #define FAST(f) (PyCFunction)(void *)f, METH_FASTCALL, NULL
@@ -52,6 +55,14 @@ static int make_constants(void) {
     if (!t) return 0;
     for (int i = 0; i < 256; i++)
         if (!(byte_ints[i] = PyLong_FromLong(i))) return 0;
+    bytes_even = 1;
+    for (int i = 0; i < 256; i++) bytes_even &= (uintptr_t)byte_ints[i] == (uintptr_t)byte_ints[0] + (uintptr_t)(i * BYTE_STEP);
+    lasting = 1;
+    for (int i = 0; i < 256; i++) {
+        Py_ssize_t refs = byte_ints[i]->refs;
+        Py_IncRef(byte_ints[i]);
+        if (byte_ints[i]->refs != refs) lasting = 0, Py_DecRef(byte_ints[i]);
+    }
     for (int i = 0; i < 2; i++) PyTuple_SetItem(t, i, keep(byte_ints[7 + i]));
     /* A tuple is the object head, its length, and on some versions its hash, before the items. */
     for (int at = 3; at <= 4; at++)
