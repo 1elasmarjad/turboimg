@@ -31,6 +31,28 @@ priv fn vp8l_extra(data: [u8], mut r: Vp8lBits, symbol: u64) -> u64 {
     ((2 + (symbol & 1)) << n) + v + 1
 }
 
+/// The next bits as libwebp sees them near the end of short data: its window holds the last 8 bytes, and
+/// whoever reads on past them starts over at their beginning.
+@overflow(wrap)
+priv fn vp8l_tail_peek(data: [u8], r: Vp8lBits) -> u64 {
+    if r.bit < r.end { vp8l_peek(data, r) } else { std.bytes.load_u64_le(data, r.end / 8 - 8) >> ((r.bit - r.end) & 63) }
+}
+
+/// The value a length or distance `symbol` stands for, there. `over` turns on once the end was passed:
+/// then there are no more extra bits.
+@overflow(wrap)
+priv fn vp8l_tail_extra(data: [u8], mut r: Vp8lBits, mut over: bool, symbol: u64) -> u64 {
+    if symbol < 4 { return symbol + 1 }
+    let n = (symbol - 2) >> 1
+    let v = if over { 0 } else { vp8l_tail_peek(data, r) & ((1u64 << n) - 1) }
+    r.bit += n
+    if over || vp8l_overrun(r) {
+        over = true
+        r.bit = r.end - 64
+    }
+    ((2 + (symbol & 1)) << n) + v + 1
+}
+
 @inline(always)
 @overflow(wrap)
 priv fn vp8l_distance(code: u64, width: u64) -> u64 {
@@ -196,15 +218,43 @@ pub fn vp8l_pixels(data: [u8], mut bits: Vp8lBits, codes: Vp8lCodes, meta: Vp8lM
         } else {
             run.pos = pos
             run.bit = r.bit
-            let code = vp8l_singles(data, tables, codes.root, mut run, stop, r.end, out, mut cache)
+            let code = vp8l_singles(data, tables, codes.root, mut run, stop, if lenient { r.end - 1 } else { r.end }, out, mut cache)
             r.bit = run.bit
             col += run.pos - pos
             pos = run.pos
+            if code == 1 && lenient && r.bit == r.end {
+                // The data ran out exactly here; libwebp only notices after one more symbol.
+                let e = vp8l_entry(tables[run.green..], vp8l_tail_peek(data, r), codes.root)
+                r.bit += (e & 255).to_u64()
+                code = (e >> 16).to_u64()
+                if code < 256 {
+                    out[pos].store(run.arb | (code << 8).to_u32(), std.sync.Ordering.Relaxed)
+                    pos += 1
+                    col += 1
+                    code = 0
+                }
+            }
             if code != 0 {
                 if code == 1 || (vp8l_overrun(r) && !lenient) { return false }
-                let len = vp8l_extra(data, mut r, code - 256)
-                let d = vp8l_symbol(data, tables, run.dist, mut r)
-                let dist = vp8l_distance(vp8l_extra(data, mut r, d), width)
+                let len: u64 = 0
+                let far: u64 = 0
+                if lenient && r.bit + 64 > r.end {
+                    let over = false
+                    len = vp8l_tail_extra(data, mut r, mut over, code - 256)
+                    let e = vp8l_entry(tables[run.dist..], vp8l_tail_peek(data, r), VP8L_ROOT)
+                    r.bit += (e & 255).to_u64()
+                    if vp8l_overrun(r) {
+                        over = true
+                        r.bit = r.end - 64
+                    }
+                    far = vp8l_tail_extra(data, mut r, mut over, (e >> 16).to_u64())
+                    if over { r.bit = r.end + 1 }
+                } else {
+                    len = vp8l_extra(data, mut r, code - 256)
+                    let d = vp8l_symbol(data, tables, run.dist, mut r)
+                    far = vp8l_extra(data, mut r, d)
+                }
+                let dist = vp8l_distance(far, width)
                 if dist > pos || len > total - pos { return false }
                 vp8l_copy(out, pos, dist, len)
                 if cache_bits > 0 { 

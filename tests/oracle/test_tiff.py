@@ -191,3 +191,23 @@ def test_zstd_without_pythons_own(monkeypatch):
         OI.open(io.BytesIO(bytes(damaged))).load()
     except (OSError, SyntaxError):
         pass
+
+
+@pytest.mark.parametrize("tag", [258, 259, 277, 278, 280, 281, 339, 32996])
+def test_odd_entries(tag):
+    """An entry changed or added, with every sort of type, count and value."""
+    b = io.BytesIO()
+    RI.linear_gradient("L").resize((40, 8)).save(b, "TIFF", compression="tiff_lzw", tiffinfo={339: 1})
+    data = b.getvalue()
+    at, = struct.unpack_from("<I", data, 4)
+    n, = struct.unpack_from("<H", data, at)
+    rows = [struct.unpack_from("<HHI4s", data, at + 2 + 12 * i) for i in range(n)]
+    for kind in (0, 1, 3, 4, 5, 77):
+        for count in (0, 1, 2, 3, 1 << 20):
+            for value in (0, 1, 5, 8, 70000):
+                mine = (tag, kind, count, struct.pack("<I", value))
+                new = sorted([r for r in rows if r[0] != tag] + [mine], key=lambda r: r[0])
+                hurt = bytearray(data)
+                struct.pack_into("<I", hurt, 4, len(data))
+                hurt += struct.pack("<H", len(new)) + b"".join(struct.pack("<HHI4s", *r) for r in new) + bytes(4)
+                assert outcome(OI, bytes(hurt), 0) == outcome(RI, bytes(hurt), 0), (kind, count, value)
