@@ -12,6 +12,13 @@ priv const BAND: u64 = 32
 priv const PIECE_X: u64 = 960
 priv const PIECE_Y: u64 = 540
 
+/// Tiles for [[blur_fused]]: pixels across and rows with their margins. One takes 200 kB, a share of the
+/// second-level cache that a thread can count on.
+priv const TILE_X: u64 = 512
+priv const TILE_Y: u64 = 128
+/// The largest margin it is used for. Beyond that the repeated work costs more than going through `scratch`.
+priv const TILE_MARGIN: u64 = 16
+
 /// One direction's work.
 @derive(Copy)
 pub struct BoxAxis {
@@ -134,6 +141,8 @@ priv struct StripAt {
     at: u64
     block: u64
     step: u64
+    /// The number of the first row there.
+    base: u64
 }
 
 /// Blurs rows `y0..y1` of a strip along y and writes them to the image at address `out`. The strip is `n`
@@ -145,8 +154,9 @@ priv fn blur_strip(rows: [u8], from: StripAt, y0: u64, y1: u64, x: u64, n: u64, 
     let columns = (n + 31) / 32
     let y = first
     while y < first + h {
-        let count = std.num.min(BAND - y % BAND, first + h - y)
-        strip_to_lines(rows, from.at + y / BAND * from.block + y % BAND * from.step, from.step, n, count, y - first, k.pitch, mut k.a)
+        let r = y - from.base
+        let count = std.num.min(BAND - r % BAND, first + h - y)
+        strip_to_lines(rows, from.at + r / BAND * from.block + r % BAND * from.step, from.step, n, count, y - first, k.pitch, mut k.a)
         y += count
     }
     let in_b = false
@@ -198,7 +208,7 @@ priv fn blur_with(src: [u8], p: Plan, mut dst: [u8], mut scratch: [u8]) -> bool 
     let width = std.tasks.Tasks.width()
     let cost = 200 + p.passes * 60
     if !p.xa.on {
-        blur_columns(src, StripAt { at: 0, block: p.stride * BAND, step: p.stride }, STRIP, STRIP, p, src, filter_rows(p.stride, p.h, cost, width) >= p.h, out)
+        blur_columns(src, StripAt { at: 0, block: p.stride * BAND, step: p.stride, base: 0 }, STRIP, STRIP, p, src, filter_rows(p.stride, p.h, cost, width) >= p.h, out)
         return true
     }
     let wrong = std.sync.Atomic.new(false)
@@ -214,6 +224,8 @@ priv fn blur_with(src: [u8], p: Plan, mut dst: [u8], mut scratch: [u8]) -> bool 
         }
         return !wrong.load(std.sync.Ordering.Relaxed)
     }
+    let alone = filter_rows(p.stride, p.h, cost * 2, width) >= p.h
+    if !alone && blur_margin(p.ya, p.passes) <= TILE_MARGIN { return blur_fused(src, p, out) }
     // The image is cut into tiles, `BAND` rows high. Tiles go to `scratch` blurred along x: first all that
     // start at the left edge, from top to bottom, then the next column of tiles. In a tile, strips follow
     // one another, so the columns step finds each strip in one place.
@@ -222,7 +234,6 @@ priv fn blur_with(src: [u8], p: Plan, mut dst: [u8], mut scratch: [u8]) -> bool 
     let tile = piece_len(p.stride / p.px, PIECE_X, blur_margin(p.xa, p.passes), STRIP / unit) * unit
     let high = (p.h + BAND - 1) / BAND
     let size = tile * BAND
-    let alone = filter_rows(p.stride, p.h, cost * 2, width) >= p.h
     let total = ((row + tile - 1) / tile) * high * size
     std.tasks.par_for_chunks_mut(mut scratch[0..total], if alone { total } else { size }) { c, mut part =>
         for j in 0..part.len() / size {
@@ -237,8 +248,47 @@ priv fn blur_with(src: [u8], p: Plan, mut dst: [u8], mut scratch: [u8]) -> bool 
         }
     }
     if wrong.load(std.sync.Ordering.Relaxed) { return false }
-    blur_columns(scratch, StripAt { at: 0, block: size, step: STRIP }, tile, high * size, p, src, alone, out)
+    blur_columns(scratch, StripAt { at: 0, block: size, step: STRIP, base: 0 }, tile, high * size, p, src, alone, out)
     true
+}
+
+/// Both directions tile by tile, each tile with a margin all around. Rows in the upper and lower margins are
+/// blurred along x more than once, but nothing leaves the second-level cache between the two directions.
+priv fn blur_fused(src: [u8], p: Plan, out: u64) -> bool needs { std.tasks.Tasks, RawCopy } {
+    let row = if p.packed { p.stride / 4 * 3 } else { p.stride }
+    let unit = if p.packed { 3 } else { p.px }
+    let margin = blur_margin(p.ya, p.passes)
+    let wide = TILE_X / (STRIP / unit) * STRIP
+    let tall = TILE_Y - margin * 2
+    let across = (row + wide - 1) / wide
+    let jobs = across * ((p.h + tall - 1) / tall)
+    let next = std.sync.Atomic.new(0u64)
+    let wrong = std.sync.Atomic.new(false)
+    std.tasks.parallel_for(std.num.min(jobs, std.tasks.Tasks.width())) { _ =>
+        let high = std.num.min(p.h, TILE_Y)
+        let k = Work.new(high, STRIP / 32)
+        let part = std.Vec.zeroed_u8(high * wide)
+        let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
+        while i < jobs && !wrong.load(std.sync.Ordering.Relaxed) {
+            let x = i % across * wide
+            let y0 = i / across * tall
+            let y1 = std.num.min(p.h, y0 + tall)
+            let base = y0.saturating_sub(margin)
+            let sink = Sink { rows: high, width: std.num.min(wide, row - x), strip: STRIP, packed: p.packed }
+            if !blur_rows(src, base, std.num.min(p.h, y1 + margin) - base, x / unit, p, sink, mut part) {
+                wrong.store(true, std.sync.Ordering.Relaxed)
+                return
+            }
+            let s: u64 = 0
+            while s < sink.width {
+                let from = StripAt { at: s * high, block: BAND * STRIP, step: STRIP, base }
+                blur_strip(part, from, y0, y1, if p.packed { (x + s) / 3 * 4 } else { x + s }, std.num.min(STRIP, sink.width - s), p, src, mut k, out)
+                s += STRIP
+            }
+            i = next.fetch_add(1, std.sync.Ordering.Relaxed)
+        }
+    }
+    !wrong.load(std.sync.Ordering.Relaxed)
 }
 
 /// The passes along y. A tile column is `tile` bytes wide and starts `next_tile` bytes after the one before;
