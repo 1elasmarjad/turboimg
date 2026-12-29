@@ -24,6 +24,7 @@ pub fn decode_image(src: [u8], space: u32, out: u32, scale: u32, fancy: bool, w:
         }
         let (st2, p) = make_plan(h, space, out, scale, fancy)
         if st2 != turboimg.OK { return (st2, 0) }
+        if erases(h) { return (turboimg.TOO_SMALL, 0) }
         if p.w > w || p.w * p.px > stride || p.h > rows { return (turboimg.MALFORMED, 0) }
         if !h.many && !cut_scan(src, mut h, mut words, mut t, mut c) { return (turboimg.TOO_SMALL, 0) }
         if !run_flow(src, c, t, l, h, p, mut words, layers, stride, mut dst) { return (turboimg.TOO_SMALL, 0) }
@@ -44,4 +45,13 @@ pub fn decode_image(src: [u8], space: u32, out: u32, scale: u32, fancy: bool, w:
     let painted = std.num.min(ready, p.h)
     render_dense(coefs[0..all], h, p, painted, stride, mut dst)
     (if p.h < rows { turboimg.TRUNCATED } else { st }, painted)
+}
+
+/// Whether a quantiser has a zero, which only damage puts there. libjpeg tells flat blocks by their coefficients
+/// before it multiplies, and the parallel decoder by the products, so only the careful one gets these right.
+fn erases(h: Header) -> bool {
+    for i in 0..h.n {
+        for k in 0..64u32 { if h.comps[i].q[k] == 0 { return true } }
+    }
+    false
 }

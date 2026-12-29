@@ -150,6 +150,26 @@ def test_damaged_in_bands(truncated):
         check(_damage(data, seed), f"seed {seed}", truncated=truncated)
 
 
+@pytest.mark.parametrize("progressive", (False, True))
+@pytest.mark.parametrize("subsampling", (0, 2))
+@pytest.mark.parametrize("scale", (1, 2, 4, 8))
+def test_wild_tables(progressive, subsampling, scale):
+    """Quantisers of 0 and 255 side by side: products vanish or leave 16 bits, and libjpeg's shortcuts show."""
+    with RealImage.open(PILLOW + "/Tests/images/hopper.ppm") as im:
+        b = io.BytesIO()
+        im.save(b, "JPEG", quality=92, subsampling=subsampling, progressive=progressive)
+    data = b.getvalue()
+    rng = np.random.default_rng(scale)
+    for _ in range(12):
+        hurt = bytearray(data)
+        at = data.find(b"\xff\xdb")
+        while at >= 0:
+            hurt[at + 5:at + 69] = rng.choice((0, 1, 16, 255), 64, p=(0.4, 0.3, 0.1, 0.2)).astype(np.uint8).tobytes()
+            hurt[at + 5] = 255
+            at = data.find(b"\xff\xdb", at + 60)
+        check(bytes(hurt), draft=("RGB", (128 // scale, 128 // scale)))
+
+
 def test_scan_header_ending_in_ff():
     """The byte before the scan's data is not part of a stuffed pair."""
     data = encoded(picture(300, 200, "L"), quality=80)
