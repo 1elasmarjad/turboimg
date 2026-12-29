@@ -89,25 +89,33 @@ const _maxColourDistance = (a, b) => {
   return info.distance;
 };
 
-// The engine keeps nothing between jobs, so these limits only have to read back as they were set.
+// Results are never kept, so there are no files or items to count, and those limits only read back. The
+// memory is that of the big buffers finished jobs leave for the next ones.
+const MB = 1024 * 1024;
 const limits = { memory: 50, files: 20, items: 100 };
 const cache = (memory, files, items) => {
   if (Number.isInteger(memory)) limits.memory = memory;
   if (Number.isInteger(files)) limits.files = files;
   if (Number.isInteger(items)) limits.items = items;
+  const { current, high } = Number.isInteger(memory) ? addon.memory(memory * MB) : addon.memory();
   return {
-    memory: { current: 0, high: 0, max: limits.memory },
+    memory: { current: Math.round(current / MB), high: Math.round(high / MB), max: limits.memory },
     files: { current: 0, max: limits.files },
     items: { current: 0, max: limits.items }
   };
 };
 
+// How many threads one job may use. Jobs that run at the same time share the processor in any case.
 let threads = availableParallelism();
 const concurrency = (n) => {
-  if (Number.isInteger(n)) threads = n > 0 ? Math.min(n, 1024) : availableParallelism();
+  if (Number.isInteger(n)) {
+    threads = n > 0 ? Math.min(n, 1024) : availableParallelism();
+    addon.threads(n > 0 ? threads : 0);
+  }
   return threads;
 };
 
+// The engine picks its own loops for the processor it runs on. This only reads back.
 let vectors = true;
 const simd = (on) => {
   if (typeof on === 'boolean') vectors = on;

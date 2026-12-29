@@ -20,7 +20,7 @@
 #include <unistd.h>
 #endif
 
-typedef int32_t (*run_fn)(uint32_t kind, uint32_t crowd, const uint8_t *opts, size_t opts_len, const uint8_t *main, size_t main_len,
+typedef int32_t (*run_fn)(uint32_t kind, uint32_t crowd, uint32_t threads, const uint8_t *opts, size_t opts_len, const uint8_t *main, size_t main_len,
                           const uint8_t *aux, size_t aux_len, const uint64_t *table, size_t table_len, const uint8_t *inks, size_t inks_len, uint64_t memory,
                           uint64_t *out, size_t out_len);
 typedef int32_t (*take_fn)(uint64_t handle, uint8_t *data, size_t data_len, uint8_t *json, size_t json_len, uint8_t *blobs, size_t blobs_len);
@@ -44,7 +44,7 @@ static size_t inks_len;
    They hold no more than `keep_most` bytes together, which sharp.cache() sets. */
 #define SHELF 16
 static atomic_ullong shelf[SHELF];
-static atomic_ullong kept;
+static atomic_ullong kept, kept_high;
 static atomic_ullong keep_most = 50 * 1024 * 1024;
 
 static uint64_t borrow_memory(void) {
@@ -62,7 +62,8 @@ static void return_memory(uint64_t m) {
   uint64_t most = atomic_load(&keep_most), others = atomic_load(&kept);
   uint64_t size = engine_memory_trim(m, others < most ? most - others : 0);
   /* Counted before it is on the shelf, since the next job may take it at once. */
-  atomic_fetch_add(&kept, size);
+  uint64_t now = atomic_fetch_add(&kept, size) + size;
+  if (now > atomic_load(&kept_high)) atomic_store(&kept_high, now);
   if (size) {
     for (int i = 0; i < SHELF; i++) {
       unsigned long long empty = 0;
@@ -72,6 +73,8 @@ static void return_memory(uint64_t m) {
   atomic_fetch_sub(&kept, size);
   engine_memory_drop(m);
 }
+/* Threads one job may use, or 0 for all of them. */
+static atomic_uint threads_most;
 
 /* Jobs waiting for a worker thread, and jobs on one. */
 static atomic_int waiting, working;
@@ -342,10 +345,10 @@ static void do_job(job_t *job) {
     aux = joined;
   }
   input_t *first = job->n_inputs ? &job->inputs[0] : NULL;
-  uint64_t memory = job->kind == 0 ? borrow_memory() : 0;
-  int32_t status = engine_run(job->kind, crowd(), job->opts, job->opts_len, first && first->len ? first->data : nothing, first ? first->len : 0, aux, aux_len, table,
-                              job->n_inputs ? job->n_inputs * 3 : 3, inks ? inks : nothing, inks_len, memory, out, 5);
-  return_memory(memory);
+  uint64_t buffers = job->kind == 0 ? borrow_memory() : 0;
+  int32_t status = engine_run(job->kind, crowd(), atomic_load(&threads_most), job->opts, job->opts_len, first && first->len ? first->data : nothing, first ? first->len : 0, aux, aux_len, table,
+                              job->n_inputs ? job->n_inputs * 3 : 3, inks ? inks : nothing, inks_len, buffers, out, 5);
+  return_memory(buffers);
   if (status != 1) {
     snprintf(job->error, sizeof job->error, "The image could not be processed (engine status %d)", (int)status);
     goto done;
@@ -512,6 +515,41 @@ static napi_value counters(napi_env env, napi_callback_info info) {
   return o;
 }
 
+/* memory(most): how much finished jobs may leave for the next ones. Without `most` it only answers: how many
+   bytes they hold now, and the most they ever held. */
+static napi_value memory(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  double most;
+  napi_value arg, o, v;
+  napi_get_cb_info(env, info, &argc, &arg, NULL, NULL);
+  if (argc && napi_get_value_double(env, arg, &most) == napi_ok && most >= 0) {
+    atomic_store(&keep_most, (unsigned long long)most);
+    for (int i = 0; i < SHELF && atomic_load(&kept) > most; i++) {
+      uint64_t m = atomic_exchange(&shelf[i], 0);
+      if (!m) continue;
+      atomic_fetch_sub(&kept, engine_memory_trim(m, UINT64_MAX));
+      engine_memory_drop(m);
+    }
+  }
+  napi_create_object(env, &o);
+  napi_create_double(env, (double)atomic_load(&kept), &v);
+  napi_set_named_property(env, o, "current", v);
+  napi_create_double(env, (double)atomic_load(&kept_high), &v);
+  napi_set_named_property(env, o, "high", v);
+  return o;
+}
+
+/* threads(most) */
+static napi_value set_threads(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  uint32_t most;
+  napi_value arg, none;
+  napi_get_cb_info(env, info, &argc, &arg, NULL, NULL);
+  if (argc && napi_get_value_uint32(env, arg, &most) == napi_ok) atomic_store(&threads_most, most);
+  napi_get_undefined(env, &none);
+  return none;
+}
+
 NAPI_MODULE_INIT() {
   napi_value f;
   const char *threads = getenv("UV_THREADPOOL_SIZE");
@@ -526,5 +564,9 @@ NAPI_MODULE_INIT() {
   napi_set_named_property(env, exports, "setInks", f);
   napi_create_function(env, "counters", NAPI_AUTO_LENGTH, counters, NULL, &f);
   napi_set_named_property(env, exports, "counters", f);
+  napi_create_function(env, "memory", NAPI_AUTO_LENGTH, memory, NULL, &f);
+  napi_set_named_property(env, exports, "memory", f);
+  napi_create_function(env, "threads", NAPI_AUTO_LENGTH, set_threads, NULL, &f);
+  napi_set_named_property(env, exports, "threads", f);
   return exports;
 }

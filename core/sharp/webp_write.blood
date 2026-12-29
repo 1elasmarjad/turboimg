@@ -2,7 +2,8 @@
 /// lossless frames.
 namespace turboimg.sharp
 
-priv struct WebpHow { vp: VpHow, lossless: bool, near: u64, alpha: i64, exact: bool }
+/// `mixed` lets every frame of an animation be lossy or lossless, whichever is smaller.
+priv struct WebpHow { vp: VpHow, lossless: bool, mixed: bool, near: u64, alpha: i64, exact: bool }
 
 priv fn webp_how(o: Opts) -> WebpHow {
     let vp = VpHow { quality: o.num("webpQuality", 80.0), effort: o.int("webpEffort", 4).to_u64(), shift: 50.0, smooth: 60, sharpness: 0, segments: 4, crisp: o.on("webpSmartSubsample", false), hush: !o.on("webpExact", false), try_smooth: o.on("webpSmartDeblock", false) }
@@ -18,6 +19,7 @@ priv fn webp_how(o: Opts) -> WebpHow {
     let steps = 5 - std.num.min(vp.quality.to_u64() / 20, 5)
     WebpHow {
         lossless: near || o.on("webpLossless", false),
+        mixed: o.on("webpMixed", false),
         near: if near { steps } else { 0 },
         alpha: o.int("webpAlphaQuality", 100),
         exact: o.on("webpExact", false),
@@ -181,7 +183,16 @@ priv fn animated(im: Img, how: WebpHow, keep: Keep) -> (Vec<u8>, bool) needs { s
         let (x, y, fw, fh) = part
         let px: Vec<u8> = Vec.with_capacity<u8>(fw * fh * n)
         for r in 0..fh { px.push_bytes(now[((y + r) * w + x) * n..((y + r) * w + x + fw) * n]) }
+        let other = if how.mixed { px.clone() } else { [] }
         let (chunks, clear) = frame_chunks(move px, fw, fh, n, how)?
+        if how.mixed {
+            let turn = WebpHow { lossless: !how.lossless, ..how }
+            let (more, more_clear) = frame_chunks(move other, fw, fh, n, turn)?
+            if more.len() < chunks.len() {
+                chunks = move more
+                clear = more_clear
+            }
+        }
         if clear || fw != w || fh != h { alpha = alpha || clear }
         let body: Vec<u8> = []
         put24(mut body, x / 2)
