@@ -422,6 +422,9 @@ def item(self, i: int):
 
 def iterate(self):
     view = shared_view(self)
+    if connector is not None and not self.swapped:
+        kind = self.bands if self.type == UINT8 else {I16: 5, INT32: 6, FLOAT32: 7}[self.type]
+        return connector.Pixels(connector.look(view)[0], self.xsize * self.ysize, kind, view)
     if self.bands > 1:
         # `zip` builds the tuples about 1.5 times as fast as `struct.iter_unpack`.
         return zip(*(bytes(view[i::4]) for i in ((0, 3) if self.bands == 2 else range(self.bands))))

@@ -137,3 +137,16 @@ def test_threads():
     for t in threads:
         t.join()
     assert not wrong
+
+
+def test_iterating():
+    im = Image.effect_noise((90, 70), 40)
+    im = Image.merge("RGBA", (im, im.rotate(90), im.transpose(0), im.point(lambda v: v // 64)))
+    raw = im.tobytes()
+    want = [tuple(raw[i:i + 4]) for i in range(0, len(raw), 4)]
+    it = iter(im.im)
+    im.paste(0, (0, 0, 90, 70))  # the iterator keeps showing what was there
+    assert next(it) == want[0]
+    assert getattr(it, "__length_hint__", lambda: len(want) - 1)() == len(want) - 1
+    assert list(it) == want[1:] and list(it) == []
+    assert list(ImagingCore("RGB", (0, 5))) == []
