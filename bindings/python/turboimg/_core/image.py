@@ -13,7 +13,7 @@ import ctypes
 from operator import index
 
 from . import plan as planner
-from . import storage
+from . import storage, view
 from .buffers import Buffer, copy
 from .modes import FLOAT32, I16, INT32, MODES, UINT8, Palette
 from .native import address, connector
@@ -30,7 +30,7 @@ def _plain_size(size) -> tuple[int, int]:
 if connector is not None:
     Core = connector.Core
     connector.images(
-        tuple((*(mode, *what), mode == "I;16B", mode in ("P", "PA")) for mode, what in MODES.items()),
+        tuple((*(mode, *what), mode == "I;16B", mode in ("P", "PA"), mode in ("RGBa", "RGBA", "La", "LA", "PA")) for mode, what in MODES.items()),
         Palette, planner.run, storage.describe, _plain_size, address("ti_fill"), LIMIT)
 else:
     from .pyimages import Core
@@ -42,9 +42,10 @@ class ImagingCore(Core):
     __slots__ = () if connector is None else ("__weakref__",)
 
     def force(self) -> None:
-        """Does whatever work has been put off."""
+        """Does whatever work has been put off: a plan, or the clearing of new memory."""
         if self.plan is not None:
             planner.run(self)
+        self.buf.ptr  # noqa: B018
 
     # -- memory ---------------------------------------------------------------
     @property
@@ -55,6 +56,8 @@ class ImagingCore(Core):
     def wptr(self) -> int:
         """Address for writing in place. Splits from any copy that shares the buffer."""
         buf = self.buf
+        if buf.shares > 1 and buf.waiting is not None:
+            view.settle(buf)
         if buf.shares > 1:
             new = Buffer(self.nbytes)
             copy(new.ptr, buf.ptr, self.nbytes)

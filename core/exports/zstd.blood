@@ -1,0 +1,25 @@
+/// Zstandard, for TIFF files on Pythons whose own library doesn't have it (before 3.14).
+namespace turboimg.exports
+
+/// Fills `out` with the start of the data; `len[0]` gets how much there was. A frame that unpacks to much more than
+/// `out` holds is refused.
+@export("ti_zstd_decode")
+pub fn ti_zstd_decode(src: [u8], mut out: [u8], mut len: [u64]) -> i32 {
+    if len.len() < 1 || out.len() > 1 << 40 { return turboimg.BAD_ARG }
+    let all = try { std.compress.zstd.decompress(src, out.len() * 4 + 1048576)? } catch { _ => { return turboimg.MALFORMED } }
+    let n = std.num.min(all.len(), out.len())
+    std.slice.copy_bytes(mut out[0..n], all.view_of()[0..n])
+    len[0] = all.len()
+    turboimg.OK
+}
+
+/// One frame with all of `src`. When `out` is too small, `len[0]` still says how much is needed.
+@export("ti_zstd_encode")
+pub fn ti_zstd_encode(src: [u8], mut out: [u8], mut len: [u64]) -> i32 {
+    if len.len() < 1 { return turboimg.BAD_ARG }
+    let all = std.compress.zstd.compress(src)
+    len[0] = all.len()
+    if all.len() > out.len() { return turboimg.TOO_SMALL }
+    std.slice.copy_bytes(mut out[0..all.len()], all.view_of())
+    turboimg.OK
+}

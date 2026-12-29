@@ -14,6 +14,7 @@ pub const PEEKS: u64 = 1024
 /// | 16-31 | value | value |
 ///
 /// Zero bits used means the coefficient didn't fit in the window and has to be read in steps.
+@repr(C)
 @derive(Copy)
 pub struct AcTable {
     pair: [u64; 1024],
@@ -23,12 +24,14 @@ pub struct AcTable {
 }
 
 /// DC lookup: difference << 16 | bits used, or zero.
+@repr(C)
 @derive(Copy)
 pub struct DcTable {
     look: [u32; 1024],
     slow: Canonical,
 }
 
+@repr(C)
 pub struct FastTables {
     dc: [DcTable; 4],
     ac: [AcTable; 4],

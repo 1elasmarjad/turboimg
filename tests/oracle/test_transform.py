@@ -113,6 +113,28 @@ def test_nearest_resize(mode):
         same(a.resize(out, 0, box), b.resize(out, 0, box), f"{size}->{out} box={box}")
 
 
+@pytest.mark.parametrize("mode", ["L", "RGB", "I", "F", "I;16", "I;16B", "LA", "P", "1"])
+def test_nearest_small(mode):
+    """Every way to lay the pixels of a row out in shuffles: small sizes, round ratios, mirrored maps."""
+    for i in range(250):
+        size = tuple(int(v) for v in RNG.integers(1, 71, 2))
+        out = tuple(int(v) for v in RNG.integers(1, 71, 2))
+        if i % 5 == 0:
+            up, down = ((1, 2), (2, 1), (3, 1), (3, 2), (1, 3), (1, 5), (4, 1))[RNG.integers(7)]
+            size = tuple(v * down for v in size)
+            out = tuple(v // down * up for v in size)
+        a, b = both("I;16" if mode == "I;16B" else mode, size, i)
+        if mode == "I;16B":
+            a, b = (lib.frombytes(mode, size, a.tobytes()) for lib in (PIL.Image, turboimg.Image))
+        box = None
+        if i % 2:
+            x, y = np.sort(RNG.integers(0, 4 * size[0] + 1, 2) / 4), np.sort(RNG.uniform(0, size[1], 2))
+            box = (float(x[0]), float(y[0]), float(x[1]), float(y[1]))
+        same(a.resize(out, 0, box), b.resize(out, 0, box), f"{size}->{out} box={box}")
+        m = (float(RNG.uniform(-3, 3)), 0, float(RNG.uniform(-9, 70)), 0, float(RNG.uniform(-3, 3)), float(RNG.uniform(-9, 70)))
+        same(a.transform(out, T.AFFINE, m), b.transform(out, T.AFFINE, m), f"{size}->{out} {m}")
+
+
 @pytest.mark.parametrize("args", [
     ((0, 0, 5, 5), 0, (1, 0, 0, 0, 1)), ((0, 0, 5, 5), 2, (1, 0, 0, 0, 1, 0)), ((0, 0, 5, 5), 7, (1, 0, 0, 0, 1, 0)),
     ((0, 0, 5, 5), 0, (1, 0, 0, 0, 1, 0), 1), ((0, 0, 5, 5), 3, (1,) * 8, 9), ((0, 0, 5, 5), 0, 3), ((0, 0, 5, 5), 0, (1, 0, 0, 0, 1, "x")),

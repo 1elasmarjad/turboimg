@@ -47,6 +47,7 @@ pub fn options(p: [i32]) -> Options {
     }
 }
 
+@repr(C)
 @derive(Copy)
 pub struct Plane {
     id: u32,
@@ -60,6 +61,7 @@ pub struct Plane {
     hb: u64,
 }
 
+@repr(C)
 @derive(Copy)
 pub struct Frame {
     w: u64,

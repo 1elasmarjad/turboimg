@@ -3,7 +3,7 @@
  * Python, for when this file isn't built; keep them alike. */
 
 enum { ONE = 1, TWO, THREE, FOUR, WORD, INT, REAL }; /* how a pixel reads: bytes by band count, u16, i32, f32 */
-typedef struct { PyObject *name; int type, bands, pixelsize, kind, palette; } Mode;
+typedef struct { PyObject *name; int type, bands, pixelsize, kind, palette, alpha; } Mode;
 static Mode modes[32];
 static int mode_count;
 
@@ -14,7 +14,7 @@ static int32_t (*fill)(uint32_t, uint64_t, uint32_t, const uint8_t *, uint64_t, 
 static int watching;
 
 static PyObject *s_drop, *s_copy;
-static PyObject *byte_ints[256];
+static PyObject *byte_ints[256], *byte_mode; /* 0 to 255, and "L" */
 static ptrdiff_t at_items; /* where a tuple's items start (3.14 moved them), 0 while unknown */
 #define ITEM(t, i) (at_items ? ((PyObject **)((char *)(t) + at_items))[i] : PyTuple_GetItem(t, i))
 #define FAST(f) (PyCFunction)(void *)f, METH_FASTCALL, NULL
@@ -37,10 +37,10 @@ static int make_constants(void) {
 }
 
 /* The Python methods that take over from C ones. */
-enum { PY_RECT, PY_ELLIPSE, PY_LINES, PY_POINTS, PY_POLYGON, PY_GETPIXEL, PY_PUTPIXEL, PY_COPY, PY_WPTR, PY_CROP, PY_PASTE, PY_COUNT };
+enum { PY_RECT, PY_ELLIPSE, PY_LINES, PY_POINTS, PY_POLYGON, PY_GETPIXEL, PY_PUTPIXEL, PY_COPY, PY_WPTR, PY_CROP, PY_PASTE, PY_GETBBOX, PY_GETCOLORS, PY_SPLIT, PY_RESIZE, PY_COUNT };
 static const char *const py_names[PY_COUNT] = {
     "py_draw_rectangle", "py_draw_ellipse", "py_draw_lines", "py_draw_points", "py_draw_polygon",
-    "py_getpixel", "py_putpixel", "py_copy", "py_wptr", "py_crop", "py_paste"};
+    "py_getpixel", "py_putpixel", "py_copy", "py_wptr", "py_crop", "py_paste", "py_getbbox", "py_getcolors", "py_split", "py_resize"};
 static PyObject *s_py[PY_COUNT];
 
 static PyObject *by_python(PyObject *self, int name, PyObject *const *args, Py_ssize_t n) {
@@ -61,6 +61,7 @@ typedef struct {
     uint8_t *ptr;
     void *raw;       /* what to free, or NULL when `owner` has the memory */
     PyObject *owner;
+    PyObject *waiting; /* images that will read this later, see _core/view.py */
     Py_ssize_t nbytes, shares; /* shares: how many images point here */
     int slot;        /* place in the pool, 0 for small blocks */
     char stable;     /* 0 when someone else can write this memory */
@@ -174,6 +175,7 @@ static void block_free(PyObject *self) {
     }
     if (b->leased) ((Block *)b->owner)->shares--;
     drop(&b->owner);
+    drop(&b->waiting);
     free_object(self);
 }
 
@@ -217,14 +219,17 @@ static PyObject *block_borrowed(PyObject *type, PyObject *args) {
     if (!PyArg_ParseTuple(args, "KnO", &ptr, &n, &owner)) return NULL;
     return block_over((uint8_t *)(uintptr_t)ptr, n, owner);
 }
-static PyObject *block_part(PyObject *self, PyObject *args) {
-    Py_ssize_t at, n;
-    if (!PyArg_ParseTuple(args, "nn", &at, &n)) return NULL;
-    Block *b = (Block *)self, *part = (Block *)block_over(block_ptr(b) + at, n, self);
+static Block *part_of(Block *b, Py_ssize_t at, Py_ssize_t n) {
+    Block *part = (Block *)block_over(block_ptr(b) + at, n, (PyObject *)b);
     if (!part) return NULL;
     b->shares++;
     part->leased = part->stable = 1;
-    return (PyObject *)part;
+    return part;
+}
+static PyObject *block_part(PyObject *self, PyObject *args) {
+    Py_ssize_t at, n;
+    if (!PyArg_ParseTuple(args, "nn", &at, &n)) return NULL;
+    return (PyObject *)part_of((Block *)self, at, n);
 }
 
 static PyMethodDef block_methods[] = {
@@ -233,7 +238,7 @@ static PyMethodDef block_methods[] = {
     {"part", block_part, METH_VARARGS, "A window onto this buffer. Whoever writes first gets their own copy."}, {0}};
 static PyMemberDef block_members[] = {
     {"nbytes", M_SIZE, offsetof(Block, nbytes), READ_ONLY, NULL}, {"shares", M_SIZE, offsetof(Block, shares), 0, NULL},
-    {"stable", M_BOOL, offsetof(Block, stable), 0, NULL}, {0}};
+    {"stable", M_BOOL, offsetof(Block, stable), 0, NULL}, {"waiting", M_OBJECT, offsetof(Block, waiting), 0, NULL}, {0}};
 /* Something may be hung on a block that has none; a borrowed one's owner stays. */
 static PyObject *block_get_owner(PyObject *self, void *x) {
     Block *b = (Block *)self;
@@ -464,11 +469,12 @@ static PyObject *images(PyObject *self, PyObject *args) {
     for (Py_ssize_t i = 0; i < PyTuple_Size(table) && i < 32; i++) {
         Mode *m = modes + mode_count;
         int swapped;
-        if (!PyArg_ParseTuple(PyTuple_GetItem(table, i), "Oiiiip", &m->name, &m->type, &m->bands, &m->pixelsize, &swapped, &m->palette)) return NULL;
+        if (!PyArg_ParseTuple(PyTuple_GetItem(table, i), "Oiiiipp", &m->name, &m->type, &m->bands, &m->pixelsize, &swapped, &m->palette, &m->alpha)) return NULL;
         Py_IncRef(m->name);
         m->kind = swapped ? 0 : m->type == 0 ? m->bands : m->type == 1 ? INT : m->type == 2 ? REAL : WORD;
         mode_count++;
     }
+    byte_mode = modes[1].name; /* "L" */
     return keep(NONE);
 }
 static PyObject *watch(PyObject *self, PyObject *on) {

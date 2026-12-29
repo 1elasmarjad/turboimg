@@ -37,6 +37,10 @@ class Layout:
                 _stats["freed_blocks"] += 1
 
 
+# Memory of someone else's: nothing to count when it goes, so one of each is enough.
+TIGHT, LOOSE = Layout(False, True), Layout(False, False)
+
+
 def _blocks(linesize: int, h: int, alignment: int, block_size: int) -> tuple[int, int]:
     """(block count, padded row size)"""
     line = (linesize + alignment - 1) & -alignment

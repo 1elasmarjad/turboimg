@@ -88,7 +88,7 @@ class ImagingDecoder:
             self.raw = _imaging.raw_decoder(mode, "RGBX" if rawmode == "RGB" else rawmode)
         self.im = None
         self.parts = []
-        self.scan = self.looked = 0  # where scan data starts, and how far it was searched for an end
+        self.scan = 0  # where scan data starts
 
     def setimage(self, im, box=None):
         extents = _extents(im, box, ValueError)
@@ -105,11 +105,10 @@ class ImagingDecoder:
     def decode(self, data):
         """Returns (bytes used, error code); -1 used means finished."""
         data = bytes(data)
-        src = data if not self.parts else b"".join((*self.parts, data))
-        self.parts = [src]
-        if data and not self._worth_trying(src, len(data)):
+        self.parts.append(data)
+        if data and not self._worth_trying():
             return len(data), 0
-        status = self._run(src)
+        status = self._run(self._joined())
         if status == TRUNCATED:
             return len(data), 0
         self.parts = []
@@ -118,18 +117,25 @@ class ImagingDecoder:
         check(status)
         return -1, 0
 
-    def _worth_trying(self, src, new):
+    def _joined(self):
+        if len(self.parts) > 1:
+            self.parts = [b"".join(self.parts)]
+        return self.parts[0]
+
+    def _worth_trying(self):
         """Whether the picture can be complete. That takes an end marker after the first scan header (a
         thumbnail in the metadata has one too), or a read that came up short: the file has no more."""
-        if new % 65536:
+        data = self.parts[-1]
+        if len(data) % 65536:
             return True
         if not self.scan:
+            src = self._joined()
             info = (ctypes.c_uint64 * 8)()
             if lib.ti_jpeg_header(src, len(src), info, 8) == 1:
-                self.scan = self.looked = info[6]
-        at = self.looked
-        self.looked = max(at, len(src) - 1)
-        return self.scan == 0 or lib.ti_jpeg_end(src, len(src), at) != 0
+                self.scan = info[6]
+            return self.scan == 0 or lib.ti_jpeg_end(src, len(src), self.scan) != 0
+        # The marker may be split between two reads.
+        return (self.parts[-2][-1:] == b"\xff" and data[0] == 0xD9) or lib.ti_jpeg_end(data, len(data), 0) != 0
 
     def _run(self, src):
         x0, y0, x1, y1 = self.box
@@ -144,7 +150,11 @@ class ImagingDecoder:
         elif self.direct:
             ptr, stride, target = im.wptr() + y0 * im.linesize + x0 * im.pixelsize, im.linesize, None
         else:
-            stride = w * (4 if self.out < 7 else info[2])
+            stride = w * 4
+            if self.out == 7:  # as many samples as the file has, in rows the raw codec reads: more can't fit
+                stride = self.raw.row_bytes(w)
+                if -(-info[0] // max(1, self.scale)) * info[2] > stride:
+                    return MALFORMED
             target = ctypes.create_string_buffer(stride * h)
             ptr = ctypes.addressof(target)
         room = stride * (h - 1) + (im.xsize - x0) * im.pixelsize if self.direct else len(target)

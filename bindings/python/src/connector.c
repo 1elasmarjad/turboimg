@@ -4,9 +4,9 @@
  * shapes and single pixels. Everything works without it, through ctypes.
  *
  *   setup(type of ctypes array types, type of byref(), convert) -> call once; convert(object) gives an address
- *   bind(address, argument_count, returns_u64, release_gil) -> callable taking what ctypes would take
+ *   bind(address, kinds, returns_u64, release_gil) -> callable taking what ctypes would take
  *   capsule(address, im)                           -> a "Pillow Imaging" capsule that keeps `im` alive
- *   PixelAccess(im, readonly, slow_get, slow_set)  -> what `Image.load()` returns
+ *   access(slow_get, slow_set)                     what `im.pixel_access()`, so `Image.load()`, falls back on
  *   Pixels(address, count, kind, holder)           -> what `iter(image)` returns
  *   store(items, address, count, bands)            -> how many leading items it could write
  *   Pen                                            -> the base of `ImagingDraw`, for plain arguments
@@ -28,8 +28,8 @@ static inline int small_int(PyObject *o, int64_t *out) {
 typedef uint64_t (*Engine)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                            uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                            uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
-enum { MAX_ARGS = 24 };
-struct bound { Engine fn; int count, wide, release; };
+enum { MAX_ARGS = 24, WHOLE = 'i', SINGLE = 'f', DOUBLE = 'd' };
+struct bound { Engine fn; int count, wide, release, floats; char kinds[MAX_ARGS]; };
 static PyObject *array_meta, *ref_type, *convert, *s_obj;
 
 /* A ctypes array is its memory, and byref(x) is x's; we never pass byref() an offset. Pointers and the
@@ -79,21 +79,80 @@ static PyObject *look(PyObject *self, PyObject *view) {
     return t;
 }
 
+static int whole_arg(PyObject *o, uint64_t *out) {
+    if (IS(o, PyLong_Type)) return *out = PyLong_AsUnsignedLongLongMask(o), 1;
+    if (o == &_Py_NoneStruct) return *out = 0, 1;
+    if (IS(o, PyBytes_Type)) return *out = (uint64_t)(uintptr_t)PyBytes_AsString(o), 1;
+    if (IS(o, PyByteArray_Type)) return *out = (uint64_t)(uintptr_t)PyByteArray_AsString(o), 1;
+    return address_of(o, out);
+}
+
+static double as_register(uint64_t bits) {
+    double d;
+    __builtin_memcpy(&d, &bits, 8);
+    return d;
+}
+
+/* The same with floating point among the arguments. A float travels in the low half of its slot. */
+static PyObject *call_mixed(const struct bound *b, PyObject *const *args, Py_ssize_t n) {
+    uint64_t a[MAX_ARGS] = {0}, r;
+    if (n != b->count) return PyErr_SetString(PyExc_TypeError, "wrong number of arguments to an engine function"), NULL;
+    for (Py_ssize_t i = 0; i < n; i++) {
+        if (b->kinds[i] == WHOLE) {
+            if (!whole_arg(args[i], a + i)) return NULL;
+            continue;
+        }
+        double d = PyFloat_AsDouble(args[i]);
+        float f = (float)d;
+        if (d == -1.0 && PyErr_Occurred()) return NULL;
+        if (b->kinds[i] == DOUBLE) __builtin_memcpy(a + i, &d, 8);
+        else __builtin_memcpy(a + i, &f, 4);
+    }
+    void *state = b->release ? PyEval_SaveThread() : NULL;
+#ifdef _WIN32
+    /* The first four arguments sit in the integer or the vector register of their position, the rest on the stack. */
+#define REST a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], a[18], a[19], a[20], a[21], a[22], a[23]
+#define U uint64_t
+#define CASE(m, A, B, C, D, w, x, y, z) \
+    case m: r = ((U (*)(A, B, C, D, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U))(void (*)(void))b->fn)(w, x, y, z, REST); break;
+#define I(i) a[i]
+#define V(i) as_register(a[i])
+#define PAIR(m, A, B, w, x) CASE(m, A, B, U, U, w, x, I(2), I(3)) CASE(m + 4, A, B, double, U, w, x, V(2), I(3)) \
+    CASE(m + 8, A, B, U, double, w, x, I(2), V(3)) CASE(m + 12, A, B, double, double, w, x, V(2), V(3))
+    int where = 0;
+    for (int i = 0; i < 4 && i < b->count; i++) where |= (b->kinds[i] != WHOLE) << i;
+    switch (where) {
+        PAIR(0, U, U, I(0), I(1)) PAIR(1, double, U, V(0), I(1)) PAIR(2, U, double, I(0), V(1)) PAIR(3, double, double, V(0), V(1))
+        default: r = 0;
+    }
+#else
+    /* System V counts each sort by itself: six integers and eight floats go in registers, other integers on the stack. */
+    uint64_t w[MAX_ARGS] = {0};
+    double v[8] = {0};
+    int nw = 0, nv = 0;
+    for (int i = 0; i < b->count; i++)
+        if (b->kinds[i] == WHOLE) w[nw++] = a[i];
+        else v[nv++] = as_register(a[i]);
+    r = ((uint64_t(*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, double, double, double, double, double, double, double, double,
+                      uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                      uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))(void (*)(void))b->fn)(
+        w[0], w[1], w[2], w[3], w[4], w[5], v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], w[6], w[7], w[8], w[9], w[10], w[11], w[12],
+        w[13], w[14], w[15], w[16], w[17], w[18], w[19], w[20], w[21], w[22], w[23]);
+#endif
+    if (b->release) PyEval_RestoreThread(state);
+    return b->wide ? PyLong_FromUnsignedLongLong(r) : PyLong_FromLong((int32_t)r);
+}
+
 static PyObject *call(PyObject *self, PyObject *const *args, Py_ssize_t n) {
     struct bound b = *(struct bound *)PyBytes_AsString(self);
     uint64_t a[MAX_ARGS] = {0};
+    if (b.floats) return call_mixed(&b, args, n);
     if (n != b.count) {
         PyErr_SetString(PyExc_TypeError, "wrong number of arguments to an engine function");
         return NULL;
     }
-    for (Py_ssize_t i = 0; i < n; i++) {
-        PyObject *o = args[i];
-        if (IS(o, PyLong_Type)) a[i] = PyLong_AsUnsignedLongLongMask(o);
-        else if (o == &_Py_NoneStruct) a[i] = 0;
-        else if (IS(o, PyBytes_Type)) a[i] = (uint64_t)PyBytes_AsString(o);
-        else if (IS(o, PyByteArray_Type)) a[i] = (uint64_t)PyByteArray_AsString(o);
-        else if (!address_of(o, a + i)) return NULL;
-    }
+    for (Py_ssize_t i = 0; i < n; i++)
+        if (!whole_arg(args[i], a + i)) return NULL;
     void *state = b.release ? PyEval_SaveThread() : NULL;
     /* Every argument is an integer or a pointer, so each takes one 8-byte slot in both the System V
        and the Windows convention, and the callee ignores the ones it doesn't have. */
@@ -109,9 +168,11 @@ static PyMethodDef call_def = {"engine_call", (PyCFunction)(void *)call, METH_FA
 static PyObject *bind(PyObject *self, PyObject *args) {
     struct bound b = {0};
     unsigned long long address;
+    const char *kinds;
     (void)self;
-    if (!PyArg_ParseTuple(args, "Kiii", &address, &b.count, &b.wide, &b.release)) return NULL;
-    if (!address || b.count < 0 || b.count > MAX_ARGS) {
+    if (!PyArg_ParseTuple(args, "Ksii", &address, &kinds, &b.wide, &b.release)) return NULL;
+    for (; kinds[b.count] && b.count < MAX_ARGS; b.count++) b.floats += (b.kinds[b.count] = kinds[b.count]) != WHOLE;
+    if (!address || kinds[b.count] || b.floats > 8) {
         PyErr_SetString(PyExc_ValueError, "can't bind this engine function");
         return NULL;
     }
@@ -143,12 +204,15 @@ static PyObject *capsule(PyObject *self, PyObject *args) {
 
 #include "images.h"
 #include "small.h"
+#include "read.h"
+#include "arrow.h"
 
 typedef struct {
     PyObject head;
-    PyObject *im, *slow_get, *slow_set;
+    PyObject *im;
     int readonly;
 } Access;
+static PyObject *access_type, *slow_get, *slow_set;
 
 /* Pixel (x, y) of an image, or NULL for whatever Python should look at: odd coordinates, a big-endian
  * image, memory that others share and that is about to be written. */
@@ -195,7 +259,7 @@ static PyObject *access_get(PyObject *self, PyObject *xy) {
     Access *a = (Access *)self;
     int kind;
     uint8_t *p = locate((Core *)a->im, xy, 0, &kind);
-    return p ? read_pixel(p, kind) : PyObject_CallFunctionObjArgs(a->slow_get, a->im, xy, NULL);
+    return p ? read_pixel(p, kind) : PyObject_CallFunctionObjArgs(slow_get, a->im, xy, NULL);
 }
 
 static inline uint8_t clip(int64_t v) { return v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v; }
@@ -234,7 +298,7 @@ static int access_set(PyObject *self, PyObject *xy, PyObject *color) {
     int kind;
     uint8_t *p = locate((Core *)a->im, xy, 1, &kind);
     if (p && put(p, kind, color)) return 0;
-    PyObject *r = PyObject_CallFunctionObjArgs(a->slow_set, a->im, xy, color, NULL);
+    PyObject *r = PyObject_CallFunctionObjArgs(slow_set, a->im, xy, color, NULL);
     if (!r) return -1;
     Py_DecRef(r);
     return 0;
@@ -252,26 +316,32 @@ static PyObject *core_putpixel(PyObject *self, PyObject *const *args, Py_ssize_t
     return p && put(p, kind, args[1]) ? keep(NONE) : by_python(self, PY_PUTPIXEL, args, n);
 }
 
-static PyObject *access_new(PyObject *type, PyObject *args, PyObject *kw) {
-    PyObject *im, *get, *set;
-    int readonly;
-    (void)kw;
-    if (!PyArg_ParseTuple(args, "OiOO", &im, &readonly, &get, &set)) return NULL;
-    if (!is_core(im)) return PyErr_SetString(PyExc_TypeError, "expected an image"), NULL;
-    Access *a = (Access *)PyType_GenericAlloc(type, 0);
+/* pixel_access(readonly=0): `Image.load` makes one for nearly every operation. */
+static PyObject *core_pixel_access(PyObject *self, PyObject *const *args, Py_ssize_t n) {
+    int64_t readonly = 0;
+    if (n > 1) return PyErr_SetString(PyExc_TypeError, "pixel_access() takes at most 1 argument"), NULL;
+    if (n && args[0] == &_Py_TrueStruct) readonly = 1;
+    else if (n && args[0] != &_Py_FalseStruct && !small_int(args[0], &readonly))
+        return PyErr_SetString(PyExc_TypeError, "an integer is required"), NULL;
+    Access *a = (Access *)PyType_GenericAlloc(access_type, 0);
     if (!a) return NULL;
-    Py_IncRef(a->im = im);
-    Py_IncRef(a->slow_get = get);
-    Py_IncRef(a->slow_set = set);
-    a->readonly = readonly;
+    a->im = keep(self);
+    a->readonly = readonly != 0;
     return (PyObject *)a;
+}
+
+/* access(get, set): what reads and writes a pixel when C can't. */
+static PyObject *access(PyObject *self, PyObject *args) {
+    (void)self;
+    if (!PyArg_ParseTuple(args, "OO", &slow_get, &slow_set)) return NULL;
+    Py_IncRef(slow_get);
+    Py_IncRef(slow_set);
+    return keep(NONE);
 }
 
 static void access_free(PyObject *self) {
     Access *a = (Access *)self;
     drop(&a->im);
-    drop(&a->slow_get);
-    drop(&a->slow_set);
     free_object(self);
 }
 
@@ -383,14 +453,6 @@ static PyObject *store(PyObject *self, PyObject *args) {
 /* -- shapes ------------------------------------------------------------------------------------ */
 
 /* Plain coordinates, as x, y doubles: a list or tuple of numbers, or of (x, y) tuples. */
-static inline int as_double(PyObject *o, double *out) {
-    int64_t v;
-    if (IS(o, PyFloat_Type)) return *out = PyFloat_AsDouble(o), 1;
-    if (!small_int(o, &v)) return 0;
-    *out = (double)v;
-    return 1;
-}
-
 static Py_ssize_t coord_count(PyObject *xy) {
     int list = IS(xy, PyList_Type);
     if (!list && !IS(xy, PyTuple_Type)) return 0;
@@ -558,7 +620,9 @@ static PyMethodDef methods[] = {
     {"setup", setup, METH_VARARGS, "Hands over what only ctypes knows."},
     {"capsule", capsule, METH_VARARGS, "Wraps an image's C struct for Pillow's own C extensions."},
     {"images", images, METH_VARARGS, "Hands over what images need from Python: see images.h."},
-    {"small", small, METH_VARARGS, "Hands over the class of images and Python's `fill`."},
+    {"access", access, METH_VARARGS, "Hands over the slow ways to read and write a pixel."},
+    {"arrow_schema", arrow_schema, METH_VARARGS, NULL}, {"arrow_array", arrow_array, METH_VARARGS, NULL},
+    {"arrow_look", arrow_look, METH_VARARGS, NULL}, {"small", small, METH_VARARGS, "Hands over the class of images and Python's `fill`."},
     {"fill", FAST(fill_image)},
     {"watch", watch, METH_O, "Whether new images report themselves to the allocator's statistics."},
     {"pool_clear", pool_clear, METH_NOARGS, "Frees all unused pixel memory."},
@@ -568,19 +632,22 @@ static PyMethodDef methods[] = {
     {0}};
 static PyModuleDef module = {{{1, 0}, 0, 0, 0}, "_connector", 0, -1, methods, 0, 0, 0, 0};
 static PyType_Slot access_slots[] = {
-    {TP_NEW, access_new}, {TP_DEALLOC, access_free},
+    {TP_DEALLOC, access_free},
     {MP_SUBSCRIPT, access_get}, {MP_ASS_SUBSCRIPT, access_set}, {0, 0}};
-static PyType_Spec access_spec = {"turboimg.PixelAccess", sizeof(Access), 0, 0 /* DEFAULT */, access_slots};
+static PyType_Spec access_spec = {"turboimg.PixelAccess", sizeof(Access), 0, CLOSED, access_slots};
 
+static Py_ssize_t core_length(PyObject *self) { return (Py_ssize_t)(((Core *)self)->xsize * ((Core *)self)->ysize); }
 static PyMethodDef core_methods[] = {
     {"like", (PyCFunction)(void *)core_like, METH_VARARGS | METH_KEYWORDS, "A new image to write a result into. Its pixels start undefined."},
     {"copy", core_copy, METH_NOARGS, "An image that shares these pixels until either is written."},
     {"wptr", core_wptr, METH_NOARGS, "Address for writing in place. Splits from any copy that shares the buffer."},
     {"getpixel", FAST(core_getpixel)}, {"putpixel", FAST(core_putpixel)},
-    {"crop", FAST(core_crop)}, {"paste", FAST(core_paste)}, {0}};
+    {"pixel_access", FAST(core_pixel_access)}, {"crop", FAST(core_crop)}, {"paste", FAST(core_paste)},
+    {"getbbox", FAST(core_getbbox)}, {"getcolors", FAST(core_getcolors)}, {"split", FAST(core_split)},
+    {"resize", FAST(core_resize)}, {0}};
 static PyType_Slot core_slots[] = {
     {TP_INIT, core_init}, {TP_DEALLOC, core_free}, {TP_TRAVERSE, core_traverse}, {TP_CLEAR, core_clear},
-    {TP_METHODS, core_methods}, {TP_MEMBERS, core_members}, {TP_GETSET, core_getset}, {0, 0}};
+    {TP_METHODS, core_methods}, {TP_MEMBERS, core_members}, {TP_GETSET, core_getset}, {SQ_LENGTH, core_length}, {0, 0}};
 static PyType_Spec core_spec = {"turboimg.Core", sizeof(Core), 0, SUBCLASSES | COLLECTED, core_slots};
 
 static int add_type(PyObject *m, const char *name, PyType_Spec *spec, PyObject **where) {
@@ -591,7 +658,7 @@ static int add_type(PyObject *m, const char *name, PyType_Spec *spec, PyObject *
 }
 
 EXPORT PyObject *PyInit__connector(void) {
-    static PyObject *access_type, *pen_type, *pixels_type;
+    static PyObject *pen_type, *pixels_type;
     PyObject *m = PyModule_Create2(&module, 3 /* stable ABI */);
     for (int i = 0; i < PY_COUNT; i++)
         if (!(s_py[i] = PyUnicode_InternFromString(py_names[i]))) return NULL;

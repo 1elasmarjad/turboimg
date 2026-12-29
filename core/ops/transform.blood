@@ -36,9 +36,12 @@ priv fn crossing(at: f64, step: f64, limit: f64, n: f64) -> (f64, f64) {
 /// Runs the transform. `filter` is NEAREST, BILINEAR or BICUBIC.
 pub fn warp(src: [u8], t: Warp, filter: u32, mut dst: [u8]) needs { std.tasks.Tasks } {
     if t.x1 <= t.x0 || t.y1 <= t.y0 { return }
+    if filter == NEAREST && t.method == 0 && t.a[1] == 0.0 && t.a[3] == 0.0 {
+        nearest_scale(src, t, mut dst)
+        return
+    }
     if filter == NEAREST && t.method == 0 && t.px != 2 {
-        if t.a[1] == 0.0 && t.a[3] == 0.0 { nearest_scale(src, t, mut dst) }
-        else if fits_fixed(t) { nearest_fixed(src, t, mut dst) }
+        if fits_fixed(t) { nearest_fixed(src, t, mut dst) }
         else { nearest_double(src, t, mut dst) }
         return
     }
