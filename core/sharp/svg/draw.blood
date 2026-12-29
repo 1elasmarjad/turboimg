@@ -47,7 +47,8 @@ pub fn Painter.font_for(mut p: Painter, s: Style, mut fonts: Fonts) -> Option<u6
 }
 
 /// The document and its style sheets: what never changes while drawing.
-pub struct Book { pub doc: Doc, pub sheets: Vec<Sheet> }
+/// `fit` replaces what the document says about its aspect ratio, when an `image` around it has a say.
+pub struct Book { pub doc: Doc, pub sheets: Vec<Sheet>, pub fit: str }
 
 pub fn Book.name(b: Book, node: u32) -> view str from { b } { b.doc.nodes[node.to_u64()].name }
 pub fn Book.first(b: Book, node: u32) -> u32 { b.doc.nodes[node.to_u64()].first }
@@ -193,9 +194,10 @@ pub fn Book.content(b: Book, node: u32, s: Style, m: Mat, f: Frame, size: Option
     } else if name == "use" {
         b.draw_use(node, s, m, f, mut c, mut p, mut fonts)
     } else if name == "switch" {
+        let tongue = language()
         let at = b.first(node)
         while at != NONE {
-            if b.name(at).len() > 0 && b.wanted(at) {
+            if b.name(at).len() > 0 && b.wanted(at, tongue) {
                 b.draw(at, s, m, f, mut c, mut p, mut fonts)
                 return
             }
@@ -224,14 +226,29 @@ pub fn Book.children(b: Book, node: u32, s: Style, m: Mat, f: Frame, mut c: Canv
     }
 }
 
+/// The language of this machine, such as `en-us`, as the usual variables give it. Often there is none.
+priv fn language() -> str needs { std.sys.Env } {
+    for name in ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"] {
+        let v = std.sys.Env.var(name) ?? ""
+        if v.len() == 0 { continue }
+        let d: [u8] = v
+        let end: u64 = 0
+        while end < d.len() && d[end] != '.' && d[end] != '@' && d[end] != ':' { end += 1 }
+        let named: str = v[0..end].clone()
+        let tag: str = "${named.replace("_", "-").lower()}"
+        return if tag == "c" || tag == "posix" { "" } else { tag }
+    }
+    if std.os.target() is .Windows { "en" } else { "" }
+}
+
 /// Whether a `switch` may choose this element.
-priv fn Book.wanted(b: Book, node: u32) -> bool {
+priv fn Book.wanted(b: Book, node: u32, tongue: str) -> bool {
     if b.doc.attr(node, "requiredExtensions") is .Some(v) && v.len() > 0 { return false }
     if b.doc.attr(node, "systemLanguage") is .Some(v) {
         let list: str = v.to_owned()
         for l in list.split(",") {
             let one = l.trim()
-            if one == "en" || one.starts_with("en-") { return true }
+            if tongue.len() > 0 && (one.lower() == tongue || tongue.starts_with("${one.lower()}-")) && one.len() > 0 { return true }
         }
         return false
     }
@@ -248,7 +265,7 @@ priv fn Book.inner(b: Book, node: u32, s: Style, p: Painter, f: Frame, size: Opt
     let h = uh ?? (b.len(node, s, p, f, "height", .Y) ?? f.h)
     let at = Rect { x, y, w, h }
     if b.doc.attr(node, "viewBox") is .Some(v) && view_box(v) is .Some(from) {
-        let a = aspect(b.doc.attr(node, "preserveAspectRatio") ?? "")
+        let a = if node == 0 && b.fit.len() > 0 { aspect(b.fit) } else { aspect(b.doc.attr(node, "preserveAspectRatio") ?? "") }
         return (if from.empty() { Rect { w: 0.0, ..at } } else { at }, a.fit(from, at), Frame { w: from.w, h: from.h, ..f })
     }
     (at, shift(x, y), Frame { w, h, ..f })
@@ -344,15 +361,18 @@ pub fn stroke_shape(path: Path, s: Style, m: Mat, f: Frame, lists: Lists, clip: 
     let half = own.px(s.stroke_width, .Both) / 2.0
     let k = m.scale()
     if !(half > 0.0) { return .None }
-    let slack = 0.1 / k
-    let lines = flatten_path(path, SAME, slack)
+    // Either in the shape's own units, or in pixels if the width is to stay what it is.
+    let to = if s.fixed_stroke { m } else { SAME }
+    let on = if s.fixed_stroke { SAME } else { m }
+    let slack = if s.fixed_stroke { 0.1 } else { 0.1 / k }
+    let lines = flatten_path(path, to, slack)
     if s.dash != UNSET {
         let pattern: Vec<f64> = []
         for l in lists.dashes[s.dash.to_u64()] { pattern.push(own.px(l, .Both)) }
         if dashes(lines, pattern.view_of(), own.px(s.dash_offset, .Both)) is .Some(cut) { lines = move cut }
     }
     let pieces = stroke_lines(lines, Pen { half, cap: s.cap, join: s.join, miter: s.miter }, slack)
-    let shape = shape_of_pieces(pieces, m, clip)
+    let shape = shape_of_pieces(pieces, on, clip)
     shape.crisp = s.crisp
     .Some(move shape)
 }

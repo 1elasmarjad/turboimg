@@ -184,27 +184,13 @@ priv fn line_up(g: Gathered, from: u64, to: u64, rtl: bool, mut p: Painter, mut 
         let fnt = fonts.font(font)
         let glyph = fnt.glyph(text[i])
         let spread = p.lengths_in(s.letter_spacing, s)
-        let used: u64 = 1
-        if spread == 0.0 && !turned && fnt.gsub.len() > 0 {
-            // See whether a few letters melt into one.
-            let ahead: Vec<u32> = [glyph]
-            while ahead.len() < 4 && k + ahead.len() < text.len() {
-                let n = g.letters[from + k + ahead.len()]
-                if n.look != l.look || n.dx != 0.0 || n.dy != 0.0 { break }
-                ahead.push(fnt.glyph(text[k + ahead.len()]))
-            }
-            if fnt.ligature(ahead.view_of(), 0) is .Some((one, count)) {
-                glyph = one
-                used = count
-            }
-        }
         if font == last_font && l.dx == 0.0 { x += fnt.kerning(last_glyph, glyph) * s.font_size }
         let advance = fnt.advance(glyph) * s.font_size
         out.push(Set { font, glyph, look: l.look, x, y: y - g.shifts[l.look], advance })
         x += advance + spread
         last_font = font
         last_glyph = glyph
-        k += used
+        k += 1
     }
     out
 }
@@ -236,22 +222,22 @@ priv fn draw_set(g: Gathered, set: [Set], back: f64, fonts: Fonts, mut p: Painte
         let (x0, x1) = (set[at].x - back, set[end - 1].x + set[end - 1].advance - back)
         let y = set[at].y + down
         let thick = font.underline_size * s.font_size
-        if s.underline { path.bar(x0, y + font.underline_at * s.font_size - thick / 2.0, x1, thick) }
+        if s.underline { path.bar(x0, y + font.underline_at * s.font_size, x1, thick) }
         if s.overline { path.bar(x0, y - font.ascent * s.font_size, x1, thick) }
-        if s.strike { path.bar(x0, y - font.strike_at * s.font_size - font.strike_size * s.font_size / 2.0, x1, font.strike_size * s.font_size) }
+        if s.strike { path.bar(x0, y - font.strike_at * s.font_size, x1, font.strike_size * s.font_size) }
         out.push(Words { style: s, path: move path })
         at = end
     }
 }
 
+/// How far below its own baseline a font has the line that is asked for: what librsvg was measured to do.
 priv fn baseline_off(kind: u32, f: Font) -> f64 {
     match kind {
-        1 => f.x_height / 2.0,
-        2 => (f.ascent - f.descent) / 2.0,
-        3 => f.ascent * 0.8,
-        4 => f.ascent,
+        1 => f.strike_at + f.strike_size / 2.0,
+        2 | 6 => (f.ascent - f.descent) / 2.0,
+        3 => f.ascent - f.descent,
+        4 => f.ascent - f.descent - f.gap,
         5 => -f.descent,
-        6 => f.ascent * 0.5,
         _ => 0.0,
     }
 }

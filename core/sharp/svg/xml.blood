@@ -227,15 +227,60 @@ pub fn read_xml(raw: [u8]) -> Doc fails { Bad } {
     let from: u64 = if starts(raw, 0, "\u{feff}") { 3 } else { 0 }
     if says_latin(raw[from..]) && !raw.is_valid_utf8() {
         let wide = from_latin(raw)
-        return read_tree(wide.view_of(), 0)?
+        return read_tree(wide.view_of(), 0, [], false)?
     }
     if !raw.is_valid_utf8() { fail wrong(raw, 0, "Input is not proper UTF-8, indicate encoding !") }
-    read_tree(raw, from)?
+    read_tree(raw, from, [], false)?
 }
 
-priv fn read_tree(d: [u8], from: u64) -> Doc fails { Bad } {
+/// The rest of a file with the entities that hold whole elements written out. Those are rare, so the reader
+/// only comes here for a file that declares one.
+priv fn Reader.spread(mut r: Reader, d: [u8]) -> Vec<u8> fails { Bad } {
+    let out = std.bytes.Bytes.with_capacity(d.len() - r.at)
+    r.spread_text(d, r.at, d[r.at..], mut out, 0)?
+    let v: Vec<u8> = []
+    v.push_bytes(out.view_of())
+    v
+}
+
+priv fn Reader.spread_text(mut r: Reader, d: [u8], where_: u64, src: [u8], mut out: std.bytes.Bytes, depth: u64) fails { Bad } {
+    let at: u64 = 0
+    while at < src.len() {
+        let run = at
+        while at < src.len() && src[at] != '&' && src[at] != '<' { at += 1 }
+        out.push_bytes(src[run..at])
+        if at >= src.len() { return }
+        run = at
+        if src[at] == '<' {
+            if starts(src, at, "<!--") { at = (find_text(src, at, "-->") ?? src.len() - 1) + 1 } else if starts(src, at, "<![CDATA[") { at = (find_text(src, at, "]]>") ?? src.len() - 1) + 1 } else {
+                let quote: u8 = 0
+                while at < src.len() && (quote != 0 || src[at] != '>') {
+                    if quote == 0 { if src[at] == '"' || src[at] == '\'' { quote = src[at] } } else if src[at] == quote { quote = 0 }
+                    at += 1
+                }
+            }
+            out.push_bytes(src[run..at])
+            continue
+        }
+        let end = at + 1
+        while end < src.len() && is_name(src[end]) { end += 1 }
+        at = std.num.min(end + 1, src.len())
+        let word = text_of(src[run + 1..end])
+        let value: str = ""
+        for e in r.entities { if e.name == word { value = e.value.clone() } }
+        if !value.contains("<") {
+            out.push_bytes(src[run..at])
+            continue
+        }
+        if depth > 16 || value.len() + 8 > r.credit { fail wrong(d, where_, "Maximum entity amplification factor exceeded") }
+        r.credit -= value.len() + 8
+        r.spread_text(d, where_, std.bytes.of_str(value).view_of(), mut out, depth + 1)?
+    }
+}
+
+priv fn read_tree(d: [u8], from: u64, move known: Vec<Entity>, spread: bool) -> Doc fails { Bad } {
     let doc = Doc { nodes: [], attrs: [], sheets: [], ids: Map.new() }
-    let r = Reader { at: from, entities: [], credit: std.num.max(1_000_000, d.len() * 5) }
+    let r = Reader { at: from, entities: move known, credit: std.num.max(1_000_000, d.len() * 5) }
     let open: Vec<u32> = []
     let bound: Vec<Bound> = []
     let hidden: u64 = 0 // elements of other namespaces we are inside of
@@ -272,6 +317,12 @@ priv fn read_tree(d: [u8], from: u64) -> Doc fails { Bad } {
         if starts(d, r.at, "<!DOCTYPE") {
             r.at += 9
             r.doctype(d)?
+            let whole = false
+            for e in r.entities { if e.value.contains("<") { whole = true } }
+            if whole && !spread && doc.nodes.len() == 0 {
+                let rest = r.spread(d)?
+                return read_tree(rest.view_of(), 0, move r.entities, true)?
+            }
             continue
         }
         if starts(d, r.at, "</") {

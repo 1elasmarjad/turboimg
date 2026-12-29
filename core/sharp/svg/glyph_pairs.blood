@@ -1,5 +1,5 @@
-/// The two things fonts say about neighbouring glyphs that every Latin text needs: kerning, and ligatures
-/// such as fi. Scripts whose letters change shape (Arabic, the Indic ones) would need far more.
+/// Kerning: what fonts say about the space between two letters. librsvg leaves ligatures such as fi alone, so
+/// we do too.
 namespace turboimg.svg
 
 /// Old-style kerning tables of the plain kind.
@@ -17,9 +17,10 @@ pub fn kern_tables(d: [u8], at: u64, len: u64) -> Vec<u64> {
     out
 }
 
-/// Every subtable of lookup type `want` that the features named in `tags` lead to, for Latin or for the
-/// default script. `wrap` is the type that only points at another one.
-pub fn lookups(d: [u8], at: u64, tags: [str; 3], want: u64, wrap: u64) -> Vec<u64> {
+/// Every subtable of glyph pairs that the feature `kern` leads to, for Latin or for the default script.
+pub fn kern_lookups(d: [u8], at: u64) -> Vec<u64> {
+    // Pairs, and the type that only points at another one.
+    let (want, wrap): (u64, u64) = (2, 9)
     let out: Vec<u64> = []
     if at == 0 { return out }
     let (scripts, features, list) = (at + be16(d, at + 4), at + be16(d, at + 6), at + be16(d, at + 8))
@@ -34,8 +35,7 @@ pub fn lookups(d: [u8], at: u64, tags: [str; 3], want: u64, wrap: u64) -> Vec<u6
     let picked: Vec<u64> = []
     for i in 0..std.num.min(be16(d, lang + 4), 400) {
         let f = features + 2 + be16(d, lang + 6 + i * 2) * 6
-        let tag = be32(d, f)
-        if tag != be32(tags[0], 0) && tag != be32(tags[1], 0) && tag != be32(tags[2], 0) { continue }
+        if be32(d, f) != be32("kern", 0) { continue }
         let t = features + be16(d, f + 4)
         for k in 0..std.num.min(be16(d, t + 2), 100) {
             let n = be16(d, t + 4 + k * 2)
@@ -131,23 +131,4 @@ pub fn Font.kerning(f: Font, a: u32, b: u32) -> f64 {
         }
     }
     0.0
-}
-
-/// If the glyphs from `at` on can be one, that one and how many it stands for.
-pub fn Font.ligature(f: Font, glyphs: [u32], at: u64) -> Option<(u32, u64)> {
-    let d = f.d.view_of()
-    for t in f.gsub {
-        if be16(d, t) != 1 { continue }
-        let .Some(i) = covered(d, t + be16(d, t + 2), glyphs[at].to_u64()) else { continue }
-        let set = t + be16(d, t + 6 + i * 2)
-        for k in 0..std.num.min(be16(d, set), 500) {
-            let l = set + be16(d, set + 2 + k * 2)
-            let n = be16(d, l + 2)
-            if n < 2 || at + n > glyphs.len() { continue }
-            let same = true
-            for j in 1..n { if be16(d, l + 2 + j * 2) != glyphs[at + j].to_u64() { same = false } }
-            if same { return .Some((be16(d, l).to_u32(), n)) }
-        }
-    }
-    .None
 }

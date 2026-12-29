@@ -9,6 +9,8 @@ pub struct Font {
     pub units: f64,
     pub ascent: f64,
     pub descent: f64,
+    /// Space the font wants between lines.
+    pub gap: f64,
     pub x_height: f64,
     pub underline_at: f64,
     pub underline_size: f64,
@@ -25,7 +27,6 @@ pub struct Font {
     pub cff: Option<Cff>,
     pub kern: Vec<u64>,
     pub gpos: Vec<u64>,
-    pub gsub: Vec<u64>,
     /// Made heavier or slanted by us, as the family has no such face.
     pub fat: bool,
     pub slant: bool,
@@ -90,14 +91,13 @@ pub fn Font.open(move data: Vec<u8>, index: u64) -> Option<Font> {
     let (kern_at, kern_len) = table(d, start, "kern")
     let kern = kern_tables(d, kern_at, kern_len)
     let (gpos_at, _) = table(d, start, "GPOS")
-    let (gsub_at, _) = table(d, start, "GSUB")
-    let gpos = lookups(d, gpos_at, ["kern", "kern", "kern"], 2, 9)
-    let gsub = lookups(d, gsub_at, ["liga", "clig", "rlig"], 4, 7)
+    let gpos = kern_lookups(d, gpos_at)
     let line = if post > 0 { be16(d, post + 10).to_f64() } else { 0.0 }
     let f = Font {
         units,
         ascent: ascent.to_f64() / units,
         descent: descent.to_f64() / units,
+        gap: sbe16(d, hhea + 8).to_f64() / units,
         x_height: x_height / units,
         underline_at: (if post > 0 { -sbe16(d, post + 8).to_f64() / units } else { 0.1 }),
         underline_size: if line > 0.0 { line / units } else { 0.05 },
@@ -114,7 +114,6 @@ pub fn Font.open(move data: Vec<u8>, index: u64) -> Option<Font> {
         cff: move cff,
         kern,
         gpos,
-        gsub,
         fat: false,
         slant: false,
         d: move data,

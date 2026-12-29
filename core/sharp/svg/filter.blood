@@ -112,7 +112,15 @@ priv fn args(word: str) -> Vec<Length> {
     out
 }
 
+/// A CSS filter function. They count in linear light, whatever the element says.
 priv fn run_word(word: str, move im: Canvas, m: Mat, s: Style, mut p: Painter) -> Canvas needs { std.tasks.Tasks } {
+    im.through(to_linear())
+    let out = run_linear(word, move im, m, s, mut p)
+    out.through(to_srgb())
+    out
+}
+
+priv fn run_linear(word: str, move im: Canvas, m: Mat, s: Style, mut p: Painter) -> Canvas needs { std.tasks.Tasks } {
     let v = args(word)
     let first = if v.len() > 0 { p.lengths_in(v[0], s) } else { 0.0 }
     // A share: 0.5 or 50%.
@@ -123,7 +131,9 @@ priv fn run_word(word: str, move im: Canvas, m: Mat, s: Style, mut p: Painter) -
         if v.len() < 2 { return im }
         let ink_ = shadow_ink(word, s)
         let soft = if v.len() > 2 { p.lengths_in(v[2], s) * sc } else { 0.0 }
-        return dropped(im, p.lengths_in(v[0], s) * sc, p.lengths_in(v[1], s) * sc, soft, soft, ink_.premultiplied(1.0))
+        let flat = [ink_.premultiplied(1.0)]
+        swap_colours(mut flat[..], to_linear())
+        return dropped(im, p.lengths_in(v[0], s) * sc, p.lengths_in(v[1], s) * sc, soft, soft, flat[0])
     }
     let one = std.num.min(std.num.max(k, 0.0), 1.0)
     let c = [0.0f64; 20]

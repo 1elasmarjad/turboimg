@@ -44,7 +44,7 @@ pub fn Book.source(b: Book, paint: Paint, opacity: f64, s: Style, m: Mat, f: Fra
             let round = name == "radialGradient"
             if round || name == "linearGradient" { return b.gradient(node, round, opacity, m, f, box, mut p) }
             if name == "pattern" {
-                let made = b.pattern(node, m, f, box, zone, mut p, mut fonts)
+                let made = b.pattern(node, m, f, box, mut p, mut fonts)
                 if made is .Some(t) { return .Some(.Tile(move t)) }
                 return if bare { .None } else { flat(s, other, opacity) }
             }
@@ -129,7 +129,7 @@ priv fn Book.gradient(b: Book, node: u32, round: bool, opacity: f64, m: Mat, f: 
     .Some(.Fade(move g))
 }
 
-priv fn Book.pattern(b: Book, node: u32, m: Mat, f: Frame, box: Bounds, zone: Zone, mut p: Painter, mut fonts: Fonts) -> Option<Tile> needs { Outside } {
+priv fn Book.pattern(b: Book, node: u32, m: Mat, f: Frame, box: Bounds, mut p: Painter, mut fonts: Fonts) -> Option<Tile> needs { Outside } {
     if p.uses.contains(node) || p.depth > 300 { return .None }
     let chain = b.chain(node)
     let list = chain.view_of()
@@ -157,6 +157,7 @@ priv fn Book.pattern(b: Book, node: u32, m: Mat, f: Frame, box: Bounds, zone: Zo
     let tile = Canvas.new(Zone { x0: 0, y0: 0, x1: tw.to_i64(), y1: th.to_i64() })
     p.spend((tw * th).to_u64() + 100)
     let down = stretch(tw / w, th / h)
+    // What is in it starts from its own corner.
     let inner = down
     let frame = f
     if b.passed(list, "viewBox") is .Some(v) && view_box(v) is .Some(from) {
@@ -164,11 +165,8 @@ priv fn Book.pattern(b: Book, node: u32, m: Mat, f: Frame, box: Bounds, zone: Zo
         inner = down.of(aspect(b.passed(list, "preserveAspectRatio") ?? "").fit(from, Rect { x: 0.0, y: 0.0, w, h }))
         frame = Frame { w: from.w, h: from.h, ..f }
     } else if (b.passed(list, "patternContentUnits") ?? "") == "objectBoundingBox" {
-        inner = down.of(shift(r.x - x, r.y - y)).of(stretch(r.w, r.h))
-    } else {
-        inner = down.of(shift(-x, -y))
+        inner = down.of(stretch(r.w, r.h))
     }
-    let _ = zone
     for n in chain {
         let any = false
         let at = b.first(n)

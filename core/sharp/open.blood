@@ -89,7 +89,7 @@ priv fn look_data(o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) 
     let .Some(kind) = sniff(d) else { fail Fault { msg: "Input $who contains unsupported image format" } }
     if kind == .Vips && !from_file { fail Fault { msg: "Input $who contains unsupported image format" } }
     if kind == .Svg {
-        let g = try { turboimg.svg.open_svg(d, o.text("svgStylesheet", ""), o.num("density", 72.0), mut room.fonts)? } catch { turboimg.svg.Bad { msg } => { fail Fault { msg: "Input $who has corrupt header: $msg" } } }
+        let g = try { turboimg.svg.open_svg(d, o.text("svgStylesheet", ""), o.num("density", 72.0), 0, mut room.fonts)? } catch { turboimg.svg.Bad { msg } => { fail Fault { msg: "Input $who has corrupt header: $msg" } } }
         let (w, h) = g.size(1.0)
         if w == 0 || h == 0 { fail Fault { msg: "Input $who has corrupt header: svgload_buffer: bad dimensions" } }
         let v = Head.new(.Svg)

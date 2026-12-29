@@ -4,7 +4,8 @@
 /// `density / 72`, so that a picture sized in inches grows twice.
 namespace turboimg.svg
 
-pub struct Drawing { pub book: Book, pub w: f64, pub h: f64, pub dpi: f64 }
+/// `given` is the size it says itself, `boxed` whether it has a view box.
+pub struct Drawing { pub book: Book, pub w: f64, pub h: f64, pub dpi: f64, pub given: (Option<f64>, Option<f64>), pub boxed: bool }
 
 /// Skip what may stand before the first element.
 pub fn is_svg(d: [u8]) -> bool {
@@ -67,16 +68,17 @@ priv fn unpacked(d: [u8]) -> Option<Vec<u8>> {
     match (try std.compress.deflate.inflate_raw(d[at..], MOST_UNPACKED)) { .Ok(v) => .Some(v), .Err(_) => .None }
 }
 
-/// Read a document and work out its size. `sheet` is a style sheet of the caller's.
-pub fn open_svg(raw: [u8], sheet: str, density: f64, mut fonts: Fonts) -> Drawing needs { Outside } fails { Bad } {
+/// Read a document and work out its size. `sheet` is a style sheet of the caller's, and `inside` how many
+/// other documents this one is in.
+pub fn open_svg(raw: [u8], sheet: str, density: f64, inside: u64, mut fonts: Fonts) -> Drawing needs { Outside } fails { Bad } {
     if raw.len() > 2 && raw[0] == 0x1f && raw[1] == 0x8b {
         let .Some(all) = unpacked(raw) else { fail Bad { msg: "Input buffer has bad compressed data" } }
-        return open_plain(all.view_of(), sheet, density, mut fonts)?
+        return open_plain(all.view_of(), sheet, density, inside, mut fonts)?
     }
-    open_plain(raw, sheet, density, mut fonts)?
+    open_plain(raw, sheet, density, inside, mut fonts)?
 }
 
-priv fn open_plain(d: [u8], sheet: str, density: f64, mut fonts: Fonts) -> Drawing needs { Outside } fails { Bad } {
+priv fn open_plain(d: [u8], sheet: str, density: f64, inside: u64, mut fonts: Fonts) -> Drawing needs { Outside } fails { Bad } {
     let doc = read_xml(d)?
     let theirs = Sheet.new()
     theirs.read(sheet)
@@ -87,13 +89,15 @@ priv fn open_plain(d: [u8], sheet: str, density: f64, mut fonts: Fonts) -> Drawi
     let sheets: Vec<Sheet> = []
     if theirs.rules.len() > 0 { sheets.push(move theirs) }
     if own.rules.len() > 0 { sheets.push(move own) }
-    let g = Drawing { book: Book { doc: move doc, sheets: move sheets }, w: 0.0, h: 0.0, dpi: density }
-    let p = Painter.new(density, 0, FUEL)
+    let g = Drawing { book: Book { doc: move doc, sheets: move sheets, fit: "" }, w: 0.0, h: 0.0, dpi: density, given: (.None, .None), boxed: false }
+    let p = Painter.new(density, inside, FUEL)
     let s = g.book.style(0, Style.first(), mut p)
     let f = Frame { w: 0.0, h: 0.0, dpi: density, em: s.font_size }
     let view: Option<Rect> = if g.book.doc.attr(0, "viewBox") is .Some(v) { view_box(v) } else { .None }
     let w = fixed(place(g.book.doc, 0, s, p.lists, "width"), f)
     let h = fixed(place(g.book.doc, 0, s, p.lists, "height"), f)
+    g.given = (w, h)
+    g.boxed = view.is_some()
     if w is .Some(a) && h is .Some(b) {
         g.w = a
         g.h = b
@@ -141,15 +145,30 @@ priv fn Drawing.paint(g: Drawing, kx: f64, ky: f64, w: u64, h: u64, mut p: Paint
     c
 }
 
-/// An SVG inside another, `w` by `h` pixels large.
-pub fn draw_inside(d: [u8], w: f64, h: f64, mut p: Painter, mut fonts: Fonts) -> Option<Canvas> needs { Outside } {
-    let opened = try { Option<Drawing>.Some(open_svg(d, "", 72.0, mut fonts)?) } catch { Bad { .. } => .None }
-    let .Some(g) = opened else { return .None }
-    if !(g.w > 0.0 && g.h > 0.0) { return .None }
-    let k = if w > 0.0 && h > 0.0 { std.num.min(w / g.w, h / g.h) } else { 1.0 }
-    let (iw, ih) = ((g.w * k).ceil(), (g.h * k).ceil())
+priv fn opened_inside(d: [u8], inside: u64, mut fonts: Fonts) -> Option<Drawing> needs { Outside } {
+    try { Option<Drawing>.Some(open_svg(d, "", 72.0, inside + 1, mut fonts)?) } catch { Bad { .. } => .None }
+}
+
+/// The size of an SVG inside another. What it does not say about it is all of the place around it.
+pub fn inside_size(d: [u8], f: Frame, inside: u64, mut fonts: Fonts) -> (f64, f64) needs { Outside } {
+    if inside > 4 { return (0.0, 0.0) }
+    let .Some(g) = opened_inside(d, inside, mut fonts) else { return (0.0, 0.0) }
+    (g.given.0 ?? f.w, g.given.1 ?? f.h)
+}
+
+/// An SVG inside another, in a place of `w` by `h` units that are `sx` by `sy` pixels each. With a view box
+/// it fits that into its place, else it is stretched to it if it says how large it is.
+pub fn draw_inside(d: [u8], w: f64, h: f64, sx: f64, sy: f64, fit: str, mut p: Painter, mut fonts: Fonts) -> Option<Canvas> needs { Outside } {
+    let .Some(g) = opened_inside(d, p.inside, mut fonts) else { return .None }
+    let (iw, ih) = ((w * sx).ceil(), (h * sy).ceil())
     if !(iw >= 1.0 && ih >= 1.0 && iw * ih < 1.0e8) { return .None }
     p.spend((iw * ih).to_u64())
+    let stretched = !g.boxed && g.given.0.is_some() && g.given.1.is_some() && g.w > 0.0 && g.h > 0.0
+    if !stretched {
+        g.w = w
+        g.h = h
+    }
+    g.book.fit = fit.clone()
     let q = Painter.new(72.0, p.inside + 1, p.fuel)
     let c = g.paint(iw / g.w, ih / g.h, iw.to_u64(), ih.to_u64(), mut q, mut fonts)
     p.fuel = q.fuel

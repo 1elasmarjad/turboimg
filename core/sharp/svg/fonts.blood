@@ -176,29 +176,42 @@ priv fn names_of(d: [u8]) -> Vec<str> {
     out
 }
 
-/// Families that stand in for each other, most of them with letters of the same width. The first of a row is
-/// any name a file may ask for, separated by commas; the rest is tried in turn.
-priv const STAND_INS: [(str, str); 12] = [
-    ("arial,helvetica,arimo,liberation sans,nimbus sans,albany,helvetica neue", "arial,liberation sans,arimo,helvetica,nimbus sans,helvetica neue,texgyreheros,free sans"),
-    ("times new roman,times,tinos,liberation serif,nimbus roman,thorndale", "times new roman,liberation serif,tinos,times,nimbus roman,texgyretermes,free serif"),
-    ("courier new,courier,cousine,liberation mono,nimbus mono ps,cumberland", "courier new,liberation mono,cousine,courier,nimbus mono ps,texgyrecursor,free mono"),
-    ("calibri,carlito", "calibri,carlito"),
-    ("cambria,caladea", "cambria,caladea"),
-    ("georgia,gelasio", "georgia,gelasio"),
-    ("palatino,palatino linotype,book antiqua,p052", "palatino,palatino linotype,p052,tex gyre pagella"),
-    ("arial narrow,liberation sans narrow,helvetica narrow,helvetica condensed", "arial narrow,liberation sans narrow,nimbus sans narrow"),
-    ("bookman,bookman old style,urw bookman", "bookman old style,bookman,urw bookman"),
-    ("avant garde,itc avant garde gothic,urw gothic", "urw gothic"),
-    ("new century schoolbook,century schoolbook,c059", "century schoolbook,c059"),
-    ("zapf chancery,itc zapf chancery,z003", "z003"),
+/// Families whose letters have the same widths, which are as good as each other: any name of a row may be
+/// asked for, and the names are tried in turn.
+priv const TWINS: [str; 14] = [
+    "arial,liberation sans,arimo,albany",
+    "helvetica,nimbus sans,nimbus sans l,texgyreheros",
+    "times new roman,liberation serif,tinos,thorndale",
+    "times,nimbus roman,nimbus roman no9 l,texgyretermes",
+    "courier new,liberation mono,cousine,cumberland",
+    "courier,nimbus mono ps,nimbus mono l,texgyrecursor",
+    "palatino,palatino linotype,p052,tex gyre pagella",
+    "itc bookman,urw bookman",
+    "century schoolbook,new century schoolbook,c059",
+    "helvetica narrow,helvetica condensed,nimbus sans narrow",
+    "arial narrow,liberation sans narrow",
+    "calibri,carlito",
+    "cambria,caladea",
+    "itc avant garde gothic,urw gothic",
+]
+
+/// Families that only resemble what is asked for. A `serif` or the like further on in the list goes first.
+priv const STAND_INS: [(str, str); 7] = [
+    ("arial,liberation sans,arimo,albany,helvetica,helvetica neue", "helvetica,nimbus sans,arial,liberation sans,arimo,free sans"),
+    ("times new roman,liberation serif,tinos,times", "times,nimbus roman,times new roman,liberation serif,tinos,free serif"),
+    ("courier new,liberation mono,cousine,courier", "courier,nimbus mono ps,courier new,liberation mono,cousine,free mono"),
+    ("arial narrow,liberation sans narrow,helvetica narrow", "nimbus sans narrow,liberation sans narrow,arial narrow"),
+    ("bookman,bookman old style", "bookman old style,urw bookman"),
+    ("avant garde", "urw gothic"),
+    ("zapf chancery,itc zapf chancery,comic sans ms", "z003"),
 ]
 
 priv const SERIF: str = "dejavu serif,noto serif,times new roman,liberation serif,nimbus roman,times,georgia"
 priv const SANS: str = "dejavu sans,noto sans,verdana,arial,liberation sans,nimbus sans,segoe ui,helvetica,helvetica neue,open sans,roboto,ubuntu,lato"
 priv const MONO: str = "dejavu sans mono,noto sans mono,consolas,liberation mono,courier new,menlo,nimbus mono ps,courier"
 priv const CURSIVE: str = "itc zapf chancery std,zapfino,comic sans ms,z003"
-priv const ARE_SERIF: str = ",georgia,times,times new roman,cambria,palatino,garamond,baskerville,didot,bodoni,constantia,book antiqua,dejavu serif,bitstream vera serif,noto serif,ui-serif,"
-priv const ARE_MONO: str = ",consolas,menlo,monaco,courier,courier new,andale mono,inconsolata,lucida console,ui-monospace,dejavu sans mono,"
+priv const ARE_SERIF: str = "georgia,times,times new roman,cambria,palatino,garamond,baskerville,didot,bodoni,constantia,bitstream vera serif,noto serif"
+priv const ARE_MONO: str = "consolas,menlo,courier,courier new,andale mono,inconsolata,lucida console"
 
 /// What a style asks of a font.
 @derive(Copy)
@@ -242,27 +255,45 @@ priv fn unquoted(raw: str) -> str {
     if n.len() >= 2 && (n.starts_with("\"") || n.starts_with("'")) { n[1..n.len() - 1].lower() } else { n.lower() }
 }
 
-/// The face for a `font-family` list.
+/// The families behind a keyword.
+priv fn keyword(name: str) -> str {
+    match name {
+        "serif" => SERIF,
+        "sans-serif" | "system-ui" => SANS,
+        "monospace" => MONO,
+        "cursive" => CURSIVE,
+        _ => "",
+    }
+}
+
+priv fn listed(list: str, name: str) -> bool {
+    for a in list.split(",") { if a == name { return true } }
+    false
+}
+
+/// The face for a `font-family` list, chosen as fontconfig does: first any family that is really there, then
+/// a keyword, then what resembles a name, and last the kind of letters the first name is known for.
 pub fn Fonts.pick(f: Fonts, families: str, w: Want) -> Option<u64> {
-    let serif = false
-    let mono = false
-    let any = false
+    let names: Vec<str> = []
     for raw in families.split(",") {
         let name = unquoted(raw)
-        if name.len() == 0 { continue }
+        if name.len() > 0 && names.len() < 64 { names.push(move name) }
+    }
+    for name in names {
         if f.nearest(name, w) is .Some(i) { return .Some(i) }
-        for (asked, instead) in STAND_INS {
-            for a in asked.split(",") { if a == name { if f.first_of(instead, w) is .Some(i) { return .Some(i) } } }
-        }
-        let list: str = if name == "serif" { SERIF } else if name == "sans-serif" || name == "system-ui" || name == "ui-sans-serif" { SANS } else if name == "monospace" { MONO } else if name == "cursive" { CURSIVE } else { "" }
+        for row in TWINS { if listed(row, name) && f.first_of(row, w) is .Some(i) { return .Some(i) } }
+    }
+    for name in names {
+        let list = keyword(name)
         if list.len() > 0 && f.first_of(list, w) is .Some(i) { return .Some(i) }
-        if !any {
-            any = true
-            serif = ARE_SERIF.contains(",$name,")
-            mono = ARE_MONO.contains(",$name,")
+    }
+    for name in names {
+        for (asked, instead) in STAND_INS {
+            if listed(asked, name) && f.first_of(instead, w) is .Some(i) { return .Some(i) }
         }
     }
-    let last: str = if serif { SERIF } else if mono { MONO } else { SANS }
+    let last: str = SANS
+    if names.len() > 0 { last = if listed(ARE_SERIF, names[0]) { SERIF } else if listed(ARE_MONO, names[0]) { MONO } else { SANS } }
     if f.first_of(last, w) is .Some(i) { return .Some(i) }
     if f.first_of(SANS, w) is .Some(i) { return .Some(i) }
     if f.faces.len() > 0 { .Some(0) } else { .None }

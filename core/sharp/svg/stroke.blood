@@ -86,16 +86,9 @@ priv fn stroke_run(l: Lines, r: Run, pen: Pen, sides: u64, mut out: Pieces) {
     let h = pen.half
     if n == 1 {
         let (x, y) = (l.x[keep[0]], l.y[keep[0]])
-        // A move alone draws nothing, a line to nowhere draws its caps.
+        // A move alone draws nothing, a line to nowhere only its round caps, as cairo has it.
         if r.to - r.from < 2 && !r.closed { return }
         if pen.cap == .Round { out.dot(x, y, h, sides) }
-        if pen.cap == .Square {
-            out.at(x - h, y - h)
-            out.at(x + h, y - h)
-            out.at(x + h, y + h)
-            out.at(x - h, y + h)
-            out.end()
-        }
         return
     }
     let segs = if r.closed { n } else { n - 1 }
@@ -176,7 +169,7 @@ pub fn dashes(l: Lines, pattern: [f64], start: f64) -> Option<Lines> {
     let skip_by = start - (start / round).floor() * round
     let n = pattern.len()
     let first: u64 = 0
-    while skip_by >= pattern[first % n] && first < 4 * n {
+    while skip_by > 0.0 && skip_by >= pattern[first % n] && first < 4 * n {
         skip_by -= pattern[first % n]
         first += 1
     }

@@ -38,6 +38,8 @@ pub struct Style {
     pub stroke_first: bool,
     pub markers_first: bool,
     pub crisp: bool,
+    /// Strokes keep their width whatever the scale.
+    pub fixed_stroke: bool,
     pub smooth_images: bool,
     pub linear_filters: bool,
     pub marker_start: u32,
@@ -86,7 +88,7 @@ pub fn Style.first() -> Style {
     Style {
         color: BLACK, fill: .Tone(.Flat(BLACK)), fill_opacity: 1.0, evenodd: false, clip_evenodd: false,
         stroke: .None, stroke_opacity: 1.0, stroke_width: px(1.0), cap: .Butt, join: .Miter, miter: 4.0, dash: UNSET, dash_offset: px(0.0),
-        visible: true, stroke_first: false, markers_first: false, crisp: false, smooth_images: true, linear_filters: true,
+        visible: true, stroke_first: false, markers_first: false, crisp: false, fixed_stroke: false, smooth_images: true, linear_filters: true,
         marker_start: NONE, marker_mid: NONE, marker_end: NONE,
         font_size: 12.0, family: UNSET, weight: 400, italic: false, narrow: 0, letter_spacing: px(0.0), word_spacing: px(0.0), anchor: .Start, rtl: false, keep_space: false,
         opacity: 1.0, shown: true, clip: NONE, mask: NONE, filter: UNSET, hidden_overflow: false, overflow_set: false, mix: .Normal, isolate: false,
@@ -133,7 +135,9 @@ pub fn Style.put(mut s: Style, from: Style, name: str, value0: str, css: bool, d
     } else if name == "stroke-opacity" {
         if share(value) is .Some(v) { s.stroke_opacity = v }
     } else if name == "stroke-width" {
-        if length(value) is .Some(l) && l.v >= 0.0 { s.stroke_width = l }
+        if length(value) is .Some(l) { s.stroke_width = if l.v >= 0.0 { l } else { px(0.0) } }
+    } else if name == "vector-effect" {
+        s.fixed_stroke = value == "non-scaling-stroke"
     } else if name == "fill-rule" {
         s.evenodd = if value == "evenodd" { true } else if value == "nonzero" { false } else { s.evenodd }
     } else if name == "clip-rule" {

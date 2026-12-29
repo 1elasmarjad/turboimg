@@ -326,39 +326,52 @@ pub fn data_of(href: str) -> Option<Vec<u8>> {
     .Some(move out)
 }
 
-/// The picture an `image` shows. One that is an SVG is drawn at the size it will have, `w` by `h` pixels, or
-/// at its own if those are 0.
-priv fn Book.picture(b: Book, node: u32, w: f64, h: f64, mut p: Painter, mut fonts: Fonts) -> Option<Canvas> needs { Outside } {
+/// The bytes of the picture an `image` names, if it holds them itself.
+priv fn Book.held(b: Book, node: u32, mut p: Painter) -> Option<Vec<u8>> {
     let .Some(href) = b.doc.href(node) else { return .None }
     let .Some(d) = data_of(href) else { return .None }
     p.spend(d.len())
-    if !is_svg(d.view_of()) { return turboimg.sharp.picture_in(d.view_of()) }
-    if p.inside > 4 { return .None }
-    draw_inside(d.view_of(), w, h, mut p, mut fonts)
+    .Some(move d)
+}
+
+/// A width or height that is there and makes sense.
+priv fn Book.side(b: Book, node: u32, s: Style, f: Frame, name: str, side: Side, p: Painter) -> Option<f64> {
+    if b.len(node, s, p, f, name, side) is .Some(v) && v >= 0.0 { .Some(v) } else { .None }
 }
 
 pub fn Book.image_size(b: Book, node: u32, s: Style, f: Frame, mut p: Painter, mut fonts: Fonts) -> (f64, f64) needs { Outside } {
-    let w = b.len(node, s, p, f, "width", .X)
-    let h = b.len(node, s, p, f, "height", .Y)
-    let (nw, nh): (f64, f64) = match b.picture(node, 0.0, 0.0, mut p, mut fonts) { .Some(c) => (c.zone.w().to_f64(), c.zone.h().to_f64()), .None => (0.0, 0.0) }
-    if nw == 0.0 || nh == 0.0 { return (w ?? 0.0, h ?? 0.0) }
-    if w is .Some(a) { return (a, h ?? a * nh / nw) }
-    if h is .Some(a) { return (a * nw / nh, a) }
-    (nw, nh)
+    let w = b.side(node, s, f, "width", .X, p)
+    let h = b.side(node, s, f, "height", .Y, p)
+    if w is .Some(a) && h is .Some(q) { return (a, q) }
+    let .Some(d) = b.held(node, mut p) else { return (0.0, 0.0) }
+    // Each side that is missing is the picture's own; the other one has no say in it.
+    let (nw, nh): (f64, f64) = if is_svg(d.view_of()) { inside_size(d.view_of(), f, p.inside, mut fonts) } else {
+        match turboimg.sharp.picture_in(d.view_of()) { .Some(c) => (c.zone.w().to_f64(), c.zone.h().to_f64()), .None => (0.0, 0.0) }
+    }
+    (w ?? nw, h ?? nh)
 }
 
 pub fn Book.draw_image(b: Book, node: u32, s: Style, m: Mat, f: Frame, mut c: Canvas, mut p: Painter, mut fonts: Fonts) needs { Outside } {
     let x = b.len(node, s, p, f, "x", .X) ?? 0.0
     let y = b.len(node, s, p, f, "y", .Y) ?? 0.0
-    let given = (b.len(node, s, p, f, "width", .X), b.len(node, s, p, f, "height", .Y))
-    let (w, h) = if given.0.is_some() && given.1.is_some() { (given.0 ?? 0.0, given.1 ?? 0.0) } else { b.image_size(node, s, f, mut p, mut fonts) }
+    let (w, h) = b.image_size(node, s, f, mut p, mut fonts)
     let at = Rect { x, y, w, h }
     if at.empty() || Bounds.of(at).mapped(m).zone().meet(c.clip).empty() { return }
-    let (sx, sy) = ((m.a * m.a + m.b * m.b).sqrt(), (m.c * m.c + m.d * m.d).sqrt())
-    let .Some(im) = b.picture(node, w * sx, h * sy, mut p, mut fonts) else { return }
+    let .Some(d) = b.held(node, mut p) else { return }
+    let how: str = (b.doc.attr(node, "preserveAspectRatio") ?? "").to_owned()
+    let drawn = is_svg(d.view_of())
+    let made: Option<Canvas> = .None
+    if drawn {
+        // A drawing fills its place itself, at the size it will have in pixels.
+        let (sx, sy) = ((m.a * m.a + m.b * m.b).sqrt(), (m.c * m.c + m.d * m.d).sqrt())
+        if p.inside <= 4 { made = draw_inside(d.view_of(), w, h, sx, sy, how, mut p, mut fonts) }
+    } else {
+        made = turboimg.sharp.picture_in(d.view_of())
+    }
+    let .Some(im) = made else { return }
     if im.zone.empty() { return }
     let size = Rect { x: 0.0, y: 0.0, w: im.zone.w().to_f64(), h: im.zone.h().to_f64() }
-    let a = aspect(b.doc.attr(node, "preserveAspectRatio") ?? "")
+    let a = if drawn { aspect("none") } else { aspect(how) }
     let fit = a.fit(size, at)
     // What it covers: its own box, cut to the place it was given if it is larger.
     let hold = Bounds.of(fit.around(size))
