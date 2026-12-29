@@ -16,14 +16,17 @@ _INT_MAX = 2**31 - 1
 READ_BLOCK = 1 << 24
 
 
-def at_hand(im, decoder):
-    """turboimg's decoders can look at what a `BytesIO` still holds where it is, which saves a copy of the
-    file. None when the loop in `ImageFile.load` has to read it."""
-    fp = im.fp
-    if type(fp) is not io.BytesIO or not getattr(decoder, "takes_views", False) or hasattr(im, "load_read"):
+def ahead(fp):
+    """What a `BytesIO` still holds, where it is, which saves a copy of the file. None for any other file."""
+    if type(fp) is not io.BytesIO:
         return None
     at, whole = fp.tell(), fp.getvalue()
     return memoryview(whole)[at:fp.seek(0, os.SEEK_END)]
+
+
+def at_hand(im, decoder):
+    """`ahead` for `ImageFile.load`: None when its loop has to read the file."""
+    return None if hasattr(im, "load_read") or not getattr(decoder, "takes_views", False) else ahead(im.fp)
 
 
 class _Codec:

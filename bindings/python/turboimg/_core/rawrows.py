@@ -5,8 +5,9 @@ from __future__ import annotations
 import ctypes
 
 from .buffers import Buffer
-from .codec import Decoder
+from .codec import Decoder, ahead
 from .native import check, lib
+from .pointers import Pinned
 from .raw import _BAND, INT_MAX, find_unpacker, row_bytes
 
 _PLANAR = ("P;2L", "P;4L")
@@ -63,3 +64,20 @@ class RowDecoder(Decoder):
         self.show(st[0] // self.row)
         self.errcode = -st[3]
         return -1 if st[2] else st[1], self.errcode
+
+
+def planes_at_once(image, offset: int, planes: int) -> bool:
+    """Fills an opened image from bottom-up planes that start at `offset`. False when they aren't all there."""
+    im, (w, h) = image.im, image.size
+    want = w * h * planes
+    if not want or (im.mode, planes) not in (("RGB", 3), ("RGBA", 4)) or im.size != (w, h) or hasattr(image, "load_read"):
+        return False
+    image.fp.seek(offset)
+    data = ahead(image.fp)
+    if data is None:
+        data = image.fp.read(want) if want < 1 << 26 else b""
+    if len(data) < want:
+        return False
+    pin = Pinned(data)
+    check(lib.ti_unpack_planes(pin.ptr, want, planes, w, h, 1, im.overwrite(), im.nbytes))
+    return True
