@@ -30,7 +30,7 @@ def _plain_size(size) -> tuple[int, int]:
 if connector is not None:
     Core = connector.Core
     connector.images(
-        tuple((*(mode, *what), mode == "I;16B", mode in ("P", "PA")) for mode, what in MODES.items()),
+        tuple((*(mode, *what), mode == "I;16B", mode in ("P", "PA"), mode in ("RGBa", "RGBA", "La", "LA", "PA")) for mode, what in MODES.items()),
         Palette, planner.run, storage.describe, _plain_size, address("ti_fill"), LIMIT)
 else:
     from .pyimages import Core

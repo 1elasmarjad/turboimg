@@ -319,8 +319,7 @@ def _write_at(im, xy, color) -> None:
 
 
 def pixel_access(self, readonly=0) -> PixelAccess:
-    if connector is not None:
-        return connector.PixelAccess(self, readonly, _read_at, _write_at)
+    readonly = index(readonly)
     if self.bands > 1:
         return _KINDS[self.bands](self, readonly)
     return (PixelAccess if self.mode == "I;16B" else _OneBand)(self, readonly)
@@ -590,8 +589,12 @@ def install(cls, module) -> None:
     module.shared_bytes = shared_bytes
     from . import foreign, palettes, paste, storage
 
-    cls.pixel_access, cls.getpixel, cls.putpixel, cls.putdata = pixel_access, getpixel, putpixel, putdata
-    cls.__len__, cls.__getitem__, cls.__iter__ = length, item, iterate
+    if connector is None:
+        cls.pixel_access, cls.__len__ = pixel_access, length
+    else:  # `Core` has them
+        connector.access(_read_at, _write_at)
+    cls.getpixel, cls.putpixel, cls.putdata = getpixel, putpixel, putdata
+    cls.__getitem__, cls.__iter__ = item, iterate
     for part in (storage, palettes, paste, foreign):
         part.install(cls, module)
     by_connector("getpixel", "putpixel")

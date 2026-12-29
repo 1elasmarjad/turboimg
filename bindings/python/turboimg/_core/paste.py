@@ -8,7 +8,7 @@ from . import view
 from .access import getink
 from .buffers import Buffer
 from .image import I16, MODES, UINT8, ImagingCore, by_connector
-from .native import check, connector, lib
+from .native import address, check, connector, lib
 
 # Kinds from `core/ops/blend.blood`.
 _COPY, _BITS, _L, _ALPHA, _PREMULTIPLIED, _L_OVER_ALPHA = range(6)
@@ -387,8 +387,8 @@ def merge(mode: str, *bands) -> ImagingCore:
 def install(cls, module) -> None:
     for f in (paste, crop, expand, offset, getband, split, putband, fillband, setalpha):
         setattr(cls, f.__name__, f)
-    by_connector("crop", "paste")
+    by_connector("crop", "paste", "split")
     module.fill, module.merge = fill, merge
     if connector is not None:
-        connector.small(cls, fill)
+        connector.small(cls, fill, *map(address, ("ti_bbox", "ti_getcolors", "ti_split", "ti_nearest")))
         module.fill = connector.fill
