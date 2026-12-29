@@ -331,6 +331,27 @@ priv fn lines_to_rows(lines: [u8], y: u64, rows: u64, px: u64, sink: Sink, mut o
     }
 }
 
+/// Copies `rows` rows of a strip into column-major vectors: row `i` of column `c` lands at
+/// `c * pitch + (y + i) * 32`.
+priv fn strip_to_lines(src: [u8], at: u64, step: u64, width: u64, rows: u64, y: u64, pitch: u64, mut lines: [u8]) {
+    let whole = width / 32
+    let rest = width - whole * 32
+    for i in 0..rows {
+        let row = src[at + i * step..at + i * step + width]
+        for c in 0..whole { std.simd.u32x8.load(row, c * 32).store(mut lines, c * pitch + (y + i) * 32) }
+        if rest > 0 {
+            let to = whole * pitch + (y + i) * 32
+            let _ = std.slice.copy_bytes(mut lines[to..to + rest], row[whole * 32..width])
+        }
+    }
+}
+
+/// Collects row `y` of a strip from its `columns` columns.
+@inline
+priv fn line_of_strip(lines: [u8], pitch: u64, y: u64, columns: u64, mut out: [u8]) {
+    for c in 0..columns { std.simd.u32x8.load(lines, c * pitch + y * 32).store(mut out, c * 32) }
+}
+
 /// Spreads 3-byte pixels to 4, with `fourth` in the gap.
 @inline
 priv fn widen3(src: [u8], mut dst: [u8], fourth: u32) {

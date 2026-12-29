@@ -49,7 +49,9 @@ priv fn blur(
         let _ = std.slice.copy_bytes(mut dst[0..stride * h], src[0..stride * h])
         return turboimg.OK
     }
-    turboimg.ops.box_blur(src, stride, h, px, xa, ya, passes.to_u64(), sharpen, out, mut dst, mut scratch)
+    let own = std.Vec.zeroed_u8(if scratch.len() < stride * h { stride * h } else { 0 })
+    if own.len() > 0 { turboimg.ops.box_blur(src, stride, h, px, xa, ya, passes.to_u64(), sharpen, out, mut dst, mut own) }
+    else { turboimg.ops.box_blur(src, stride, h, px, xa, ya, passes.to_u64(), sharpen, out, mut dst, mut scratch) }
     turboimg.OK
 }
 
