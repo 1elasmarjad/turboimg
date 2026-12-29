@@ -5,8 +5,8 @@ through this struct, so they work on turboimg images without a copy.
 """
 from __future__ import annotations
 
+import collections
 import ctypes
-import itertools
 from ctypes import c_char, c_char_p, c_int, c_uint8, c_void_p
 
 from .native import connector
@@ -35,6 +35,7 @@ class ImageStruct(ctypes.Structure):
 _new = ctypes.pythonapi.PyCapsule_New
 _new.restype, _new.argtypes = ctypes.py_object, (c_void_p, c_char_p, c_void_p)
 _NAME = b"Pillow Imaging"
+_recent: collections.deque = collections.deque(maxlen=8)
 
 
 def capsule(im) -> object:
@@ -43,7 +44,8 @@ def capsule(im) -> object:
     The struct lives as long as `im`, because FreeType text drops the capsule first and draws
     afterwards. An image keeps one struct for life, so an older capsule sees new memory too.
     Like Pillow's, the capsule keeps `im` alive, but only the C connector can do that: a destructor
-    written in Python fails when C drops a capsule with an exception pending.
+    written in Python fails when C drops a capsule with an exception pending. Without it, the last few
+    images are kept, which covers `Image.new(...).getim()` handed straight to a C function.
     """
     base, n, h = im.wptr(), im.linesize, im.ysize
     view = getattr(im, "cview", None)
@@ -69,4 +71,5 @@ def capsule(im) -> object:
         s.palette = ctypes.addressof(pal)
     if connector is not None:
         return connector.capsule(ctypes.addressof(s), im)
+    _recent.append(im)
     return _new(ctypes.addressof(s), _NAME, None)

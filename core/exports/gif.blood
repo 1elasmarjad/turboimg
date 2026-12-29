@@ -1,0 +1,46 @@
+/// GIF entry points.
+namespace turboimg.exports
+
+@export("ti_gif_state_words")
+pub fn ti_gif_state_words() -> u64 { turboimg.gif.STATE_WORDS }
+
+/// One `decode()` call of `core.gif_decoder`; see `turboimg.gif.decode` for `st`, `work` and `lin`.
+@export("ti_gif_decode")
+pub fn ti_gif_decode(
+    src: [u8], mut st: [u64], mut work: [u8], mut lin: [u8], mut im: [u8],
+    stride: u64, xoff: u64, yoff: u64, w: u64, h: u64, bits: i32, interlace: i32, transparency: i32,
+) -> i32 {
+    let limit: u64 = 1 << 31
+    if stride == 0 || stride > limit || w > limit || h > limit || xoff > limit || yoff > limit { return turboimg.BAD_ARG }
+    if xoff + w > stride || im.len() < stride * (yoff + h) || lin.len() < w * h + turboimg.gif.PAD { return turboimg.BAD_ARG }
+    if st.len() < turboimg.gif.STATE_WORDS || work.len() < src.len() + 24 { return turboimg.BAD_ARG }
+    let place = turboimg.gif.Place { stride, xoff, yoff, w, h, interlace: interlace != 0, transparency }
+    provide { std.tasks.PoolTasks } { turboimg.gif.decode(src, mut st, mut work, mut lin, mut im, place, bits) }
+    turboimg.OK
+}
+
+/// Sizes for `ti_gif_encode`: the scratch and the output bytes a frame may need.
+@export("ti_gif_encode_bounds")
+pub fn ti_gif_encode_bounds(w: u64, h: u64, bufsize: u64, mut out: [u64]) -> i32 {
+    if out.len() < 2 || w > 1 << 31 || h > 1 << 31 || w * h > 1 << 40 { return turboimg.BAD_ARG }
+    out[0] = turboimg.gif.lzw_bound(w * h)
+    out[1] = turboimg.gif.blocks_bound(out[0], bufsize)
+    turboimg.OK
+}
+
+/// Encodes one frame of bytes to GIF image data, without the final empty block. `len[0]` gets its size.
+/// `table` is `TABLE_LEN` zeros, and is again on return.
+@export("ti_gif_encode")
+pub fn ti_gif_encode(
+    src: [u8], stride: u64, w: u64, h: u64, bits: u32, interlace: i32, bufsize: u64,
+    mut table: [u16], mut work: [u8], mut out: [u8], mut len: [u64],
+) -> i32 {
+    if bits > 12 || bufsize < 5 || len.len() < 1 || w == 0 || h == 0 { return turboimg.BAD_ARG }
+    if stride > 1 << 33 || w > stride || h > 1 << 31 || src.len() < stride * (h - 1) + w { return turboimg.BAD_ARG }
+    if table.len() < turboimg.gif.TABLE_LEN { return turboimg.BAD_ARG }
+    let need = turboimg.gif.lzw_bound(w * h)
+    if work.len() < need || out.len() < turboimg.gif.blocks_bound(need, bufsize) { return turboimg.TOO_SMALL }
+    let n = turboimg.gif.encode_rows(src, stride, w, h, interlace != 0, bits, mut table, mut work)
+    len[0] = turboimg.gif.pack_blocks(work[0..n], bufsize, mut out)
+    turboimg.OK
+}

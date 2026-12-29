@@ -1,0 +1,207 @@
+/// Finding what to keep: trimming a plain border, and cropping to the busiest part of a picture.
+namespace turboimg.sharp
+
+/// Where the content starts and how big it is. A picture that is all background gives a zero size.
+priv fn content_box(move im: Img, ink: [f64], level: f64, line_art: bool) -> (u64, u64, u64, u64) needs { std.tasks.Tasks } fails { Fault } {
+    let bg: Vec<f32> = []
+    for v in ink { bg.push(v.to_f32()) }
+    if im.has_alpha() { im = flatten(move im, bg.view_of()) }
+    if !line_art { im = median(move im, 3)? }
+    let w = im.w
+    let h = im.h
+    let n = im.bands
+    let left = w
+    let right: u64 = 0
+    let top = h
+    let bottom: u64 = 0
+    for y in 0..h {
+        let first = w
+        let last: u64 = 0
+        // Work inwards from both ends, so a full row costs almost nothing.
+        for x in 0..w {
+            if stands_out(im, x, y, n, bg.view_of(), level) {
+                first = x
+                break
+            }
+        }
+        if first == w { continue }
+        let x = w
+        while x > first {
+            x -= 1
+            if stands_out(im, x, y, n, bg.view_of(), level) {
+                last = x + 1
+                break
+            }
+        }
+        left = std.num.min(left, first)
+        right = std.num.max(right, last)
+        top = std.num.min(top, y)
+        bottom = y + 1
+    }
+    if right <= left || bottom <= top { return (0, 0, 0, 0) }
+    (left, top, right - left, bottom - top)
+}
+
+@inline
+priv fn stands_out(im: Img, x: u64, y: u64, n: u64, bg: [f32], level: f64) -> bool {
+    for k in 0..n {
+        let d = im.at(x, y, k) - bg[std.num.min(k, bg.len() - 1)]
+        if d.abs().to_f64() > level { return true }
+    }
+    false
+}
+
+/// Cut off a border that matches `ink`, or the top-left pixel when no colour is given. Returns the
+/// picture and how far its corner moved, as the negative offsets sharp reports.
+pub fn trim(move im: Img, ink: [f64], level: f64, line_art: bool, margin: u64) -> (Img, i64, i64) needs { std.tasks.Tasks } fails { Fault } {
+    if im.w < 3 && im.h < 3 { fail Fault { msg: "Image to trim must be at least 3x3 pixels" } }
+    let bg: Vec<f64> = []
+    let limit = level
+    if ink.len() == 0 {
+        for k in 0..im.bands { bg.push(im.at(0, 0, k).to_f64()) }
+    } else {
+        let scale = if im.space.is16() { 256.0 } else { 1.0 }
+        for v in ink { bg.push(v * scale) }
+        limit *= scale
+    }
+    let clear: Vec<f64> = [bg[bg.len() - 1]]
+    if im.has_alpha() {
+        bg.truncate(std.num.max(bg.len(), 2) - 1)
+    } else {
+        while bg.len() < im.bands { bg.push(0.0) }
+        bg.truncate(im.bands)
+    }
+    let (x, y, w, h) = content_box(im.clone(), bg.view_of(), limit, line_art)?
+    if im.has_alpha() {
+        let alpha = take_bands(im, im.bands - 1, 1, .Bw)
+        let (ax, ay, aw, ah) = content_box(move alpha, clear.view_of(), limit, line_art)?
+        if aw > 0 && ah > 0 {
+            if w > 0 && h > 0 {
+                let x1 = std.num.max(x + w, ax + aw)
+                let y1 = std.num.max(y + h, ay + ah)
+                x = std.num.min(x, ax)
+                y = std.num.min(y, ay)
+                w = x1 - x
+                h = y1 - y
+            } else {
+                x = ax
+                y = ay
+                w = aw
+                h = ah
+            }
+        }
+    }
+    if w == 0 || h == 0 { return (im, 0, 0) }
+    if margin > 0 {
+        x = x.saturating_sub(margin)
+        y = y.saturating_sub(margin)
+        w = std.num.min(im.w - x, w + 2 * margin)
+        h = std.num.min(im.h - y, h + 2 * margin)
+    }
+    let out = extract(move im, x, y, w, h)
+    (move out, -x.to_i64(), -y.to_i64())
+}
+
+/// How many bits a sample of this area carries on average. A flat area scores 0.
+priv fn slice_score(im: Img, x: u64, y: u64, w: u64, h: u64) -> f64 {
+    let deep = im.fmt != .U8
+    let bins: Vec<u32> = Vec.filled(if deep { 65536 } else { 256 }, 0)
+    let n = im.bands
+    let score: f64 = 0.0
+    let total = (w * h * n).to_f64()
+    for k in 0..n {
+        for i in 0..bins.len() { bins[i] = 0 }
+        for r in y..y + h {
+            let p = (r * im.w + x) * n + k
+            for _ in 0..w {
+                let v = if deep { std.num.clamp(im.f[p], 0.0, 65535.0).to_u64() } else { im.b[p].to_u64() }
+                bins[v] += 1
+                p += n
+            }
+        }
+        for c in bins {
+            if c == 0 { continue }
+            let q = c.to_f64() / total
+            score -= q * q.log2()
+        }
+    }
+    score
+}
+
+/// Crop to the most detailed area by shaving the plainer side a slice at a time.
+pub fn busiest(im: Img, tw: u64, th: u64) -> (u64, u64) {
+    let left: u64 = 0
+    let top: u64 = 0
+    let w = im.w
+    let h = im.h
+    let slice = std.num.max((w - tw + 7) / 8, (h - th + 7) / 8)
+    while w > tw || h > th {
+        let sw = std.num.min(w - tw, slice)
+        let sh = std.num.min(h - th, slice)
+        if sw > 0 {
+            let a = slice_score(im, left, top, sw, h)
+            let b = slice_score(im, left + w - sw, top, sw, h)
+            w -= sw
+            if a < b { left += sw }
+        }
+        if sh > 0 {
+            let a = slice_score(im, left, top, w, sh)
+            let b = slice_score(im, left, top + h - sh, w, sh)
+            h -= sh
+            if a < b { top += sh }
+        }
+    }
+    (left, top)
+}
+
+/// Crop around the spot most likely to draw the eye: edges, skin tones and strong colour, scored on
+/// a 32 by 32 copy. Returns the corner of the crop and the spot.
+pub fn attention(im: Img, tw: u64, th: u64, premultiplied: bool) -> (u64, u64, u64, u64) needs { std.tasks.Tasks } fails { Fault } {
+    let hs = 32.0 / im.w.to_f64()
+    let vs = 32.0 / im.h.to_f64()
+    let across = tw.to_f64() * hs
+    let down = th.to_f64() * vs
+    let sigma = std.num.max((across * across + down * down).sqrt() / 10.0, 1.0)
+    let small = im.clone()
+    if small.has_alpha() && !premultiplied { small = premultiply(move small) }
+    let xyz = convert(resize(move small, hs, vs, .Lanczos3)?, .Xyz)
+    let w = xyz.w
+    let h = xyz.h
+    let n = xyz.bands
+    let sum: Vec<f32> = Vec.filled(w * h, 0.0)
+    for y in 0..h {
+        for x in 0..w {
+            let l = xyz.at(x, y, 1)
+            let around = xyz.at(if x > 0 { x - 1 } else { 0 }, y, 1) + xyz.at(std.num.min(x + 1, w - 1), y, 1)
+                + xyz.at(x, if y > 0 { y - 1 } else { 0 }, 1) + xyz.at(x, std.num.min(y + 1, h - 1), 1)
+            let score = ((4.0 * l - around) * 5.0).abs()
+            if l > 5.0 {
+                let a = xyz.at(x, y, 0)
+                let c = xyz.at(x, y, 2)
+                let size = (a * a + l * l + c * c).sqrt()
+                let da = a / size - 0.78
+                let dl = l / size - 0.57
+                let dc = c / size - 0.44
+                score += 100.0 - 100.0 * (da * da + dl * dl + dc * dc).sqrt()
+                let (_, sat, _) = xyz_to_lab(a, l, c)
+                score += sat
+            }
+            sum[y * w + x] = score
+        }
+    }
+    let _ = n
+    let soft = blur(Img.of_f32(w, h, 1, .F32, .Bw, move sum), sigma, "integer", 0.2)
+    let best = soft.f[0]
+    let at: u64 = 0
+    for i in 0..w * h {
+        if soft.f[i] > best {
+            best = soft.f[i]
+            at = i
+        }
+    }
+    let ax = ((at % w).to_f64() / hs).to_u64()
+    let ay = ((at / w).to_f64() / vs).to_u64()
+    let left = std.num.min(ax.saturating_sub(tw / 2), im.w - tw)
+    let top = std.num.min(ay.saturating_sub(th / 2), im.h - th)
+    (left, top, ax, ay)
+}

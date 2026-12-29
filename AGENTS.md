@@ -93,9 +93,11 @@ chops merge such plans instead of running them, and reading `im.buf` does the wo
 
 ## The connector
 
-`bindings/python/src/connector.c` replaces ctypes' 280 ns per call with about 40. It is optional, uses only Python's
-stable ABI and holds no image logic. Test both ways: `TURBOIMG_CONNECTOR=0` goes through ctypes. Keep a name on any
-temporary whose address you pass.
+`bindings/python/src/` is C on Python's stable ABI: `connector.c` (calls into the engine for 40 ns instead of ctypes' 280,
+pixel access, shapes), `images.h` (`Buffer` and `Core`, the base of `ImagingCore`), `small.h` (`fill`, `crop`, `paste` under
+64 KB). It is optional: `_core/pyimages.py` has the same two classes in Python, so change both. A C method takes the plain case
+and hands the rest, errors included, to the Python method of the same name with `py_` in front (`by_connector`).
+Test both ways: `TURBOIMG_CONNECTOR=0`. Keep a name on any temporary whose address you pass.
 
 ## Windows
 

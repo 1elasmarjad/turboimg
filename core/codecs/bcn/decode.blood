@@ -1,0 +1,128 @@
+/// Placing BCn blocks in an image. Blocks are independent, so rows of them decode in parallel.
+namespace turboimg.bcn
+
+/// The part of the image a decoder fills. Pillow starts the first row of blocks at column 0 whatever
+/// the tile's offset is, and clips to the tile's size only when that isn't a multiple of four.
+@derive(Copy)
+pub struct Tile { xoff: u64, x1: u64, y1: u64, clip_x: u64, clip_y: u64, stride: u64 }
+
+/// Bytes per block of format `n`.
+pub fn block_bytes(n: u32) -> u64 { if n == 1 || n == 4 { 8 } else { 16 } }
+
+/// Decodes `count` blocks into `band`, four rows (or fewer, at the bottom) of the image, from pixel `x`.
+@overflow(wrap)
+priv fn block_row(src: [u8], n: u32, signed: bool, count: u64, x0: u64, t: Tile, mut band: [u8]) {
+    let size = block_bytes(n)
+    let rows = std.num.min(4, band.len() / t.stride)
+    for k in 0..count {
+        let lo = std.bytes.load_u64_le(src, k * size)
+        let hi = if size == 16 { std.bytes.load_u64_le(src, k * size + 8) } else { 0 }
+        let x = x0 + k * 4
+        if n == 4 {
+            let v = ramp_block(lo, false)
+            for y in 0..rows {
+                for i in 0..4 { if x + i < t.clip_x { band[y * t.stride + x + i] = v[y * 4 + i] } }
+            }
+            continue
+        }
+        let v = if n == 1 { colour_block(lo, false) }
+            else if n == 7 { bc7_block(lo, hi) }
+            else if n == 6 { bc6_block(lo, hi, signed) }
+            else if n == 5 { pair_block(lo, hi, signed) }
+            else { with_alpha(colour_block(hi, true), lo, n == 3) }
+        for y in 0..rows {
+            let at = y * t.stride + x * 4
+            if x + 4 <= t.clip_x {
+                std.bytes.store_u64_le_slice(mut band, at, v[y * 4].to_u64() | v[y * 4 + 1].to_u64() << 32)
+                std.bytes.store_u64_le_slice(mut band, at + 8, v[y * 4 + 2].to_u64() | v[y * 4 + 3].to_u64() << 32)
+            } else {
+                for i in 0..4 { if x + i < t.clip_x { std.bytes.store_u32_le_slice(mut band, at + i * 4, v[y * 4 + i]) } }
+            }
+        }
+    }
+}
+
+/// BC2 stores alpha as sixteen 4-bit values, BC3 as a ramp.
+@inline
+@overflow(wrap)
+priv fn with_alpha(colour: [u32; 16], v: u64, ramp: bool) -> [u32; 16] {
+    let out = colour
+    if ramp {
+        let a = ramp_block(v, false)
+        for i in 0..16 { out[i] = out[i] & 0x00ff_ffff | a[i].to_u32() << 24 }
+    } else {
+        for i in 0..16 { out[i] = out[i] & 0x00ff_ffff | ((v >> (i * 4) & 15) * 17).to_u32() << 24 }
+    }
+    out
+}
+
+/// BC5: red and green ramps. Blue is zero, or the middle for signed data.
+@inline
+@overflow(wrap)
+priv fn pair_block(lo: u64, hi: u64, signed: bool) -> [u32; 16] {
+    let r = ramp_block(lo, signed)
+    let g = ramp_block(hi, signed)
+    let rest = if signed { OPAQUE | 0x0080_0000 } else { OPAQUE }
+    let out = [0u32; 16]
+    for i in 0..16 { out[i] = r[i].to_u32() | g[i].to_u32() << 8 | rest }
+    out
+}
+
+/// Decodes the whole blocks in `src` from block position `x`, `y` on. Returns the next position and
+/// the bytes used; the image is full once `y` reaches `t.y1`.
+@overflow(wrap)
+pub fn decode(src: [u8], n: u32, signed: bool, x: u64, y: u64, t: Tile, mut im: [u8]) -> (u64, u64, u64) needs { std.tasks.Tasks } {
+    let size = block_bytes(n)
+    let left = src.len() / size
+    let px = x
+    let py = y
+    let used: u64 = 0
+    // Up to the end of a row that an earlier call began.
+    if left > 0 && px != t.xoff && py < t.y1 {
+        let k = std.num.min(left, (t.x1 - px + 3) / 4)
+        single(src[0..k * size], n, signed, k, px, py, t, mut im)
+        used = k * size
+        left -= k
+        px += k * 4
+        if px >= t.x1 {
+            px = t.xoff
+            py += 4
+        }
+    }
+    if left == 0 || py >= t.y1 { return (px, py, used) }
+    let across = (t.x1 - t.xoff + 3) / 4
+    let whole = std.num.min(left / across, (t.y1 - py + 3) / 4)
+    if whole > 0 {
+        let from = used
+        let end = std.num.min((py + whole * 4) * t.stride, t.clip_y * t.stride)
+        if py < t.clip_y {
+            let cost: u64 = if n == 7 || n == 6 { 8 } else { 2 }
+            let step = turboimg.par.chunk_bytes(t.stride * 4, whole, cost, std.tasks.Tasks.width())
+            std.tasks.par_for_chunks_mut(mut im[py * t.stride..end], step) { i, mut band =>
+                let y4 = t.stride * 4
+                let r: u64 = 0
+                while r * y4 < band.len() {
+                    let at = from + (i * (step / y4) + r) * across * size
+                    let to = std.num.min((r + 1) * y4, band.len())
+                    block_row(src[at..at + across * size], n, signed, across, t.xoff, t, mut band[r * y4..to])
+                    r += 1
+                }
+            }
+        }
+        used += whole * across * size
+        left -= whole * across
+        py += whole * 4
+    }
+    if left > 0 && py < t.y1 {
+        single(src[used..used + left * size], n, signed, left, px, py, t, mut im)
+        used += left * size
+        px += left * 4
+    }
+    (px, py, used)
+}
+
+@overflow(wrap)
+priv fn single(src: [u8], n: u32, signed: bool, count: u64, x: u64, y: u64, t: Tile, mut im: [u8]) {
+    if y >= t.clip_y { return }
+    block_row(src, n, signed, count, x, t, mut im[y * t.stride..std.num.min(y + 4, t.clip_y) * t.stride])
+}

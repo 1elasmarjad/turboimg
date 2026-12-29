@@ -1,0 +1,79 @@
+/// libtiff's YCbCr to RGB conversion, for files whose colour is stored without JPEG. The tables come
+/// from the file's own coefficients and black and white levels.
+namespace turboimg.tiff
+
+pub struct YccTables { luma: [i32; 256], cr_r: [i32; 256], cb_b: [i32; 256], cr_g: [i32; 256], cb_g: [i32; 256] }
+
+pub fn no_ycc() -> YccTables { YccTables { luma: [0; 256], cr_r: [0; 256], cb_b: [0; 256], cr_g: [0; 256], cb_g: [0; 256] } }
+
+priv fn limit(v: f32, lo: f32, hi: f32) -> f32 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+/// 16.16 fixed point, rounded the way C's cast does.
+priv fn fixed(v: f32) -> i32 { ((limit(v, 0.0, 2.0) * 65_536.0f32).to_f64() + 0.5).to_i32() }
+
+/// A code value as the level it stands for.
+priv fn level(code: i32, black: f32, white: f32, range: f32) -> i32 {
+    let span = if white - black != 0.0 { white - black } else { 1.0f32 }
+    let v = (code - black.to_i32()).to_f32() * range / span
+    limit(v, -4096.0, 4096.0).to_i32()
+}
+
+/// `luma` is the YCbCrCoefficients tag, `levels` ReferenceBlackWhite.
+@overflow(wrap)
+pub fn ycc_tables(luma: [f32; 3], levels: [f32; 6]) -> YccTables {
+    let t = no_ycc()
+    let r = 2.0f32 - 2.0f32 * luma[0]
+    let b = 2.0f32 - 2.0f32 * luma[2]
+    let d1 = fixed(r)
+    let d2 = 0 - fixed(luma[0] * r / luma[1])
+    let d3 = fixed(b)
+    let d4 = 0 - fixed(luma[2] * b / luma[1])
+    for i in 0..256u64 {
+        let x = i.to_i32() - 128
+        let cr = level(x, levels[4] - 128.0f32, levels[5] - 128.0f32, 127.0)
+        let cb = level(x, levels[2] - 128.0f32, levels[3] - 128.0f32, 127.0)
+        t.cr_r[i] = (d1 * cr + 32_768) >> 16
+        t.cb_b[i] = (d3 * cb + 32_768) >> 16
+        t.cr_g[i] = d2 * cr
+        t.cb_g[i] = d4 * cb + 32_768
+        t.luma[i] = level(x + 128, levels[0], levels[1], 255.0)
+    }
+    t
+}
+
+@inline(always)
+priv fn byte_of(v: i32) -> u8 { (if v < 0 { 0 } else if v > 255 { 255 } else { v }).to_u8() }
+
+@inline(always)
+@overflow(wrap)
+priv fn put_rgb(mut out: [u8], at: u64, t: YccTables, y: u8, cb: u8, cr: u8) {
+    let l = t.luma[y]
+    out[at] = byte_of(l + t.cr_r[cr])
+    out[at + 1] = byte_of(l + ((t.cb_g[cb] + t.cr_g[cr]) >> 16))
+    out[at + 2] = byte_of(l + t.cb_b[cb])
+    out[at + 3] = 255
+}
+
+/// Row `y` of a chunk of packed blocks, `hs` by `vs` lumas and then Cb and Cr, `line` bytes to a row of
+/// blocks. Writes `n` pixels as R,G,B,255.
+@overflow(wrap)
+pub fn ycc_row(chunk: [u8], line: u64, hs: u64, vs: u64, y: u64, n: u64, t: YccTables, mut out: [u8]) {
+    let size = hs * vs + 2
+    let row = chunk[y / vs * line..]
+    let inner = y % vs * hs
+    let x: u64 = 0
+    let at: u64 = 0
+    while x < n {
+        let cb = row[at + size - 2]
+        let cr = row[at + size - 1]
+        for k in 0..std.num.min(hs, n - x) { put_rgb(mut out, (x + k) * 4, t, row[at + inner + k], cb, cr) }
+        x += hs
+        at += size
+    }
+}
+
+/// The same for pixels that hold Y, Cb, Cr and a spare byte.
+@overflow(wrap)
+pub fn ycc_pixels(src: [u8], n: u64, t: YccTables, mut out: [u8]) {
+    for x in 0..n { put_rgb(mut out, x * 4, t, src[x * 4], src[x * 4 + 1], src[x * 4 + 2]) }
+}

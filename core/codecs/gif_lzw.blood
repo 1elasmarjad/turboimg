@@ -1,0 +1,217 @@
+/// GIF's LZW, decoding side: one loop shared by the resumable decoder and its parallel workers.
+///
+/// Every table entry keeps the string's first 8 bytes and where the whole string already sits in the
+/// output, so a code costs one store, plus a block copy when the string is longer than 8.
+namespace turboimg.gif
+
+/// `slots` layout: entry `c` is `slots[2c]` (first 8 bytes) and `slots[2c + 1]` (`pos << 16 | len`).
+pub const SLOTS: u64 = 8200
+/// Bytes a string may run past the pixel it started on, so callers pad the output by this much.
+pub const PAD: u64 = 4200
+priv const TABLE: u64 = 4096
+
+/// Why `lzw_run` returned.
+pub const NEED_INPUT: u32 = 0
+pub const FULL: u32 = 1
+pub const END: u32 = 2
+pub const BROKEN: u32 = 3
+pub const CLEARED: u32 = 4
+
+@derive(Copy)
+pub struct Lzw {
+    /// Bits before the next code.
+    bit: u64 = 0
+    /// Pixels produced so far.
+    written: u64 = 0
+    bits: u64 = 0
+    width: u64 = 0
+    next: u64 = 0
+    /// The last code's string. `prev_len` is 0 straight after a clear.
+    prev_pos: u64 = 0
+    prev_len: u64 = 0
+    prev_str: u64 = 0
+}
+
+/// The state right after a clear code.
+@overflow(wrap)
+pub fn lzw_reset(mut s: Lzw) {
+    s.width = s.bits + 1
+    s.next = (1u64 << s.bits) + 2
+    s.prev_len = 0
+}
+
+/// Fills in the one-byte strings.
+@overflow(wrap)
+pub fn lzw_literals(mut slots: [u64], bits: u64) {
+    let c: u64 = 0
+    while c < (1u64 << bits) && c < TABLE {
+        slots[2 * c] = c & 255
+        slots[2 * c + 1] = 1
+        c += 1
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn copy_string(mut out: [u8], from: u64, to: u64, len: u64) {
+    let k: u64 = 24
+    while k < len {
+        std.simd.u8x16.store(std.simd.u8x16.load(out, from + k), mut out, to + k)
+        k += 16
+    }
+}
+
+/// Decodes codes until `total` pixels exist, the input ends, or something else needs the caller.
+/// `data` needs 8 readable bytes past `bit_end`; `out` needs `PAD` bytes past `total`.
+@overflow(wrap)
+pub fn lzw_run(data: [u8], bit_end: u64, mut s: Lzw, mut out: [u8], total: u64, mut slots: [u64], stop_on_clear: bool) -> u32 {
+    let clear = 1u64 << s.bits
+    let bit = s.bit
+    let width = s.width
+    let mask = (1u64 << width) - 1
+    let next = s.next
+    let written = s.written
+    let prev_pos = s.prev_pos
+    let prev_len = s.prev_len
+    let prev_str = s.prev_str
+    let why = FULL
+    while written < total {
+        if bit + width > bit_end {
+            why = NEED_INPUT
+            break
+        }
+        let c = (std.bytes.load_u64_le(data, bit >> 3) >> (bit & 7)) & mask
+        bit += width
+        if c >= clear && c <= clear + 1 {
+            if c == clear + 1 {
+                why = END
+                break
+            }
+            width = s.bits + 1
+            mask = (1u64 << width) - 1
+            next = clear + 2
+            prev_len = 0
+            if stop_on_clear {
+                why = CLEARED
+                break
+            }
+            continue
+        }
+        if prev_len == 0 {
+            if c > clear {
+                why = BROKEN
+                break
+            }
+        } else {
+            if c > next {
+                why = BROKEN
+                break
+            }
+            if next < TABLE {
+                let first = if c == next { prev_str & 255 } else { slots[2 * c] & 255 }
+                slots[2 * next] = if prev_len < 8 { prev_str | (first << (prev_len * 8)) } else { prev_str }
+                slots[2 * next + 1] = (prev_pos << 16) | (prev_len + 1)
+                if next == mask && width < 12 {
+                    width += 1
+                    mask = (1u64 << width) - 1
+                }
+                next += 1
+            } else if c == next {
+                // Only a 12-bit code size gets here: the code has no table slot, so a second one fails.
+                if prev_len != 1 {
+                    why = BROKEN
+                    break
+                }
+                prev_str = (prev_str & 255) * 257
+                std.bytes.store_u64_le_slice(mut out, written, prev_str)
+                prev_pos = written
+                prev_len = 2
+                written += 2
+                continue
+            }
+        }
+        let text = slots[2 * c]
+        let info = slots[2 * c + 1]
+        let len = info & 0xffff
+        std.bytes.store_u64_le_slice(mut out, written, text)
+        // Most strings end inside this block, so copying it always saves a mispredicted branch.
+        let from = info >> 16
+        std.simd.u8x16.store(std.simd.u8x16.load(out, from + 8), mut out, written + 8)
+        if len > 24 { copy_string(mut out, from, written, len) }
+        prev_pos = written
+        prev_len = len
+        prev_str = text
+        written += len
+    }
+    s.bit = bit
+    s.width = width
+    s.next = next
+    s.written = written
+    s.prev_pos = prev_pos
+    s.prev_len = prev_len
+    s.prev_str = prev_str
+    why
+}
+
+/// Codes a segment holds at each width depend only on their count, so a clear code can be looked for
+/// without decoding. Returns the bit just past the first clear at or after `bit` (the start of a
+/// segment), or 0 when none is found by `bit_end`.
+@overflow(wrap)
+priv fn find_clear(data: [u8], bits: u64, bit: u64, bit_end: u64) -> u64 {
+    let clear = 1u64 << bits
+    let at = bit
+    let width = bits + 1
+    let left = clear - 1
+    while true {
+        let mask = (1u64 << width) - 1
+        while left >= 4 && at + 4 * width <= bit_end {
+            let w = std.bytes.load_u64_le(data, at >> 3) >> (at & 7)
+            let a = w & mask
+            let b = (w >> width) & mask
+            let c = (w >> (2 * width)) & mask
+            let d = (w >> (3 * width)) & mask
+            if a == clear || b == clear || c == clear || d == clear { break }
+            at += 4 * width
+            left -= 4
+        }
+        while left > 0 && at + width <= bit_end {
+            let v = (std.bytes.load_u64_le(data, at >> 3) >> (at & 7)) & mask
+            at += width
+            left -= 1
+            if v == clear { return at }
+            if left & 3 == 0 { break }
+        }
+        if at + width > bit_end { return 0 }
+        if left == 0 {
+            if width == 12 { left = std.u64.MAX >> 8 } else {
+                left = 1u64 << width
+                width += 1
+            }
+        }
+    }
+    0
+}
+
+/// Starts of the independent segments from `bit` on, plus the end of the last one. Encoders clear when
+/// the table fills, which makes segments equally long: each guess checks one code, and the worker that
+/// decodes the segment proves it.
+@overflow(wrap)
+pub fn lzw_segments(data: [u8], bits: u64, bit: u64, bit_end: u64, most: u64) -> Vec<u64> {
+    let starts: Vec<u64> = [bit]
+    let clear = 1u64 << bits
+    let at = bit
+    let step: u64 = 0
+    while starts.len() <= most {
+        let end: u64 = 0
+        if step > 12 && at + step <= bit_end {
+            let last = at + step - 12
+            if (std.bytes.load_u64_le(data, last >> 3) >> (last & 7)) & 4095 == clear { end = at + step }
+        }
+        if end == 0 { end = find_clear(data, bits, at, bit_end) }
+        if end == 0 { break }
+        step = if end - at > 40_000 { end - at } else { 0 }
+        at = end
+        starts.push(at)
+    }
+    starts
+}

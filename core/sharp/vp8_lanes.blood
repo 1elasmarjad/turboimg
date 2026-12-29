@@ -1,0 +1,251 @@
+/// The arithmetic of a VP8 encoder on eight 4x4 blocks at once.
+///
+/// A `Grid` holds one coefficient position per vector and one block per lane, so transforms need no
+/// shuffling: the eight blocks are parts of a macroblock, or one block under eight prediction modes.
+/// The transforms are those of the format; the weights and rounding are libwebp's.
+namespace turboimg.sharp
+
+@derive(Copy)
+pub struct Grid { pub v: [simd<i32, 8>; 16] }
+
+@inline(always)
+pub fn all8(v: i32) -> simd<i32, 8> { std.simd.i32x8.splat(v) }
+
+@inline(always)
+pub fn Grid.zero() -> Grid { Grid { v: [all8(0); 16] } }
+
+@inline(always)
+pub fn grid_of(a: [[i32; 8]; 16]) -> Grid {
+    let g = Grid.zero()
+    for i in 0..16 { g.v[i] = std.simd.i32x8.from_array(a[i]) }
+    g
+}
+
+@inline(always)
+pub fn Grid.spread(g: Grid) -> [[i32; 8]; 16] {
+    let a = [[0i32; 8]; 16]
+    for i in 0..16 { a[i] = std.simd.i32x8.to_array(g.v[i]) }
+    a
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn mag(v: simd<i32, 8>) -> simd<i32, 8> { std.simd.i32x8.max(v, all8(0) - v) }
+
+@inline(always)
+@overflow(wrap)
+pub fn grid_dct(src: Grid, pred: Grid) -> Grid {
+    let t = Grid.zero()
+    for i in 0..4 {
+        let d0 = src.v[i * 4] - pred.v[i * 4]
+        let d1 = src.v[i * 4 + 1] - pred.v[i * 4 + 1]
+        let d2 = src.v[i * 4 + 2] - pred.v[i * 4 + 2]
+        let d3 = src.v[i * 4 + 3] - pred.v[i * 4 + 3]
+        let a0 = d0 + d3
+        let a1 = d1 + d2
+        let a2 = d1 - d2
+        let a3 = d0 - d3
+        t.v[i * 4] = (a0 + a1) << all8(3)
+        t.v[i * 4 + 1] = (a2 * all8(2217) + a3 * all8(5352) + all8(1812)) >> all8(9)
+        t.v[i * 4 + 2] = (a0 - a1) << all8(3)
+        t.v[i * 4 + 3] = (a3 * all8(2217) - a2 * all8(5352) + all8(937)) >> all8(9)
+    }
+    let o = Grid.zero()
+    for i in 0..4 {
+        let a0 = t.v[i] + t.v[12 + i]
+        let a1 = t.v[4 + i] + t.v[8 + i]
+        let a2 = t.v[4 + i] - t.v[8 + i]
+        let a3 = t.v[i] - t.v[12 + i]
+        o.v[i] = (a0 + a1 + all8(7)) >> all8(4)
+        let extra = std.simd.i32x8.select(a3 == all8(0), all8(0), all8(1))
+        o.v[4 + i] = ((a2 * all8(2217) + a3 * all8(5352) + all8(12000)) >> all8(16)) + extra
+        o.v[8 + i] = (a0 - a1 + all8(7)) >> all8(4)
+        o.v[12 + i] = (a3 * all8(2217) - a2 * all8(5352) + all8(51000)) >> all8(16)
+    }
+    o
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mul1(v: simd<i32, 8>) -> simd<i32, 8> { ((v * all8(20091)) >> all8(16)) + v }
+
+@inline(always)
+@overflow(wrap)
+priv fn mul2(v: simd<i32, 8>) -> simd<i32, 8> { (v * all8(35468)) >> all8(16) }
+
+/// Add the inverse transform of `c` to `pred`, clipped to a byte.
+@inline(always)
+@overflow(wrap)
+pub fn grid_idct(c: Grid, pred: Grid) -> Grid {
+    let t = Grid.zero()
+    for i in 0..4 {
+        let a = c.v[i] + c.v[8 + i]
+        let b = c.v[i] - c.v[8 + i]
+        let e = mul2(c.v[4 + i]) - mul1(c.v[12 + i])
+        let d = mul1(c.v[4 + i]) + mul2(c.v[12 + i])
+        t.v[i * 4] = a + d
+        t.v[i * 4 + 1] = b + e
+        t.v[i * 4 + 2] = b - e
+        t.v[i * 4 + 3] = a - d
+    }
+    let o = Grid.zero()
+    for i in 0..4 {
+        let dc = t.v[i] + all8(4)
+        let a = dc + t.v[8 + i]
+        let b = dc - t.v[8 + i]
+        let e = mul2(t.v[4 + i]) - mul1(t.v[12 + i])
+        let d = mul1(t.v[4 + i]) + mul2(t.v[12 + i])
+        o.v[i * 4] = byte8(pred.v[i * 4] + ((a + d) >> all8(3)))
+        o.v[i * 4 + 1] = byte8(pred.v[i * 4 + 1] + ((b + e) >> all8(3)))
+        o.v[i * 4 + 2] = byte8(pred.v[i * 4 + 2] + ((b - e) >> all8(3)))
+        o.v[i * 4 + 3] = byte8(pred.v[i * 4 + 3] + ((a - d) >> all8(3)))
+    }
+    o
+}
+
+@inline(always)
+priv fn byte8(v: simd<i32, 8>) -> simd<i32, 8> { std.simd.i32x8.min(std.simd.i32x8.max(v, all8(0)), all8(255)) }
+
+/// Quantiser for one kind of block: steps, reciprocals, rounding and a small push towards keeping
+/// high frequencies.
+@derive(Copy)
+pub struct VQuant { pub q: [i32; 16], pub inv: [i32; 16], pub bias: [i32; 16], pub sharp: [i32; 16] }
+
+priv const PUSH: [i32; 16] = [0, 30, 60, 90, 30, 60, 90, 90, 60, 90, 90, 90, 90, 90, 90, 90]
+
+pub fn VQuant.new(dc: i32, ac: i32, bias_dc: i32, bias_ac: i32, luma: bool) -> VQuant {
+    let m = VQuant { q: [ac; 16], inv: [0; 16], bias: [bias_ac << 9; 16], sharp: [0; 16] }
+    m.q[0] = dc
+    m.bias[0] = bias_dc << 9
+    for i in 0..16 {
+        m.inv[i] = (1 << 17) / m.q[i]
+        if luma { m.sharp[i] = (PUSH[i] * m.q[i]) >> 11 }
+    }
+    m
+}
+
+pub fn VQuant.mean(m: VQuant) -> i32 { (m.q[0] + 15 * m.q[1] + 8) >> 4 }
+
+/// The levels of `c`, and what a decoder gets back from them.
+@inline(always)
+@overflow(wrap)
+pub fn grid_quant(c: Grid, m: VQuant) -> (Grid, Grid) {
+    let lev = Grid.zero()
+    let back = Grid.zero()
+    for i in 0..16 {
+        let neg = c.v[i] < all8(0)
+        let l = std.simd.i32x8.min(((mag(c.v[i]) + all8(m.sharp[i])) * all8(m.inv[i]) + all8(m.bias[i])) >> all8(17), all8(2047))
+        let s = std.simd.i32x8.select(neg, all8(0) - l, l)
+        lev.v[i] = s
+        back.v[i] = s * all8(m.q[i])
+    }
+    (lev, back)
+}
+
+@overflow(wrap)
+pub fn quant_one(v: i32, m: VQuant, i: u64) -> i32 {
+    let a = if v < 0 { -v } else { v }
+    let l = std.num.min(((a + m.sharp[i]) * m.inv[i] + m.bias[i]) >> 17, 2047)
+    if v < 0 { -l } else { l }
+}
+
+/// Squared error of each block.
+@inline(always)
+@overflow(wrap)
+pub fn grid_sse(a: Grid, b: Grid) -> simd<i32, 8> {
+    let sum = all8(0)
+    for i in 0..16 {
+        let d = a.v[i] - b.v[i]
+        sum = sum + d * d
+    }
+    sum
+}
+
+priv const EYE: [i32; 16] = [38, 32, 20, 9, 32, 28, 17, 7, 20, 17, 10, 4, 9, 7, 4, 2]
+
+/// How much texture each block has, weighted by how well the eye sees each frequency.
+@inline(always)
+@overflow(wrap)
+pub fn grid_texture(g: Grid) -> simd<i32, 8> {
+    let t = Grid.zero()
+    for i in 0..4 {
+        let a0 = g.v[i * 4] + g.v[i * 4 + 2]
+        let a1 = g.v[i * 4 + 1] + g.v[i * 4 + 3]
+        let a2 = g.v[i * 4 + 1] - g.v[i * 4 + 3]
+        let a3 = g.v[i * 4] - g.v[i * 4 + 2]
+        t.v[i * 4] = a0 + a1
+        t.v[i * 4 + 1] = a3 + a2
+        t.v[i * 4 + 2] = a3 - a2
+        t.v[i * 4 + 3] = a0 - a1
+    }
+    let sum = all8(0)
+    for i in 0..4 {
+        let a0 = t.v[i] + t.v[8 + i]
+        let a1 = t.v[4 + i] + t.v[12 + i]
+        let a2 = t.v[4 + i] - t.v[12 + i]
+        let a3 = t.v[i] - t.v[8 + i]
+        sum = sum + mag(a0 + a1) * all8(EYE[i]) + mag(a3 + a2) * all8(EYE[4 + i]) + mag(a3 - a2) * all8(EYE[8 + i]) + mag(a0 - a1) * all8(EYE[12 + i])
+    }
+    sum
+}
+
+/// The difference in texture between two sets of blocks.
+@inline(always)
+@overflow(wrap)
+pub fn texture_gap(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { mag(a - b) >> all8(5) }
+
+/// Forward transform of the sixteen DC values of a macroblock.
+@overflow(wrap)
+pub fn dc_forward(c: [i32; 16]) -> [i32; 16] {
+    let t = [0i32; 16]
+    for i in 0..4 {
+        let a0 = c[i * 4] + c[i * 4 + 2]
+        let a1 = c[i * 4 + 1] + c[i * 4 + 3]
+        let a2 = c[i * 4 + 1] - c[i * 4 + 3]
+        let a3 = c[i * 4] - c[i * 4 + 2]
+        t[i * 4] = a0 + a1
+        t[i * 4 + 1] = a3 + a2
+        t[i * 4 + 2] = a3 - a2
+        t[i * 4 + 3] = a0 - a1
+    }
+    let o = [0i32; 16]
+    for i in 0..4 {
+        let a0 = t[i] + t[8 + i]
+        let a1 = t[4 + i] + t[12 + i]
+        let a2 = t[4 + i] - t[12 + i]
+        let a3 = t[i] - t[8 + i]
+        o[i] = (a0 + a1) >> 1
+        o[4 + i] = (a3 + a2) >> 1
+        o[8 + i] = (a3 - a2) >> 1
+        o[12 + i] = (a0 - a1) >> 1
+    }
+    o
+}
+
+@overflow(wrap)
+pub fn dc_back(c: [i32; 16]) -> [i32; 16] {
+    let t = [0i32; 16]
+    for i in 0..4 {
+        let a0 = c[i] + c[12 + i]
+        let a1 = c[4 + i] + c[8 + i]
+        let a2 = c[4 + i] - c[8 + i]
+        let a3 = c[i] - c[12 + i]
+        t[i] = a0 + a1
+        t[8 + i] = a0 - a1
+        t[4 + i] = a3 + a2
+        t[12 + i] = a3 - a2
+    }
+    let o = [0i32; 16]
+    for i in 0..4 {
+        let dc = t[i * 4] + 3
+        let a0 = dc + t[i * 4 + 3]
+        let a1 = t[i * 4 + 1] + t[i * 4 + 2]
+        let a2 = t[i * 4 + 1] - t[i * 4 + 2]
+        let a3 = dc - t[i * 4 + 3]
+        o[i * 4] = (a0 + a1) >> 3
+        o[i * 4 + 1] = (a3 + a2) >> 3
+        o[i * 4 + 2] = (a0 - a1) >> 3
+        o[i * 4 + 3] = (a3 - a2) >> 3
+    }
+    o
+}

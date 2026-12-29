@@ -13,7 +13,7 @@ import pytest
 import turboimg.Image as OurImage
 import turboimg.ImageFile as OurImageFile
 
-PILLOW, SHARP = os.environ["PILLOW_SRC"], os.environ["SHARP_SRC"]
+PILLOW, SHARP = os.environ["PILLOW_SRC"], os.environ.get("SHARP_SRC", os.path.expanduser("~/ti/sharp-src"))
 FILES = sorted(
     f for root in (PILLOW + "/Tests/images", SHARP + "/test/fixtures")
     for ext in ("jpg", "jpeg", "JPG", "mpo") for f in glob.glob(f"{root}/**/*.{ext}", recursive=True))

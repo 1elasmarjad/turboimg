@@ -1,0 +1,161 @@
+/// CCITT Group 3, Group 4 and run-length encoding.
+namespace turboimg.tiff
+
+/// How to write a strip. `k` rows in a row may refer to the one above, counting the first; 0 for
+/// one-dimensional coding.
+@derive(Copy)
+pub struct FaxOut {
+    pub group: u32
+    pub k: u64
+    /// Pad so that end-of-line codes finish on a byte.
+    pub fill: bool
+    /// Rows start on a multiple of this many bits.
+    pub align: u64
+}
+
+pub fn fax_bound(row: u64, rows: u64) -> u64 { row * rows * 8 + rows * 16 + 64 }
+
+priv struct Sink {
+    acc: u64 = 0
+    held: u64 = 0
+    at: u64 = 0
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn send(mut out: [u8], mut s: Sink, code: u64, bits: u64) {
+    s.held += bits
+    s.acc |= code << (64 - s.held)
+    std.bytes.store_u64_le_slice(mut out, s.at, s.acc.swap_bytes())
+    let whole = s.held >> 3
+    s.at += whole
+    s.acc <<= whole * 8
+    s.held &= 7
+}
+
+@inline
+@overflow(wrap)
+priv fn send_run(mut out: [u8], mut s: Sink, run: u64, codes: [u16; 104]) {
+    let left = run
+    while left >= 2624 {
+        send(mut out, mut s, (codes[103] >> 4).to_u64(), (codes[103] & 15).to_u64())
+        left -= 2560
+    }
+    if left >= 64 {
+        let c = codes[63 + (left >> 6)]
+        send(mut out, mut s, (c >> 4).to_u64(), (c & 15).to_u64())
+        left &= 63
+    }
+    let c = codes[left]
+    send(mut out, mut s, (c >> 4).to_u64(), (c & 15).to_u64())
+}
+
+/// The first pixel from `x` on that is not `dark`, or `w`. Rows have 8 readable bytes past their end.
+@inline(always)
+@overflow(wrap)
+priv fn change(row: [u8], x: u64, w: u64, dark: bool) -> u64 {
+    let flip: u64 = if dark { std.u64.MAX } else { 0 }
+    let at = x
+    while at < w {
+        let v = (std.bytes.load_u64_le(row, at >> 3).swap_bytes() ^ flip) << (at & 7)
+        if v != 0 { return std.num.min(at + v.leading_zeros(), w) }
+        at += 64 - (at & 7)
+    }
+    w
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn is_dark(row: [u8], x: u64) -> bool { row[x >> 3] >> (7 - (x & 7)).to_u8() & 1 != 0 }
+
+@overflow(wrap)
+priv fn encode_1d(row: [u8], w: u64, mut out: [u8], mut s: Sink) {
+    let x: u64 = 0
+    loop {
+        let light = change(row, x, w, false)
+        send_run(mut out, mut s, light - x, WHITE_CODES)
+        if light >= w { break }
+        x = change(row, light, w, true)
+        send_run(mut out, mut s, x - light, BLACK_CODES)
+        if x >= w { break }
+    }
+}
+
+/// Codes for "the change is this far right of the one above", from -3 to 3.
+priv const SHIFTS: [u8; 7] = [0x37, 0x36, 0x33, 0x11, 0x23, 0x26, 0x27]
+
+@overflow(wrap)
+priv fn encode_2d(row: [u8], above: [u8], w: u64, mut out: [u8], mut s: Sink) {
+    let a0: u64 = 0
+    let a1 = if is_dark(row, 0) { 0 } else { change(row, 0, w, false) }
+    let b1 = if is_dark(above, 0) { 0 } else { change(above, 0, w, false) }
+    loop {
+        let b2 = if b1 < w { change(above, b1, w, is_dark(above, b1)) } else { w }
+        if b2 < a1 {
+            send(mut out, mut s, 1, 4)
+            a0 = b2
+        } else if b1 + 3 >= a1 && a1 + 3 >= b1 {
+            let c = SHIFTS[b1 + 3 - a1]
+            send(mut out, mut s, (c >> 4).to_u64(), (c & 15).to_u64())
+            a0 = a1
+        } else {
+            let a2 = if a1 < w { change(row, a1, w, is_dark(row, a1)) } else { w }
+            send(mut out, mut s, 1, 3)
+            if a0 + a1 == 0 || !is_dark(row, a0) {
+                send_run(mut out, mut s, a1 - a0, WHITE_CODES)
+                send_run(mut out, mut s, a2 - a1, BLACK_CODES)
+            } else {
+                send_run(mut out, mut s, a1 - a0, BLACK_CODES)
+                send_run(mut out, mut s, a2 - a1, WHITE_CODES)
+            }
+            a0 = a2
+        }
+        if a0 >= w { break }
+        let dark = is_dark(row, a0)
+        a1 = change(row, a0, w, dark)
+        b1 = change(above, change(above, a0, w, !dark), w, dark)
+    }
+}
+
+/// Compresses `rows` rows of `w` pixels, `stride` bytes apart. `src` has 8 readable bytes past them.
+/// Returns the size.
+@overflow(wrap)
+pub fn fax_encode(src: [u8], stride: u64, rows: u64, w: u64, f: FaxOut, mut out: [u8]) -> u64 {
+    let s = Sink { }
+    let white: Vec<u8> = Vec.filled(stride + 8, 0)
+    let alone = true
+    let k = if f.k > 0 { f.k - 1 } else { 0 }
+    for y in 0..rows {
+        let line = src[y * stride..]
+        if f.group == 4 {
+            if y == 0 { encode_2d(line, white, w, mut out, mut s) } else { encode_2d(line, src[(y - 1) * stride..], w, mut out, mut s) }
+            continue
+        }
+        if f.group == 3 {
+            if f.fill {
+                // Four bits short of a byte, so that the twelve of the code end on one.
+                let pad = (4 - s.held) & 7
+                if pad > 0 { send(mut out, mut s, 0, pad) }
+            }
+            if f.k > 0 { send(mut out, mut s, if alone { 3 } else { 2 }, 13) } else { send(mut out, mut s, 1, 12) }
+        }
+        if alone {
+            encode_1d(line, w, mut out, mut s)
+            if f.k > 0 { alone = false }
+        } else {
+            encode_2d(line, src[(y - 1) * stride..], w, mut out, mut s)
+            k -= 1
+        }
+        if f.k > 0 && k == 0 {
+            alone = true
+            k = f.k - 1
+        }
+        if f.align > 0 {
+            let used = s.at * 8 + s.held
+            let pad = (0 - used) & (f.align - 1)
+            if pad > 0 { send(mut out, mut s, 0, pad) }
+        }
+    }
+    if f.group == 4 { send(mut out, mut s, 0x1001, 24) }
+    if s.held > 0 { s.at + 1 } else { s.at }
+}

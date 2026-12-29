@@ -1,0 +1,295 @@
+/// The GIF decoder object behind `core.gif_decoder`. It takes the file in pieces the way Pillow's does,
+/// and reports the same consumed counts and error codes.
+///
+/// LZW restarts at every clear code, so a large frame splits into segments that decode in parallel.
+namespace turboimg.gif
+
+/// `st` layout: the words below, then the LZW table.
+priv const PHASE: u64 = 0
+priv const HELD: u64 = 9
+priv const HELD_BITS: u64 = 10
+priv const BLOCK_LEFT: u64 = 11
+/// Pillow's error code after a call, and the bytes it consumed (all ones for "finished").
+pub const ERRCODE: u64 = 12
+pub const CONSUMED: u64 = 13
+priv const TABLE_AT: u64 = 16
+pub const STATE_WORDS: u64 = 16 + 8200
+
+/// Compressed bits below which a frame isn't worth splitting.
+priv const SPLIT_BITS: u64 = 400_000
+
+/// Where a frame goes in its image. `transparency` is -1 for none.
+@derive(Copy)
+pub struct Place {
+    stride: u64
+    xoff: u64
+    yoff: u64
+    w: u64
+    h: u64
+    interlace: bool
+    transparency: i32
+}
+
+/// Which row of the file holds image row `y`.
+@inline
+@overflow(wrap)
+fn file_row(y: u64, h: u64, interlace: bool) -> u64 {
+    if !interlace { return y }
+    if y & 7 == 0 { return y >> 3 }
+    let a = (h + 7) >> 3
+    if y & 7 == 4 { return a + (y >> 3) }
+    let b = a + ((h + 3) >> 3)
+    if y & 3 == 2 { return b + (y >> 2) }
+    b + ((h + 1) >> 2) + (y >> 1)
+}
+
+@inline
+@overflow(wrap)
+priv fn put_pixels(mut dst: [u8], src: [u8], transparency: i32) {
+    if transparency < 0 || transparency > 255 {
+        let _ = std.slice.copy_bytes(mut dst, src)
+        return
+    }
+    let t = transparency.to_u8()
+    let n = std.num.min(dst.len(), src.len())
+    let skip = std.simd.u8x32.splat(t)
+    let i: u64 = 0
+    while i + 32 <= n {
+        let v = std.simd.u8x32.load(src, i)
+        std.simd.u8x32.store(std.simd.u8x32.select(v == skip, std.simd.u8x32.load(dst, i), v), mut dst, i)
+        i += 32
+    }
+    while i < n {
+        if src[i] != t { dst[i] = src[i] }
+        i += 1
+    }
+}
+
+/// Copies file pixels `[from, from + src.len())` into rows `y0..` of `rows`, which starts at row `y0`.
+@overflow(wrap)
+priv fn scatter(mut rows: [u8], y0: u64, p: Place, src: [u8], from: u64) {
+    let n = rows.len() / p.stride
+    let to = from + src.len()
+    for r in 0..n {
+        let y = y0 + r
+        let k = file_row(y, p.h, p.interlace) * p.w
+        let a = std.num.max(k, from)
+        let b = std.num.min(k + p.w, to)
+        if a < b {
+            let at = r * p.stride + p.xoff + (a - k)
+            put_pixels(mut rows[at..at + (b - a)], src[a - from..b - from], p.transparency)
+        }
+    }
+}
+
+/// Consecutive segments one worker decodes, and the pixels it got.
+priv struct Group {
+    first: u64
+    count: u64
+    pixels: Vec<u8>
+    len: u64 = 0
+    /// Where this group's pixels start in the frame; set once every group is done.
+    at: u64 = 0
+    good: bool = false
+}
+
+@overflow(wrap)
+priv fn run_group(data: [u8], starts: [u64], bits: u64, total: u64, mut g: Group) {
+    let slots = [0u64; 8200]
+    lzw_literals(mut slots, bits)
+    let s = Lzw { bits, bit: starts[g.first] }
+    let last = starts[g.first + g.count]
+    let guess = (last - s.bit) / 3 + 16_384
+    std.Vec.resize_u8(mut g.pixels, guess + PAD, 0)
+    for i in g.first..g.first + g.count {
+        lzw_reset(mut s)
+        while true {
+            let room = g.pixels.len() - PAD
+            let why = lzw_run(data, starts[i + 1], mut s, mut g.pixels.view_of_mut(), room, mut slots, true)
+            if why == CLEARED && s.bit == starts[i + 1] { break }
+            if why != FULL { return }
+            // More pixels than the frame holds: later groups can't matter either.
+            if s.written >= total {
+                g.len = s.written
+                g.good = true
+                return
+            }
+            std.Vec.resize_u8(mut g.pixels, room * 2 + PAD, 0)
+        }
+    }
+    g.len = s.written
+    g.good = true
+}
+
+/// Decodes whole segments in parallel, straight into the image. Leaves `s` just past the last clear it
+/// proved, so the ordinary loop carries on from there.
+@overflow(wrap)
+priv fn run_parallel(data: [u8], bit_end: u64, mut s: Lzw, mut im: [u8], p: Place, total: u64) needs { std.tasks.Tasks } {
+    let starts = lzw_segments(data, s.bits, s.bit, bit_end, 1_000_000)
+    let segments = starts.len() - 1
+    if segments < 4 { return }
+    let width = std.tasks.Tasks.width()
+    let per = std.num.max((segments + width * 2 - 1) / (width * 2), 1)
+    let groups: Vec<Group> = []
+    let i: u64 = 0
+    while i < segments {
+        let count = std.num.min(per, segments - i)
+        groups.push(Group { first: i, count, pixels: [] })
+        i += count
+    }
+    let left = total - s.written
+    let bits = s.bits
+    let marks = starts.view_of()
+    std.tasks.par_for_chunks_mut(mut groups.view_of_mut(), 1) { _, mut g => run_group(data, marks, bits, left, mut g[0]) }
+    let at = s.written
+    let good: u64 = 0
+    while good < groups.len() && groups[good].good && at < total {
+        groups[good].at = at
+        at += groups[good].len
+        good += 1
+    }
+    if good == 0 { return }
+    let done: [Group] = groups.view_of()[0..good]
+    let step = turboimg.par.chunk_bytes(p.stride, p.h, 2, width)
+    let from = p.yoff * p.stride
+    std.tasks.par_for_chunks_mut(mut im[from..from + p.h * p.stride], step) { n, mut rows =>
+        let y0 = n * (step / p.stride)
+        for g in done { scatter(mut rows, y0, p, g.pixels.view_of()[0..g.len], g.at) }
+    }
+    let end = done[good - 1].first + done[good - 1].count
+    s.bit = starts[end]
+    s.written = at
+    lzw_reset(mut s)
+}
+
+/// Joins the sub-blocks in `src` into `work` after the held-over bits. Returns the bytes of `src` used
+/// and the bytes written.
+@overflow(wrap)
+priv fn join_blocks(src: [u8], mut left: u64, mut work: [u8], start: u64) -> (u64, u64) {
+    let at: u64 = 0
+    let out = start
+    while true {
+        let n = std.num.min(left, src.len() - at)
+        let _ = std.slice.copy_bytes(mut work[out..out + n], src[at..at + n])
+        at += n
+        out += n
+        left -= n
+        if left > 0 || at >= src.len() { break }
+        let next = src[at].to_u64()
+        // Pillow waits for a whole block.
+        if src.len() - at < next + 1 { break }
+        left = next
+        at += 1
+    }
+    (at, out)
+}
+
+/// Finds which byte of `src` holds data byte `want`, and what is left of its block there.
+@overflow(wrap)
+priv fn locate(src: [u8], first_left: u64, want: u64) -> (u64, u64) {
+    let left = first_left
+    let at: u64 = 0
+    let need = want
+    while need > 0 {
+        if left == 0 {
+            left = src[at].to_u64()
+            at += 1
+            continue
+        }
+        let n = std.num.min(left, need)
+        at += n
+        left -= n
+        need -= n
+    }
+    (at, left)
+}
+
+/// Copies the frame's pixels `[from, to)` out of `lin`.
+priv fn flush(lin: [u8], from: u64, to: u64, mut im: [u8], p: Place) needs { std.tasks.Tasks } {
+    if to <= from { return }
+    let step = turboimg.par.chunk_bytes(p.stride, p.h, 1, if to - from < 65_536 { 1 } else { std.tasks.Tasks.width() })
+    let begin = p.yoff * p.stride
+    let fresh: [u8] = lin[from..to]
+    std.tasks.par_for_chunks_mut(mut im[begin..begin + p.h * p.stride], step) { n, mut rows =>
+        scatter(mut rows, n * (step / p.stride), p, fresh, from)
+    }
+}
+
+/// One `decode(src)` call. `lin` holds the frame in file order between calls: `w * h + PAD` bytes.
+/// `work` needs `src.len() + 24` bytes. The answer goes in `st[ERRCODE]` and `st[CONSUMED]`.
+@overflow(wrap)
+pub fn decode(src: [u8], mut st: [u64], mut work: [u8], mut lin: [u8], mut im: [u8], p: Place, bits: i32) needs { std.tasks.Tasks } {
+    st[ERRCODE] = 0
+    st[CONSUMED] = std.u64.MAX
+    if bits < 0 || bits > 12 {
+        st[ERRCODE] = (-8i64).to_u64()
+        return
+    }
+    let total = p.w * p.h
+    let s = Lzw { bits: bits.to_u64() }
+    if st[PHASE] == 0 {
+        lzw_reset(mut s)
+        lzw_literals(mut st[TABLE_AT..], s.bits)
+    } else {
+        s.written = st[1]
+        s.width = st[2]
+        s.next = st[3]
+        s.prev_pos = st[4]
+        s.prev_len = st[5]
+        s.prev_str = st[6]
+    }
+    let start = (st[HELD_BITS] + 7) / 8
+    std.bytes.store_u64_le_slice(mut work, 0, st[HELD] << (start * 8 - st[HELD_BITS]))
+    let first_left = st[BLOCK_LEFT]
+    let left = first_left
+    let (used, end) = join_blocks(src, mut left, mut work, start)
+    std.bytes.store_u64_le_slice(mut work, end, 0)
+    std.bytes.store_u64_le_slice(mut work, end + 8, 0)
+    s.bit = start * 8 - st[HELD_BITS]
+    let bit_end = end * 8
+    let data = work[0..end + 16]
+    let from = s.written
+    let why = NEED_INPUT
+    if bit_end - s.bit > SPLIT_BITS && s.bits >= 2 && s.bits < 12 {
+        // Finish the segment we are in; the ones after it are independent. A stream opens with a clear.
+        why = lzw_run(data, s.bit + s.width, mut s, mut lin, total, mut st[TABLE_AT..], true)
+        if why == NEED_INPUT { why = lzw_run(data, bit_end, mut s, mut lin, total, mut st[TABLE_AT..], true) }
+        if why == CLEARED {
+            flush(lin, from, std.num.min(s.written, total), mut im, p)
+            run_parallel(data, bit_end, mut s, mut im, p, total)
+            from = s.written
+        }
+    } else {
+        why = CLEARED
+    }
+    if why == CLEARED {
+        why = if s.written < total { lzw_run(data, bit_end, mut s, mut lin, total, mut st[TABLE_AT..], false) } else { FULL }
+    }
+    flush(lin, from, std.num.min(s.written, total), mut im, p)
+    if why == FULL { return }
+    if why == BROKEN {
+        st[ERRCODE] = (-2i64).to_u64()
+        return
+    }
+    st[PHASE] = 1
+    st[1] = s.written
+    st[2] = s.width
+    st[3] = s.next
+    st[4] = s.prev_pos
+    st[5] = s.prev_len
+    st[6] = s.prev_str
+    if why == END {
+        let taken = (s.bit + 7) / 8
+        let (at, rest) = locate(src, first_left, taken - std.num.min(taken, start))
+        st[HELD_BITS] = taken * 8 - s.bit
+        st[HELD] = if s.bit & 7 == 0 { 0 } else { data[s.bit >> 3].to_u64() >> (s.bit & 7) }
+        st[BLOCK_LEFT] = rest
+        st[CONSUMED] = at
+        return
+    }
+    st[HELD_BITS] = bit_end - s.bit
+    let tail = std.bytes.load_u64_le(data, s.bit >> 3) >> (s.bit & 7)
+    st[HELD] = tail & ((1u64 << st[HELD_BITS]) - 1)
+    st[BLOCK_LEFT] = left
+    st[CONSUMED] = used
+}

@@ -1,0 +1,173 @@
+/// Autodesk FLI and FLC frames: chunks of changes painted over the frame before.
+namespace turboimg.fli
+
+pub const OVERRUN: u64 = 1
+pub const BROKEN: u64 = 2
+pub const UNKNOWN: u64 = 3
+
+/// The pixels a frame draws on: `w` bytes of each `stride`-byte row, `h` rows.
+@derive(Copy)
+pub struct Canvas { w: u64, h: u64, stride: u64 }
+
+@inline
+@overflow(wrap)
+priv fn u16_at(b: [u8], at: u64) -> u64 { b[at].to_u64() | b[at + 1].to_u64() << 8 }
+
+/// Bytes used, whether Pillow would return -1, and an error code.
+@derive(Copy)
+pub struct Frame { used: u64 = 0, done: bool = true, err: u64 = 0 }
+
+/// Draws one frame. Asks for more data (nothing used, not done) until the whole frame is there.
+@overflow(wrap)
+pub fn decode(src: [u8], c: Canvas, mut im: [u8]) -> Frame {
+    let n = src.len()
+    if n < 4 { return Frame { done: false } }
+    // One byte of padding may be missing from the end.
+    if n + n % 2 < std.bytes.load_u32_le(src, 0).to_u64() { return Frame { done: false } }
+    if n < 8 { return Frame { err: OVERRUN } }
+    if u16_at(src, 4) != 0xf1fa { return Frame { err: UNKNOWN } }
+    let at: u64 = 16
+    for _ in 0..u16_at(src, 6) {
+        if at + 10 > n { return Frame { err: OVERRUN } }
+        let kind = u16_at(src, at + 4)
+        let body = at + 6
+        let good = if kind == 4 || kind == 11 || kind == 18 { true }
+            else if kind == 7 { words(src, body, c, mut im) }
+            else if kind == 12 { lines(src, body, c, mut im) }
+            else if kind == 13 {
+                for y in 0..c.h { std.slice.fill(mut im[y * c.stride..y * c.stride + c.w], 0) }
+                true
+            } else if kind == 15 { runs(src, body, c, mut im) }
+            else if kind == 16 {
+                if c.w * c.h > 0x7fff_ffff { return Frame { err: OVERRUN } }
+                if body + c.w * c.h > n { return Frame { used: at, done: false } }
+                for y in 0..c.h {
+                    let _ = std.slice.copy_bytes(mut im[y * c.stride..y * c.stride + c.w], src[body + y * c.w..body + (y + 1) * c.w])
+                }
+                true
+            } else { return Frame { err: UNKNOWN } }
+        if !good { return Frame { err: OVERRUN } }
+        let step = std.bytes.load_u32_le(src, at).to_u64()
+        if step == 0 { return Frame { err: BROKEN } }
+        if at + step > n { return Frame { err: OVERRUN } }
+        at += step
+    }
+    Frame {}
+}
+
+/// SS2: changes in pairs of pixels. False when the data ends early or a line overflows.
+@overflow(wrap)
+priv fn words(src: [u8], from: u64, c: Canvas, mut im: [u8]) -> bool {
+    let n = src.len()
+    let count = u16_at(src, from)
+    let at = from + 2
+    let y: u64 = 0
+    let line: u64 = 0
+    while line < count && y < c.h {
+        if at + 2 > n { return false }
+        let packets = u16_at(src, at)
+        at += 2
+        while packets & 0x8000 != 0 {
+            if packets & 0x4000 != 0 {
+                y += 65536 - packets
+                if y >= c.h { return false }
+            } else {
+                im[y * c.stride + c.w - 1] = packets.to_u8()
+            }
+            if at + 2 > n { return false }
+            packets = u16_at(src, at)
+            at += 2
+        }
+        let row = y * c.stride
+        let x: u64 = 0
+        for _ in 0..packets {
+            if at + 2 > n { return false }
+            x += src[at].to_u64()
+            let k = src[at + 1].to_u64()
+            if k >= 128 {
+                if at + 4 > n { return false }
+                let i = 256 - k
+                if x + i * 2 > c.w { return false }
+                for j in 0..i {
+                    im[row + x + j * 2] = src[at + 2]
+                    im[row + x + j * 2 + 1] = src[at + 3]
+                }
+                x += i * 2
+                at += 4
+            } else {
+                let i = k * 2
+                if x + i > c.w || at + 2 + i > n { return false }
+                let _ = std.slice.copy_bytes(mut im[row + x..row + x + i], src[at + 2..at + 2 + i])
+                at += 2 + i
+                x += i
+            }
+        }
+        line += 1
+        y += 1
+    }
+    line == count
+}
+
+/// LC: changes byte by byte, for a band of lines.
+@overflow(wrap)
+priv fn lines(src: [u8], from: u64, c: Canvas, mut im: [u8]) -> bool {
+    let n = src.len()
+    let y = u16_at(src, from)
+    let end = y + u16_at(src, from + 2)
+    let at = from + 4
+    while y < end && y < c.h {
+        if at + 1 > n { return false }
+        let packets = src[at]
+        at += 1
+        let row = y * c.stride
+        let x: u64 = 0
+        for _ in 0..packets {
+            if at + 2 > n { return false }
+            x += src[at].to_u64()
+            let k = src[at + 1].to_u64()
+            if k >= 128 {
+                let i = 256 - k
+                if x + i > c.w || at + 3 > n { return false }
+                std.slice.fill(mut im[row + x..row + x + i], src[at + 2])
+                at += 3
+                x += i
+            } else {
+                if x + k > c.w || at + 2 + k > n { return false }
+                let _ = std.slice.copy_bytes(mut im[row + x..row + x + k], src[at + 2..at + 2 + k])
+                at += 2 + k
+                x += k
+            }
+        }
+        y += 1
+    }
+    y >= end
+}
+
+/// BRUN: the whole frame as runs, each line on its own.
+@overflow(wrap)
+priv fn runs(src: [u8], from: u64, c: Canvas, mut im: [u8]) -> bool {
+    let n = src.len()
+    let at = from
+    for y in 0..c.h {
+        at += 1 // a packet count, too small for wide images, so nobody reads it
+        let row = y * c.stride
+        let x: u64 = 0
+        while x < c.w {
+            if at + 2 > n { return false }
+            let k = src[at].to_u64()
+            if k >= 128 {
+                let i = 256 - k
+                if x + i > c.w || at + i + 1 > n { return false }
+                let _ = std.slice.copy_bytes(mut im[row + x..row + x + i], src[at + 1..at + 1 + i])
+                at += i + 1
+                x += i
+            } else {
+                if x + k > c.w { return false }
+                std.slice.fill(mut im[row + x..row + x + k], src[at + 1])
+                at += 2
+                x += k
+            }
+        }
+    }
+    true
+}

@@ -1,0 +1,106 @@
+/// TIFF's LZW, decoding side. Like the GIF kernel, every table entry keeps the string's first 8 bytes
+/// and where the whole string already sits in the output, so a code costs one store plus a block copy.
+namespace turboimg.tiff
+
+/// Bytes a string may run past the last one asked for, so callers pad the output by this much.
+pub const LZW_PAD: u64 = 5200
+/// Readable bytes the input needs past its end.
+pub const LZW_SLACK: u64 = 8
+priv const CLEAR: u64 = 256
+priv const STOP: u64 = 257
+/// libtiff keeps adding strings past the 4096 a code can name, and fails after this many.
+priv const TABLE: u64 = 5119
+
+/// The next code of `width` bits: from the top of each byte, or from the bottom in files written by
+/// libtiff before 3.0.
+@inline(always)
+@overflow(wrap)
+priv fn code_at(data: [u8], bit: u64, width: u64, old: bool) -> u64 {
+    let word = std.bytes.load_u64_le(data, bit >> 3)
+    if old { (word >> (bit & 7)) & ((1u64 << width) - 1) } else { (word.swap_bytes() << (bit & 7)) >> (64 - width) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_codes(data: [u8], n: u64, mut out: [u8], total: u64, mut slots: [u64], old: bool) -> bool {
+    let bit_end = n * 8
+    let bit: u64 = 0
+    let width: u64 = 9
+    // Old files widen the codes one string later than new ones.
+    let early: u64 = if old { 0 } else { 1 }
+    let widen: u64 = 512 - early
+    let next: u64 = 0
+    let written: u64 = 0
+    let prev_pos: u64 = 0
+    let prev_len: u64 = 0
+    let prev_str: u64 = 0
+    while written < total {
+        if bit + width > bit_end { return false }
+        let c = code_at(data, bit, width, old)
+        bit += width
+        if c & ~1u64 == CLEAR {
+            if c == STOP { return false }
+            width = 9
+            widen = 512 - early
+            // Back-to-back clears are fine; then comes a byte.
+            loop {
+                if bit + 9 > bit_end { return false }
+                c = code_at(data, bit, 9, old)
+                bit += 9
+                if c != CLEAR { break }
+            }
+            if c > CLEAR { return false }
+            next = STOP + 1
+            out[written] = c.to_u8()
+            prev_pos = written
+            prev_len = 1
+            prev_str = c
+            written += 1
+            continue
+        }
+        // `next` is 0 before the first clear and after the table overflows.
+        if c > next || next == 0 { return false }
+        let first = if c == next { prev_str & 255 } else { slots[2 * c] & 255 }
+        slots[2 * next] = if prev_len < 8 { prev_str | (first << (prev_len * 8)) } else { prev_str }
+        slots[2 * next + 1] = (prev_pos << 16) | (prev_len + 1)
+        next += 1
+        if next >= widen {
+            if width < 12 {
+                width += 1
+                widen = (1u64 << width) - early
+            } else if next >= TABLE { next = 0 }
+        }
+        let text = slots[2 * c]
+        let info = slots[2 * c + 1]
+        let len = info & 0xffff
+        std.bytes.store_u64_le_slice(mut out, written, text)
+        // Most strings end inside this block, so copying it always saves a mispredicted branch.
+        let from = info >> 16
+        std.simd.u8x16.store(std.simd.u8x16.load(out, from + 8), mut out, written + 8)
+        if len > 24 {
+            let k: u64 = 24
+            while k < len {
+                std.simd.u8x16.store(std.simd.u8x16.load(out, from + k), mut out, written + k)
+                k += 16
+            }
+        }
+        prev_pos = written
+        prev_len = len
+        prev_str = text
+        written += len
+    }
+    true
+}
+
+/// Decodes `total` bytes from the first `n` of `data`. False when the data is damaged or too short.
+@overflow(wrap)
+pub fn lzw_decode(data: [u8], n: u64, mut out: [u8], total: u64) -> bool {
+    if data.len() < n + LZW_SLACK || out.len() < total + LZW_PAD { return false }
+    let slots: Vec<u64> = Vec.filled(2 * (TABLE + 1), 0)
+    for c in 0..256u64 {
+        slots[2 * c] = c
+        slots[2 * c + 1] = 1
+    }
+    if n >= 2 && data[0] == 0 && data[1] & 1 == 1 { return read_codes(data, n, mut out, total, mut slots, true) }
+    read_codes(data, n, mut out, total, mut slots, false)
+}

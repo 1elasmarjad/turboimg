@@ -1,0 +1,326 @@
+/// Huffman coding for the JPEG writer: optimal tables built the way libjpeg builds them, and a
+/// baseline scan coded one MCU row per worker.
+namespace turboimg.sharp
+
+pub struct JTable {
+    pub counts: [u8; 17],
+    pub symbols: Vec<u8>,
+    /// code << 8 | length, by symbol.
+    pub code: [u32; 256],
+}
+
+pub fn jtable(counts: [u8; 17], move symbols: Vec<u8>) -> JTable {
+    let t = JTable { counts, symbols: move symbols, code: [0; 256] }
+    let code: u32 = 0
+    let k: u64 = 0
+    for len in 1..17 {
+        for _ in 0..counts[len].to_u64() {
+            if k < t.symbols.len() { t.code[t.symbols[k].to_u64()] = (code << 8) | len.to_u32() }
+            code += 1
+            k += 1
+        }
+        code <<= 1
+    }
+    t
+}
+
+/// Annex K.2 of the standard, with the tie-breaking and the 16-bit limit libjpeg uses.
+pub fn best_table(counts: [u32]) -> JTable {
+    let freq = [0u64; 257]
+    let size = [0u32; 257]
+    let next = [-1i64; 257]
+    for i in 0..256 { freq[i] = counts[i].to_u64() }
+    // A code of all ones is not allowed; this symbol takes it.
+    freq[256] = 1
+    loop {
+        let a: i64 = -1
+        let b: i64 = -1
+        let least: u64 = 1_000_000_000_000
+        for i in 0..257 {
+            if freq[i] > 0 && freq[i] <= least { least = freq[i]; a = i.to_i64() }
+        }
+        least = 1_000_000_000_000
+        for i in 0..257 {
+            if freq[i] > 0 && freq[i] <= least && i.to_i64() != a { least = freq[i]; b = i.to_i64() }
+        }
+        if b < 0 { break }
+        freq[a.to_u64()] += freq[b.to_u64()]
+        freq[b.to_u64()] = 0
+        size[a.to_u64()] += 1
+        while next[a.to_u64()] >= 0 {
+            a = next[a.to_u64()]
+            size[a.to_u64()] += 1
+        }
+        next[a.to_u64()] = b
+        size[b.to_u64()] += 1
+        while next[b.to_u64()] >= 0 {
+            b = next[b.to_u64()]
+            size[b.to_u64()] += 1
+        }
+    }
+    let bits = [0u32; 258]
+    for i in 0..257 {
+        if size[i] > 0 { bits[size[i].to_u64()] += 1 }
+    }
+    for i in 17..257 {
+        let k = 273 - i
+        while bits[k] > 0 {
+            let j = k - 2
+            while bits[j] == 0 { j -= 1 }
+            bits[k] -= 2
+            bits[k - 1] += 1
+            bits[j + 1] += 2
+            bits[j] -= 1
+        }
+    }
+    let top: u64 = 16
+    while top > 0 && bits[top] == 0 { top -= 1 }
+    if top > 0 { bits[top] -= 1 }
+    let out = [0u8; 17]
+    for i in 1..17 { out[i] = bits[i].to_u8() }
+    let symbols: Vec<u8> = []
+    for len in 1..257 {
+        for s in 0..256 {
+            if size[s] == len.to_u32() { symbols.push(s.to_u8()) }
+        }
+    }
+    jtable(out, move symbols)
+}
+
+/// Annex K's example tables, in the order `baseline_scan` lists them.
+priv fn standard_table(t: u64) -> JTable {
+    let s = turboimg.jpeg.std_table(t % 2 == 0, (t / 2).to_u32())
+    let n: u64 = 0
+    for c in s.bits { n += c.to_u64() }
+    jtable(s.bits, copy_bytes(s.vals[0..n]))
+}
+
+/// Bits still waiting to be written, packed from the top bit down.
+pub struct JBits { pub buf: u64, pub n: u32, pub at: u64 }
+
+/// Append `n` (at most 27) bits, writing whole bytes with the zero byte JPEG wants after each 255.
+@inline(always)
+@overflow(wrap)
+pub fn put(mut s: JBits, mut out: [u8], bits: u32, n: u32) {
+    s.buf = (s.buf << n.to_u64()) | bits.to_u64()
+    s.n += n
+    if s.n >= 32 { spill(mut s, mut out) }
+}
+
+@overflow(wrap)
+priv fn spill(mut s: JBits, mut out: [u8]) {
+    s.n -= 32
+    let w = (s.buf >> s.n.to_u64()).to_u32()
+    // A byte of w is 255 only where its complement has a zero byte.
+    let c = w ^ 0xffff_ffff
+    if (c - 0x01010101) & w & 0x80808080 == 0 && s.at + 4 <= out.len() {
+        std.bytes.store_u32_le_slice(mut out, s.at, w.swap_bytes())
+        s.at += 4
+        return
+    }
+    for i in 0..4 {
+        let b = ((w >> (24 - i * 8).to_u32()) & 255).to_u8()
+        out[s.at] = b
+        s.at += 1
+        if b == 255 { out[s.at] = 0; s.at += 1 }
+    }
+}
+
+/// Write the whole bytes that are left, and pad the last one with ones if `pad`.
+pub fn drain(mut s: JBits, mut out: [u8], pad: bool) {
+    if pad && s.n % 8 != 0 {
+        let k = 8 - s.n % 8
+        s.buf = (s.buf << k.to_u64()) | ((1u64 << k.to_u64()) - 1)
+        s.n += k
+    }
+    while s.n >= 8 {
+        s.n -= 8
+        let b = ((s.buf >> s.n.to_u64()) & 255).to_u8()
+        out[s.at] = b
+        s.at += 1
+        if b == 255 { out[s.at] = 0; s.at += 1 }
+    }
+}
+
+@inline(always)
+pub fn size_of(v: i32) -> u32 { 32 - v.abs().to_u32().leading_zeros() }
+
+/// Which of the 64 coefficients are not zero, first one in the lowest bit.
+@inline(always)
+pub fn live(b: [i16]) -> u64 {
+    let zero = std.simd.i16x16.splat(0i16)
+    let out: u64 = 0
+    for i in 0..4 {
+        let v = std.simd.i16x16.load_slice(b, i * 16)
+        out |= (std.simd.boolx16.bitmask(v != zero).to_u64() & 0xffff) << (i * 16)
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn count_block(b: [i16], pred: i32, dc: u64, mut n: [u32; 1024]) -> i32 {
+    let v = b[0].to_i32()
+    let ac = dc + 256
+    n[dc + size_of(v - pred).to_u64()] += 1
+    let m = live(b) & 0xffff_ffff_ffff_fffe
+    let last: u64 = 0
+    while m != 0 {
+        let k = m.trailing_zeros()
+        let run = k - last - 1
+        while run > 15 { n[ac + 0xf0] += 1; run -= 16 }
+        n[ac + run * 16 + size_of(b[k].to_i32()).to_u64()] += 1
+        last = k
+        m &= m - 1
+    }
+    if last != 63 { n[ac] += 1 }
+    v
+}
+
+@overflow(wrap)
+priv fn code_block(b: [i16], pred: i32, dc: [u32; 256], ac: [u32; 256], mut s: JBits, mut out: [u8]) -> i32 {
+    let v = b[0].to_i32()
+    let d = v - pred
+    let n = size_of(d)
+    let c = dc[n.to_u64()]
+    let extra = (if d < 0 { d - 1 } else { d }).to_u32() & ((1u32 << n) - 1)
+    put(mut s, mut out, ((c >> 8) << n) | extra, (c & 255) + n)
+    let m = live(b) & 0xffff_ffff_ffff_fffe
+    let last: u64 = 0
+    while m != 0 {
+        let k = m.trailing_zeros()
+        let run = k - last - 1
+        while run > 15 { put(mut s, mut out, ac[0xf0] >> 8, ac[0xf0] & 255); run -= 16 }
+        let x = b[k].to_i32()
+        let n = size_of(x)
+        let c = ac[(run * 16 + n.to_u64()) & 255]
+        let e = (if x < 0 { x - 1 } else { x }).to_u32() & ((1u32 << n) - 1)
+        put(mut s, mut out, ((c >> 8) << n) | e, (c & 255) + n)
+        last = k
+        m &= m - 1
+    }
+    if last != 63 { put(mut s, mut out, ac[0] >> 8, ac[0] & 255) }
+    v
+}
+
+/// The DC the component's last block before MCU row `m` had.
+priv fn dc_before(c: JCoefs, i: u64, m: u64) -> i32 {
+    if m == 0 { return 0 }
+    let k = c.comps[i]
+    c.v[((m - 1) * c.row + k.off + (k.v - 1) * k.w + k.w - 1) * 64].to_i32()
+}
+
+priv struct Piece { start: u64, bits: u64, out: Vec<u8>, tail: u32, tail_n: u32, counts: [u32; 1024] }
+
+pub struct JScan { pub tables: Vec<JTable>, pub data: Vec<u8> }
+
+/// Code all components in one baseline scan. Without `optimise` the standard's own tables are used.
+/// Tables come back as DC 0, AC 0, DC 1, AC 1.
+pub fn baseline_scan(c: JCoefs, optimise: bool) -> JScan needs { std.tasks.Tasks } {
+    let parts = std.num.min(c.mcu_h, std.num.max(1, std.num.min(std.tasks.Tasks.width() * 2, c.v.len() / 65536)))
+    let pieces: Vec<Piece> = []
+    for _ in 0..parts { pieces.push(Piece { start: 0, bits: 0, out: [], tail: 0, tail_n: 0, counts: [0; 1024] }) }
+    let rows = c.mcu_h
+    std.tasks.par_for_chunks_mut(mut pieces[..], 1) { i, mut slot =>
+        for m in i * rows / parts..(i + 1) * rows / parts {
+            count_row(c, m, mut slot[0].counts)
+        }
+    }
+    let sum = [0u32; 1024]
+    for p in pieces {
+        for i in 0..1024 { sum[i] += p.counts[i] }
+    }
+    let tables: Vec<JTable> = []
+    let pairs: u64 = if c.comps.len() == 3 { 2 } else { 1 }
+    for t in 0..pairs * 2 { tables.push(if optimise { best_table(sum[t * 256..(t + 1) * 256]) } else { standard_table(t) }) }
+    let ts = tables.view_of()
+    let at: u64 = 0
+    for p in 0..parts {
+        let bits: u64 = 0
+        for t in 0..pairs * 2 {
+            for s in 0..256 {
+                let n = pieces[p].counts[t * 256 + s].to_u64()
+                if n > 0 { bits += n * ((ts[t].code[s] & 255).to_u64() + (s & 15)) }
+            }
+        }
+        pieces[p].start = at
+        pieces[p].bits = bits
+        at += bits
+    }
+    std.tasks.par_for_chunks_mut(mut pieces[..], 1) { i, mut slot =>
+        let phase = slot[0].start % 8
+        let room = (slot[0].bits / 8 + 16) * 2
+        let s = JBits { buf: 0, n: 0, at: 0 }
+        let bytes: Vec<u8> = Vec.with_capacity_u8(room)
+        let _ = bytes.write_zeroed_u8(room) { mut out =>
+            // Bits owed to the piece before go in front, so whole bytes line up.
+            s.n = phase.to_u32()
+            code_rows(c, i * rows / parts, (i + 1) * rows / parts, ts, mut s, mut out)
+            drain(mut s, mut out, false)
+            s.at
+        }
+        slot[0].tail = (s.buf & ((1u64 << s.n.to_u64()) - 1)).to_u32()
+        slot[0].tail_n = s.n
+        slot[0].out = move bytes
+    }
+    let data: Vec<u8> = Vec.with_capacity<u8>(at / 8 + at / 256 + 64)
+    let owed: u32 = 0
+    for p in pieces {
+        if p.out.len() == 0 {
+            // Too short to finish a byte: its bits join the ones already owed.
+            owed |= p.tail << (8 - p.tail_n)
+            continue
+        }
+        let first = p.out[0].to_u32() | owed
+        let skip: u64 = 1
+        // A first byte that was 255 on its own already carries its stuffing.
+        if p.out[0] == 255 { skip = 2 }
+        data.push(first.to_u8())
+        if first == 255 { data.push(0) }
+        data.push_bytes(p.out[skip..])
+        owed = if p.tail_n > 0 { p.tail << (8 - p.tail_n) } else { 0 }
+    }
+    if at % 8 != 0 {
+        let last = owed | ((1u32 << (8 - at % 8).to_u32()) - 1)
+        data.push(last.to_u8())
+        if last == 255 { data.push(0) }
+    }
+    JScan { tables: move tables, data: move data }
+}
+
+priv fn count_row(c: JCoefs, m: u64, mut counts: [u32; 1024]) {
+    let v = c.v.view_of()
+    for i in 0..c.comps.len() {
+        let k = c.comps[i]
+        let pred = dc_before(c, i, m)
+        let base = (m * c.row + k.off) * 64
+        for mx in 0..c.mcu_w {
+            for by in 0..k.v {
+                for bx in 0..k.h {
+                    let at = base + (by * k.w + mx * k.h + bx) * 64
+                    pred = count_block(v[at..at + 64], pred, k.table * 512, mut counts)
+                }
+            }
+        }
+    }
+}
+
+priv fn code_rows(c: JCoefs, from: u64, to: u64, ts: [JTable], mut s: JBits, mut out: [u8]) {
+    let v = c.v.view_of()
+    let n = c.comps.len()
+    let pred = [0i32; 4]
+    for i in 0..n { pred[i] = dc_before(c, i, from) }
+    for m in from..to {
+        for mx in 0..c.mcu_w {
+            for i in 0..n {
+                let k = c.comps[i]
+                let base = (m * c.row + k.off) * 64
+                for by in 0..k.v {
+                    for bx in 0..k.h {
+                        let at = base + (by * k.w + mx * k.h + bx) * 64
+                        pred[i] = code_block(v[at..at + 64], pred[i], ts[k.table * 2].code, ts[k.table * 2 + 1].code, mut s, mut out)
+                    }
+                }
+            }
+        }
+    }
+}

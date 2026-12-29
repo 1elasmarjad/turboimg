@@ -1,0 +1,110 @@
+/// Reads JPEG headers: the frame, density, and the APP segments that carry EXIF, ICC, XMP and IPTC.
+namespace turboimg.sharp
+
+pub fn head_jpeg(d: [u8]) -> Head fails { Fault } {
+    let h = Head.new(.Jpeg)
+    h.xres = 72.0 / 25.4
+    h.yres = 72.0 / 25.4
+    let parts: Vec<(u64, u64, u64)> = []
+    let seen = false
+    let at: u64 = 2
+    while at + 4 <= d.len() {
+        if d[at] != 0xff {
+            at += 1
+            continue
+        }
+        let m = d[at + 1]
+        if m == 0xff {
+            at += 1
+            continue
+        }
+        if m == 0 || m == 1 || (m >= 0xd0 && m <= 0xd8) {
+            at += 2
+            continue
+        }
+        if m == 0xd9 { break }
+        let len = be16(d, at + 2)
+        if len < 2 { break }
+        let p = at + 4
+        let end = std.num.min(at + 2 + len, d.len())
+        let n = end - std.num.min(p, end)
+        if m >= 0xc0 && m <= 0xcf && m != 0xc4 && m != 0xc8 && m != 0xcc {
+            if n < 6 { break }
+            seen = true
+            h.h = be16(d, p + 1)
+            h.w = be16(d, p + 3)
+            h.bands = d[p + 5].to_u64()
+            h.interlaced = m == 0xc2 || m == 0xca
+            if n >= 6 + h.bands * 3 && h.bands > 0 {
+                h.chroma = chroma_name(d, p + 6, h.bands)
+            }
+        } else if m == 0xe0 && holds(d, p, "JFIF") && n >= 12 {
+            jfif_density(d[p..end], mut h)
+        } else if m == 0xe1 && holds(d, p, "Exif") && h.exif.len() == 0 {
+            h.exif = copy_bytes(d[p..end])
+        } else if m == 0xe1 && holds(d, p, "http") && h.xmp.len() == 0 {
+            let from = p
+            while from < end && from < p + 80 && d[from] != 0 { from += 1 }
+            if from < end && d[from] == 0 { h.xmp = copy_bytes(d[from + 1..end]) }
+        } else if m == 0xe2 && holds(d, p, "ICC_PROFILE") && n > 14 {
+            parts.push((d[p + 12].to_u64(), p + 14, end))
+        } else if m == 0xed && holds(d, p, "Photo") && h.iptc.len() == 0 {
+            h.iptc = copy_bytes(d[p..end])
+        }
+        if m == 0xda {
+            break
+        }
+        at = at + 2 + len
+    }
+    if !seen || h.w == 0 || h.h == 0 { fail Fault { msg: "VipsJpeg: premature end of JPEG image" } }
+    if h.bands != 1 && h.bands != 3 && h.bands != 4 {
+        fail Fault { msg: "VipsJpeg: Unsupported color conversion request" }
+    }
+    let want: u64 = 1
+    while true {
+        let found = false
+        for (seq, from, to) in parts {
+            if seq == want {
+                h.icc.push_bytes(d[from..to])
+                found = true
+                break
+            }
+        }
+        if !found { break }
+        want += 1
+    }
+    if h.bands == 1 { h.space = .Bw }
+    if h.bands == 4 {
+        h.space = .Cmyk
+        h.cmyk = true
+    }
+    h
+}
+
+priv fn jfif_density(d: [u8], mut h: Head) {
+    let unit = d[7]
+    let x = be16(d, 8)
+    let y = be16(d, 10)
+    if x == 1 || y == 1 { return }
+    if unit == 0 && y > 0 { h.yres = h.xres * x.to_f64() / y.to_f64() }
+    if unit == 1 {
+        h.xres = x.to_f64() / 25.4
+        h.yres = y.to_f64() / 25.4
+        h.unit = "in"
+    }
+    if unit == 2 {
+        h.xres = x.to_f64() / 10.0
+        h.yres = y.to_f64() / 10.0
+        h.unit = "cm"
+    }
+}
+
+/// libvips only tells "every component at full size" from "some component smaller".
+priv fn chroma_name(d: [u8], at: u64, bands: u64) -> str {
+    let small = false
+    for i in 0..bands {
+        if (d[at + i * 3 + 1] >> 4) > 1 || (d[at + i * 3 + 1] & 15) > 1 { small = true }
+    }
+    if bands > 3 { return if small { "4:2:0:4" } else { "4:4:4:4" } }
+    if small { "4:2:0" } else { "4:4:4" }
+}

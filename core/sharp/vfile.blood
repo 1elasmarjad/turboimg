@@ -1,0 +1,111 @@
+/// libvips' own `.v` files: a 64-byte header, the samples as they lie in memory, and a little XML with
+/// whatever else is known. sharp reads and writes them on disk only.
+namespace turboimg.sharp
+
+const V_HEAD: u64 = 64
+
+/// Colour spaces and sample formats by libvips' numbers.
+priv fn space_code(s: Space) -> u64 {
+    match s {
+        .Multi => 0,
+        .Bw => 1,
+        .Xyz => 12,
+        .Lab => 13,
+        .Cmyk => 15,
+        .Rgb => 17,
+        .Cmc => 18,
+        .Lch => 19,
+        .Labs => 21,
+        .Srgb => 22,
+        .Yxy => 23,
+        .Rgb16 => 25,
+        .Grey16 => 26,
+        .ScRgb => 28,
+        .Hsv => 29,
+        .Oklab => 30,
+        .Oklch => 31,
+    }
+}
+
+priv fn space_coded(n: u64) -> Space {
+    for s in [Space.Bw, .Xyz, .Lab, .Cmyk, .Rgb, .Cmc, .Lch, .Labs, .Srgb, .Yxy, .Rgb16, .Grey16, .ScRgb, .Hsv, .Oklab, .Oklch] {
+        if space_code(s) == n { return s }
+    }
+    .Multi
+}
+
+priv fn fmt_code(f: Fmt) -> u64 {
+    match f { .U8 => 0, .I8 => 1, .U16 => 2, .I16 => 3, .U32 => 4, .I32 => 5, .F32 => 6, .F64 => 8 }
+}
+
+/// A named blob from the XML, which holds it as base64.
+priv fn v_blob(xml: [u8], name: str) -> Vec<u8> {
+    let mark = "name=\"$name\">"
+    let at: u64 = 0
+    while at + mark.len() < xml.len() {
+        if xml[at] == 'n' && holds(xml, at, mark) {
+            let from = at + mark.len()
+            let to = from
+            while to < xml.len() && xml[to] != '<' { to += 1 }
+            return try { std.enc.base64_decode_vec(xml[from..to], .Standard)? } catch { _ => [] }
+        }
+        at += 1
+    }
+    []
+}
+
+pub fn head_vips(d: [u8]) -> Head fails { Fault } {
+    if d.len() < V_HEAD { fail Fault { msg: "VipsImage: unable to read header" } }
+    let h = Head.new(.Vips)
+    h.w = le32(d, 4)
+    h.h = le32(d, 8)
+    h.bands = le32(d, 12)
+    let code = le32(d, 20)
+    let known = false
+    for f in [Fmt.U8, .I8, .U16, .I16, .U32, .I32, .F32, .F64] {
+        if fmt_code(f) == code {
+            h.fmt = f
+            known = true
+        }
+    }
+    h.space = space_coded(le32(d, 28))
+    if !known || le32(d, 24) != 0 || h.w == 0 || h.h == 0 || h.bands == 0 || h.w > 10_000_000 || h.h > 10_000_000 || h.bands > 1000 {
+        fail Fault { msg: "VipsImage: unable to read header" }
+    }
+    let size = h.w * h.h * h.bands * h.fmt.bytes()
+    if V_HEAD + size > d.len() { fail Fault { msg: "VipsImage: file has been truncated" } }
+    h.xres = std.f32.from_bits(le32(d, 32).to_u32()).to_f64()
+    h.yres = std.f32.from_bits(le32(d, 36).to_u32()).to_f64()
+    let xml = d[V_HEAD + size..]
+    h.icc = v_blob(xml, "icc-profile-data")
+    h.exif = v_blob(xml, "exif-data")
+    h.xmp = v_blob(xml, "xmp-data")
+    h
+}
+
+pub fn vips_pixels(d: [u8], h: Head) -> Img needs { std.tasks.Tasks } { raw_pixels(d[V_HEAD..], h.w, h.h, h.bands, h.fmt, h.space) }
+
+priv fn v_field(mut x: str, name: str, data: [u8]) {
+    if data.len() == 0 { return }
+    let text = std.enc.base64_str(data, .Standard)
+    x.push("    <field type=\"VipsBlob\" name=\"$name\">$text</field>\n")
+}
+
+pub fn save_vips(move im: Img, k: Keep, in_order: bool) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out: Vec<u8> = [0xb6, 0xa6, 0xf2, 0x08]
+    let fmt = im.fmt
+    for v in [im.w, im.h, im.bands, fmt.bytes() * 8, fmt_code(fmt), 0u64, space_code(im.space), k.xres.to_f32().to_bits().to_u64(), k.yres.to_f32().to_bits().to_u64()] {
+        wr32(mut out, v, false)
+    }
+    while out.len() < V_HEAD { out.push(0) }
+    let px = raw_bytes(move im)
+    out.push_bytes(px.view_of())
+    let x: str = "<?xml version=\"1.0\"?>\n<root xmlns=\"http://www.vips.ecs.soton.ac.uk/vips/8.18.8\">\n  <header>\n    <field type=\"VipsRefString\" name=\"Hist\"></field>\n  </header>\n  <meta>\n"
+    if in_order { x.push("    <field type=\"gint\" name=\"vips-sequential\">1</field>\n") }
+    v_field(mut x, "icc-profile-data", k.icc.view_of())
+    v_field(mut x, "exif-data", k.exif.view_of())
+    v_field(mut x, "xmp-data", k.xmp.view_of())
+    x.push("  </meta>\n</root>\n")
+    out.push_bytes(std.bytes.of_str(x).view_of())
+    out
+}

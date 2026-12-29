@@ -18,6 +18,11 @@ _WINDOWS = {
     "test_point.py::test_odd_tables[None-lut9]": "long", "test_point.py::test_odd_tables[L-lut9]": "long",
     "test_point.py::test_odd_tables[I-lut9]": "long", "test_point.py::test_odd_tables[nope-lut9]": "long",
     "test_draw.py::test_coordinates_past_every_integer": "long",
+    "test_gif.py::test_animation_bytes[RGBA-": "octree", "test_smallcodecs.py::test_bit[31-0]": "long",
+    "test_smallcodecs.py::test_bit[31-1]": "long",
+} | {
+    f"test_gif.py::test_fixture_frames_and_resave[{name}.gif]": "octree"
+    for name in ("chi", "dispose_bgnd_rgba", "dispose_bgnd_transparency", "dispose_none_load_end")
 } | {f"test_quantize.py::test_rgb[size{i}-2]": "octree" for i in range(1, 12)}
 _REASONS = {
     "octree": "Pillow sorts octree colours with the C library's qsort, which orders ties its own way on Windows",

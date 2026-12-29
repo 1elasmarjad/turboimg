@@ -9,6 +9,7 @@ Everyone else pays one attribute read.
 from __future__ import annotations
 
 from . import buffers
+from .native import connector
 
 _DEFAULT = {"alignment": 1, "block_size": 16 << 20, "blocks_max": 0, "use_block_allocator": 0}
 _settings = dict(_DEFAULT)
@@ -68,6 +69,8 @@ def contiguous(im) -> bool:
 def _update() -> None:
     global watching
     watching = _counting or _settings != _DEFAULT
+    if connector is not None:
+        connector.watch(watching)
 
 
 def get_stats() -> dict[str, int]:

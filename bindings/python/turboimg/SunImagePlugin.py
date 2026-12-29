@@ -21,6 +21,7 @@ __lazy_modules__ = {"PIL._binary"}
 
 from . import Image, ImageFile, ImagePalette
 from ._binary import i32be as i32
+from ._core.codec import READ_BLOCK
 
 
 def _accept(prefix: bytes) -> bool:
@@ -36,6 +37,7 @@ class SunImageFile(ImageFile.ImageFile):
     format_description = "Sun Raster File"
 
     def _open(self) -> None:
+        self.decodermaxblock = READ_BLOCK
         # The Sun Raster file header is 32 bytes in length
         # and has the following format:
 

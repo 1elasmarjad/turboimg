@@ -37,7 +37,8 @@ import itertools
 import math
 from enum import IntEnum
 from functools import cached_property
-from typing import NamedTuple, cast
+from io import BytesIO
+from typing import cast
 
 from . import (
     Image,
@@ -46,6 +47,7 @@ from . import (
     ImagePalette,
     ImageSequence,
 )
+from ._core import animation
 from ._binary import i16le as i16
 from ._binary import o8
 from ._binary import o16le as o16
@@ -53,6 +55,7 @@ from ._util import DeferredError
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from typing import IO, Any, Literal
 
     from . import _imaging
@@ -201,8 +204,7 @@ class GifImageFile(ImageFile.ImageFile):
         if self.__offset:
             # backup to last frame
             self.fp.seek(self.__offset)
-            while self.data():
-                pass
+            animation.skip_blocks(self.fp)
             self.__offset = 0
 
         s = self.fp.read(1)
@@ -433,7 +435,15 @@ class GifImageFile(ImageFile.ImageFile):
             elif k in self.info:
                 del self.info[k]
 
+    def load_read(self, read_bytes: int) -> bytes:
+        # The decoder splits large frames over threads, so hand it more each time it asks.
+        assert self.fp is not None
+        size = max(read_bytes, self._read_size)
+        self._read_size = size * 4
+        return self.fp.read(size)
+
     def load_prepare(self) -> None:
+        self._read_size = 0
         temp_mode = "P" if self._frame_palette else "L"
         self._prev_im = None
         if self.__frame == 0:
@@ -483,6 +493,13 @@ class GifImageFile(ImageFile.ImageFile):
 
             self._prev_im = expanded_im
             assert self._prev_im is not None
+        assert self.dispose_extent is not None
+        if animation.draw(
+            self._prev_im, self.im, self.dispose_extent, self._frame_transparency
+        ):
+            self.im = self._prev_im
+            self._mode = self.im.mode
+            return
         if self._frame_transparency is not None:
             if self.mode == "L":
                 frame_im = self.im.convert_transparent("LA", self._frame_transparency)
@@ -492,7 +509,6 @@ class GifImageFile(ImageFile.ImageFile):
         else:
             frame_im = self.im.convert("RGB")
 
-        assert self.dispose_extent is not None
         frame_im = self._crop(frame_im, self.dispose_extent)
 
         self.im = self._prev_im
@@ -654,10 +670,80 @@ def _getbbox(
     return delta, delta.getbbox(alpha_only=False)
 
 
-class _Frame(NamedTuple):
-    im: Image.Image
-    bbox: tuple[int, int, int, int] | None
-    encoderinfo: dict[str, Any]
+class _Frame:
+    """A frame waiting to be written: its pixels are already queued for compression, and the rest
+    is what the header writers read off an image."""
+
+    def __init__(self, im: Image.Image, offset: tuple[int, int] | None) -> None:
+        self.im, self.offset = im, offset
+        self.size, self.info, self.palette = im.size, im.info, im.palette
+        self.encoderinfo: dict[str, Any] = {}
+
+    @classmethod
+    def pack(
+        cls,
+        batch: animation.Batch,
+        im: Image.Image,
+        bbox: tuple[int, int, int, int] | None,
+        encoderinfo: dict[str, Any],
+        changes: animation.Delta | None,
+        clear: int,
+    ) -> _Frame:
+        frame = cls(im, bbox and bbox[:2])
+        frame.encoderinfo = encoderinfo
+        box = bbox or (0, 0, *im.size)
+        if box != (0, 0, *im.size) and im.mode != "P":
+            frame.palette = None  # cropping drops it
+        frame.size = box[2] - box[0], box[3] - box[1]
+        frame.data = cls._later(batch, im, box, changes, clear)
+        return frame
+
+    @staticmethod
+    def _later(batch, im, box, changes, clear):  # type: ignore[no-untyped-def]
+        if im.mode in ("L", "P") and min(im.size) > 0:
+            number = batch.add(im.im, box, changes if clear >= 0 else None, clear)
+            return lambda: batch.data(number)
+
+        def slowly() -> bytes:
+            out = BytesIO()
+            part = im if box == (0, 0, *im.size) else im.crop(box)
+            tile = ImageFile._Tile("gif", (0, 0, *part.size), 0, RAWMODE[part.mode])
+            ImageFile._save(part, out, [tile])
+            return out.getvalue()
+
+        return slowly
+
+
+def _same_palette(a: Image.Image, b: Image.Image) -> bool:
+    x, y = (bytes(im.palette.palette) if im.palette else b"" for im in (a, b))
+    return x == y
+
+
+def _frames(
+    im: Image.Image, appended: list[Image.Image]
+) -> Iterator[tuple[Image.Image, Any]]:
+    """Every frame, copied and ready to write, with `im`'s transparency at that moment. Preparing a
+    frame can mean choosing a palette, so a window of frames is prepared at a time, in parallel."""
+    window: list[Image.Image] = []
+    clears: list[Any] = []
+    held = 0
+    for sequence in itertools.chain([im], appended):
+        for frame in ImageSequence.Iterator(sequence):
+            # a copy is required here since seek can still mutate the image
+            frame = frame.copy()
+            clear = im.info.get("transparency")
+            if frame.mode in RAWMODE:
+                yield from zip(animation.map_frames(_normalize_mode, window), clears)
+                window, clears, held = [], [], 0
+                yield _normalize_mode(frame), clear
+                continue
+            window.append(frame)
+            clears.append(clear)
+            held += frame.width * frame.height
+            if held > 1 << 25 or len(window) >= 64:
+                yield from zip(animation.map_frames(_normalize_mode, window), clears)
+                window, clears, held = [], [], 0
+    yield from zip(animation.map_frames(_normalize_mode, window), clears)
 
 
 def _write_multiple_frames(
@@ -668,70 +754,78 @@ def _write_multiple_frames(
 
     im_frames: list[_Frame] = []
     previous_im: Image.Image | None = None
-    frame_count = 0
     background_im = None
-    for imSequence in itertools.chain([im], im.encoderinfo.get("append_images", [])):
-        for im_frame in ImageSequence.Iterator(imSequence):
-            # a copy is required here since seek can still mutate the image
-            im_frame = _normalize_mode(im_frame.copy())
-            if frame_count == 0:
-                for k, v in im_frame.info.items():
-                    if k == "transparency":
-                        continue
-                    if isinstance(k, str):
-                        im.encoderinfo.setdefault(k, v)
-
-            encoderinfo = im.encoderinfo.copy()
-            if "transparency" in im_frame.info:
-                encoderinfo.setdefault("transparency", im_frame.info["transparency"])
-            im_frame = _normalize_palette(im_frame, palette, encoderinfo)
-            if isinstance(duration, (list, tuple)):
-                encoderinfo["duration"] = duration[frame_count]
-            elif duration is None and "duration" in im_frame.info:
-                encoderinfo["duration"] = im_frame.info["duration"]
-            if isinstance(disposal, (list, tuple)):
-                encoderinfo["disposal"] = disposal[frame_count]
-            frame_count += 1
-
-            diff_frame = None
-            if im_frames and previous_im:
-                # delta frame
-                delta, bbox = _getbbox(previous_im, im_frame)
-                if not bbox:
-                    # This frame is identical to the previous frame
-                    if encoderinfo.get("duration"):
-                        im_frames[-1].encoderinfo["duration"] = (
-                            im_frames[-1].encoderinfo.get("duration", 0)
-                            + encoderinfo["duration"]
-                        )
+    batch = animation.Batch(ImageFile.MAXBLOCK)
+    for frame_count, (im_frame, im_transparency) in enumerate(
+        _frames(im, im.encoderinfo.get("append_images", []))
+    ):
+        if frame_count == 0:
+            for k, v in im_frame.info.items():
+                if k == "transparency":
                     continue
-                if im_frames[-1].encoderinfo.get("disposal") == 2:
-                    # To appear correctly in viewers using a convention,
-                    # only consider transparency, and not background color
-                    color = im.encoderinfo.get(
-                        "transparency", im.info.get("transparency")
+                if isinstance(k, str):
+                    im.encoderinfo.setdefault(k, v)
+
+        encoderinfo = im.encoderinfo.copy()
+        if "transparency" in im_frame.info:
+            encoderinfo.setdefault("transparency", im_frame.info["transparency"])
+        im_frame = _normalize_palette(im_frame, palette, encoderinfo)
+        if isinstance(duration, (list, tuple)):
+            encoderinfo["duration"] = duration[frame_count]
+        elif duration is None and "duration" in im_frame.info:
+            encoderinfo["duration"] = im_frame.info["duration"]
+        if isinstance(disposal, (list, tuple)):
+            encoderinfo["disposal"] = disposal[frame_count]
+
+        diff_frame = None
+        changes = None
+        clear = -1
+        if im_frames and previous_im:
+            # delta frame
+            changes = animation.delta(
+                previous_im, im_frame, _same_palette(previous_im, im_frame)
+            )
+            if changes:
+                bbox = changes.box
+            else:
+                delta, bbox = _getbbox(previous_im, im_frame)
+            if not bbox:
+                # This frame is identical to the previous frame
+                if encoderinfo.get("duration"):
+                    im_frames[-1].encoderinfo["duration"] = (
+                        im_frames[-1].encoderinfo.get("duration", 0)
+                        + encoderinfo["duration"]
                     )
-                    if color is not None:
-                        if background_im is None:
-                            background = _get_background(im_frame, color)
-                            background_im = Image.new("P", im_frame.size, background)
-                            first_palette = im_frames[0].im.palette
-                            assert first_palette is not None
-                            background_im.putpalette(first_palette, first_palette.mode)
-                        bbox = _getbbox(background_im, im_frame)[1]
-                    else:
-                        bbox = (0, 0, *im_frame.size)
-                elif encoderinfo.get("optimize") and im_frame.mode != "1":
-                    if "transparency" not in encoderinfo:
-                        assert im_frame.palette is not None
-                        try:
-                            encoderinfo["transparency"] = (
-                                im_frame.palette._new_color_index(im_frame)
-                            )
-                        except ValueError:
-                            pass
-                    if "transparency" in encoderinfo:
+                continue
+            if im_frames[-1].encoderinfo.get("disposal") == 2:
+                # To appear correctly in viewers using a convention,
+                # only consider transparency, and not background color
+                color = im.encoderinfo.get("transparency", im_transparency)
+                if color is not None:
+                    if background_im is None:
+                        background = _get_background(im_frame, color)
+                        background_im = Image.new("P", im_frame.size, background)
+                        first_palette = im_frames[0].palette
+                        assert first_palette is not None
+                        background_im.putpalette(first_palette, first_palette.mode)
+                    bbox = _getbbox(background_im, im_frame)[1]
+                else:
+                    bbox = (0, 0, *im_frame.size)
+            elif encoderinfo.get("optimize") and im_frame.mode != "1":
+                if "transparency" not in encoderinfo:
+                    assert im_frame.palette is not None
+                    try:
+                        encoderinfo["transparency"] = im_frame.palette._new_color_index(
+                            im_frame
+                        )
+                    except ValueError:
+                        pass
+                if "transparency" in encoderinfo:
+                    clear = encoderinfo["transparency"]
+                    if not changes or not isinstance(clear, int) or not 0 <= clear < 256:
                         # When the delta is zero, fill the image with transparency
+                        if changes:
+                            delta = _getbbox(previous_im, im_frame)[0]
                         if delta.mode == "RGBA":
                             # Each pixel is unchanged only if all four bands are zero
                             r, g, b, a = delta.split()
@@ -743,11 +837,14 @@ def _write_multiple_frames(
                         # to a "1" mask without consulting the palette.
                         unchanged = delta.point([255, *(0,) * 255], "1")
                         diff_frame = im_frame.copy()
-                        diff_frame.paste(encoderinfo["transparency"], mask=unchanged)
-            else:
-                bbox = None
-            previous_im = im_frame
-            im_frames.append(_Frame(diff_frame or im_frame, bbox, encoderinfo))
+                        diff_frame.paste(clear, mask=unchanged)
+                        clear = -1
+        else:
+            bbox = None
+        previous_im = im_frame
+        im_frames.append(
+            _Frame.pack(batch, diff_frame or im_frame, bbox, encoderinfo, changes, clear)
+        )
 
     if len(im_frames) == 1:
         if "duration" in im_frames[0].encoderinfo:
@@ -755,22 +852,17 @@ def _write_multiple_frames(
             im.encoderinfo["duration"] = im_frames[0].encoderinfo["duration"]
         return False
 
-    for frame_data in im_frames:
-        im_frame = frame_data.im
-        if not frame_data.bbox:
+    for frame in im_frames:
+        if not frame.offset:
             # global header
-            for s in _get_global_header(im_frame, frame_data.encoderinfo):
+            for s in _get_global_header(frame, frame.encoderinfo):
                 fp.write(s)
-            offset = (0, 0)
-        else:
+        elif not palette:
             # compress difference
-            if not palette:
-                frame_data.encoderinfo["include_color_table"] = True
-
-            if frame_data.bbox != (0, 0, *im_frame.size):
-                im_frame = im_frame.crop(frame_data.bbox)
-            offset = frame_data.bbox[:2]
-        _write_frame_data(fp, im_frame, offset, frame_data.encoderinfo)
+            frame.encoderinfo["include_color_table"] = True
+        _write_local_header(fp, frame, frame.offset or (0, 0), 0)
+        fp.write(frame.data())
+        fp.write(b"\0")  # end of image data
     return True
 
 

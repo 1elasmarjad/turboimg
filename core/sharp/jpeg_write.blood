@@ -1,0 +1,161 @@
+/// JPEG files: markers around the coded scans, in the order libjpeg and libvips write them.
+namespace turboimg.sharp
+
+priv const LUMA: [u16; 64] = [
+    16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87,
+    80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92,
+    95, 98, 112, 100, 103, 99,
+]
+priv const CHROMA: [u16; 64] = [
+    17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99,
+]
+
+pub struct JpegHow {
+    pub quality: u64,
+    pub progressive: bool,
+    pub half_chroma: bool,
+    pub optimise: bool,
+    pub table: u64,
+}
+
+priv fn segment(mut out: Vec<u8>, code: u8, lead: [u8], body: [u8]) {
+    let n = lead.len() + body.len() + 2
+    out.push(255)
+    out.push(code)
+    out.push((n >> 8).to_u8())
+    out.push((n & 255).to_u8())
+    out.push_bytes(lead)
+    out.push_bytes(body)
+}
+
+priv fn huffman_segment(mut out: Vec<u8>, slot: u8, t: JTable) {
+    let body: Vec<u8> = [slot]
+    for i in 1..17 { body.push(t.counts[i]) }
+    body.push_bytes(t.symbols.view_of())
+    segment(mut out, 0xc4, [], body.view_of())
+}
+
+priv fn scan_segment(mut out: Vec<u8>, c: JCoefs, p: JStep) {
+    let body: Vec<u8> = []
+    let first = if p.all { 0 } else { p.comp }
+    let n = if p.all { c.comps.len() } else { 1 }
+    body.push(n.to_u8())
+    for i in first..first + n {
+        let t = c.comps[i].table
+        let dc: u64 = if p.from == 0 && p.high == 0 { t } else { 0 }
+        let ac: u64 = if p.to > 0 { t } else { 0 }
+        body.push((i + 1).to_u8())
+        body.push((dc * 16 + ac).to_u8())
+    }
+    body.push(p.from.to_u8())
+    body.push(p.to.to_u8())
+    body.push((p.high * 16 + p.low).to_u8())
+    segment(mut out, 0xda, [], body.view_of())
+}
+
+priv fn stored(mut out: Vec<u8>, keep: Keep) {
+    if keep.exif.len() > 0 && keep.exif.len() < 65534 { segment(mut out, 0xe1, [], keep.exif.view_of()) }
+    if keep.xmp.len() > 0 && keep.xmp.len() <= 60000 { segment(mut out, 0xe1, b"http://ns.adobe.com/xap/1.0/\0", keep.xmp.view_of()) }
+    if keep.iptc.len() > 0 && keep.iptc.len() < 65534 { segment(mut out, 0xed, [], keep.iptc.view_of()) }
+    let most: u64 = 65519
+    let parts = (keep.icc.len() + most - 1) / most
+    for i in 0..parts {
+        let lead: Vec<u8> = copy_bytes(b"ICC_PROFILE\0")
+        lead.push((i + 1).to_u8())
+        lead.push(parts.to_u8())
+        segment(mut out, 0xe2, lead.view_of(), keep.icc[i * most..std.num.min((i + 1) * most, keep.icc.len())])
+    }
+}
+
+/// Encode an 8-bit picture of 1, 3 or 4 bands (four mean CMYK).
+pub fn write_jpeg(im: Img, how: JpegHow, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks } {
+    let (base_y, base_c) = if how.table == 0 { (LUMA, CHROMA) } else { extra_table(how.table) }
+    let cmyk = im.bands == 4
+    let c = jpeg_coefs(im, quant_table(base_y, how.quality), quant_table(base_c, how.quality), how.half_chroma, cmyk)
+    let out: Vec<u8> = [255, 0xd8]
+    if cmyk { segment(mut out, 0xee, [], b"Adobe\0\x64\0\0\0\0\0") }
+    stored(mut out, keep)
+    for t in 0..(if im.bands == 3 { 2u64 } else { 1u64 }) {
+        let body: Vec<u8> = [t.to_u8()]
+        for i in 0..64 { body.push(c.q[t][ZIGZAG[i].to_u64()].to_u8()) }
+        segment(mut out, 0xdb, [], body.view_of())
+    }
+    let frame: Vec<u8> = [8, (im.h >> 8).to_u8(), (im.h & 255).to_u8(), (im.w >> 8).to_u8(), (im.w & 255).to_u8(), im.bands.to_u8()]
+    for i in 0..im.bands {
+        let k = c.comps[i]
+        frame.push((i + 1).to_u8())
+        frame.push((k.h * 16 + k.v).to_u8())
+        frame.push(k.table.to_u8())
+    }
+    segment(mut out, if how.progressive { 0xc2 } else { 0xc0 }, [], frame.view_of())
+    if how.progressive {
+        let steps = jpeg_steps(im.bands)
+        let scans = progressive_scans(c, steps.view_of())
+        for i in 0..steps.len() {
+            let p = steps[i]
+            for t in 0..scans[i].tables.len() {
+                let slot = if p.all { t.to_u8() } else { (16 + c.comps[p.comp].table).to_u8() }
+                huffman_segment(mut out, slot, scans[i].tables[t])
+            }
+            scan_segment(mut out, c, p)
+            out.push_bytes(scans[i].data.view_of())
+        }
+    } else {
+        let s = baseline_scan(c, how.optimise)
+        for t in 0..s.tables.len() { huffman_segment(mut out, (t % 2 * 16 + t / 2).to_u8(), s.tables[t]) }
+        scan_segment(mut out, c, JStep { comp: 0, all: true, from: 0, to: 63, high: 0, low: 0 })
+        out.push_bytes(s.data.view_of())
+    }
+    out.push(255)
+    out.push(0xd9)
+    out
+}
+
+/// Bring a picture to what JPEG can hold: 8 bits, one or three bands, or CMYK.
+priv fn for_jpeg(move im: Img) -> Img needs { std.tasks.Tasks } {
+    if im.space == .Cmyk {
+        if im.bands > 4 { im = take_bands(im, 0, 4, .Cmyk) }
+        return shift_to_8(move im)
+    }
+    if im.has_alpha() { im = flatten(move im, [0.0]) }
+    if im.bands >= 3 {
+        if im.space != .Srgb && im.space != .Rgb && im.space != .Rgb16 && im.space != .Multi { im = convert(move im, .Srgb) }
+        if im.bands > 3 { im = take_bands(im, 0, 3, .Srgb) }
+    } else if im.bands > 1 {
+        im = take_bands(im, 0, 1, .Bw)
+    }
+    shift_to_8(move im)
+}
+
+/// 16-bit samples lose their low byte; anything else is clipped.
+pub fn shift_to_8(move im: Img) -> Img needs { std.tasks.Tasks } {
+    if im.fmt == .U8 { return im }
+    if im.fmt == .U16 {
+        let w = im.w
+        let h = im.h
+        let bands = im.bands
+        let space: Space = if im.space == .Rgb16 { .Srgb } else if im.space == .Grey16 { .Bw } else { im.space }
+        let v = floats(move im)
+        let out: Vec<u8> = Vec.filled(v.len(), 0)
+        let src = v.view_of()
+        let step = turboimg.par.chunk_bytes(1024, v.len() / 1024 + 1, 4, std.tasks.Tasks.width())
+        std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+            for k in 0..band.len() { band[k] = (src[i * step + k].to_u32() >> 8).to_u8() }
+        }
+        return Img.of_u8(w, h, bands, space, move out)
+    }
+    cast(move im, .U8)
+}
+
+pub fn save_jpeg(move im: Img, o: Opts, keep: Keep) -> Vec<u8> needs { std.tasks.Tasks } fails { Fault } {
+    let how = JpegHow {
+        quality: o.int("jpegQuality", 80).to_u64(),
+        progressive: o.on("jpegProgressive", false),
+        half_chroma: o.text("jpegChromaSubsampling", "4:2:0") != "4:4:4",
+        optimise: o.on("jpegOptimiseCoding", true) || o.on("jpegTrellisQuantisation", false),
+        table: o.int("jpegQuantisationTable", 0).to_u64(),
+    }
+    write_jpeg(for_jpeg(move im), how, keep)
+}

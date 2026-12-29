@@ -23,6 +23,7 @@ from __future__ import annotations
 import re
 
 from . import Image, ImageFile
+from ._core.codec import READ_BLOCK
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -53,6 +54,7 @@ class XbmImageFile(ImageFile.ImageFile):
     format_description = "X11 Bitmap"
 
     def _open(self) -> None:
+        self.decodermaxblock = READ_BLOCK
         assert self.fp is not None
 
         width = None

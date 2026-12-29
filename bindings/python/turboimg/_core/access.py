@@ -17,7 +17,7 @@ from itertools import chain
 from operator import index
 
 from .buffers import Buffer, Lease
-from .image import FLOAT32, I16, INT32, UINT8
+from .image import FLOAT32, I16, INT32, UINT8, by_connector
 from .native import check, connector, lib
 from .pointers import Pinned, PyBufferStruct
 from .raw import find_packer
@@ -591,3 +591,4 @@ def install(cls, module) -> None:
     cls.__len__, cls.__getitem__, cls.__iter__ = length, item, iterate
     for part in (storage, palettes, paste, foreign):
         part.install(cls, module)
+    by_connector("getpixel", "putpixel")

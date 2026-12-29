@@ -1,0 +1,266 @@
+/// CCITT fax coding, as TIFF stores it: reads Group 3 (one dimension) and Group 4, writes Group 4.
+///
+/// A line is a run of white, a run of black and so on. Group 4 describes each change of colour by
+/// how far it sits from a change on the line above.
+namespace turboimg.sharp
+
+/// Codes for runs, as (length << 16) | bits. The first 64 are runs of 0 to 63, the next 27 are
+/// multiples of 64, and the last 13 carry on from 1792 and are the same for both colours.
+priv const WHITE: [u32; 104] = [
+    0x80035, 0x60007, 0x40007, 0x40008, 0x4000b, 0x4000c, 0x4000e, 0x4000f, 0x50013, 0x50014,
+    0x50007, 0x50008, 0x60008, 0x60003, 0x60034, 0x60035, 0x6002a, 0x6002b, 0x70027, 0x7000c,
+    0x70008, 0x70017, 0x70003, 0x70004, 0x70028, 0x7002b, 0x70013, 0x70024, 0x70018, 0x80002,
+    0x80003, 0x8001a, 0x8001b, 0x80012, 0x80013, 0x80014, 0x80015, 0x80016, 0x80017, 0x80028,
+    0x80029, 0x8002a, 0x8002b, 0x8002c, 0x8002d, 0x80004, 0x80005, 0x8000a, 0x8000b, 0x80052,
+    0x80053, 0x80054, 0x80055, 0x80024, 0x80025, 0x80058, 0x80059, 0x8005a, 0x8005b, 0x8004a,
+    0x8004b, 0x80032, 0x80033, 0x80034, 0x5001b, 0x50012, 0x60017, 0x70037, 0x80036, 0x80037,
+    0x80064, 0x80065, 0x80068, 0x80067, 0x900cc, 0x900cd, 0x900d2, 0x900d3, 0x900d4, 0x900d5,
+    0x900d6, 0x900d7, 0x900d8, 0x900d9, 0x900da, 0x900db, 0x90098, 0x90099, 0x9009a, 0x60018,
+    0x9009b, 0xb0008, 0xb000c, 0xb000d, 0xc0012, 0xc0013, 0xc0014, 0xc0015, 0xc0016, 0xc0017,
+    0xc001c, 0xc001d, 0xc001e, 0xc001f,
+]
+
+priv const BLACK: [u32; 104] = [
+    0xa0037, 0x30002, 0x20003, 0x20002, 0x30003, 0x40003, 0x40002, 0x50003, 0x60005, 0x60004,
+    0x70004, 0x70005, 0x70007, 0x80004, 0x80007, 0x90018, 0xa0017, 0xa0018, 0xa0008, 0xb0067,
+    0xb0068, 0xb006c, 0xb0037, 0xb0028, 0xb0017, 0xb0018, 0xc00ca, 0xc00cb, 0xc00cc, 0xc00cd,
+    0xc0068, 0xc0069, 0xc006a, 0xc006b, 0xc00d2, 0xc00d3, 0xc00d4, 0xc00d5, 0xc00d6, 0xc00d7,
+    0xc006c, 0xc006d, 0xc00da, 0xc00db, 0xc0054, 0xc0055, 0xc0056, 0xc0057, 0xc0064, 0xc0065,
+    0xc0052, 0xc0053, 0xc0024, 0xc0037, 0xc0038, 0xc0027, 0xc0028, 0xc0058, 0xc0059, 0xc002b,
+    0xc002c, 0xc005a, 0xc0066, 0xc0067, 0xa000f, 0xc00c8, 0xc00c9, 0xc005b, 0xc0033, 0xc0034,
+    0xc0035, 0xd006c, 0xd006d, 0xd004a, 0xd004b, 0xd004c, 0xd004d, 0xd0072, 0xd0073, 0xd0074,
+    0xd0075, 0xd0076, 0xd0077, 0xd0052, 0xd0053, 0xd0054, 0xd0055, 0xd005a, 0xd005b, 0xd0064,
+    0xd0065, 0xb0008, 0xb000c, 0xb000d, 0xc0012, 0xc0013, 0xc0014, 0xc0015, 0xc0016, 0xc0017,
+    0xc001c, 0xc001d, 0xc001e, 0xc001f,
+]
+
+priv struct Fax { d: Vec<u8>, bit: u64 }
+
+/// The next `n` bits, with zeros past the end.
+priv fn Fax.peek(f: Fax, n: u64) -> u64 {
+    let v: u64 = 0
+    let p = f.bit / 8
+    for i in 0..4 { v = (v << 8) | (if p + i < f.d.len() { f.d[p + i].to_u64() } else { 0 }) }
+    (v >> (32 - f.bit % 8 - n)) & ((1 << n) - 1)
+}
+
+/// Lookup from the next 13 bits to (bits used << 16) | run.
+priv fn fax_table(codes: [u32]) -> Vec<u32> {
+    let t: Vec<u32> = Vec.filled(8192, 0)
+    for i in 0..104 {
+        let len = (codes[i] >> 16).to_u64()
+        let run = if i < 64 { i } else { (i - 63) * 64 }
+        let first = (codes[i] & 0xffff).to_u64() << (13 - len)
+        for k in 0..1 << (13 - len) { t[first + k] = ((len << 16) | run).to_u32() }
+    }
+    t
+}
+
+priv fn Fax.run(mut f: Fax, table: [u32]) -> Option<u64> {
+    let sum: u64 = 0
+    loop {
+        let e = table[f.peek(13)]
+        if e == 0 { return .None }
+        f.bit += (e >> 16).to_u64()
+        let run = (e & 0xffff).to_u64()
+        sum += run
+        if run < 64 { return .Some(sum) }
+    }
+}
+
+/// One bit a pixel, 1 for black, each line padded to a byte.
+pub fn fax_unpack(src: [u8], w: u64, h: u64, coding: u64, lsb_first: bool) -> Vec<u8> {
+    let d = copy_bytes(src)
+    if lsb_first {
+        for i in 0..d.len() { d[i] = d[i].reverse_bits() }
+    }
+    let f = Fax { d: move d, bit: 0 }
+    let white = fax_table(WHITE)
+    let black = fax_table(BLACK)
+    let stride = (w + 7) / 8
+    let out: Vec<u8> = Vec.filled(stride * h, 0)
+    let above: Vec<u64> = [w, w]
+    for y in 0..h {
+        if f.bit >= f.d.len() * 8 { break }
+        let line = if coding == 4 { fax_line4(mut f, white.view_of(), black.view_of(), above.view_of(), w) } else {
+            fax_line3(mut f, white.view_of(), black.view_of(), w, coding)
+        }
+        if line.len() == 0 { break }
+        let k: u64 = 0
+        while k + 1 < line.len() {
+            for x in line[k]..line[k + 1] { out[y * stride + x / 8] |= 0x80u8 >> (x % 8).to_u32().to_u8() }
+            k += 2
+        }
+        above = move line
+    }
+    out
+}
+
+/// The places on a line where the colour changes, starting with the first black pixel, then `w`.
+priv fn fax_line3(mut f: Fax, white: [u32], black: [u32], w: u64, coding: u64) -> Vec<u64> {
+    if coding == 2 {
+        f.bit = (f.bit + 7) / 8 * 8
+    } else {
+        // A line may open with fill bits and an end-of-line mark.
+        let zeros: u64 = 0
+        while f.bit + zeros < f.d.len() * 8 && fax_bit(f, zeros) == 0 { zeros += 1 }
+        if zeros >= 11 { f.bit += zeros + 1 }
+    }
+    let out: Vec<u64> = []
+    let x: u64 = 0
+    let dark = false
+    while x < w {
+        let .Some(n) = (if dark { f.run(black) } else { f.run(white) }) else {
+            // Skip to the next end-of-line mark and keep what this line had.
+            while f.bit < f.d.len() * 8 && f.peek(12) != 1 { f.bit += 1 }
+            break
+        }
+        x = std.num.min(x + n, w)
+        out.push(x)
+        dark = !dark
+    }
+    out.push(w)
+    out.push(w)
+    out
+}
+
+priv fn fax_bit(f: Fax, ahead: u64) -> u8 {
+    let b = f.bit + ahead
+    if b / 8 >= f.d.len() { return 0 }
+    (f.d[b / 8] >> (7 - b % 8).to_u8()) & 1
+}
+
+/// The first change on the line above that lies past `a0` and ends a run of the current colour.
+priv fn next_change(above: [u64], a0: i64, dark: bool) -> (u64, u64) {
+    let k: u64 = if dark { 1 } else { 0 }
+    while k + 1 < above.len() && above[k].to_i64() <= a0 { k += 2 }
+    let last = above[above.len() - 1]
+    (if k < above.len() { above[k] } else { last }, if k + 1 < above.len() { above[k + 1] } else { last })
+}
+
+priv fn fax_line4(mut f: Fax, white: [u32], black: [u32], above: [u64], w: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let a0: i64 = -1
+    let dark = false
+    while a0 < w.to_i64() {
+        let (b1, b2) = next_change(above, a0, dark)
+        let v = f.peek(7)
+        let from = std.num.max(a0, 0).to_u64()
+        if v >> 3 == 1 {
+            f.bit += 4
+            a0 = b2.to_i64()
+            continue
+        }
+        if v >> 4 == 1 {
+            f.bit += 3
+            let first = if dark { f.run(black) } else { f.run(white) }
+            let second = if dark { f.run(white) } else { f.run(black) }
+            let .Some(m) = first else { break }
+            let .Some(n) = second else { break }
+            let x = std.num.min(from + m, w)
+            out.push(x)
+            out.push(std.num.min(x + n, w))
+            a0 = std.num.min(x + n, w).to_i64()
+            continue
+        }
+        let (step, bits): (i64, u64) = if v >> 6 == 1 { (0, 1) } else if v >> 4 == 3 { (1, 3) } else if v >> 1 == 3 { (2, 6) } else if v == 3 { (3, 7) } else if v >> 4 == 2 { (-1, 3) } else if v >> 1 == 2 { (-2, 6) } else if v == 2 { (-3, 7) } else { (0, 0) }
+        if bits == 0 { return [] }
+        f.bit += bits
+        let x = std.num.clamp(b1.to_i64() + step, from.to_i64(), w.to_i64())
+        out.push(x.to_u64())
+        a0 = x
+        dark = !dark
+        if x >= w.to_i64() { break }
+    }
+    out.push(w)
+    out.push(w)
+    out
+}
+
+priv struct FaxOut { out: Vec<u8>, acc: u64, n: u64 }
+
+priv fn FaxOut.put(mut m: FaxOut, v: u64, width: u64) {
+    m.acc = ((m.acc << width) | v) & 0xffffffff
+    m.n += width
+    while m.n >= 8 {
+        m.n -= 8
+        m.out.push(((m.acc >> m.n) & 255).to_u8())
+    }
+}
+
+priv fn FaxOut.run(mut m: FaxOut, n: u64, dark: bool) {
+    let left = n
+    while left >= 2560 {
+        m.put(0x1f, 12)
+        left -= 2560
+    }
+    if left >= 64 {
+        let c = if dark { BLACK[63 + left / 64] } else { WHITE[63 + left / 64] }
+        m.put((c & 0xffff).to_u64(), (c >> 16).to_u64())
+        left %= 64
+    }
+    let c = if dark { BLACK[left] } else { WHITE[left] }
+    m.put((c & 0xffff).to_u64(), (c >> 16).to_u64())
+}
+
+/// Pack lines of one bit a pixel (1 for black) as Group 4.
+pub fn fax_pack(bits: [u8], w: u64, h: u64) -> Vec<u8> {
+    let stride = (w + 7) / 8
+    let m = FaxOut { out: [], acc: 0, n: 0 }
+    let above: Vec<u64> = [w, w]
+    for y in 0..h {
+        let line: Vec<u64> = []
+        let was: u8 = 0
+        for x in 0..w {
+            let v = (bits[y * stride + x / 8] >> (7 - x % 8).to_u8()) & 1
+            if v != was {
+                line.push(x)
+                was = v
+            }
+        }
+        line.push(w)
+        line.push(w)
+        line.push(w)
+        let a0: i64 = -1
+        let dark = false
+        while a0 < w.to_i64() {
+            let (b1, b2) = next_change(above.view_of(), a0, dark)
+            let k: u64 = 0
+            while k + 1 < line.len() && (line[k].to_i64() <= a0 || (k % 2 == 1) != dark) && line[k] < w { k += 1 }
+            let a1 = line[k]
+            let a2 = if k + 1 < line.len() { line[k + 1] } else { w }
+            if b2 < a1 {
+                m.put(1, 4)
+                a0 = b2.to_i64()
+                continue
+            }
+            let off = a1.to_i64() - b1.to_i64()
+            if off >= -3 && off <= 3 {
+                let (v, n): (u64, u64) = match off {
+                    0 => (1, 1),
+                    1 => (3, 3),
+                    2 => (3, 6),
+                    3 => (3, 7),
+                    -1 => (2, 3),
+                    -2 => (2, 6),
+                    _ => (2, 7),
+                }
+                m.put(v, n)
+                a0 = a1.to_i64()
+                dark = !dark
+                if a1 >= w { break }
+                continue
+            }
+            m.put(1, 3)
+            let from = std.num.max(a0, 0).to_u64()
+            m.run(a1 - from, dark)
+            m.run(a2 - a1, !dark)
+            a0 = a2.to_i64()
+        }
+        above = move line
+    }
+    m.put(1, 12)
+    m.put(1, 12)
+    if m.n > 0 { m.put(0, 8 - m.n) }
+    move m.out
+}

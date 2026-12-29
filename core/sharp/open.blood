@@ -1,0 +1,188 @@
+/// Turning one input descriptor into a picture: a file or buffer to decode, raw pixels, or a new
+/// blank or noisy picture.
+///
+/// `look` reads only the header, so the pipeline can pick how to decode before any pixel is read.
+///
+/// The connector puts the bytes of input 0 in `main` and all others one after another in `aux`.
+/// `table` has three numbers for each input: a state, where it starts, and its length.
+namespace turboimg.sharp
+
+pub const INPUT_OK: u64 = 0
+pub const INPUT_MISSING: u64 = 1
+pub const INPUT_UNREADABLE: u64 = 2
+
+pub struct Look {
+    pub head: Head,
+    /// The first page to read and how many.
+    pub page: u64,
+    pub pages: u64,
+    pub made: bool,
+}
+
+/// Height of all chosen pages together.
+pub fn Look.height(l: Look) -> u64 { l.head.h * l.pages }
+
+pub fn input_bytes(slot: u64, main: [u8], aux: [u8], table: [u64]) -> [u8] from { main, aux } {
+    if slot == 0 { return main }
+    if slot * 3 + 2 >= table.len() { return aux[0..0] }
+    let at = std.num.min(table[slot * 3 + 1], aux.len())
+    aux[at..std.num.min(at + table[slot * 3 + 2], aux.len())]
+}
+
+pub fn look(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Look fails { Fault } {
+    let l = if o.has("createChannels") { look_new(o) } else { look_data(o, main, aux, table)? }
+    let most = o.num("limitInputPixels", 268402689.0)
+    if most > 0.0 && l.head.w.to_f64() * l.height().to_f64() > most { fail Fault { msg: "Input image exceeds pixel limit" } }
+    let bands = o.num("limitInputChannels", 5.0)
+    if bands > 0.0 && l.head.bands.to_f64() > bands { fail Fault { msg: "Input image exceeds channel limit" } }
+    l
+}
+
+priv fn paged(mut h: Head, page_h: i64) -> u64 {
+    if page_h <= 0 || h.h % page_h.to_u64() != 0 { return 1 }
+    let n = h.h / page_h.to_u64()
+    h.pages = n
+    h.h = page_h.to_u64()
+    n
+}
+
+priv fn look_new(o: Opts) -> Look {
+    let h = Head.new(.Raw)
+    h.w = o.int("createWidth", 0).to_u64()
+    h.h = o.int("createHeight", 0).to_u64()
+    h.bands = o.int("createChannels", 3).to_u64()
+    h.space = if o.has("createNoiseType") && h.bands < 3 { .Bw } else { .Srgb }
+    let n = paged(mut h, o.int("createPageHeight", 0))
+    Look { head: move h, page: 0, pages: n, made: true }
+}
+
+priv fn look_data(o: Opts, main: [u8], aux: [u8], table: [u64]) -> Look fails { Fault } {
+    let slot = o.int("slot", 0).to_u64()
+    let state = if slot * 3 < table.len() { table[slot * 3] } else { INPUT_MISSING }
+    let from_file = o.has("file")
+    if state == INPUT_MISSING {
+        let name = o.text("file", "")
+        if name.contains("<svg") {
+            let start = std.text.from_utf8_slice(std.bytes.of_str(name).view_of()[0..std.num.min(8, name.len())]) ?? "<svg"
+            fail Fault { msg: "Input file is missing, did you mean sharp(Buffer.from('$start...')?" }
+        }
+        fail Fault { msg: "Input file is missing: $name" }
+    }
+    let d = input_bytes(slot, main, aux, table)
+    if o.has("rawChannels") {
+        let h = Head.new(.Raw)
+        h.w = o.int("rawWidth", 0).to_u64()
+        h.h = o.int("rawHeight", 0).to_u64()
+        h.bands = o.int("rawChannels", 3).to_u64()
+        h.fmt = Fmt.parse(o.text("rawDepth", "uchar")) ?? .U8
+        let small = h.fmt.bytes() == 1
+        h.space = if h.bands < 3 { if small { .Bw } else { .Grey16 } } else if small { .Srgb } else { .Rgb16 }
+        if h.w == 0 || h.h == 0 || h.w * h.h * h.bands * h.fmt.bytes() > d.len() {
+            fail Fault { msg: "VipsImage: memory area too small --- should be ${h.w * h.h * h.bands * h.fmt.bytes()} bytes, you passed ${d.len()}" }
+        }
+        let n = paged(mut h, o.int("rawPageHeight", 0))
+        return Look { head: move h, page: 0, pages: n, made: true }
+    }
+    let who = if from_file { "file" } else { "buffer" }
+    let .Some(kind) = sniff(d) else { fail Fault { msg: "Input $who contains unsupported image format" } }
+    if kind == .Vips && !from_file { fail Fault { msg: "Input $who contains unsupported image format" } }
+    let sub = o.int("tiffSubifd", -1)
+    let from = std.num.max(o.int("page", 0), 0).to_u64()
+    let h = try { if kind == .Tiff && sub >= 0 { head_subifd(d, from, sub.to_u64())? } else { head(d, kind)? } } catch { Fault { msg } => { fail Fault { msg: "Input $who has corrupt header: $msg" } } }
+    let have = std.num.max(h.pages, 1)
+    let page = if kind == .Tiff && sub >= 0 { 0u64 } else { from }
+    let want = o.int("pages", 1)
+    if h.pages == 0 { return Look { head: move h, page: 0, pages: 1, made: false } }
+    let n = if want < 0 { if page < have { have - page } else { 0 } } else { want.to_u64() }
+    if n == 0 || page + n > have {
+        let where_ = match kind {
+            .Tiff => "tiff2vips: TIFF does not contain page $page",
+            .Webp => "webp: bad page number",
+            _ => "gifload_$who: bad page number",
+        }
+        fail Fault { msg: "Input $who has corrupt header: $where_" }
+    }
+    if kind == .Tiff && page > 0 {
+        // Later pages may have their own size and layout.
+        let (dirs, big, wide) = tiff_dirs(d)
+        let (p, _) = tiff_page(d, dirs[page], big, wide)?
+        h = tiff_head_of(move p, move dirs)
+    }
+    Look { head: move h, page, pages: n, made: false }
+}
+
+pub fn load(o: Opts, l: Look, shrink: f64, main: [u8], aux: [u8], table: [u64]) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
+    let w = l.head.w
+    let h = l.height()
+    let bands = l.head.bands
+    if o.has("createChannels") {
+        if o.has("createNoiseType") {
+            return noise(w, h, bands, o.num("createNoiseMean", 128.0), o.num("createNoiseSigma", 30.0), w * 31 + h)
+        }
+        let ink = o.nums("createBackground")
+        let row: Vec<u8> = Vec.with_capacity<u8>(w * bands)
+        for _ in 0..w {
+            for k in 0..bands { row.push(trunc_u8((if k < ink.len() { ink[k] } else { 255.0 }).to_f32())) }
+        }
+        let out: Vec<u8> = Vec.with_capacity<u8>(w * bands * h)
+        for _ in 0..h { out.push_bytes(row.view_of()) }
+        return Img.of_u8(w, h, bands, l.head.space, move out)
+    }
+    let d = input_bytes(o.int("slot", 0).to_u64(), main, aux, table)
+    if o.has("rawChannels") {
+        let im = raw_pixels(d, w, h, bands, l.head.fmt, l.head.space)
+        if !o.on("rawPremultiplied", false) { return im }
+        return unpremultiply(move im)
+    }
+    if l.head.odd_tag > 0 && o.text("failOn", "warning") == "warning" {
+        fail Fault { msg: "Warning treated as error due to failOn setting\n${odd_tag_note(l.head.odd_tag)}" }
+    }
+    pixels(d, l.head, l.page, l.pages, shrink, Care { strict: o.text("failOn", "warning") != "none" })?
+}
+
+pub fn raw_pixels(d: [u8], w: u64, h: u64, bands: u64, fmt: Fmt, space: Space) -> Img needs { std.tasks.Tasks } {
+    let n = w * h * bands
+    if fmt == .U8 { return Img.of_u8(w, h, bands, space, copy_bytes(d[0..n])) }
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    let size = fmt.bytes()
+    let step = turboimg.par.chunk_bytes(w * bands, h, 4, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        for k in 0..band.len() {
+            let at = (i * step + k) * size
+            band[k] = match fmt {
+                .U8 => d[at].to_f32(),
+                .I8 => d[at].to_i8().to_f32(),
+                .U16 => le16(d, at).to_f32(),
+                .I16 => le16(d, at).to_u16().to_i16().to_f32(),
+                .U32 => le32(d, at).to_f32(),
+                .I32 => le32(d, at).to_u32().to_i32().to_f32(),
+                .F32 => std.f32.from_bits(le32(d, at).to_u32()),
+                .F64 => std.f64.from_bits(le32(d, at) | (le32(d, at + 4) << 32)).to_f32(),
+            }
+        }
+    }
+    Img.of_f32(w, h, bands, fmt, space, move out)
+}
+
+/// The samples as bytes in the order this machine stores them.
+pub fn raw_bytes(move im: Img) -> Vec<u8> needs { std.tasks.Tasks } {
+    if im.is8() { return move im.b }
+    let fmt = im.fmt
+    let size = fmt.bytes()
+    let src = im.f.view_of()
+    let out: Vec<u8> = Vec.filled(src.len() * size, 0)
+    let step = turboimg.par.chunk_bytes(im.w * im.bands * size, im.h, 2, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        for k in 0..band.len() / size {
+            let v = src[i * step / size + k]
+            let bits: u64 = match fmt {
+                .F32 => v.to_bits().to_u64(),
+                .F64 => v.to_f64().to_bits(),
+                .U32 => v.to_f64().to_u64(),
+                _ => (v.to_i64() & 0xffffffff).to_u64(),
+            }
+            for s in 0..size { band[k * size + s] = ((bits >> (s * 8)) & 255).to_u8() }
+        }
+    }
+    out
+}

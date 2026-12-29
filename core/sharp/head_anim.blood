@@ -1,0 +1,151 @@
+/// Reads WebP and GIF headers, including the list of frames and how long each one shows.
+namespace turboimg.sharp
+
+pub fn head_webp(d: [u8]) -> Head fails { Fault } {
+    let h = Head.new(.Webp)
+    let alpha = false
+    let animated = false
+    let sized = false
+    let at: u64 = 12
+    while at + 8 <= d.len() {
+        let len = le32(d, at + 4)
+        let p = at + 8
+        if p + len > d.len() && !(holds(d, at, "VP8 ") || holds(d, at, "VP8L")) { break }
+        let end = std.num.min(p + len, d.len())
+        if holds(d, at, "VP8X") && len >= 10 {
+            let flags = d[p]
+            alpha = flags & 0x10 != 0
+            animated = flags & 2 != 0
+            h.w = le24(d, p + 4) + 1
+            h.h = le24(d, p + 7) + 1
+            sized = true
+        } else if holds(d, at, "VP8 ") && !animated {
+            if p + 10 > d.len() { break }
+            if !sized {
+                h.w = le16(d, p + 6) & 0x3fff
+                h.h = le16(d, p + 8) & 0x3fff
+            }
+            h.at.push(at)
+        } else if holds(d, at, "VP8L") && !animated {
+            if p + 5 > d.len() { break }
+            if !sized {
+                h.w = (le32(d, p + 1) & 0x3fff) + 1
+                h.h = ((le32(d, p + 1) >> 14) & 0x3fff) + 1
+            }
+            if (d[p + 4] >> 4) & 1 == 1 { alpha = true }
+            h.at.push(at)
+        } else if holds(d, at, "ANIM") && len >= 6 {
+            h.loops = le16(d, p + 4).to_i64()
+        } else if holds(d, at, "ANMF") && len >= 16 {
+            h.at.push(at)
+            h.delay.push(le24(d, p + 12).to_i64())
+            if le24(d, p + 6) + 1 != h.w || le24(d, p + 9) + 1 != h.h { alpha = true }
+            if holds(d, p + 16, "ALPH") || (holds(d, p + 16, "VP8L") && p + 29 <= d.len() && (d[p + 28] >> 4) & 1 == 1) { alpha = true }
+        } else if holds(d, at, "ICCP") {
+            h.icc = copy_bytes(d[p..end])
+        } else if holds(d, at, "EXIF") {
+            h.exif = copy_bytes(d[p..end])
+        } else if holds(d, at, "XMP ") {
+            h.xmp = copy_bytes(d[p..end])
+        }
+        at = p + len + (len & 1)
+    }
+    if h.w == 0 || h.h == 0 || h.at.len() == 0 { fail Fault { msg: "webp: unable to parse image" } }
+    if animated { h.pages = h.at.len() }
+    h.bands = if alpha { 4 } else { 3 }
+    h
+}
+
+/// Where one GIF frame sits in the file and what its colour table and timing say.
+pub struct GifSpot {
+    pub at: u64,
+    pub table: u64,
+    pub entries: u64,
+    pub delay: i64,
+    pub clear: i64,
+    pub dispose: u8,
+}
+
+/// Walk a GIF's blocks. A file cut short still yields the frames that came before the cut.
+pub fn gif_spots(d: [u8], mut h: Head) -> Vec<GifSpot> {
+    let out: Vec<GifSpot> = []
+    let global: u64 = if d[10] & 0x80 != 0 { 2 << (d[10] & 7).to_u64() } else { 0 }
+    let at = 13 + global * 3
+    let delay: i64 = 0
+    let clear: i64 = -1
+    let dispose: u8 = 0
+    while at < d.len() {
+        let c = d[at]
+        if c == 0x3b { return out }
+        if c == 0x21 {
+            if at + 2 > d.len() { break }
+            if d[at + 1] == 0xf9 && at + 8 <= d.len() {
+                delay = le16(d, at + 4).to_i64()
+                clear = if d[at + 3] & 1 == 1 { d[at + 6].to_i64() } else { -1 }
+                dispose = (d[at + 3] >> 2) & 7
+            }
+            if d[at + 1] == 0xff && (holds(d, at + 3, "NETSCAPE2.0") || holds(d, at + 3, "ANIMEXTS1.0")) && at + 19 <= d.len() && d[at + 15] == 1 {
+                // The file counts repeats after the first showing; libvips counts showings.
+                let n = le16(d, at + 16).to_i64()
+                h.loops = if n == 0 { 0 } else { n + 1 }
+            }
+            at = skip_blocks(d, at + 2)
+            continue
+        }
+        if c != 0x2c {
+            at += 1
+            continue
+        }
+        if at + 10 > d.len() { break }
+        let flags = d[at + 9]
+        let entries: u64 = if flags & 0x80 != 0 { 2 << (flags & 7).to_u64() } else { 0 }
+        if flags & 0x40 != 0 { h.interlaced = true }
+        out.push(GifSpot { at, table: at + 10, entries, delay, clear, dispose })
+        delay = 0
+        clear = -1
+        dispose = 0
+        at = skip_blocks(d, at + 10 + entries * 3 + 1)
+    }
+    h.warning = "gifload_buffer: Unexpected end of GIF source data"
+    out
+}
+
+priv fn skip_blocks(d: [u8], from: u64) -> u64 {
+    let at = from
+    while at < d.len() && d[at] != 0 { at += 1 + d[at].to_u64() }
+    at + 1
+}
+
+pub fn head_gif(d: [u8]) -> Head fails { Fault } {
+    if d.len() < 13 { fail Fault { msg: "gifload_buffer: Insufficient data" } }
+    let h = Head.new(.Gif)
+    h.w = le16(d, 6)
+    h.h = le16(d, 8)
+    h.loops = 1
+    h.palette = true
+    let spots = gif_spots(d, mut h)
+    if spots.len() == 0 || h.w == 0 || h.h == 0 { fail Fault { msg: "gifload_buffer: no frames in GIF" } }
+    let global: u64 = if d[10] & 0x80 != 0 { 2 << (d[10] & 7).to_u64() } else { 0 }
+    let most = global
+    h.bands = 3
+    for i in 0..spots.len() {
+        let s = spots[i]
+        h.delay.push(s.delay * 10)
+        h.at.push(s.at)
+        if s.entries > most { most = s.entries }
+        if s.clear >= 0 { h.bands = 4 }
+        // Pixels the first frame leaves alone stay clear.
+        if i == 0 && (le16(d, s.at + 1) > 0 || le16(d, s.at + 3) > 0 || le16(d, s.at + 5) < h.w || le16(d, s.at + 7) < h.h) { h.bands = 4 }
+    }
+    h.pages = spots.len()
+    let bits: u64 = 0
+    while (1 << bits) < most { bits += 1 }
+    h.bits = bits
+    let ink = 13 + d[11].to_u64() * 3
+    h.background = if d[11].to_u64() < global && ink + 3 <= d.len() {
+        [d[ink].to_f64(), d[ink + 1].to_f64(), d[ink + 2].to_f64()]
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+    h
+}

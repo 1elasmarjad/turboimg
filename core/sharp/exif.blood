@@ -1,0 +1,350 @@
+/// EXIF: read the tags out of a block, change some, and write a block back.
+///
+/// Values stay as raw bytes in the block's own byte order, so tags this file knows nothing about
+/// survive a round trip. Directories are numbered as libexif numbers them: 0 image, 1 thumbnail,
+/// 2 photo, 3 GPS, 4 interoperability.
+namespace turboimg.sharp
+
+pub struct Tag { pub dir: u64, pub id: u64, pub kind: u64, pub count: u64, pub data: Vec<u8> }
+
+pub struct Exif { pub big: bool, pub tags: Vec<Tag> }
+
+pub const T_BYTE: u64 = 1
+pub const T_ASCII: u64 = 2
+pub const T_SHORT: u64 = 3
+pub const T_LONG: u64 = 4
+pub const T_RATIO: u64 = 5
+pub const T_UNDEF: u64 = 7
+pub const T_SLONG: u64 = 9
+pub const T_SRATIO: u64 = 10
+
+pub fn tiff_kind_bytes(kind: u64) -> u64 {
+    match kind {
+        3 | 8 => 2,
+        4 | 9 | 11 | 13 => 4,
+        5 | 10 | 12 | 16 | 17 | 18 => 8,
+        _ => 1,
+    }
+}
+
+pub fn rd16(d: [u8], at: u64, big: bool) -> u64 { if big { be16(d, at) } else { le16(d, at) } }
+pub fn rd32(d: [u8], at: u64, big: bool) -> u64 { if big { be32(d, at) } else { le32(d, at) } }
+
+pub fn wr16(mut out: Vec<u8>, v: u64, big: bool) {
+    let lo = (v & 255).to_u8()
+    let hi = ((v >> 8) & 255).to_u8()
+    if big {
+        out.push(hi)
+        out.push(lo)
+    } else {
+        out.push(lo)
+        out.push(hi)
+    }
+}
+
+pub fn wr32(mut out: Vec<u8>, v: u64, big: bool) {
+    if big {
+        wr16(mut out, v >> 16, true)
+        wr16(mut out, v & 65535, true)
+    } else {
+        wr16(mut out, v & 65535, false)
+        wr16(mut out, v >> 16, false)
+    }
+}
+
+pub fn Exif.new() -> Exif { Exif { big: false, tags: [] } }
+
+pub fn Exif.parse(block: [u8]) -> Exif {
+    let e = Exif.new()
+    let base: u64 = if holds(block, 0, "Exif") { 6 } else { 0 }
+    if block.len() < base + 8 { return e }
+    let d = block[base..]
+    if d[0] == 'M' && d[1] == 'M' {
+        e.big = true
+    } else if !(d[0] == 'I' && d[1] == 'I') {
+        return e
+    }
+    let first = rd32(d, 4, e.big)
+    let next = e.dir(d, first, 0)
+    if next > 0 { let _ = e.dir(d, next, 1) }
+    e
+}
+
+/// Read one directory and the ones it points to. Returns where the next directory starts.
+priv fn Exif.dir(mut e: Exif, d: [u8], at: u64, dir: u64) -> u64 {
+    if at == 0 || at + 2 > d.len() { return 0 }
+    let n = rd16(d, at, e.big)
+    let big = e.big
+    if n > 1000 { return 0 }
+    for i in 0..n {
+        let p = at + 2 + i * 12
+        if p + 12 > d.len() { return 0 }
+        let id = rd16(d, p, big)
+        let kind = rd16(d, p + 2, big)
+        let count = rd32(d, p + 4, big)
+        let size = count * tiff_kind_bytes(kind)
+        let from = if size <= 4 { p + 8 } else { rd32(d, p + 8, big) }
+        if from + size > d.len() { continue }
+        let sub: u64 = if id == 0x8769 { 2 } else if id == 0x8825 { 3 } else if id == 0xa005 { 4 } else { 0 }
+        if sub > dir {
+            let _ = e.dir(d, rd32(d, p + 8, big), sub)
+            continue
+        }
+        // The thumbnail's own place in the block changes on writing, so it is left behind.
+        if dir == 1 { continue }
+        e.tags.push(Tag { dir, id, kind, count, data: copy_bytes(d[from..from + size]) })
+    }
+    rd32(d, at + 2 + n * 12, big)
+}
+
+pub fn Exif.find(e: Exif, dir: u64, id: u64) -> Option<u64> {
+    for i in 0..e.tags.len() {
+        if e.tags[i].dir == dir && e.tags[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Exif.short(e: Exif, dir: u64, id: u64) -> Option<u64> {
+    let .Some(i) = e.find(dir, id) else { return .None }
+    let t = e.tags[i]
+    if t.count == 0 { return .None }
+    if t.kind == T_LONG { return .Some(rd32(t.data.view_of(), 0, e.big)) }
+    .Some(rd16(t.data.view_of(), 0, e.big))
+}
+
+pub fn Exif.ratio(e: Exif, dir: u64, id: u64) -> Option<f64> {
+    let .Some(i) = e.find(dir, id) else { return .None }
+    let t = e.tags[i]
+    if t.kind != T_RATIO || t.count == 0 { return .None }
+    let den = rd32(t.data.view_of(), 4, e.big)
+    if den == 0 { return .Some(0.0) }
+    .Some(rd32(t.data.view_of(), 0, e.big).to_f64() / den.to_f64())
+}
+
+/// 1 to 8, or 0 when the block doesn't say.
+pub fn Exif.orientation(e: Exif) -> i64 {
+    let .Some(v) = e.short(0, 0x112) else { return 0 }
+    if v < 1 || v > 8 { 1 } else { v.to_i64() }
+}
+
+/// Pixels per millimetre and the unit the block used.
+pub fn Exif.resolution(e: Exif) -> Option<(f64, f64, str)> {
+    let .Some(x) = e.ratio(0, 0x11a) else { return .None }
+    let .Some(y) = e.ratio(0, 0x11b) else { return .None }
+    match e.short(0, 0x128) ?? 2 {
+        1 => .Some((x, y, "")),
+        2 => .Some((x / 25.4, y / 25.4, "in")),
+        3 => .Some((x / 10.0, y / 10.0, "cm")),
+        _ => .None,
+    }
+}
+
+pub fn Exif.set(mut e: Exif, dir: u64, id: u64, kind: u64, count: u64, move data: Vec<u8>) {
+    if e.find(dir, id) is .Some(i) {
+        e.tags[i] = Tag { dir, id, kind, count, data: move data }
+        return
+    }
+    e.tags.push(Tag { dir, id, kind, count, data: move data })
+}
+
+pub fn Exif.set_int(mut e: Exif, dir: u64, id: u64, v: u64) {
+    let long = v > 65535 || id == 0xa002 || id == 0xa003
+    let d: Vec<u8> = []
+    if long { wr32(mut d, v, e.big) } else { wr16(mut d, v, e.big) }
+    e.set(dir, id, if long { T_LONG } else { T_SHORT }, 1, move d)
+}
+
+pub fn Exif.set_ratio(mut e: Exif, dir: u64, id: u64, v: f64) {
+    if e.ratio(dir, id) is .Some(old) {
+        if (old - v).abs() < 0.0001 { return }
+    }
+    let (n, m) = fraction(v)
+    let d: Vec<u8> = []
+    wr32(mut d, n, e.big)
+    wr32(mut d, m, e.big)
+    e.set(dir, id, T_RATIO, 1, move d)
+}
+
+/// A small fraction close to `v`.
+pub fn fraction(v: f64) -> (u64, u64) {
+    let best: (u64, u64) = (0, 1)
+    let gap = 1.0e300
+    let m: u64 = 1
+    while m <= 1_000_000 {
+        let n = (v * m.to_f64()).round()
+        if n > 4.0e9 || n < 0.0 { break }
+        let off = (n / m.to_f64() - v).abs()
+        if off < gap {
+            gap = off
+            best = (n.to_u64(), m)
+        }
+        if gap < 1.0e-9 { break }
+        m *= 10
+    }
+    best
+}
+
+/// Set a tag from the text form callers use: digits, a fraction such as "1/200", or plain text.
+pub fn Exif.set_text(mut e: Exif, dir: u64, name: str, text: str) {
+    let .Some((id, kind)) = exif_tag(name) else { return }
+    let d: Vec<u8> = []
+    let big = e.big
+    match kind {
+        T_SHORT | T_LONG => {
+            let count: u64 = 0
+            for part in text.split(" ") {
+                let .Some(v) = text_number(part) else { continue }
+                if kind == T_SHORT { wr16(mut d, v.to_u64(), big) } else { wr32(mut d, v.to_u64(), big) }
+                count += 1
+            }
+            if count > 0 { e.set(dir, id, kind, count, move d) }
+        },
+        T_RATIO | T_SRATIO => {
+            let count: u64 = 0
+            for part in text.split(" ") {
+                if part.len() == 0 { continue }
+                let (n, m) = text_fraction(part)
+                wr32(mut d, n, big)
+                wr32(mut d, m, big)
+                count += 1
+            }
+            if count > 0 { e.set(dir, id, kind, count, move d) }
+        },
+        T_ASCII => {
+            d.push_bytes(std.bytes.of_str(text).view_of())
+            d.push(0)
+            let n = d.len()
+            e.set(dir, id, kind, n, move d)
+        },
+        _ => {
+            if id == 0x9286 || id == 0x1b || id == 0x1c { d.push_bytes(b"ASCII\0\0\0") }
+            d.push_bytes(std.bytes.of_str(text).view_of())
+            let n = d.len()
+            e.set(dir, id, kind, n, move d)
+        },
+    }
+}
+
+/// The number a piece of text starts with.
+pub fn text_number(s: str) -> Option<f64> {
+    let n: f64 = 0.0
+    let scale: f64 = 0.0
+    let seen = false
+    let neg = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if i == 0 && c == '-' {
+            neg = true
+        } else if c >= '0' && c <= '9' {
+            seen = true
+            let v = (c - '0').to_f64()
+            if scale > 0.0 {
+                n += v * scale
+                scale *= 0.1
+            } else {
+                n = n * 10.0 + v
+            }
+        } else if c == '.' && scale == 0.0 {
+            scale = 0.1
+        } else {
+            break
+        }
+    }
+    if !seen { return .None }
+    .Some(if neg { -n } else { n })
+}
+
+priv fn text_fraction(s: str) -> (u64, u64) {
+    let cut: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '/' { cut = i }
+    }
+    if cut == 0 { return fraction(text_number(s) ?? 0.0) }
+    let n = text_number(s) ?? 0.0
+    let m = text_number(std.text.from_utf8_slice(std.bytes.of_str(s).view_of()[cut + 1..]) ?? "1") ?? 1.0
+    (std.num.max(n, 0.0).to_u64(), std.num.max(m, 0.0).to_u64())
+}
+
+/// Fill in what the EXIF standard requires, so readers that insist on it are happy.
+pub fn Exif.complete(mut e: Exif) {
+    if e.find(0, 0x213) is .None { e.set_int(0, 0x213, 1) }
+    if e.find(2, 0x9000) is .None { e.set(2, 0x9000, T_UNDEF, 4, copy_bytes(b"0210")) }
+    if e.find(2, 0x9101) is .None { e.set(2, 0x9101, T_UNDEF, 4, [1, 2, 3, 0]) }
+    if e.find(2, 0xa000) is .None { e.set(2, 0xa000, T_UNDEF, 4, copy_bytes(b"0100")) }
+    if e.find(2, 0xa001) is .None { e.set_int(2, 0xa001, 65535) }
+}
+
+priv fn Exif.sorted(e: Exif, dir: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..e.tags.len() {
+        if e.tags[i].dir != dir { continue }
+        let at = out.len()
+        while at > 0 && e.tags[out[at - 1]].id > e.tags[i].id { at -= 1 }
+        out.push(i)
+        for k in 0..out.len() - 1 - at { out[out.len() - 1 - k] = out[out.len() - 2 - k] }
+        out[at] = i
+    }
+    out
+}
+
+/// The block, starting with the "Exif" mark that JPEG wants.
+pub fn Exif.write(e: Exif) -> Vec<u8> {
+    let big = e.big
+    // Directories go one after another, each followed by its long values.
+    let subs: [(u64, u64, u64); 3] = [(2, 0x8769, 0), (3, 0x8825, 0), (4, 0xa005, 2)]
+    let out: Vec<u8> = copy_bytes(if big { b"MM\0*\0\0\0\x08" } else { b"II*\0\x08\0\0\0" })
+    let where_: [u64; 5] = [0, 0, 0, 0, 0]
+    let order: [u64; 4] = [0, 2, 3, 4]
+    for dir in order {
+        let list = e.sorted(dir)
+        let kids: u64 = 0
+        for (sub, _, parent) in subs {
+            if parent == dir && e.sorted(sub).len() > 0 { kids += 1 }
+        }
+        if dir != 0 && list.len() == 0 { continue }
+        if where_[dir] > 0 { patch32(mut out, where_[dir], out.len(), big) }
+        let n = list.len() + kids
+        let start = out.len()
+        let long = start + 2 + n * 12 + 4
+        let tail: Vec<u8> = []
+        wr16(mut out, n, big)
+        let placed: [bool; 3] = [false, false, false]
+        for k in 0..list.len() + 1 {
+            let id: u64 = if k < list.len() { e.tags[list[k]].id } else { 0x10000 }
+            for s in 0..3 {
+                let (sub, sid, parent) = subs[s]
+                if placed[s] || parent != dir || sid > id || e.sorted(sub).len() == 0 { continue }
+                placed[s] = true
+                wr16(mut out, sid, big)
+                wr16(mut out, T_LONG, big)
+                wr32(mut out, 1, big)
+                where_[sub] = out.len()
+                wr32(mut out, 0, big)
+            }
+            if k == list.len() { break }
+            let t = e.tags[list[k]]
+            wr16(mut out, t.id, big)
+            wr16(mut out, t.kind, big)
+            wr32(mut out, t.count, big)
+            if t.data.len() <= 4 {
+                out.push_bytes(t.data.view_of())
+                for _ in t.data.len()..4 { out.push(0) }
+            } else {
+                wr32(mut out, long + tail.len(), big)
+                tail.push_bytes(t.data.view_of())
+                if tail.len() % 2 == 1 { tail.push(0) }
+            }
+        }
+        wr32(mut out, 0, big)
+        out.push_bytes(tail.view_of())
+    }
+    let block = copy_bytes(b"Exif\0\0")
+    block.push_bytes(out.view_of())
+    block
+}
+
+priv fn patch32(mut out: Vec<u8>, at: u64, v: u64, big: bool) {
+    let d: Vec<u8> = []
+    wr32(mut d, v, big)
+    for i in 0..4 { out[at + i] = d[i] }
+}
