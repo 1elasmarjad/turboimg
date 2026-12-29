@@ -31,9 +31,7 @@ pub fn ti_convert_keyed(op: u32, src: [u8], n: u64, mut dst: [u8], key: u32, wit
 pub fn ti_convert_matrix(src: [u8], n: u64, mut dst: [u8], m: [f32], to_l: u32) -> i32 {
     let dpx: u64 = if to_l != 0 { 1 } else { 4 }
     if m.len() < 12 || n > src.len() / 4 || n > dst.len() / dpx { return turboimg.BAD_ARG }
-    provide { std.tasks.PoolTasks } {
-        provide { turboimg.par.LightTasks } { turboimg.ops.convert_matrix(src[0..n * 4], mut dst[0..n * dpx], m, to_l != 0) }
-    }
+    provide { std.tasks.PoolTasks } { turboimg.ops.convert_matrix(src[0..n * 4], mut dst[0..n * dpx], m, to_l != 0) }
     turboimg.OK
 }
 
@@ -70,7 +68,7 @@ pub fn ti_pipeline(src: [u8], n: u64, steps: [u32], tables: [u8], mut dst: [u8])
     if n > dst.len() / px { return turboimg.BAD_ARG }
     let spx = list[0].spx
     provide { std.tasks.PoolTasks, turboimg.asm.Kernels } {
-        provide { turboimg.par.LightTasks } { turboimg.ops.pipeline(list, src[0..n * spx], mut dst[0..n * px]) }
+        provide { turboimg.par.UpTo(turboimg.ops.pipe_threads(list, n)) } { turboimg.ops.pipeline(list, src[0..n * spx], mut dst[0..n * px]) }
     }
     turboimg.OK
 }

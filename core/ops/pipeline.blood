@@ -81,13 +81,27 @@ priv fn pipe_shuffle(picks: u32, s: [u8], mut d: [u8]) {
     }
 }
 
+/// A matrix computes twice as much per byte as the other steps, which mostly move memory.
+priv fn pipe_cost(steps: [PipeStep]) -> u64 {
+    let cost: u64 = 0
+    for i in 0..steps.len() { cost += if steps[i].kind == STEP_MATRIX { 2 } else { 1 } }
+    cost
+}
+
+/// Threads worth waking for `n` pixels: as many for one step as when it runs alone, all for a matrix.
+pub fn pipe_threads(steps: [PipeStep], n: u64) -> u64 {
+    for i in 0..steps.len() { if steps[i].kind == STEP_MATRIX { return ~0u64 } }
+    let wide = steps[0].kind == STEP_LUT && steps[0].spx == 4
+    if steps.len() > 1 || wide { 8 } else { turboimg.par.light_threads(n * (steps[0].spx + steps[0].dpx)) }
+}
+
 /// Runs `steps`, of which there is at least one and each takes what the one before gives.
 pub fn pipeline(steps: [PipeStep], s: [u8], mut d: [u8]) needs { std.tasks.Tasks, turboimg.asm.Kernels } {
     let spx = steps[0].spx
     let dpx = steps[steps.len() - 1].dpx
     if d.len() == 0 { return }
     let big = d.len() >= turboimg.par.STREAM_BYTES
-    let step = px_chunk(d.len() / dpx, spx, dpx, steps.len())
+    let step = px_chunk(d.len() / dpx, spx, dpx, pipe_cost(steps))
     std.tasks.par_for_chunks_mut(mut d, step) { i, mut band =>
         let from = i * step / dpx * spx
         let part = s[from..from + band.len() / dpx * spx]
