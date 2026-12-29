@@ -1,0 +1,341 @@
+/// Convolution with whole-number weights and a whole divisor, in 16-bit integers.
+///
+/// Pillow adds `f32` products. When the weights are whole and the divisor `D` is too, the true result is a
+/// multiple of `1 / D` and the `f32` errors are far smaller than that, so rounding the exact fraction gives
+/// the same byte. The one exception is a true result of exactly some whole number and a half, which only an
+/// even `D` can produce: there the `f32` error decides. Those pixels, one in `D` of a photo, are found while
+/// dividing and computed again the way Pillow does.
+///
+/// As in `kernel_float.blood`, the sum of a source row under a kernel row serves several output rows, so it
+/// is computed once and kept. Work goes in tiles that keep those sums in L1.
+namespace turboimg.ops
+
+/// Bytes per tile. Sums take twice as much.
+priv const SUMS_TILE: u64 = 512
+
+/// How sums become bytes.
+@derive(Copy, Eq)
+priv enum Finish {
+    /// `sum >> shift`. The weights are Pillow's times a power of two and its `f32` steps don't round.
+    Shift
+    /// `sum / D`, never a tie.
+    Divide
+    /// `sum / D`, with ties to look for.
+    DivideTies
+}
+
+/// `bias` is added to every sum.
+@derive(Copy)
+priv struct WholeKernel {
+    k: [i16; 25]
+    bias: i16
+    shift: i16
+    divisor: i16
+    /// `x * magic >> 16 >> shift` is `x / divisor` for `x` below `2^15`.
+    magic: u16
+    finish: Finish
+}
+
+/// `raw` holds the weights before the division by `divisor`; `offset` is without the rounding half.
+priv fn as_ratio(raw: [f32], count: u64, divisor: f32, offset: f32) -> Option<WholeKernel> {
+    if !(divisor >= 2.0f32 && divisor <= 4096.0f32 && divisor == std.f32.floor(divisor)) { return .None }
+    if !(offset > -4096.0f32 && offset < 4096.0f32 && offset == std.f32.floor(offset)) { return .None }
+    let d = divisor.to_i32()
+    let bias = offset.to_i32() * d + d / 2
+    let k = [0i16; 25]
+    let total = std.num.max(bias, 0 - bias)
+    for i in 0..count {
+        let v = raw[i]
+        if !(v > -32768.0f32 && v < 32768.0f32 && v == std.f32.floor(v)) || total > 32767 { return .None }
+        k[i] = v.to_i16()
+        total += std.num.max(v.to_i32(), 0 - v.to_i32()) * 255
+    }
+    if total > 32767 { return .None }
+    let shift: u32 = 0
+    while (2u64 << shift.to_u64()) < d.to_u64() { shift += 1 }
+    // 2^shift < d <= 2^(shift + 1), so the magic number has 16 bits and is exact for 15-bit sums.
+    let magic = ((1u64 << (16 + shift)) + d.to_u64() - 1) / d.to_u64()
+    if magic > 65535 { return .None }
+    .Some(WholeKernel {
+        k, bias: bias.to_i16(), shift: shift.to_i16(), divisor: d.to_i16(), magic: magic.to_u16(),
+        finish: if d % 2 == 0 { .DivideTies } else { .Divide },
+    })
+}
+
+/// The distinct rows of a kernel; `k[u * 5 ..]` is distinct row `u`.
+@derive(Copy)
+priv struct WholeRows {
+    k: [i16; 25]
+    distinct: u64
+    which: [u64; 5]
+}
+
+priv fn whole_rows(p: WholeKernel, size: u64) -> WholeRows {
+    let r = WholeRows { k: [0i16; 25], distinct: 0, which: [0u64; 5] }
+    for j in 0..size {
+        let u: u64 = 0
+        while u < r.distinct {
+            let equal = true
+            for i in 0..size { if r.k[u * 5 + i] != p.k[j * size + i] { equal = false } }
+            if equal { break }
+            u += 1
+        }
+        if u == r.distinct {
+            for i in 0..size { r.k[u * 5 + i] = p.k[j * size + i] }
+            r.distinct += 1
+        }
+        r.which[j] = u
+    }
+    r
+}
+
+/// The sums of one source row under one kernel row, for the pixels starting at each byte of `row`: per
+/// vector, the even bytes' and then the odd bytes'. Taps with equal weights are added before multiplying
+/// when the row is a mirror image of itself, as nearly all are.
+@inline(always)
+priv fn whole_sums(row: [u8], step: u64, size: u64, mirrored: bool, k: [i16; 25], u: u64, mut out: [u8]) {
+    let n = out.len() / 64
+    if row.len() < n * 32 + (size - 1) * step || u > 4 { return }
+    let k0 = std.simd.i16x16.splat(k[u * 5])
+    let k1 = std.simd.i16x16.splat(k[u * 5 + 1])
+    let k2 = std.simd.i16x16.splat(k[u * 5 + 2])
+    let k3 = std.simd.i16x16.splat(k[u * 5 + 3])
+    let k4 = std.simd.i16x16.splat(k[u * 5 + 4])
+    for g in 0..n {
+        let a = std.simd.u16x16.load(row, g * 32)
+        let b = std.simd.u16x16.load(row, g * 32 + step)
+        let c = std.simd.u16x16.load(row, g * 32 + step * 2)
+        let even = mul16(even_bytes(c), k2)
+        let odd = mul16(odd_bytes(c), k2)
+        if size == 5 {
+            let d = std.simd.u16x16.load(row, g * 32 + step * 3)
+            let e = std.simd.u16x16.load(row, g * 32 + step * 4)
+            if mirrored {
+                even = add16(even, add16(mul16(add16(even_bytes(a), even_bytes(e)), k0), mul16(add16(even_bytes(b), even_bytes(d)), k1)))
+                odd = add16(odd, add16(mul16(add16(odd_bytes(a), odd_bytes(e)), k0), mul16(add16(odd_bytes(b), odd_bytes(d)), k1)))
+            } else {
+                even = add16(add16(even, add16(mul16(even_bytes(a), k0), mul16(even_bytes(b), k1))), add16(mul16(even_bytes(d), k3), mul16(even_bytes(e), k4)))
+                odd = add16(add16(odd, add16(mul16(odd_bytes(a), k0), mul16(odd_bytes(b), k1))), add16(mul16(odd_bytes(d), k3), mul16(odd_bytes(e), k4)))
+            }
+        } else if mirrored {
+            even = add16(mul16(add16(even_bytes(a), even_bytes(c)), k0), mul16(even_bytes(b), k1))
+            odd = add16(mul16(add16(odd_bytes(a), odd_bytes(c)), k0), mul16(odd_bytes(b), k1))
+        } else {
+            even = add16(even, add16(mul16(even_bytes(a), k0), mul16(even_bytes(b), k1)))
+            odd = add16(odd, add16(mul16(odd_bytes(a), k0), mul16(odd_bytes(b), k1)))
+        }
+        even.store(mut out, g * 64)
+        odd.store(mut out, g * 64 + 32)
+    }
+}
+
+/// The kept sums that make up one output row, one line per kernel row.
+@derive(Copy)
+priv struct WholeLines {
+    s0: [u8]
+    s1: [u8]
+    s2: [u8]
+    s3: [u8]
+    s4: [u8]
+}
+
+@inline(always)
+priv fn WholeLines.total(r: WholeLines, size: u64, at: u64, bias: simd<i16, 16>) -> simd<i16, 16> {
+    let s = add16(add16(std.simd.i16x16.load(r.s0, at), std.simd.i16x16.load(r.s1, at)), add16(std.simd.i16x16.load(r.s2, at), bias))
+    if size == 5 { s = add16(s, add16(std.simd.i16x16.load(r.s3, at), std.simd.i16x16.load(r.s4, at))) }
+    s
+}
+
+/// `max(s, 0) / divisor`, not yet limited to 255.
+@inline(always)
+priv fn whole_divide(s: simd<i16, 16>, magic: simd<u16, 16>, shift: simd<u16, 16>) -> simd<u16, 16> {
+    let zero = std.simd.i16x16.splat(0)
+    mul_high16(i16_as_u16(std.simd.i16x16.select(s > zero, s, zero)), magic) >> shift
+}
+
+/// The upper halves of the products.
+@inline(always)
+priv fn mul_high16(x: simd<u16, 16>, y: simd<u16, 16>) -> simd<u16, 16> {
+    let a = x.to_array()
+    let b = y.to_array()
+    let r = [0u16; 16]
+    for i in 0..16 { r[i] = ((a[i].to_u32() * b[i].to_u32()) >> 16).to_u16() }
+    std.simd.u16x16.from_array(r)
+}
+
+/// All ones where `s` is a multiple of the divisor, given the quotient.
+@inline(always)
+priv fn whole_ties(s: simd<i16, 16>, q: simd<u16, 16>, divisor: simd<i16, 16>) -> simd<u16, 16> {
+    std.simd.u16x16.select(mul16(u16_as_i16(q), divisor) == s, std.simd.u16x16.splat(0xffff), std.simd.u16x16.splat(0))
+}
+
+/// Writes one output row of a tile and returns how many ties it noted in `ties`, as byte positions.
+@inline(always)
+priv fn whole_write(r: WholeLines, size: u64, p: WholeKernel, finish: Finish, mask: simd<u16, 16>, mut ties: [u16; 512], mut out: [u8]) -> u64 {
+    let n = out.len() / 32
+    if r.s0.len() < n * 64 || r.s1.len() < n * 64 || r.s2.len() < n * 64 || r.s3.len() < n * 64 || r.s4.len() < n * 64 { return 0 }
+    let bias = std.simd.i16x16.splat(p.bias)
+    let magic = std.simd.u16x16.splat(p.magic)
+    let shift = std.simd.u16x16.splat(p.shift.to_u16())
+    let right = std.simd.i16x16.splat(p.shift)
+    let divisor = std.simd.i16x16.splat(p.divisor)
+    let top = std.simd.u16x16.splat(255)
+    let eight = std.simd.u16x16.splat(8)
+    let found: u64 = 0
+    for g in 0..n {
+        let e = r.total(size, g * 64, bias)
+        let o = r.total(size, g * 64 + 32, bias)
+        if finish == .Shift {
+            (((clamp_bytes(e >> right)) | (clamp_bytes(o >> right) << eight)) & mask).store(mut out, g * 32)
+            continue
+        }
+        let qe = whole_divide(e, magic, shift)
+        let qo = whole_divide(o, magic, shift)
+        let be = std.simd.u16x16.select(qe < top, qe, top)
+        let bo = std.simd.u16x16.select(qo < top, qo, top)
+        ((be | (bo << eight)) & mask).store(mut out, g * 32)
+        if finish == .DivideTies {
+            let t = ((whole_ties(e, qe, divisor) & top) | (whole_ties(o, qo, divisor) << eight)) & mask
+            let bits = (u16_as_u8(t) != std.simd.u8x32.splat(0)).bitmask()
+            while bits != 0 {
+                ties[found & 511] = (g * 32 + bits.trailing_zeros().to_u64()).to_u16()
+                found += 1
+                bits = bits & (bits - 1)
+            }
+        }
+    }
+    found
+}
+
+/// Tap `i` of every kernel row, one row per lane.
+priv fn tap_weights(p: Kernel, i: u64) -> simd<f32, 8> {
+    let v = [0.0f32; 8]
+    if i < p.size { for j in 0..p.size { v[j] = p.k[j * p.size + i] } }
+    std.simd.f32x8.from_array(v)
+}
+
+/// Computes the bytes at the positions `ties` in Pillow's order: along each kernel row, then over the rows.
+/// `at` is where in `src` the kernel's lowest row starts for position 0.
+@inline(always)
+priv fn settle_ties(src: [u8], at: u64, stride: u64, px: u64, size: u64, p: Kernel, ties: [u16], mut out: [u8]) {
+    let k0 = tap_weights(p, 0)
+    let k1 = tap_weights(p, 1)
+    let k2 = tap_weights(p, 2)
+    let k3 = tap_weights(p, 3)
+    let k4 = tap_weights(p, 4)
+    let low = std.simd.u32x8.splat(255)
+    for t in ties {
+        let to = t.to_u64()
+        let channel = if px == 4 { to & 3 } else { 0 }
+        let from = at + to - channel
+        let taps = if from + 32 <= src.len() { taps_of(src, from, stride, px, size) } else {
+            let last = [0u8; 160]
+            for j in 0..size { let _ = std.slice.copy_bytes(mut last[(4 - j) * 32..(4 - j) * 32 + size * px], src[from - j * stride..from - j * stride + size * px]) }
+            taps_of(last, 128, 32, px, size)
+        }
+        let c = std.simd.u32x8.splat(channel.to_u32() * 8)
+        let s = u32_to_f32((taps.t0 >> c) & low) * k0
+        s = s + u32_to_f32((taps.t1 >> c) & low) * k1
+        s = s + u32_to_f32((taps.t2 >> c) & low) * k2
+        if size == 5 {
+            s = s + u32_to_f32((taps.t3 >> c) & low) * k3
+            s = s + u32_to_f32((taps.t4 >> c) & low) * k4
+        }
+        let r = s.to_array()
+        let v = p.offset + r[0] + r[1] + r[2]
+        if size == 5 { v = v + r[3] + r[4] }
+        out[to] = if v <= 0.0f32 { 0 } else if v >= 255.0f32 { 255 } else { v.to_u8() }
+    }
+}
+
+/// The pixels under a kernel: `t0` has the leftmost of every row, the lowest row first.
+@derive(Copy)
+priv struct Taps {
+    t0: simd<u32, 8>
+    t1: simd<u32, 8>
+    t2: simd<u32, 8>
+    t3: simd<u32, 8>
+    t4: simd<u32, 8>
+}
+
+/// Reads 32 bytes from each of `size` rows, the lowest at `from`.
+@inline(always)
+priv fn taps_of(src: [u8], from: u64, stride: u64, px: u64, size: u64) -> Taps {
+    let none = std.simd.u32x8.splat(0)
+    let r0 = std.simd.u32x8.load(src, from)
+    let r1 = std.simd.u32x8.load(src, from - stride)
+    let r2 = std.simd.u32x8.load(src, from - stride * 2)
+    let r3 = if size == 5 { std.simd.u32x8.load(src, from - stride * 3) } else { none }
+    let r4 = if size == 5 { std.simd.u32x8.load(src, from - stride * 4) } else { none }
+    let a = zip32_lo(r0, r1)
+    let b = zip32_lo(r2, r3)
+    let c = zip32_lo(r4, none)
+    let u0 = halves_lo(zip64_lo(a, b), c)
+    let u1 = halves_lo(zip64_hi(a, b), zip64_hi(c, none))
+    if px == 1 {
+        // Four taps to a cell; the fifth is in the next.
+        return Taps { t0: u0, t1: u0 >> std.simd.u32x8.splat(8), t2: u0 >> std.simd.u32x8.splat(16), t3: u0 >> std.simd.u32x8.splat(24), t4: u1 }
+    }
+    let d = zip32_hi(r0, r1)
+    let e = zip32_hi(r2, r3)
+    let f = zip32_hi(r4, none)
+    Taps {
+        t0: u0, t1: u1, t2: halves_lo(zip64_lo(d, e), f), t3: halves_lo(zip64_hi(d, e), zip64_hi(f, none)),
+        t4: halves_hi(zip64_lo(a, b), c),
+    }
+}
+
+/// The kernel's inner pixels in rows `y0 + a..y0 + b` of the image, where `band` holds the rows from `y0`.
+/// They must be at least 32 bytes wide.
+priv fn whole_band(src: [u8], stride: u64, y0: u64, a: u64, b: u64, px: u64, p: Kernel, w: WholeKernel, mut band: [u8]) {
+    if p.size == 3 { whole_finish(src, stride, y0, a, b, px, 3, p, w, mut band) } else { whole_finish(src, stride, y0, a, b, px, 5, p, w, mut band) }
+}
+
+@inline(always)
+priv fn whole_finish(src: [u8], stride: u64, y0: u64, a: u64, b: u64, px: u64, size: u64, p: Kernel, w: WholeKernel, mut band: [u8]) {
+    match w.finish {
+        .Shift => whole_tiles(src, stride, y0, a, b, px, size, p, w, .Shift, mut band)
+        .Divide => whole_tiles(src, stride, y0, a, b, px, size, p, w, .Divide, mut band)
+        .DivideTies => whole_tiles(src, stride, y0, a, b, px, size, p, w, .DivideTies, mut band)
+    }
+}
+
+@inline(always)
+priv fn whole_tiles(src: [u8], stride: u64, y0: u64, a: u64, b: u64, px: u64, size: u64, p: Kernel, w: WholeKernel, finish: Finish, mut band: [u8]) {
+    let r = size / 2
+    let inner = stride - r * 2 * px
+    let k = whole_rows(w, size)
+    let mirrored = [false; 5]
+    for u in 0..k.distinct { mirrored[u] = k.k[u * 5] == k.k[u * 5 + size - 1] && k.k[u * 5 + 1] == k.k[u * 5 + size - 2] }
+    let pitch = SUMS_TILE * 2 + 64
+    let sums = std.Vec.zeroed_u8(pitch * 25)
+    let ties = [0u16; 512]
+    let m = [0u8; 32]
+    std.simd.u32x8.splat(p.mask).store(mut m, 0)
+    let mask = std.simd.u16x16.load(m, 0)
+    let x: u64 = 0
+    while x < inner {
+        // What is left over after whole vectors becomes a tile of one vector that starts further left.
+        let n = std.num.min(SUMS_TILE, std.num.max(32, (inner - x) / 32 * 32))
+        let x0 = std.num.min(x, inner - n)
+        for low in y0 + a - r..y0 + b + r {
+            let row = src[low * stride + x0..low * stride + x0 + n + (size - 1) * px]
+            for u in 0..k.distinct {
+                let to = (low % 5 * 5 + u) * pitch
+                if mirrored[u] { whole_sums(row, px, size, true, k.k, u, mut sums[to..to + n * 2]) }
+                else { whole_sums(row, px, size, false, k.k, u, mut sums[to..to + n * 2]) }
+            }
+            if low < y0 + a + r { continue }
+            let at = [0u64; 5]
+            for j in 0..size { at[j] = ((low - j) % 5 * 5 + k.which[j]) * pitch }
+            let lines = WholeLines {
+                s0: sums[at[0]..at[0] + n * 2], s1: sums[at[1]..at[1] + n * 2], s2: sums[at[2]..at[2] + n * 2],
+                s3: sums[at[3]..at[3] + n * 2], s4: sums[at[4]..at[4] + n * 2],
+            }
+            let to = (low - r - y0) * stride + x0 + r * px
+            let found = whole_write(lines, size, w, finish, mask, mut ties, mut band[to..to + n])
+            if found > 0 { settle_ties(src, low * stride + x0, stride, px, size, p, ties[0..found], mut band[to..to + n]) }
+        }
+        x += n
+    }
+}

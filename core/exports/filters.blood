@@ -81,11 +81,14 @@ pub fn ti_convolve(
     if h < size || stride / px < size || stride % px != 0 { return turboimg.BAD_ARG }
     if !filter_fits(stride, h, src.len()) || !filter_fits(stride, h, dst.len()) { return turboimg.BAD_ARG }
     let k = [0.0f32; 25]
-    for i in 0..size * size { k[i] = kernel[i] / divisor }
-    let offset = (offset.to_f64() + 0.5f64).to_f32()
+    let raw = [0.0f32; 25]
+    for i in 0..size * size {
+        raw[i] = kernel[i]
+        k[i] = kernel[i] / divisor
+    }
     let mask: u32 = match bands { 2 => 0xff00_00ff, 3 => 0x00ff_ffff, _ => 0xffff_ffff }
     provide { std.tasks.PoolTasks } {
-        turboimg.ops.convolve(src, stride, h, px, turboimg.ops.Kernel { size, k, offset, cells, mask }, mut dst)
+        turboimg.ops.convolve(src, stride, h, px, turboimg.ops.Kernel { size, k, offset: (offset.to_f64() + 0.5f64).to_f32(), raw, divisor, plain: offset, cells, mask }, mut dst)
     }
     turboimg.OK
 }

@@ -1,7 +1,8 @@
 /// 3x3 and 5x5 convolution, `Filter.c`. That code adds `f32` products in a fixed order and truncates,
 /// so the order is part of the result; `kernel_float.blood` keeps it. Most kernels people use have
 /// weights that are multiples of a small power of two. Then no `f32` step in the C code can round, and
-/// `integer_run` gets the same bytes from 16-bit integers in any order.
+/// `integer_run` gets the same bytes from 16-bit integers in any order. `kernel_sums.blood` does that for
+/// other divisors.
 namespace turboimg.ops
 
 /// How pixels are stored. `Bytes` covers every 8-bit mode, one channel per byte.
@@ -9,12 +10,16 @@ namespace turboimg.ops
 pub enum Cells { Bytes, Half, HalfBig, Word }
 
 /// `size` is 3 or 5 and `k` holds `size * size` weights, the first row for the pixels *below*.
-/// `offset` includes the rounding half. Bytes outside `mask` (one pixel, repeated) come out as zero.
+/// `raw`, `divisor` and `plain` are the weights before the division and the offset as given; `offset` includes
+/// the rounding half. Bytes outside `mask` (one pixel, repeated) come out as zero.
 @derive(Copy)
 pub struct Kernel {
     size: u64
     k: [f32; 25]
     offset: f32
+    raw: [f32; 25]
+    divisor: f32
+    plain: f32
     cells: Cells
     mask: u32
 }
@@ -148,10 +153,17 @@ priv fn integer_line(src: [u8], y: u64, stride: u64, px: u64, p: Kernel, k: Inte
 /// the kernel. Pixels the kernel would reach over the edge for are copied.
 pub fn convolve(src: [u8], stride: u64, h: u64, px: u64, p: Kernel, mut dst: [u8]) needs { std.tasks.Tasks } {
     let whole: Option<IntegerKernel> = if p.cells == .Bytes { as_integers(p) } else { .None }
+    // Small kernels are quick without keeping sums. Images narrower than a vector go through `run_short`.
+    let kept: Option<WholeKernel> = if p.cells != .Bytes || stride < 32 + (p.size - 1) * px { .None }
+        else if whole is .Some(k) {
+            if p.size == 3 { .None }
+            else { .Some(WholeKernel { k: k.k, bias: k.offset, shift: k.shift.to_i16(), divisor: 1, magic: 0, finish: .Shift }) }
+        } else { as_ratio(p.raw, p.size * p.size, p.divisor, p.plain) }
     let threads = std.tasks.Tasks.width()
-    let rows = filter_rows(stride, h, p.size * p.size * (if whole is .Some(_) { 20 } else { 40 }), threads)
-    // Float bands compute the sums of `size - 1` extra rows, so thin ones waste work.
-    let rows = if rows < h && whole is .None { std.num.min(h, std.num.max(rows, (h + threads - 1) / threads)) } else { rows }
+    let picos = if kept is .Some(_) { p.size * 40 } else if whole is .Some(_) { p.size * p.size * 20 } else { p.size * p.size * 40 }
+    let rows = filter_rows(stride, h, picos, threads)
+    // Bands that keep sums compute those of `size - 1` extra rows, so thin ones waste work.
+    let rows = if rows < h && (kept is .Some(_) || whole is .None) { std.num.min(h, std.num.max(rows, (h + threads - 1) / threads)) } else { rows }
     std.tasks.par_for_chunks_mut(mut dst[0..stride * h], rows * stride) { i, mut band =>
         let y0 = i * rows
         let y1 = y0 + band.len() / stride
@@ -167,9 +179,10 @@ pub fn convolve(src: [u8], stride: u64, h: u64, px: u64, p: Kernel, mut dst: [u8
             } else {
                 let _ = std.slice.copy_bytes(mut band[to..to + edge], src[at..at + edge])
                 let _ = std.slice.copy_bytes(mut band[to + stride - edge..to + stride], src[at + stride - edge..at + stride])
-                if whole is .Some(k) { integer_line(src, y, stride, px, p, k, mut band[to + edge..to + stride - edge]) }
+                if whole is .Some(k) && kept is .None { integer_line(src, y, stride, px, p, k, mut band[to + edge..to + stride - edge]) }
             }
         }
-        if whole is .None && a < b { float_band(src, stride, y0, a - y0, b - y0, px, p, mut band) }
+        if kept is .Some(w) && a < b { whole_band(src, stride, y0, a - y0, b - y0, px, p, w, mut band) }
+        else if whole is .None && a < b { float_band(src, stride, y0, a - y0, b - y0, px, p, mut band) }
     }
 }
