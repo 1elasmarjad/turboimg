@@ -95,42 +95,64 @@ fn mix_fits(t: Tile) -> bool {
     true
 }
 
-/// Decodes the current tile into its place in the image.
-fn decode_tile(src: [u8], mut s: Stream, mut c: Codec, at: u64, kind: u32, place: Place, mut im: [u8]) -> bool needs { std.tasks.Tasks } {
+/// Reads the current tile as far as its code blocks, and adds it to the batch.
+fn read_tile(src: [u8], mut s: Stream, mut c: Codec, at: u64, place: Place, mut b: Batch) -> bool {
     let t = new_tile()
     if !lay_out_tile(c.siz, c.tcps[at], c.tile, c.reduce, false, mut t) { return false }
+    let g = TileWork {
+        comps: c.tcps[at].comps, mixed: c.tcps[at].mct == 1 && c.siz.n >= 3, place: place, span: c.tcps[at].data[0], joined: [],
+        coded: new_coded(), blocks: [], grids: [], shapes: [],
+    }
     // A tile in one part is read where it lies; more parts are joined first.
-    let joined: Vec<u8> = []
-    let parts = c.tcps[at].data.view_of()
-    if parts.len() > 1 { for i in 0..parts.len() { joined.push_bytes(src[parts[i].at..parts[i].at + parts[i].len]) } }
-    let d = if parts.len() > 1 { joined.view_of() } else { src[parts[0].at..parts[0].at + parts[0].len] }
-    let coded = new_coded()
+    let parts = c.tcps[at].data.len()
+    if parts > 1 { for i in 0..parts { let p = c.tcps[at].data[i]; g.joined.push_bytes(src[p.at..p.at + p.len]) } }
+    let d = if parts > 1 { g.joined.view_of() } else { src[g.span.at..g.span.at + g.span.len] }
     let packed = c.has_ppm || c.tcps[at].has_ppt
     let head_at = if c.has_ppm { c.ppm_at } else { 0 }
     let heads = if c.has_ppm { c.ppm.view_of() } else { c.tcps[at].ppt.view_of() }
-    if !read_packets(d, heads, packed, mut head_at, c.siz, c.tcps[at], mut t, mut coded) { return false }
+    if !read_packets(d, heads, packed, mut head_at, c.siz, c.tcps[at], mut t, mut g.coded) { return false }
     if c.has_ppm { c.ppm_at = head_at }
-    let g = Coefficients { blocks: [], slots: Slots { slot: 0, narrow: false, small: [], wide: [] }, grids: [] }
-    if !decode_blocks(d, coded, c.tcps[at], c.siz.n, mut t, mut g.slots) { return false }
-    let shapes: Vec<Shape> = []
-    for i in 0..c.siz.n {
-        shapes.push(shape_of(t, i, c.tcps[at].comps[i].exact))
-        g.grids.push(grid_of(t, i, t.comps[i].got.to_u64() + 1))
-    }
-    let mixed = c.tcps[at].mct == 1 && c.siz.n >= 3
-    if mixed && !mix_fits(t) { return false }
-    g.blocks = std.mem.take(mut t.blocks)
+    let old = b.jobs.len()
     // A tile followed by nonsense never reaches the image.
-    if !after_tile(src, mut s, mut c) { return false }
-    if plain_tile(c.siz, shapes.view_of(), mixed, kind, place) {
-        paint_tile(g, c.siz, c.tcps[at], shapes.view_of(), mixed, kind, place, mut im)
-        return true
+    if !list_blocks(g.comps, c.siz.n, mut t, mut b) || (g.mixed && !mix_fits(t)) || !after_tile(src, mut s, mut c) {
+        b.jobs.truncate(old)
+        return false
     }
+    for i in 0..c.siz.n {
+        g.shapes.push(shape_of(t, i, g.comps[i & 3].exact))
+        g.grids.push(grid_of(t, i, t.comps[i].got.to_u64() + 1))
+        b.samples += g.shapes[i].w * g.shapes[i].h
+    }
+    g.blocks = std.mem.take(mut t.blocks)
+    b.tiles.push(g)
+    true
+}
+
+/// Decodes the tiles of a batch into the image and empties it. False if one can't be; those before it are done.
+fn finish_batch(src: [u8], siz: Siz, kind: u32, mut b: Batch, mut im: [u8]) -> bool needs { std.tasks.Tasks } {
+    let slots = Slots { slot: 0, narrow: false, small: [], wide: [] }
+    let good = decode_blocks(src, b, mut slots)
+    let all = good == b.tiles.len()
+    let from: u64 = 0
+    while from < good {
+        let to = from
+        while to < good && plain_tile(siz, b.tiles[to], kind) { to += 1 }
+        paint_tiles(b.tiles[from..to], slots, siz, kind, mut im)
+        if to < good { paint_by_planes(b.tiles[to], slots, siz, kind, mut im) }
+        from = to + 1
+    }
+    b = new_batch()
+    all
+}
+
+/// Paints a tile whose components differ in size, through planes.
+fn paint_by_planes(g: TileWork, slots: Slots, siz: Siz, kind: u32, mut im: [u8]) needs { std.tasks.Tasks } {
     let planes: Vec<Plane> = []
-    for i in 0..c.siz.n { planes.push(make_plane(g, shapes[i])) }
-    if mixed { mix_planes(c.tcps[at].comps[0].exact, mut planes) }
-    for i in 0..c.siz.n { settle_plane(c.siz.comps[i], c.tcps[at].comps[i].dc_shift, mut planes[i]) }
-    unpack_any(c.siz, planes.view_of(), kind, place, mut im)
+    for i in 0..siz.n { planes.push(make_plane(g, slots, g.shapes[i])) }
+    if g.mixed { mix_planes(g.comps[0].exact, mut planes) }
+    for i in 0..siz.n { settle_plane(siz.comps[i], g.comps[i & 3].dc_shift, mut planes[i]) }
+    let place = g.place
+    unpack_any(siz, planes.view_of(), kind, place, mut im)
     if kind == KIND_YCC_RGB || kind == KIND_YCC_RGBA {
         for y in 0..place.h {
             let a = (place.y + y) * place.stride + place.x * 4
@@ -139,8 +161,10 @@ fn decode_tile(src: [u8], mut s: Stream, mut c: Codec, at: u64, kind: u32, place
             turboimg.ops.run_ycc_rgb(row.view_of(), mut im[a..a + place.w * 4])
         }
     }
-    true
 }
+
+/// Samples to decode at once. More would only take more memory.
+const BATCH_SAMPLES: u64 = 33_554_432
 
 /// Decodes a whole file into `im`.
 pub fn decode_file(src: [u8], q: Request, mut im: [u8]) -> bool needs { std.tasks.Tasks } {
@@ -151,14 +175,20 @@ pub fn decode_file(src: [u8], q: Request, mut im: [u8]) -> bool needs { std.task
     if !read_main_header(src, mut s, mut c) { return false }
     let kind = kind_for(c.siz, if q.boxed { space_of(boxes) } else { SPACE_UNKNOWN }, q.mode)
     if kind == KIND_NONE { return false }
+    let b = new_batch()
     while true {
         let more = false
-        if !next_tile(src, mut s, mut c, mut more) { return false }
+        // Tiles before a broken one still have to be finished.
+        if !next_tile(src, mut s, mut c, mut more) { let _ = finish_batch(src, c.siz, kind, mut b, mut im); return false }
         if !more { break }
         let place = Place { x: 0, y: 0, w: 0, h: 0, stride: 0 }
         let at = current_tile(c)
-        if at < 0 || !place_tile(c.siz, c.tile, q, mut place) { return false }
-        if !decode_tile(src, mut s, mut c, at.to_u64(), kind, place, mut im) { return false }
+        if at < 0 || !place_tile(c.siz, c.tile, q, mut place) || !read_tile(src, mut s, mut c, at.to_u64(), place, mut b) {
+            let _ = finish_batch(src, c.siz, kind, mut b, mut im)
+            return false
+        }
+        if b.samples >= BATCH_SAMPLES && !finish_batch(src, c.siz, kind, mut b, mut im) { return false }
     }
+    if !finish_batch(src, c.siz, kind, mut b, mut im) { return false }
     !q.boxed || read_boxes(src, mut s, mut boxes)
 }

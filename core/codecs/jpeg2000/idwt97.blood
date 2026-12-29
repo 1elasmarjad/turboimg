@@ -82,22 +82,22 @@ pub fn new_smooth_source(comp: u64, levels: [Level]) -> SmoothRowSource {
 }
 
 /// Writes row `y` of resolution `res`.
-pub fn smooth_row(g: Coefficients, mut s: SmoothRowSource, res: u64, y: u64, mut out: [f32]) {
-    if res == 0 { band_row_scaled(g, s.comp, 0, y, mut out); return }
+pub fn smooth_row(g: TileWork, slots: Slots, mut s: SmoothRowSource, res: u64, y: u64, mut out: [f32]) {
+    if res == 0 { band_row_scaled(g, slots, s.comp, 0, y, mut out); return }
     let o = SmoothRow { lo: std.mem.take(mut s.outs[res].lo), hi: std.mem.take(mut s.outs[res].hi) }
-    halves_smooth(g, mut s, res, y, mut o)
+    halves_smooth(g, slots, mut s, res, y, mut o)
     weave(o.lo.view_of(), o.hi.view_of(), s.levels[res].cx, mut out)
     s.outs[res] = o
 }
 
-fn load_smooth(g: Coefficients, mut s: SmoothRowSource, res: u64, high: bool, y: u64, mut out: SmoothRow) {
+fn load_smooth(g: TileWork, slots: Slots, mut s: SmoothRowSource, res: u64, high: bool, y: u64, mut out: SmoothRow) {
     let v = s.levels[res]
     let b = 3 * (res - 1) + 1
     if v.lw > 0 {
-        if high { band_row_scaled(g, s.comp, b + 1, y, mut out.lo) }
-        else { smooth_row(g, mut s, res - 1, y, mut out.lo) }
+        if high { band_row_scaled(g, slots, s.comp, b + 1, y, mut out.lo) }
+        else { smooth_row(g, slots, mut s, res - 1, y, mut out.lo) }
     }
-    if v.w > v.lw { band_row_scaled(g, s.comp, if high { b + 2 } else { b }, y, mut out.hi) }
+    if v.w > v.lw { band_row_scaled(g, slots, s.comp, if high { b + 2 } else { b }, y, mut out.hi) }
     across_smooth(v.cx, mut out.lo, mut out.hi)
     if v.h > 1 {
         let k = if high { HIGH_SCALE } else { LOW_SCALE }
@@ -107,9 +107,9 @@ fn load_smooth(g: Coefficients, mut s: SmoothRowSource, res: u64, high: bool, y:
 }
 
 /// Fills row `k` of a level from its blocks and the level below.
-fn load_stage(g: Coefficients, mut s: SmoothRowSource, res: u64, high: bool, i: u64, k: u64) {
+fn load_stage(g: TileWork, slots: Slots, mut s: SmoothRowSource, res: u64, high: bool, i: u64, k: u64) {
     let row = SmoothRow { lo: std.mem.take(mut s.rows[res].rows[k].lo), hi: std.mem.take(mut s.rows[res].rows[k].hi) }
-    load_smooth(g, mut s, res, high, i, mut row)
+    load_smooth(g, slots, mut s, res, high, i, mut row)
     s.rows[res].rows[k] = row
 }
 
@@ -125,21 +125,21 @@ fn lift_rows(mut r: SmoothRows, a: u64, b: u64, k: f32, from: u64, to: u64) {
 }
 
 /// Makes row `i` of stage `n` (0 to 3) in its buffer. Only called for levels at least two rows high.
-fn need_stage(g: Coefficients, mut s: SmoothRowSource, res: u64, n: u64, i: u64) {
+fn need_stage(g: TileWork, slots: Slots, mut s: SmoothRowSource, res: u64, n: u64, i: u64) {
     let k = (2 * n + (i & 1)) & 7
     if s.rows[res].at[k] == i.to_i64() { return }
     let v = s.levels[res]
-    if n == 0 { load_stage(g, mut s, res, true, i, k) }
+    if n == 0 { load_stage(g, slots, mut s, res, true, i, k) }
     else {
         let is_low = (n & 1) == 1
-        if n == 1 { load_stage(g, mut s, res, false, i, k) }
-        else { need_stage(g, mut s, res, n - 2, i) }
+        if n == 1 { load_stage(g, slots, mut s, res, false, i, k) }
+        else { need_stage(g, slots, mut s, res, n - 2, i) }
         let back = if is_low { 1 - v.cy } else { v.cy }
         let count = if is_low { v.h - v.lh } else { v.lh }
         let a = held(i.to_i64() - back.to_i64(), count)
         let b = held((i + 1).to_i64() - back.to_i64(), count)
-        need_stage(g, mut s, res, n - 1, a)
-        need_stage(g, mut s, res, n - 1, b)
+        need_stage(g, slots, mut s, res, n - 1, a)
+        need_stage(g, slots, mut s, res, n - 1, b)
         let c = match n { 1 => -LIFT_DELTA, 2 => -LIFT_GAMMA, _ => -LIFT_BETA }
         lift_rows(mut s.rows[res], 2 * (n - 1) + (a & 1), 2 * (n - 1) + (b & 1), c, if n == 1 { k } else { k - 4 }, k)
     }
@@ -152,20 +152,20 @@ fn copy_smooth(a: SmoothRow, mut b: SmoothRow) {
 }
 
 /// Makes row `y` of a level, its halves still apart.
-fn halves_smooth(g: Coefficients, mut s: SmoothRowSource, res: u64, y: u64, mut out: SmoothRow) {
+fn halves_smooth(g: TileWork, slots: Slots, mut s: SmoothRowSource, res: u64, y: u64, mut out: SmoothRow) {
     let v = s.levels[res]
-    if v.h == 1 { load_smooth(g, mut s, res, v.lh == 0, 0, mut out); return }
+    if v.h == 1 { load_smooth(g, slots, mut s, res, v.lh == 0, 0, mut out); return }
     let i = y / 2
     if ((y + v.cy) & 1) == 0 {
-        need_stage(g, mut s, res, 3, i)
+        need_stage(g, slots, mut s, res, 3, i)
         copy_smooth(s.rows[res].rows[6 + (i & 1)], mut out)
         return
     }
     let a = held(i.to_i64() - v.cy.to_i64(), v.lh)
     let b = held((i + 1).to_i64() - v.cy.to_i64(), v.lh)
-    need_stage(g, mut s, res, 3, a)
-    need_stage(g, mut s, res, 3, b)
-    need_stage(g, mut s, res, 2, i)
+    need_stage(g, slots, mut s, res, 3, a)
+    need_stage(g, slots, mut s, res, 3, b)
+    need_stage(g, slots, mut s, res, 2, i)
     copy_smooth(s.rows[res].rows[4 + (i & 1)], mut out)
     lift_by(s.rows[res].rows[6 + (a & 1)].lo.view_of(), s.rows[res].rows[6 + (b & 1)].lo.view_of(), -LIFT_ALPHA, mut out.lo)
     lift_by(s.rows[res].rows[6 + (a & 1)].hi.view_of(), s.rows[res].rows[6 + (b & 1)].hi.view_of(), -LIFT_ALPHA, mut out.hi)

@@ -83,14 +83,6 @@ pub struct ExactRow {
 
 pub fn new_exact_row(v: Level) -> ExactRow { ExactRow { lo: Vec.filled(v.lw, 0i32), hi: Vec.filled(v.w - v.lw, 0i32) } }
 
-/// What the levels of all components are made from.
-pub struct Coefficients {
-    blocks: Vec<Block>,
-    slots: Slots,
-    /// Where each component's blocks are.
-    grids: Vec<Grid>,
-}
-
 /// Rows in progress: two of the high half as read, two of the low half finished.
 pub struct ExactRows {
     high: [ExactRow; 2],
@@ -121,48 +113,48 @@ pub fn new_exact_source(comp: u64, levels: [Level]) -> ExactRowSource {
 }
 
 /// Writes row `y` of resolution `res`.
-pub fn exact_row(g: Coefficients, mut s: ExactRowSource, res: u64, y: u64, mut out: [i32]) {
-    if res == 0 { band_row_exact(g, s.comp, 0, y, mut out); return }
+pub fn exact_row(g: TileWork, slots: Slots, mut s: ExactRowSource, res: u64, y: u64, mut out: [i32]) {
+    if res == 0 { band_row_exact(g, slots, s.comp, 0, y, mut out); return }
     let o = ExactRow { lo: std.mem.take(mut s.outs[res].lo), hi: std.mem.take(mut s.outs[res].hi) }
-    halves_exact(g, mut s, res, y, mut o)
+    halves_exact(g, slots, mut s, res, y, mut o)
     weave(o.lo.view_of(), o.hi.view_of(), s.levels[res].cx, mut out)
     s.outs[res] = o
 }
 
 /// Reads row `y` of the low or the high half (counted within that half) and filters it across.
-fn load_exact(g: Coefficients, mut s: ExactRowSource, res: u64, high: bool, y: u64, mut out: ExactRow) {
+fn load_exact(g: TileWork, slots: Slots, mut s: ExactRowSource, res: u64, high: bool, y: u64, mut out: ExactRow) {
     let v = s.levels[res]
     let b = 3 * (res - 1) + 1
     if v.lw > 0 {
-        if high { band_row_exact(g, s.comp, b + 1, y, mut out.lo) }
-        else { exact_row(g, mut s, res - 1, y, mut out.lo) }
+        if high { band_row_exact(g, slots, s.comp, b + 1, y, mut out.lo) }
+        else { exact_row(g, slots, mut s, res - 1, y, mut out.lo) }
     }
-    if v.w > v.lw { band_row_exact(g, s.comp, if high { b + 2 } else { b }, y, mut out.hi) }
+    if v.w > v.lw { band_row_exact(g, slots, s.comp, if high { b + 2 } else { b }, y, mut out.hi) }
     across_exact(v.cx, mut out.lo, mut out.hi)
 }
 
-fn need_high(g: Coefficients, mut s: ExactRowSource, res: u64, i: u64) {
+fn need_high(g: TileWork, slots: Slots, mut s: ExactRowSource, res: u64, i: u64) {
     let k = i & 1
     if s.rows[res].high_at[k] == i.to_i64() { return }
     let row = ExactRow { lo: std.mem.take(mut s.rows[res].high[k].lo), hi: std.mem.take(mut s.rows[res].high[k].hi) }
-    load_exact(g, mut s, res, true, i, mut row)
+    load_exact(g, slots, mut s, res, true, i, mut row)
     s.rows[res].high[k] = row
     s.rows[res].high_at[k] = i.to_i64()
 }
 
 /// Makes finished low row `i`.
-fn need_low(g: Coefficients, mut s: ExactRowSource, res: u64, i: u64) {
+fn need_low(g: TileWork, slots: Slots, mut s: ExactRowSource, res: u64, i: u64) {
     let k = i & 1
     if s.rows[res].low_at[k] == i.to_i64() { return }
     let v = s.levels[res]
     let dn = v.h - v.lh
     let row = ExactRow { lo: std.mem.take(mut s.rows[res].low[k].lo), hi: std.mem.take(mut s.rows[res].low[k].hi) }
-    load_exact(g, mut s, res, false, i, mut row)
+    load_exact(g, slots, mut s, res, false, i, mut row)
     if dn > 0 {
         let a = held(i.to_i64() - 1 + v.cy.to_i64(), dn)
         let b = held((i + v.cy).to_i64(), dn)
-        need_high(g, mut s, res, a)
-        need_high(g, mut s, res, b)
+        need_high(g, slots, mut s, res, a)
+        need_high(g, slots, mut s, res, b)
         lift_low(s.rows[res].high[a & 1].lo.view_of(), s.rows[res].high[b & 1].lo.view_of(), mut row.lo)
         lift_low(s.rows[res].high[a & 1].hi.view_of(), s.rows[res].high[b & 1].hi.view_of(), mut row.hi)
     }
@@ -179,25 +171,25 @@ fn copy_exact(a: ExactRow, mut b: ExactRow) {
 fn halve_all(mut a: [i32]) { for x in 0..a.len() { a[x] = (a[x] + ((a[x] >> 31) & 1)) >> 1 } }
 
 /// Makes row `y` of a level, its halves still apart.
-fn halves_exact(g: Coefficients, mut s: ExactRowSource, res: u64, y: u64, mut out: ExactRow) {
+fn halves_exact(g: TileWork, slots: Slots, mut s: ExactRowSource, res: u64, y: u64, mut out: ExactRow) {
     let v = s.levels[res]
     let i = y / 2
     if ((y + v.cy) & 1) == 0 {
-        need_low(g, mut s, res, i)
+        need_low(g, slots, mut s, res, i)
         copy_exact(s.rows[res].low[i & 1], mut out)
         return
     }
     if v.lh == 0 {
-        load_exact(g, mut s, res, true, i, mut out)
+        load_exact(g, slots, mut s, res, true, i, mut out)
         halve_all(mut out.lo)
         halve_all(mut out.hi)
         return
     }
     let a = held(i.to_i64() - v.cy.to_i64(), v.lh)
     let b = held((i + 1 - v.cy).to_i64(), v.lh)
-    need_low(g, mut s, res, a)
-    need_low(g, mut s, res, b)
-    need_high(g, mut s, res, i)
+    need_low(g, slots, mut s, res, a)
+    need_low(g, slots, mut s, res, b)
+    need_high(g, slots, mut s, res, i)
     copy_exact(s.rows[res].high[i & 1], mut out)
     lift_high(s.rows[res].low[a & 1].lo.view_of(), s.rows[res].low[b & 1].lo.view_of(), mut out.lo)
     lift_high(s.rows[res].low[a & 1].hi.view_of(), s.rows[res].low[b & 1].hi.view_of(), mut out.hi)
