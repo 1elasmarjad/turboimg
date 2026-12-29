@@ -1,0 +1,194 @@
+/// Resizing 16- and 32-bit pixels with a filter: the loops of `resample_wide.blood`, spread over the cores.
+///
+/// Every thread keeps the rows its windows still need, widened to doubles, in a ring that fits in L2.
+namespace turboimg.geo
+
+/// Pixels widened at a time when four rows are laid side by side, so that they stay in L1.
+priv const BLOCK: u64 = 256
+/// Doubles of widened source rows one thread holds: 512 KB.
+priv const KEPT: u64 = 65536
+
+/// Rough nanoseconds to read one row and squeeze it.
+priv fn wide_squeeze_cost(j: Job, a: Axis) -> u64 { (j.w * 4 + j.out_w * (a.widest.to_u64() + 6)) / 18 + 1 }
+
+/// Rough nanoseconds to blend and write one row of `n` pixels.
+priv fn wide_blend_cost(n: u64, a: Axis) -> u64 { n * (a.widest.to_u64() + 5) / 16 + 1 }
+
+/// Reads the source rows at the byte offsets `from` and lays them side by side.
+priv fn weave_source(src: [u8], from: [u64; 4], j: Job, mut few: [f64], mut woven: [f64]) {
+    let x: u64 = 0
+    while x < j.w {
+        let n = std.num.min(BLOCK, j.w - x)
+        for r in 0..4 {
+            let at = from[r] + x * j.px
+            widen(src[at..at + n * j.px], j.kind, mut few[r * n..(r + 1) * n])
+        }
+        weave(few[0..n * 4], n, mut woven[x * 4..(x + n) * 4])
+        x += n
+    }
+}
+
+/// Squeezes the rows of `src` into `band`.
+priv fn squeeze_band(src: [u8], j: Job, a: Axis, mut band: [u8]) {
+    let pitch = j.out_w * j.px
+    let few: Vec<f64> = Vec.filled(BLOCK * 4, 0.0)
+    let woven: Vec<f64> = Vec.filled(j.w * 4, 0.0)
+    let done: Vec<f64> = Vec.filled(j.out_w * 4, 0.0)
+    let n = band.len() / pitch
+    let y: u64 = 0
+    while y < n {
+        let from = [0u64; 4]
+        for k in 0..4 { from[k] = std.num.min(y + k, n - 1) * j.w * j.px }
+        weave_source(src, from, j, mut few.view_of_mut(), mut woven.view_of_mut())
+        squeeze_wide(woven.view_of(), a, j.kind, mut done.view_of_mut(), [0, j.out_w, j.out_w * 2, j.out_w * 3])
+        for k in 0..std.num.min(4, n - y) {
+            narrow(done.view_of()[k * j.out_w..(k + 1) * j.out_w], j.kind, mut band[(y + k) * pitch..(y + k + 1) * pitch])
+        }
+        y += 4
+    }
+}
+
+/// Only the width changes, or the first of two passes over the rows `first..first + count`.
+priv fn wide_width(src: [u8], first: u64, count: u64, j: Job, a: Axis, mut dst: [u8]) needs { std.tasks.Tasks } {
+    let pitch = j.out_w * j.px
+    let rows = (rows_each(count, count * wide_squeeze_cost(j, a), 3, std.tasks.Tasks.width()) + 3) / 4 * 4
+    std.tasks.par_for_chunks_mut(mut dst[0..pitch * count], rows * pitch) { c, mut band =>
+        squeeze_band(src[(first + c * rows) * j.w * j.px..src.len()], j, a, mut band)
+    }
+}
+
+/// The entries of a ring of `ring` rows of `n` that hold the window of output `y`.
+@inline
+priv fn wide_rows(a: Axis, y: u64, ring: u64, n: u64, mut rows: Vec<u64>) {
+    rows.clear()
+    let r = a.start[y].to_u64() % ring
+    for t in 0..a.count[y].to_u64() {
+        rows.push(r * n)
+        r = if r + 1 == ring { 0 } else { r + 1 }
+    }
+}
+
+@inline
+priv fn wide_window(a: Axis, y: u64) -> [f64] from { a } { a.real.view_of()[a.at[y].to_u64()..a.at[y].to_u64() + a.count[y].to_u64()] }
+
+/// Blends the output rows from `y0` on into `band`, from source rows of the same width. `src` starts at
+/// source row `first`.
+///
+/// Works in columns narrow enough for all the rows of a window, as doubles, to stay in L2.
+priv fn blend_band(src: [u8], first: u64, w: u64, j: Job, down: Axis, keep: Live, y0: u64, mut band: [u8]) {
+    let stride = w * j.px
+    let ring = keep.span + 1
+    let block = std.num.min(w, std.num.max(KEPT / ring / 16, 4) * 16)
+    let offs: Vec<u64> = Vec.with_capacity(down.widest.to_u64())
+    let kept: Vec<f64> = Vec.filled(ring * block, 0.0)
+    let row: Vec<f64> = Vec.filled(block, 0.0)
+    let x: u64 = 0
+    while x < w {
+        let n = std.num.min(block, w - x)
+        let made: u64 = 0
+        for k in 0..band.len() / stride {
+            let y = y0 + k
+            let end = keep.to[y].to_u64()
+            made = std.num.max(made, std.num.min(keep.from[y].to_u64(), end))
+            while made < end {
+                let at = (made - first) * stride + x * j.px
+                let to = made % ring * n
+                widen(src[at..at + n * j.px], j.kind, mut kept.slice_mut(to, to + n))
+                made += 1
+            }
+            wide_rows(down, y, ring, n, mut offs)
+            blend_wide(kept.view_of(), offs.view_of(), wide_window(down, y), j.kind, mut row.slice_mut(0, n))
+            narrow(row.view_of()[0..n], j.kind, mut band[k * stride + x * j.px..k * stride + (x + n) * j.px])
+        }
+        x += n
+    }
+}
+
+/// Only the height changes, or the second of two passes.
+priv fn wide_height(src: [u8], first: u64, j: Job, down: Axis, keep: Live, mut dst: [u8]) needs { std.tasks.Tasks } {
+    let pitch = j.out_w * j.px
+    let width = std.tasks.Tasks.width()
+    // Reading the rows of a window takes about as long as blending them, so strips of four waste a quarter at most.
+    let rows = std.num.max(rows_each(j.out_h, j.out_h * wide_blend_cost(j.out_w, down), 2, width), std.num.min(4, j.out_h / width + 1))
+    std.tasks.par_for_chunks_mut(mut dst[0..pitch * j.out_h], rows * pitch) { c, mut band =>
+        blend_band(src, first, j.out_w, j, down, keep, c * rows, mut band)
+    }
+}
+
+/// Height first, then width.
+priv fn wide_down_first(src: [u8], j: Job, across: Axis, down: Axis, keep: Live, mut dst: [u8]) needs { std.tasks.Tasks } {
+    let stride = j.w * j.px
+    let pitch = j.out_w * j.px
+    let cost = j.out_h * (wide_blend_cost(j.w, down) + wide_squeeze_cost(j, across))
+    // The blended rows of a strip should fit in L2.
+    let rows = (std.num.min(rows_each(j.out_h, cost, 3, std.tasks.Tasks.width()), 32) + 3) / 4 * 4
+    std.tasks.par_for_chunks_mut(mut dst[0..pitch * j.out_h], rows * pitch) { c, mut band =>
+        let n = band.len() / pitch
+        let tmp: Vec<u8> = Vec.filled(n * stride, 0)
+        blend_band(src, 0, j.w, j, down, keep, c * rows, mut tmp.view_of_mut())
+        squeeze_band(tmp.view_of(), j, across, mut band)
+    }
+}
+
+/// Width first, then height, in strips of `rows` output rows that each squeeze the rows they need. `ring`
+/// has four rows more than are needed at once because rows are made in fours.
+priv fn wide_strips(src: [u8], j: Job, across: Axis, down: Axis, keep: Live, rows: u64, mut dst: [u8]) needs { std.tasks.Tasks } {
+    let stride = j.w * j.px
+    let pitch = j.out_w * j.px
+    let ring = keep.span + 4
+    let last = std.num.max(keep.to[j.out_h - 1].to_u64(), 1) - 1
+    std.tasks.par_for_chunks_mut(mut dst[0..pitch * j.out_h], rows * pitch) { c, mut band =>
+        let offs: Vec<u64> = Vec.with_capacity(down.widest.to_u64())
+        let kept: Vec<f64> = Vec.filled(ring * j.out_w, 0.0)
+        let row: Vec<f64> = Vec.filled(j.out_w, 0.0)
+        let few: Vec<f64> = Vec.filled(BLOCK * 4, 0.0)
+        let woven: Vec<f64> = Vec.filled(j.w * 4, 0.0)
+        let made: u64 = 0
+        for k in 0..band.len() / pitch {
+            let y = c * rows + k
+            let end = keep.to[y].to_u64()
+            made = std.num.max(made, std.num.min(keep.from[y].to_u64(), end))
+            while made < end {
+                // Always four: rows past `end` are for the next outputs.
+                let from = [0u64; 4]
+                let to = [0u64; 4]
+                for i in 0..4 {
+                    let r = std.num.min(made + i, last)
+                    from[i] = r * stride
+                    to[i] = r % ring * j.out_w
+                }
+                weave_source(src, from, j, mut few.view_of_mut(), mut woven.view_of_mut())
+                squeeze_wide(woven.view_of(), across, j.kind, mut kept.view_of_mut(), to)
+                made += 4
+            }
+            wide_rows(down, y, ring, j.out_w, mut offs)
+            blend_wide(kept.view_of(), offs.view_of(), wide_window(down, y), j.kind, mut row.view_of_mut())
+            narrow(row.view_of(), j.kind, mut band[k * pitch..(k + 1) * pitch])
+        }
+    }
+}
+
+/// [[resample]] for these pixels. `scratch` too is the same.
+pub fn resample_wide(src: [u8], j: Job, filter: u32, bx: [f32; 4], wide: bool, tall: bool, mut scratch: [u8], mut dst: [u8]) needs { std.tasks.Tasks, Libm } {
+    let pitch = j.out_w * j.px
+    if !tall { wide_width(src, 0, j.out_h, j, plan(j.w, bx[0], bx[2], j.out_w, filter, false), mut dst); return }
+    let down = plan(j.h, bx[1], bx[3], j.out_h, filter, false)
+    let keep = live(down)
+    let width = std.tasks.Tasks.width()
+    let blending = j.out_h * wide_blend_cost(j.out_w, down)
+    if !wide { wide_height(src, 0, j, down, keep, mut dst); return }
+    let across = plan(j.w, bx[0], bx[2], j.out_w, filter, false)
+    let (dh, dw) = (j.h.to_i64() - j.out_h.to_i64(), j.w.to_i64() - j.out_w.to_i64())
+    if dh > 0 && dh > dw * 2 { wide_down_first(src, j, across, down, keep, mut dst); return }
+    let (first, end) = down.span()
+    let need = end - first
+    let rows = rows_each(j.out_h, blending + need * wide_squeeze_cost(j, across), 2, width)
+    let strips = (j.out_h + rows - 1) / rows
+    // Rows squeezed twice because two strips need them, against rows squeezed once.
+    if (strips - 1) * keep.span * 4 > need && scratch.len() >= need * pitch {
+        wide_width(src, first, need, j, across, mut scratch)
+        wide_height(scratch, first, j, down, keep, mut dst)
+    } else {
+        wide_strips(src, j, across, down, keep, rows, mut dst)
+    }
+}

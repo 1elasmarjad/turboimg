@@ -149,9 +149,7 @@ priv fn wide_run(src: [u8], t: Warp, method: u32, j: u64, lo: u64, hi: u64, floa
             let e = across(w[3], at, dx, float, cubic)
             horner(b, c - a, std.simd.f64x4.splat(2.0) * (a - b) + c - e, b - a - c + e, dy)
         } else { a + (b - a) * dy }
-        let o = r.to_array()
-        if float { std.simd.f32x4.from_array([o[0].to_f32(), o[1].to_f32(), o[2].to_f32(), o[3].to_f32()]).store(mut row, i * 4) }
-        else { std.simd.i32x4.from_array([c_int(o[0]), c_int(o[1]), c_int(o[2]), c_int(o[3])]).store(mut row, i * 4) }
+        if float { to_float4(r).store(mut row, i * 4) } else { ints_of4(c_whole4(r)).store(mut row, i * 4) }
         i += 4
     }
     if i < hi { exact_span(src, t, j, i, hi, cubic, mut row) }
