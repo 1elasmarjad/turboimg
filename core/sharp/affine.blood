@@ -140,13 +140,37 @@ priv fn sample(move im: Img, b: Back, how: Interp, off: i64, w: u64, h: u64, ink
         for k in 0..bands { fill.push(trunc_u8(if ink.len() == 0 { 0.0 } else { ink[std.num.min(k, ink.len() - 1)] })) }
         let bg = fill.view_of()
         let out: Vec<u8> = Vec.filled(row * h, 0)
+        let pairs_v = cubic_pairs(fixed)
+        let pairs = pairs_v.view_of()
+        if how == .Bicubic && b.ib == 0.0 && b.ic == 0.0 {
+            let c = upright_columns(b, off, bands, w)
+            let tops: Vec<i64> = Vec.with_capacity(h)
+            let turns: Vec<u8> = Vec.with_capacity<u8>(h)
+            let ox = b.left - b.odx
+            for y in 0..h {
+                let yy = b.ic * ox + b.id * (y.to_f64() + b.top - b.ody) - b.idy + off.to_f64()
+                let fy = yy.floor().to_i64()
+                let inside = fy >= off && fy <= off + b.h
+                tops.push(if inside { fy - 1 } else { -1 })
+                turns.push(if inside { phase_of(yy).to_u8() } else { 0 })
+            }
+            let first = tops.view_of()
+            let phases = turns.view_of()
+            let step = turboimg.par.chunk_bytes(row, h, 8, std.tasks.Tasks.width())
+            std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+                let y = i * step / row
+                let to = y + band.len() / row
+                cubic_rows(src, sw * bands, bands, c, first[y..to], phases[y..to], fixed, pairs, bg, mut band)
+            }
+            return Img.of_u8(w, h, bands, im.space, move out)
+        }
         let step = turboimg.par.chunk_bytes(row, h, 32, std.tasks.Tasks.width())
         std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
             for y in 0..band.len() / row {
                 for t in 0..(w + tile - 1) / tile {
                     let from = t * tile
                     let to = std.num.min(from + tile, w)
-                    map_row_u8(src, sw, bands, b, how, off, fixed, bg, from, (i * step / row + y).to_f64(), mut band[y * row + from * bands..y * row + to * bands])
+                    map_row_u8(src, sw, bands, b, how, off, fixed, pairs, bg, from, (i * step / row + y).to_f64(), mut band[y * row + from * bands..y * row + to * bands])
                 }
             }
         }
@@ -172,13 +196,39 @@ priv fn sample(move im: Img, b: Back, how: Interp, off: i64, w: u64, h: u64, ink
     from_floats(w, h, bands, fmt, im.space, move out)
 }
 
+/// The columns of an upright picture. Positions are added up from left to right, which decides the last bit
+/// of each.
+priv fn upright_columns(b: Back, off: i64, bands: u64, w: u64) -> Columns {
+    let c = Columns { at: Vec.with_capacity(w), phase: Vec.with_capacity<u8>(w), from: w, to: 0 }
+    let x = b.ia * (b.left - b.odx) + b.ib * (b.top - b.ody) - b.idx + off.to_f64()
+    for i in 0..w {
+        let fx = x.floor().to_i64()
+        if fx >= off && fx <= off + b.w {
+            c.from = std.num.min(c.from, i)
+            c.to = i + 1
+            c.at.push(((fx - 1).to_u64() * bands).to_u32())
+            c.phase.push(phase_of(x).to_u8())
+        } else {
+            c.at.push(0)
+            c.phase.push(0)
+        }
+        x += b.ia
+    }
+    c
+}
+
 @overflow(wrap)
-priv fn map_row_u8(src: [u8], sw: u64, bands: u64, b: Back, how: Interp, off: i64, fixed: [i32], bg: [u8], x_from: u64, y: f64, mut out: [u8]) {
+priv fn map_row_u8(src: [u8], sw: u64, bands: u64, b: Back, how: Interp, off: i64, fixed: [i32], pairs: [i16], bg: [u8], x_from: u64, y: f64, mut out: [u8]) {
     let ox = x_from.to_f64() + b.left - b.odx
     let oy = y + b.top - b.ody
     let x = b.ia * ox + b.ib * oy - b.idx + off.to_f64()
     let yy = b.ic * ox + b.id * oy - b.idy + off.to_f64()
     let row = sw * bands
+    if how == .Bilinear && bands >= 3 {
+        let path = Path { x, y: yy, dx: b.ia, dy: b.ic, least: off.to_f64(), right: (off + b.w).to_f64(), foot: (off + b.h).to_f64() }
+        if bands == 3 { linear_path(src, row, 3, path, bg, mut out) } else { linear_path(src, row, 4, path, bg, mut out) }
+        return
+    }
     for i in 0..out.len() / bands {
         let fx = x.floor().to_i64()
         let fy = yy.floor().to_i64()
@@ -215,6 +265,16 @@ priv fn map_row_u8(src: [u8], sw: u64, bands: u64, b: Back, how: Interp, off: i6
                 let cx = phase_of(x).to_u64() * 4
                 let cy = phase_of(yy).to_u64() * 4
                 let p = (iy - 1) * row + (ix - 1) * bands
+                if bands >= 3 {
+                    let s = cubic_pixel(src, p, row, bands == 3, pairs, cx / 4, fixed[cy..cy + 4])
+                    out[o] = s[0].to_u8()
+                    out[o + 1] = s[1].to_u8()
+                    out[o + 2] = s[2].to_u8()
+                    if bands > 3 { out[o + 3] = s[3].to_u8() }
+                    x += b.ia
+                    yy += b.ic
+                    continue
+                }
                 let wx = fixed[cx..cx + 4]
                 for k in 0..bands {
                     let s: i32 = 0

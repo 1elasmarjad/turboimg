@@ -65,7 +65,8 @@ pub fn filters(move j: Job, o: Opts, soft: f64, kernel: Option<Opts>, sharp: f64
         let mw = k.int("width", 3).to_u64()
         let mh = k.int("height", 3).to_u64()
         if v.len() != mw * mh || mw == 0 { fail Fault { msg: "VipsImage: memory area too small" } }
-        j.im = convolve(cast(move j.im, .F32), Mask { w: mw, h: mh, v: move v, scale: k.num("scale", 1.0), offset: k.num("offset", 0.0) })
+        let bytes = bytes_after(j, o, ["conv", "unflatten", "blurSigma", "median", "threshold", "dilate", "erode", "png", "webp"])
+        j.im = convolve_loose(j.im, Mask { w: mw, h: mh, v: move v, scale: k.num("scale", 1.0), offset: k.num("offset", 0.0) }, bytes)
     }
     let mix = o.nums("recombMatrix")
     if mix.len() > 0 { no_gain(j.gain.on, "Recomb")? }

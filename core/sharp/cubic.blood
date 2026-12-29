@@ -1,0 +1,182 @@
+/// Interpolation of 8-bit pictures: Catmull-Rom, four samples across and four down, and a linear one
+/// between two and two.
+///
+/// Each of the four Catmull-Rom rows is rounded before they are added up, as libvips does. An upright picture can
+/// therefore share the sums across a row between all the output rows that need them.
+namespace turboimg.sharp
+
+/// The weights of every phase as pairs, four times each, ready for `madd` with [[quad]].
+pub fn cubic_pairs(fixed: [i32]) -> Vec<i16> {
+    let out: Vec<i16> = Vec.with_capacity<i16>(fixed.len() * 4)
+    for p in 0..fixed.len() / 4 {
+        for half in 0..2u64 {
+            for _ in 0..4 {
+                out.push(fixed[p * 4 + half * 2].to_i16())
+                out.push(fixed[p * 4 + half * 2 + 1].to_i16())
+            }
+        }
+    }
+    out
+}
+
+/// The four samples across for up to four bands, weighed, added up and rounded.
+@inline(always)
+@overflow(wrap)
+priv fn cubic_across(src: [u8], at: u64, three: bool, k: simd<i16, 16>) -> simd<i32, 4> {
+    let s = quad(src, at, three).madd(k).to_array()
+    let sum = std.simd.i32x4.from_array([s[0], s[1], s[2], s[3]]) + std.simd.i32x4.from_array([s[4], s[5], s[6], s[7]])
+    (sum + std.simd.i32x4.splat(2048)) >> std.simd.i32x4.splat(12)
+}
+
+/// One pixel of 3 or 4 bands, from the 4 by 4 whose first is at `at`. `x` and `y` are phases.
+@inline(always)
+@overflow(wrap)
+pub fn cubic_pixel(src: [u8], at: u64, row: u64, three: bool, pairs: [i16], x: u64, down: [i32]) -> [i32; 4] {
+    let k = std.simd.i16x16.load_slice(pairs, x * 16)
+    let s = cubic_across(src, at, three, k) * std.simd.i32x4.splat(down[0])
+        + cubic_across(src, at + row, three, k) * std.simd.i32x4.splat(down[1])
+        + cubic_across(src, at + row * 2, three, k) * std.simd.i32x4.splat(down[2])
+        + cubic_across(src, at + row * 3, three, k) * std.simd.i32x4.splat(down[3])
+    std.simd.i32x4.clamp((s + std.simd.i32x4.splat(2048)) >> std.simd.i32x4.splat(12), 0, 255).to_array()
+}
+
+/// One pixel of 3 or 4 bands between the 2 by 2 whose first is at `at`: weights of 4096 in all, the two of
+/// the upper row packed in `top` and those of the lower one in `low`, the left one below.
+@inline(always)
+@overflow(wrap)
+priv fn linear_pixel(src: [u8], at: u64, row: u64, three: bool, top: u32, low: u32) -> [i32; 4] {
+    let p = std.simd.u8x16.load(src, at).to_array()
+    let q = std.simd.u8x16.load(src, at + row).to_array()
+    let v = if three {
+        std.simd.u8x16.from_array([p[0], p[3], p[1], p[4], p[2], p[5], 0, 0, q[0], q[3], q[1], q[4], q[2], q[5], 0, 0])
+    } else {
+        std.simd.u8x16.from_array([p[0], p[4], p[1], p[5], p[2], p[6], p[3], p[7], q[0], q[4], q[1], q[5], q[2], q[6], q[3], q[7]])
+    }
+    let k = std.simd.i32x8.from_array([top.to_i32(), top.to_i32(), top.to_i32(), top.to_i32(), low.to_i32(), low.to_i32(), low.to_i32(), low.to_i32()])
+    let s = std.simd.i16x16.widen_u8(v).madd(turboimg.jpeg.words_of_longs(k)).to_array()
+    let sum = std.simd.i32x4.from_array([s[0], s[1], s[2], s[3]]) + std.simd.i32x4.from_array([s[4], s[5], s[6], s[7]])
+    ((sum + std.simd.i32x4.splat(2048)) >> std.simd.i32x4.splat(12)).to_array()
+}
+
+/// A straight walk over the source: where it starts, its step, and the whole-numbered positions that count as
+/// inside.
+@derive(Copy)
+pub struct Path { pub x: f64, pub y: f64, pub dx: f64, pub dy: f64, pub least: f64, pub right: f64, pub foot: f64 }
+
+/// Linear samples along a path, for 3 or 4 bands. Always inlined, so that each has its own loop.
+@inline(always)
+@overflow(wrap)
+pub fn linear_path(src: [u8], row: u64, bands: u64, p: Path, bg: [u8], mut out: [u8]) {
+    let x = p.x
+    let y = p.y
+    let o: u64 = 0
+    while o + bands <= out.len() {
+        let left = x.floor()
+        let top = y.floor()
+        if left >= p.least && left <= p.right && top >= p.least && top <= p.foot {
+            let fx = ((x - left) * 4096.0).to_i32()
+            let fy = ((y - top) * 4096.0).to_i32()
+            let c4 = (fy * fx) >> 12
+            let c2 = ((4096 - fy) * fx) >> 12
+            let c3 = fy - c4
+            let c1 = 4096 - fy - c2
+            let at = top.to_i64().to_u64() * row + left.to_i64().to_u64() * bands
+            let s = linear_pixel(src, at, row, bands == 3, (c1 + c2 * 65536).to_u32(), (c3 + c4 * 65536).to_u32())
+            for k in 0..bands { out[o + k] = s[k & 3].to_u8() }
+        } else {
+            for k in 0..bands { out[o + k] = bg[k] }
+        }
+        x += p.dx
+        y += p.dy
+        o += bands
+    }
+}
+
+/// Where every output column looks: its first sample (already times bands) and its phase. Columns
+/// outside `from..to` lie beside the picture.
+pub struct Columns { pub at: Vec<u32>, pub phase: Vec<u8>, pub from: u64, pub to: u64 }
+
+/// The sums across one source row, for every output column.
+@overflow(wrap)
+priv fn cubic_row(src: [u8], bands: u64, c: Columns, fixed: [i32], pairs: [i16], mut out: [i16]) {
+    let three = bands == 3
+    let starts = c.at.view_of()
+    let phases = c.phase.view_of()
+    for x in 0..starts.len() {
+        let at = starts[x].to_u64()
+        let p = phases[x].to_u64()
+        let o = x * bands
+        if bands >= 3 {
+            let s = cubic_across(src, at, three, std.simd.i16x16.load_slice(pairs, p * 16)).to_array()
+            for k in 0..4u64 { out[o + k] = s[k].to_i16() }
+        } else {
+            let w = fixed[p * 4..p * 4 + 4]
+            for k in 0..bands {
+                let q = src[at + k..at + k + bands * 3 + 1]
+                let s = w[0] * q[0].to_i32() + w[1] * q[bands].to_i32() + w[2] * q[bands * 2].to_i32() + w[3] * q[bands * 3].to_i32()
+                out[o + k] = ((s + 2048) >> 12).to_i16()
+            }
+        }
+    }
+}
+
+/// Four rows of such sums into one row of samples.
+@overflow(wrap)
+priv fn cubic_down(a: [i16], b: [i16], c: [i16], d: [i16], w: [i32], mut out: [u8]) {
+    let n = out.len()
+    let k0 = turboimg.jpeg.splat_pair(w[0].to_i16(), w[1].to_i16())
+    let k1 = turboimg.jpeg.splat_pair(w[2].to_i16(), w[3].to_i16())
+    let half = std.simd.i32x8.splat(2048)
+    let sh = std.simd.i32x8.splat(12)
+    let x: u64 = 0
+    while x + 16 <= n {
+        let ra = std.simd.i16x16.load_slice(a, x)
+        let rb = std.simd.i16x16.load_slice(b, x)
+        let rc = std.simd.i16x16.load_slice(c, x)
+        let rd = std.simd.i16x16.load_slice(d, x)
+        let lo = (turboimg.jpeg.lo16(ra, rb).madd(k0) + turboimg.jpeg.lo16(rc, rd).madd(k1) + half) >> sh
+        let hi = (turboimg.jpeg.hi16(ra, rb).madd(k0) + turboimg.jpeg.hi16(rc, rd).madd(k1) + half) >> sh
+        let v = std.simd.i16x16.min(std.simd.i16x16.max(turboimg.jpeg.pack_i16(lo, hi), std.simd.i16x16.splat(0)), std.simd.i16x16.splat(255)).to_array()
+        std.simd.u8x16.from_array([
+            v[0].to_u8(), v[1].to_u8(), v[2].to_u8(), v[3].to_u8(), v[4].to_u8(), v[5].to_u8(), v[6].to_u8(), v[7].to_u8(),
+            v[8].to_u8(), v[9].to_u8(), v[10].to_u8(), v[11].to_u8(), v[12].to_u8(), v[13].to_u8(), v[14].to_u8(), v[15].to_u8(),
+        ]).store(mut out, x)
+        x += 16
+    }
+    while x < n {
+        let s = w[0] * a[x].to_i32() + w[1] * b[x].to_i32() + w[2] * c[x].to_i32() + w[3] * d[x].to_i32()
+        out[x] = std.num.clamp((s + 2048) >> 12, 0, 255).to_u8()
+        x += 1
+    }
+}
+
+/// Rows of an upright picture. `tops` has the first source row of each, or -1 when it lies above or
+/// below the picture; `turns` its phase.
+pub fn cubic_rows(src: [u8], stride: u64, bands: u64, c: Columns, tops: [i64], turns: [u8], fixed: [i32], pairs: [i16], bg: [u8], mut out: [u8]) {
+    let row = c.at.len() * bands
+    // Four rows of sums, source row r in place r % 4. The slack is for stores of four samples.
+    let wide = row + 16
+    let sums: Vec<i16> = Vec.filled(wide * 4, 0)
+    let held: [i64; 4] = [-1; 4]
+    for y in 0..tops.len() {
+        let line = y * row
+        if tops[y] < 0 {
+            for x in 0..row { out[line + x] = bg[x % bands] }
+            continue
+        }
+        for r in tops[y]..tops[y] + 4 {
+            let slot = (r % 4).to_u64()
+            if held[slot] == r { continue }
+            let at = r.to_u64() * stride
+            cubic_row(src[at..src.len()], bands, c, fixed, pairs, mut sums[slot * wide..(slot + 1) * wide])
+            held[slot] = r
+        }
+        let s = sums.view_of()
+        let t = tops[y].to_u64()
+        let (a, b, d, e) = (t % 4 * wide, (t + 1) % 4 * wide, (t + 2) % 4 * wide, (t + 3) % 4 * wide)
+        let p = turns[y].to_u64() * 4
+        cubic_down(s[a..a + row], s[b..b + row], s[d..d + row], s[e..e + row], fixed[p..p + 4], mut out[line..line + row])
+        for x in 0..c.from * bands { out[line + x] = bg[x % bands] }
+        for x in c.to * bands..row { out[line + x] = bg[x % bands] }
+    }
+}
