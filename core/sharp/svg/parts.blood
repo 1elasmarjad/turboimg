@@ -47,9 +47,9 @@ pub fn Book.clip_by(b: Book, clip: u32, m: Mat, box: Bounds, f: Frame, mut layer
             at = b.next(at)
         }
     }
-    p.uses.truncate(p.uses.len() - 1)
     layer.keep(stencil)
     if s.clip != NONE { b.clip_by(s.clip, m, box, f, mut layer, mut p, mut fonts) }
+    p.uses.truncate(p.uses.len() - 1)
 }
 
 /// Add one child of a `clipPath` to its stencil. Only its shape counts, not how it is painted.
@@ -78,6 +78,8 @@ priv fn Book.clip_with(b: Book, node: u32, from: Style, m0: Mat, f: Frame, mut s
     p.spend(shape.cmds.len() + (stencil.zone.w() * stencil.zone.h()).to_u64() / 8)
     let hit = shape_of(flatten_path(shape, m, 0.1), s.clip_evenodd, stencil.clip)
     hit.crisp = s.crisp
+    p.spend(hit.work * 16)
+    if p.fuel == 0 { return }
     if s.clip == NONE {
         stencil.fill(hit, .Flat(0xffffffff), 1.0)
         return
@@ -103,17 +105,16 @@ pub fn Book.mask_by(b: Book, mask: u32, m: Mat, box: Bounds, f: Frame, mut layer
     let h = b.part(list[..], "height", pct(120.0), .Y, boxed, f)
     let place = if boxed { Rect { x: r.x + x * r.w, y: r.y + y * r.h, w: w * r.w, h: h * r.h } } else { Rect { x, y, w, h } }
     p.spend((layer.zone.w() * layer.zone.h()).to_u64())
+    p.uses.push(mask)
     let light = Canvas.new(layer.zone)
     if !place.empty() {
         let to = m
         if (b.doc.attr(mask, "maskContentUnits") ?? "") == "objectBoundingBox" { to = to.of(shift(r.x, r.y)).of(stretch(r.w, r.h)) }
         let whole = whole_box(m, place)
         if whole is .Some(z) { light.clip = light.clip.meet(z) }
-        p.uses.push(mask)
         p.depth += 1
         if to.ok() { b.children(mask, s, to, f, mut light, mut p, mut fonts) }
         p.depth -= 1
-        p.uses.truncate(p.uses.len() - 1)
         if whole.is_none() {
             let edge = Canvas.new(light.zone)
             edge.fill(shape_of(flatten_path(box_path(place), m, 0.1), false, edge.zone), .Flat(0xffffffff), 1.0)
@@ -123,6 +124,7 @@ pub fn Book.mask_by(b: Book, mask: u32, m: Mat, box: Bounds, f: Frame, mut layer
     }
     layer.keep(light)
     if s.mask != NONE { b.mask_by(s.mask, m, box, f, mut layer, mut p, mut fonts) }
+    p.uses.truncate(p.uses.len() - 1)
 }
 
 /// A corner of a path, with the directions in and out of it.
@@ -265,7 +267,7 @@ priv fn Book.marker(b: Book, node: u32, v: Vertex, start: bool, width: f64, m: M
         b.children(node, s, to, frame, mut c, mut p, mut fonts)
     } else {
         let zone = Bounds.of(view).mapped(to).zone().meet(c.clip)
-        if !zone.empty() {
+        if !zone.empty() && p.hold(zone, 2) {
             p.spend((zone.w() * zone.h()).to_u64())
             let layer = Canvas.new(zone)
             b.children(node, s, to, frame, mut layer, mut p, mut fonts)
@@ -273,6 +275,7 @@ priv fn Book.marker(b: Book, node: u32, v: Vertex, start: bool, width: f64, m: M
             edge.fill(shape_of(flatten_path(box_path(view), to, 0.1), false, zone), .Flat(0xffffffff), 1.0)
             layer.keep(edge)
             c.lay(layer, 1.0, .Normal)
+            p.drop(zone, 2)
         }
     }
     c.clip = was
@@ -367,6 +370,7 @@ pub fn Book.draw_image(b: Book, node: u32, s: Style, m: Mat, f: Frame, mut c: Ca
         if p.inside <= 4 { made = draw_inside(d.view_of(), w, h, sx, sy, how, mut p, mut fonts) }
     } else {
         made = turboimg.sharp.picture_in(d.view_of())
+        if made is .Some(q) { p.spend(q.px.len() * 10) }
     }
     let .Some(im) = made else { return }
     if im.zone.empty() { return }

@@ -10,7 +10,7 @@ pub struct Pen { pub half: f64, pub cap: Cap, pub join: Join, pub miter: f64 }
 /// Polygons, one after another in the order `ends` says.
 pub struct Pieces { pub x: Vec<f64>, pub y: Vec<f64>, pub ends: Vec<u64> }
 
-priv const MOST_POINTS: u64 = 6_000_000
+priv const MOST_POINTS: u64 = 4_000_000
 
 /// Close the polygon made of the points since the last one, turning it round if it goes the wrong way.
 priv fn Pieces.end(mut p: Pieces) {

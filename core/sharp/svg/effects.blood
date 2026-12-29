@@ -145,7 +145,7 @@ pub fn Canvas.moved(c: Canvas, dx: i64, dy: i64) -> Canvas {
 
 /// The shape's shadow in `ink`, and the picture on top of it.
 pub fn dropped(im: Canvas, dx: f64, dy: f64, x: f64, y: f64, ink: u32) -> Canvas needs { std.tasks.Tasks } {
-    let out = blurred(im, x, y).moved(dx.round().to_i64(), dy.round().to_i64())
+    let out = blurred(im, x, y).moved(clamped(dx.round()), clamped(dy.round()))
     for v in mut out.px { v = fade(ink, v >> 24) }
     out.lay(im, 1.0, .Normal)
     out
@@ -379,8 +379,8 @@ pub fn Book.convolve(b: Book, node: u32, im: Canvas, mut p: Painter) -> Canvas n
     let div = b.first_number(node, "divisor", 0.0)
     if div == 0.0 { div = if sum == 0.0 { 1.0 } else { sum } }
     let bias = b.first_number(node, "bias", 0.0) * 255.0
-    let tx = b.first_number(node, "targetX", (ow / 2).to_f64()).to_i64()
-    let ty = b.first_number(node, "targetY", (oh / 2).to_f64()).to_i64()
+    let tx = clamped(b.first_number(node, "targetX", (ow / 2).to_f64()))
+    let ty = clamped(b.first_number(node, "targetY", (oh / 2).to_f64()))
     let edge = b.doc.attr(node, "edgeMode") ?? "duplicate"
     let mode: u32 = if edge == "none" { 0 } else if edge == "wrap" { 1 } else { 2 }
     let keep = (b.doc.attr(node, "preserveAlpha") ?? "") == "true"

@@ -20,7 +20,15 @@ const OVER = at('alpha-premultiply-1024x768-paper.png');
 const GIF = at('rotating-squares.gif');
 const HDR = at('gain-map.jpg');
 
+const SVG = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="1100"><defs>
+  <radialGradient id="g"><stop stop-color="gold"/><stop offset="1" stop-color="navy"/></radialGradient>
+  <filter id="s"><feTurbulence baseFrequency=".02" numOctaves="3"/><feComposite operator="in" in2="SourceAlpha"/><feGaussianBlur stdDeviation="3"/></filter></defs>
+  <rect width="1500" height="1100" fill="url(#g)"/><g opacity=".7"><circle cx="700" cy="500" r="380" fill="teal" filter="url(#s)"/></g>
+  <text x="750" y="560" font-size="160" text-anchor="middle" stroke="#fff" stroke-width="6">Threads</text></svg>`);
+
 const jobs = {
+  svg: () => sharp(SVG).raw(),
+  'svg over a photo': () => sharp(JPG).composite([{ input: SVG }]).jpeg(),
   png: () => sharp(JPG).png(),
   'png adaptive': () => sharp(JPG).png({ adaptiveFiltering: true }),
   'png 9': () => sharp(JPG).resize(900).png({ compressionLevel: 9 }),

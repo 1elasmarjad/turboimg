@@ -98,7 +98,8 @@ pub fn Zone.meet(a: Zone, b: Zone) -> Zone {
     if z.empty() { Zone { x0: a.x0, y0: a.y0, x1: a.x0, y1: a.y0 } } else { z }
 }
 
-priv fn clamped(v: f64) -> i64 { if v != v { 0 } else { std.num.min(std.num.max(v, -1.0e9), 1.0e9).to_i64() } }
+/// A whole number near `v`, whatever `v` is.
+pub fn clamped(v: f64) -> i64 { if v != v { 0 } else { std.num.min(std.num.max(v, -1.0e9), 1.0e9).to_i64() } }
 
 /// The pixels a box touches.
 pub fn Bounds.zone(b: Bounds) -> Zone {

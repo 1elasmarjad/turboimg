@@ -43,7 +43,7 @@ pub fn Book.filtered(b: Book, node: u32, s: Style, m: Mat, f: Frame, size: Optio
         if is_url { zone = b.region(which, m, f, box, mut p).meet(room) } else if box.any {
             // Room for the shape and what these can add around it.
             let q = b.bounds(node, s, m, f, true, size, mut p, mut fonts).zone()
-            let r = (reach(one) * m.scale()).ceil().to_i64() + 2
+            let r = clamped((reach(one) * m.scale()).ceil()) + 2
             zone = Zone { x0: q.x0 - r, y0: q.y0 - r, x1: q.x1 + r, y1: q.y1 + r }.meet(room)
         }
         p.spend((zone.w() * zone.h()).to_u64() * 4)
@@ -206,7 +206,9 @@ priv fn Book.run_filter(b: Book, node: u32, move source: Canvas, m: Mat, f: Fram
         if b.name(at).starts_with("fe") {
             p.spend(area * 8)
             steps += 1
-            if p.fuel == 0 || steps > 200 { break }
+            // Each step's picture stays, for later ones may ask for it; two more come and go.
+            if p.fuel == 0 || steps > 200 || !p.hold(zone, steps + 2) { break }
+            p.drop(zone, steps + 2)
             let s = b.style(at, own, mut p)
             let out = b.run_step(at, s, mut q, mut p)
             // A step may be told to paint only part of the whole.
@@ -314,7 +316,7 @@ priv fn Book.run_step(b: Book, node: u32, s: Style, mut q: Bench, mut p: Painter
     if name == "feOffset" {
         let (dx, _) = b.pair(node, "dx", 0.0)
         let (dy, _) = b.pair(node, "dy", 0.0)
-        return im.moved((q.width(dx)).round().to_i64(), (q.height(dy)).round().to_i64())
+        return im.moved(clamped(q.width(dx).round()), clamped(q.height(dy).round()))
     }
     if name == "feDropShadow" {
         let (dx, _) = b.pair(node, "dx", 2.0)
@@ -348,8 +350,8 @@ priv fn Book.run_step(b: Book, node: u32, s: Style, mut q: Bench, mut p: Painter
         let (rx, ry) = (q.width(x), q.height(y))
         if !(rx >= 0.0 && ry >= 0.0) || (rx < 0.5 && ry < 0.5) { return im }
         let grow = (b.doc.attr(node, "operator") ?? "") == "dilate"
-        p.spend(im.px.len() * std.num.min((rx + ry).to_u64() + 1, 1000))
-        return im.spread(std.num.min(rx.round().to_u64(), 500), std.num.min(ry.round().to_u64(), 500), grow)
+        p.spend(im.px.len() * (std.num.min(rx + ry, 1000.0).to_u64() + 1))
+        return im.spread(std.num.min(rx.round(), 500.0).to_u64(), std.num.min(ry.round(), 500.0).to_u64(), grow)
     }
     if name == "feTile" {
         // The part to repeat is that of the step it comes from; without one it is the whole.

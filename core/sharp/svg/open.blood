@@ -90,7 +90,7 @@ priv fn open_plain(d: [u8], sheet: str, density: f64, inside: u64, mut fonts: Fo
     if theirs.rules.len() > 0 { sheets.push(move theirs) }
     if own.rules.len() > 0 { sheets.push(move own) }
     let g = Drawing { book: Book { doc: move doc, sheets: move sheets, fit: "" }, w: 0.0, h: 0.0, dpi: density, given: (.None, .None), boxed: false }
-    let p = Painter.new(density, inside, FUEL)
+    let p = Painter.new(density, inside, fuel_for(0))
     let s = g.book.style(0, Style.first(), mut p)
     let f = Frame { w: 0.0, h: 0.0, dpi: density, em: s.font_size }
     let view: Option<Rect> = if g.book.doc.attr(0, "viewBox") is .Some(v) { view_box(v) } else { .None }
@@ -132,7 +132,8 @@ priv fn rounded(v: f64) -> u64 { if v > 0.0 && v < 1.0e9 { (v + 0.5).floor().to_
 /// Draw it, `w` by `h` pixels, at `scale` of its natural size.
 pub fn Drawing.draw(g: Drawing, scale: f64, w: u64, h: u64, mut fonts: Fonts) -> Canvas needs { Outside } fails { Bad } {
     let k = scale * g.dpi / 72.0
-    let p = Painter.new(g.dpi, 0, FUEL)
+    let p = Painter.new(g.dpi, 0, 0)
+    p.for_size(w * h)
     let c = g.paint(k, k, w, h, mut p, mut fonts)
     if p.fuel == 0 { fail Bad { msg: "SVG is too complex to render" } }
     c
@@ -169,9 +170,12 @@ pub fn draw_inside(d: [u8], w: f64, h: f64, sx: f64, sy: f64, fit: str, mut p: P
         g.h = h
     }
     g.book.fit = fit.clone()
-    let q = Painter.new(72.0, p.inside + 1, p.fuel)
+    let z = Zone { x0: 0, y0: 0, x1: iw.to_i64(), y1: ih.to_i64() }
+    if !p.hold(z, 1) { return .None }
+    let q = p.inner()
     let c = g.paint(iw / g.w, ih / g.h, iw.to_u64(), ih.to_u64(), mut q, mut fonts)
     p.fuel = q.fuel
+    p.drop(z, 1)
     .Some(move c)
 }
 

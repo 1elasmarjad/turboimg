@@ -68,6 +68,7 @@ priv fn until(d: [u8], mut at: u64, a: u8, b: u8) {
         }
         at += 1
     }
+    at = std.num.min(at, d.len())
 }
 
 /// `name: value; name: value`, as in a rule or a `style` attribute.

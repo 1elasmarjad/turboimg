@@ -154,8 +154,10 @@ priv fn Book.pattern(b: Book, node: u32, m: Mat, f: Frame, box: Bounds, mut p: P
     let sy = (to.c * to.c + to.d * to.d).sqrt()
     let tw = std.num.min(std.num.max((w * sx - 0.001).ceil(), 1.0), 8000.0)
     let th = std.num.min(std.num.max((h * sy - 0.001).ceil(), 1.0), 8000.0)
-    let tile = Canvas.new(Zone { x0: 0, y0: 0, x1: tw.to_i64(), y1: th.to_i64() })
-    p.spend((tw * th).to_u64() + 100)
+    let whole = Zone { x0: 0, y0: 0, x1: tw.to_i64(), y1: th.to_i64() }
+    if !p.hold(whole, 1) { return .None }
+    let tile = Canvas.new(whole)
+    p.spend((tw * th).to_u64() + 3000)
     let down = stretch(tw / w, th / h)
     // What is in it starts from its own corner.
     let inner = down
@@ -183,5 +185,6 @@ priv fn Book.pattern(b: Book, node: u32, m: Mat, f: Frame, box: Bounds, mut p: P
         p.uses.truncate(p.uses.len() - 1)
         break
     }
+    p.drop(whole, 1)
     .Some(Tile { canvas: move tile, back: down.of(shift(-x, -y)).of(to.back()), again: true, smooth: true })
 }

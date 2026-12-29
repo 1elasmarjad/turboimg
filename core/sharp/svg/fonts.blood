@@ -322,7 +322,7 @@ pub fn Fonts.tidy(mut f: Fonts) {
 }
 
 /// An open font that has character `c`, for when the one asked for doesn't.
-pub fn Fonts.other(mut f: Fonts, c: u32, w: Want) -> Option<u64> needs { std.sys.Fs } {
+pub fn Fonts.other(mut f: Fonts, c: u32, w: Want, mut p: Painter) -> Option<u64> needs { std.sys.Fs } {
     for i in 0..f.open.len() { if f.open[i].font.glyph(c) != 0 && f.faces[f.open[i].face].italic == w.italic && f.faces[f.open[i].face].is_bold() == (w.weight >= 600) { return .Some(i) } }
     if f.lacking.contains(c) { return .None }
     for name in "dejavu sans,noto sans,arial,liberation sans,segoe ui,segoe ui symbol,noto sans cjk sc,noto sans cjk jp,microsoft yahei,yu gothic,malgun gothic,pingfang sc,droid sans fallback,arial unicode ms,wenquanyi zen hei,noto sans symbols,noto sans symbols2,symbola,free sans,free serif".split(",") {
@@ -331,13 +331,17 @@ pub fn Fonts.other(mut f: Fonts, c: u32, w: Want) -> Option<u64> needs { std.sys
     // One face of each family is enough to know.
     let tried: Vec<str> = []
     for face in 0..f.faces.len() {
-        if f.held > MOST_HELD * 2 { break }
+        if f.held > MOST_HELD * 2 || p.fuel == 0 { break }
+        if f.faces[face].names.len() == 0 { continue }
         let name = f.faces[face].names[0].clone()
         if tried.contains(name) { continue }
         tried.push(name)
+        let before = f.open.len()
         if f.load(face) is .Some(i) {
             if f.open[i].font.glyph(c) != 0 { return .Some(i) }
-            if i + 1 == f.open.len() {
+            if i == before { p.spend(f.open[i].font.d.len() / 2) }
+            // Opened only for this, so it can go again if there is much already.
+            if i == before && f.held > MOST_HELD {
                 f.held -= f.open[i].font.d.len()
                 f.open.truncate(i)
             }

@@ -25,14 +25,45 @@ pub struct Painter {
     pub context: (Paint, Paint),
     /// Pictures within pictures within pictures.
     pub inside: u64,
+    /// Pixels in all layers there are at this moment, and how many there may be.
+    held: u64,
+    room: u64,
 }
 
-pub const FUEL: u64 = 20_000_000_000
+/// Work for a drawing of so many pixels: enough for any sane one, over in a few seconds.
+pub fn fuel_for(pixels: u64) -> u64 { 4_000_000_000 + pixels * 200 }
+
 priv const MAX_NEST: u64 = 400
 
 pub fn Painter.new(dpi: f64, inside: u64, fuel: u64) -> Painter {
-    Painter { lists: Lists.new(), dpi, fuel, chosen: [], uses: [], depth: 0, context: (.None, .None), inside }
+    Painter { lists: Lists.new(), dpi, fuel, chosen: [], uses: [], depth: 0, context: (.None, .None), inside, held: 0, room: 300_000_000 }
 }
+
+/// For a document inside this one, which gets what is left.
+pub fn Painter.inner(p: Painter) -> Painter {
+    let q = Painter.new(72.0, p.inside + 1, p.fuel)
+    q.held = p.held
+    q.room = p.room
+    q.depth = p.depth
+    q
+}
+
+/// A drawing of `pixels` may hold a few layers of that size, however large it is.
+pub fn Painter.for_size(mut p: Painter, pixels: u64) {
+    p.fuel = fuel_for(pixels)
+    p.room = 300_000_000 + pixels * 4
+}
+
+/// Make sure of the memory for `n` pictures as large as `z`. With too many at once the drawing is given up.
+pub fn Painter.hold(mut p: Painter, z: Zone, n: u64) -> bool {
+    p.held += (z.w() * z.h()).to_u64() * n
+    if p.held <= p.room { return true }
+    p.drop(z, n)
+    p.fuel = 0
+    false
+}
+
+pub fn Painter.drop(mut p: Painter, z: Zone, n: u64) { p.held -= (z.w() * z.h()).to_u64() * n }
 
 pub fn Painter.spend(mut p: Painter, n: u64) { p.fuel = if p.fuel > n { p.fuel - n } else { 0 } }
 
@@ -55,7 +86,7 @@ pub fn Book.first(b: Book, node: u32) -> u32 { b.doc.nodes[node.to_u64()].first 
 pub fn Book.next(b: Book, node: u32) -> u32 { b.doc.nodes[node.to_u64()].next }
 
 pub fn Book.style(b: Book, node: u32, from: Style, mut p: Painter) -> Style {
-    p.spend(20)
+    p.spend(300)
     style_of(b.doc, node, from, b.sheets.view_of(), mut p.lists, p.dpi, mut p.fuel)
 }
 
@@ -168,7 +199,9 @@ pub fn Book.draw_as(b: Book, node: u32, s: Style, m0: Mat, f: Frame, size: Optio
     } else if s.opacity > 0.0 {
         let box: Bounds = if s.filter == UNSET { b.bounds(node, s, m, f, true, size, mut p, mut fonts) } else { Bounds.none() }
         let zone = if s.filter == UNSET { box.zone().meet(c.clip) } else { c.clip }
-        if !zone.empty() {
+        // The layer itself, and what cuts it to shape.
+        let many: u64 = if clip != NONE || s.mask != NONE { 3 } else { 1 }
+        if !zone.empty() && p.hold(zone, many) {
             let own = if s.clip != NONE || s.mask != NONE || s.filter != UNSET { b.bounds(node, s, SAME, f, false, size, mut p, mut fonts) } else { Bounds.none() }
             let layer = if s.filter != UNSET { b.filtered(node, s, m, f, size, own, c.clip, mut p, mut fonts) } else {
                 p.spend((zone.w() * zone.h()).to_u64() / 4)
@@ -179,6 +212,7 @@ pub fn Book.draw_as(b: Book, node: u32, s: Style, m0: Mat, f: Frame, size: Optio
             if clip != NONE { b.clip_by(clip, m, own, f, mut layer, mut p, mut fonts) }
             if s.mask != NONE { b.mask_by(s.mask, m, own, f, mut layer, mut p, mut fonts) }
             c.lay(layer, s.opacity, s.mix)
+            p.drop(zone, many)
         }
     }
     c.clip = was
@@ -287,7 +321,7 @@ priv fn Book.viewport(b: Book, node: u32, s: Style, m: Mat, f: Frame, size: Opti
         return
     }
     let zone = Bounds.of(at).mapped(m).zone().meet(c.clip)
-    if zone.empty() { return }
+    if zone.empty() || !p.hold(zone, 2) { return }
     p.spend((zone.w() * zone.h()).to_u64())
     let layer = Canvas.new(zone)
     b.children(node, s, m.of(inner), frame, mut layer, mut p, mut fonts)
@@ -295,6 +329,7 @@ priv fn Book.viewport(b: Book, node: u32, s: Style, m: Mat, f: Frame, size: Opti
     edge.fill(shape_of(flatten_path(box_path(at), m, 0.1), false, zone), .Flat(0xffffffff), 1.0)
     layer.keep(edge)
     c.lay(layer, 1.0, .Normal)
+    p.drop(zone, 2)
 }
 
 /// The pixels a box covers, if it covers each of them wholly.
@@ -351,7 +386,8 @@ priv fn Book.fill_path(b: Book, path: Path, s: Style, m: Mat, f: Frame, box: Bou
     if path.bounds(m).zone().meet(c.clip).empty() { return }
     let shape = shape_of(flatten_path(path, m, 0.1), s.evenodd, c.clip)
     shape.crisp = s.crisp
-    p.spend((shape.zone.w() * shape.zone.h()).to_u64() / 4 + 100)
+    p.spend((shape.zone.w() * shape.zone.h()).to_u64() / 4 + shape.work * 16 + 100)
+    if p.fuel == 0 { return }
     if b.source(s.fill, s.fill_opacity, s, m, f, box, shape.zone, mut p, mut fonts) is .Some(from) { c.fill(shape, from, if from is .Flat(_) { 1.0 } else { s.fill_opacity }) }
 }
 
@@ -379,8 +415,8 @@ pub fn stroke_shape(path: Path, s: Style, m: Mat, f: Frame, lists: Lists, clip: 
 
 priv fn Book.stroke_path(b: Book, path: Path, s: Style, m: Mat, f: Frame, box: Bounds, mut c: Canvas, mut p: Painter, mut fonts: Fonts) needs { Outside } {
     let .Some(shape) = stroke_shape(path, s, m, f, p.lists, c.clip) else { return }
-    p.spend((shape.zone.w() * shape.zone.h()).to_u64() / 4 + shape.edge_count())
-    if shape.zone.empty() { return }
+    p.spend((shape.zone.w() * shape.zone.h()).to_u64() / 4 + shape.work * 16 + 100)
+    if shape.zone.empty() || p.fuel == 0 { return }
     if b.source(s.stroke, s.stroke_opacity, s, m, f, box, shape.zone, mut p, mut fonts) is .Some(from) { c.fill(shape, from, if from is .Flat(_) { 1.0 } else { s.stroke_opacity }) }
 }
 

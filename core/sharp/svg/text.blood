@@ -178,7 +178,7 @@ priv fn line_up(g: Gathered, from: u64, to: u64, rtl: bool, mut p: Painter, mut 
         let want = want_of(s)
         let .Some(main) = main_font else { return out }
         // A font that lacks the letter gives way to one that has it, for this letter alone.
-        let font = if fonts.font(main).glyph(text[i]) != 0 || text[i] < 33 { main } else { fonts.other(text[i], want) ?? main }
+        let font = if fonts.font(main).glyph(text[i]) != 0 || text[i] < 33 { main } else { fonts.other(text[i], want, mut p) ?? main }
         x += l.dx
         y += l.dy
         let fnt = fonts.font(font)
