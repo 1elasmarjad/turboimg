@@ -309,7 +309,7 @@ class ImagingDraw(object if connector is None else connector.Pen):
 
 if connector is not None:  # `Pen` has these for plain arguments, and calls ours for the rest
     connector.pens(address("ti_draw_shape"), address("ti_draw_path"))
-    for _name in ("draw_rectangle", "draw_ellipse", "draw_lines", "draw_points", "draw_polygon"):
+    for _name in ("draw_ink", "draw_rectangle", "draw_ellipse", "draw_lines", "draw_points", "draw_polygon"):
         setattr(ImagingDraw, "py_" + _name, ImagingDraw.__dict__[_name])
         delattr(ImagingDraw, _name)
 

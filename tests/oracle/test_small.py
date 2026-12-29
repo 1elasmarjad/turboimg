@@ -120,3 +120,31 @@ def test_merge(size):
             ] + [result(lambda: I.merge(mode, bands)), result(lambda: I.core.merge(mode, *bands))])
         for a, b in zip(*results):
             assert str(a).replace("PIL.Image.Image", "Image") == str(b).replace("turboimg.Image.Image", "Image") or a[0] is b[0] is TypeError
+
+
+def test_draw_ink():
+    colors = (0, 1, 7, 255, 256, 300, -1, -300, 2**24, 2**30, 2**31 - 1, 2**31, 2**33, -(2**31), 1.5, True, None, "red", (), (5,), (300,), (1, 2),
+              (1, 2, 3), (1, 2, 3, 4), (1, 2, 3, 4, 5), (300, -5, 2), (1.5, 2, 3), (True, False, 3), [1, 2, 3], (256, 0, 0, 0), (0, 0, 0, 0))
+    for mode in MODES:
+        for color in colors:
+            answers = []
+            for I in (RI, OI):
+                im = I.new(mode, (3, 3))
+                answers.append(result(lambda: I.core.draw(im.im, 0).draw_ink(color)))
+            assert answers[0] == answers[1], (mode, color)
+
+
+def test_ints_of_every_size():
+    """The connector reads small ints itself. Sizes around its limits, as coordinates, colours and pixels."""
+    values = [s * (2**p + d) for p in (0, 1, 7, 8, 15, 16, 29, 30, 31, 32, 59, 60, 61) for d in (-1, 0, 1) for s in (1, -1)]
+    for v in values:
+        for mode, color in (("I", v), ("L", v), ("RGB", (v, 1, 2)), ("I;16", v)):
+            answers = []
+            for I in (RI, OI):
+                im = I.new(mode, (4, 4))
+                px = im.load()
+                answers.append([
+                    result(lambda: px.__setitem__((1, 1), color)), result(lambda: im.putpixel((2, 1), color)), result(lambda: px[v, 0]),
+                    result(lambda: im.getpixel((0, v))), result(lambda: im.putdata([0, v, 5]) if mode != "RGB" else im.putdata([(v, 0, 0)])), im.tobytes(),
+                ])
+            assert answers[0] == answers[1], (mode, v)

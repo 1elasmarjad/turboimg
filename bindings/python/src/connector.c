@@ -16,9 +16,12 @@
 #include "python_abi.h"
 
 /* A plain int that fits 32 bits. Anything else (bool, subclass, too big) goes the slow way. */
+static uint64_t one_digit = 0, not_care; /* the word before the digits of an int from 1 to 2^30 - 1, or 0 while unknown */
+#define WORD_AT(o, i) (((const uint64_t *)(o))[i])
 static inline int small_int(PyObject *o, int64_t *out) {
     int over;
     if (!IS(o, PyLong_Type)) return 0;
+    if ((WORD_AT(o, 2) & ~not_care) == one_digit && one_digit) return *out = ((const uint32_t *)o)[6], 1;
     *out = PyLong_AsLongLongAndOverflow(o, &over);
     return !over && *out >= INT32_MIN && *out <= INT32_MAX;
 }
@@ -221,7 +224,7 @@ static uint8_t *locate(Core *c, PyObject *xy, int writing, int *kind) {
     const Mode *m = mode_of(c);
     Block *b = c->buf;
     if (!b || !m || !m->kind || (writing && b->shares != 1)) return NULL;
-    if (!IS(xy, PyTuple_Type) || PyTuple_Size(xy) != 2) return NULL;
+    if (!IS(xy, PyTuple_Type) || tuple_size(xy) != 2) return NULL;
     if (!small_int(ITEM(xy, 0), &x) || !small_int(ITEM(xy, 1), &y)) return NULL;
     if (x < 0) x += c->xsize;
     if (y < 0) y += c->ysize;
@@ -280,7 +283,7 @@ static int put(uint8_t *p, int kind, PyObject *color) {
         return 1;
     }
     if (!IS(color, PyTuple_Type)) return 0;
-    Py_ssize_t n = PyTuple_Size(color);
+    Py_ssize_t n = tuple_size(color);
     if (kind == TWO ? n != 2 : n != 3 && n != 4) return 0;
     for (Py_ssize_t i = 0; i < n; i++)
         if (!small_int(ITEM(color, i), v + i)) return 0;
@@ -442,7 +445,7 @@ static PyObject *store(PyObject *self, PyObject *args) {
     uint8_t *p = (uint8_t *)(uintptr_t)address;
     int size = kind == ONE ? 1 : kind == WORD ? 2 : 4, list = IS(items, PyList_Type);
     if (list || IS(items, PyTuple_Type)) {
-        Py_ssize_t n = list ? PyList_Size(items) : PyTuple_Size(items);
+        Py_ssize_t n = list ? PyList_Size(items) : tuple_size(items);
         if (n > count) n = count;
         for (; i < n; i++, p += size)
             if (!put_item(p, kind, list ? PyList_GetItem(items, i) : PyTuple_GetItem(items, i))) break;
@@ -456,7 +459,7 @@ static PyObject *store(PyObject *self, PyObject *args) {
 static Py_ssize_t coord_count(PyObject *xy) {
     int list = IS(xy, PyList_Type);
     if (!list && !IS(xy, PyTuple_Type)) return 0;
-    Py_ssize_t n = list ? PyList_Size(xy) : PyTuple_Size(xy);
+    Py_ssize_t n = list ? PyList_Size(xy) : tuple_size(xy);
     if (n < 1) return 0;
     PyObject *first = list ? PyList_GetItem(xy, 0) : ITEM(xy, 0);
     return IS(first, PyTuple_Type) ? 2 * n : n & 1 ? 0 : n;
@@ -468,7 +471,7 @@ static int read_coords(PyObject *xy, double *out, Py_ssize_t count) {
     if (IS(first, PyTuple_Type)) {
         for (Py_ssize_t i = 0; i < count / 2; i++) {
             PyObject *p = list ? PyList_GetItem(xy, i) : ITEM(xy, i);
-            if (!IS(p, PyTuple_Type) || PyTuple_Size(p) != 2) return 0;
+            if (!IS(p, PyTuple_Type) || tuple_size(p) != 2) return 0;
             if (!as_double(ITEM(p, 0), out + 2 * i) || !as_double(ITEM(p, 1), out + 2 * i + 1)) return 0;
         }
         return 1;
@@ -597,7 +600,16 @@ static void pen_free(PyObject *self) {
     drop((PyObject **)&p->buf);
     free_object(self);
 }
+static PyObject *pen_ink(PyObject *self, PyObject *const *args, Py_ssize_t n) {
+    Core *c = (Core *)((Pen *)self)->im;
+    const Mode *m = n == 1 && c && is_core((PyObject *)c) ? mode_of(c) : NULL;
+    uint32_t ink;
+    if (!m || m->pixelsize == 2 || !plain_ink(m, args[0], &ink)) return by_python(self, PY_INK, args, n);
+    return PyLong_FromLong((int32_t)ink);
+}
+
 static PyMethodDef pen_methods[] = {
+    {"draw_ink", FAST(pen_ink)},
     {"aim", pen_aim, METH_VARARGS, NULL}, {"draw_rectangle", FAST(pen_rectangle)}, {"draw_ellipse", FAST(pen_ellipse)},
     {"draw_lines", FAST(pen_lines)}, {"draw_points", FAST(pen_points)}, {"draw_polygon", FAST(pen_polygon)}, {0}};
 static PyType_Slot pen_slots[] = {{TP_DEALLOC, pen_free}, {TP_METHODS, pen_methods}, {0, 0}};
