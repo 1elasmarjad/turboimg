@@ -13,15 +13,17 @@ pub struct LlHow {
     pub exact: bool,
 }
 
+/// Steps one core gets through in no time.
+priv const LL_FEW: u64 = 16384
 priv const LL_MOST_TILES: u64 = 2600
 
 /// Tiles no smaller than asked for, and not too many of them.
 @overflow(wrap)
-priv fn ll_tile_bits(w: u64, h: u64, bits: u64) -> u64 {
+priv fn ll_tile_bits(w: u64, h: u64, bits: u64, most: u64) -> u64 {
     let b = std.num.min(std.num.max(bits, 2), 9)
     while b < 9 {
         let t = ll_tiles(w, h, b)
-        if t.across * t.down <= LL_MOST_TILES { break }
+        if t.across * t.down <= most { break }
         b += 1
     }
     b
@@ -61,11 +63,9 @@ priv fn ll_plan(w: u64, n: u64, bits: u64, how: LlHow) -> LlBands needs { std.ta
     let want = std.num.min(std.num.max(n / (std.tasks.Tasks.width() * 2), 32768), 1 << 19)
     let tall = w << bits
     let size = std.num.min((want + tall - 1) / tall * tall, (n + tall - 1) / tall * tall)
-    let hash: u32 = 8
-    while hash < 18 && 1u64 << hash < std.num.min(size, n) { hash += 1 }
     let q = how.quality
     let rows = if q > 75 { LL_FAR } else if q > 50 { w * 256 } else if q > 25 { w * 64 } else { w * 16 }
-    LlBands { w, n, size, depth: (8 + q * q / 128).to_u32(), window: std.num.min(rows, LL_FAR), bits: hash }
+    LlBands { w, n, size, depth: (8 + q * q / 128).to_u32(), window: std.num.min(rows, LL_FAR) }
 }
 
 /// One histogram for the whole image.
@@ -92,18 +92,21 @@ priv fn ll_use_cache(mut steps: Vec<Vec<u32>>, hits: [u8], b: LlBands) needs { s
     }
 }
 
-/// The size of cache that makes this parse cheapest; 0 for none.
+/// The size of cache that makes this parse cheapest, 0 for none, and the price in bits.
 @overflow(wrap)
-priv fn ll_cache_bits(px: [u32], steps: Vec<Vec<u32>>, near: [u8; 128], b: LlBands, most: u64) -> u64 needs { std.tasks.Tasks } {
-    if most == 0 { return 0 }
+priv fn ll_cache_bits(px: [u32], steps: Vec<Vec<u32>>, near: [u8; 128], b: LlBands, most: u64) -> (u64, f32) needs { std.tasks.Tasks } {
+    // A few bands speak for a large image.
+    let part = std.num.max(steps.len() * b.size / 400_000, 1)
     let ids = ll_ids(most + 1)
     let costs = std.tasks.par_map_dynamic(ids, 1, { bits =>
         let room = ll_green_room(bits)
         let h: Vec<u32> = ll_words(room + LL_REST)
         let cache = [0u32; 1024]
-        let p: u64 = 0
-        for list in steps {
-            for s in list {
+        let raw: u64 = 0
+        for i in 0..steps.len() {
+            if i % part != part / 2 { continue }
+            let p = i * b.size
+            for s in steps[i] {
                 if s >> 20 == 0 {
                     let v = px[p]
                     let e = if bits == 0 { 0u64 } else { ll_slot(v, bits) & 1023 }
@@ -119,28 +122,69 @@ priv fn ll_cache_bits(px: [u32], steps: Vec<Vec<u32>>, near: [u8; 128], b: LlBan
                     p += 1
                 } else {
                     let len = (s >> 20).to_u64()
-                    h[LL_LENGTHS + ll_prefix(len).0] += 1
+                    let (symbol, more) = ll_prefix(len)
+                    let (place, extra) = ll_prefix(ll_plane(near, (s & LL_DIST_MASK).to_u64(), b.w))
+                    h[LL_LENGTHS + symbol] += 1
+                    h[room + 768 + place] += 1
+                    raw += more + extra
                     if bits != 0 { for v in px[p..p + len] { cache[ll_slot(v, bits) & 1023] = v } }
                     p += len
                 }
             }
         }
-        ll_group_price(h, room + LL_REST, 0, 0)
+        for k in 0..h.len() { h[k] *= part.to_u32() }
+        ll_group_price(h, room + LL_REST, 0, 0, std.f32.MAX) + (raw * part).to_f32()
     })
     let best: u64 = 0
     for k in 1..most + 1 { if costs[k] < costs[best] { best = k } }
-    best
+    (best, costs[best])
+}
+
+/// Puts the steps of all bands in one list, with copies joined that only a band's end cut in two.
+@overflow(wrap)
+priv fn ll_join_bands(steps: Vec<Vec<u32>>, all: u64) -> Vec<Vec<u32>> {
+    let out: Vec<u32> = Vec.with_capacity(all)
+    let open: u32 = 0
+    for list in steps {
+        for s in list {
+            if s >> 20 != 0 && open >> 20 != 0 && s & LL_DIST_MASK == open & LL_DIST_MASK {
+                let len = (s >> 20) + (open >> 20)
+                if len <= LL_LONGEST.to_u32() {
+                    open = (len << 20) | (s & LL_DIST_MASK)
+                } else {
+                    out.push((LL_LONGEST.to_u32() << 20) | (s & LL_DIST_MASK))
+                    open = ((len - LL_LONGEST.to_u32()) << 20) | (s & LL_DIST_MASK)
+                }
+                continue
+            }
+            if open != 0 { out.push(open) }
+            open = 0
+            if s >> 20 != 0 { open = s } else { out.push(s) }
+        }
+    }
+    if open != 0 { out.push(open) }
+    let one: Vec<Vec<u32>> = []
+    one.push(move out)
+    one
 }
 
 /// The steps for the pixels, chosen in `rounds` passes at the prices of the pass before.
 priv fn ll_parse(px: [u32], links: [u32], near: [u8; 128], b: LlBands, most: u64, rounds: u64) -> (Vec<Vec<u32>>, u64) needs { std.tasks.Tasks } {
     let found = ll_find(px, links, b)
-    let steps = ll_greedy(px, found, b)
-    let cache = ll_cache_bits(px, steps, near, b, most)
+    let steps = ll_greedy(px, found, b, false)
+    let (cache, price) = ll_cache_bits(px, steps, near, b, most)
+    if rounds > 0 {
+        let other = ll_greedy(px, found, b, true)
+        let (bits, sum) = ll_cache_bits(px, other, near, b, most)
+        if sum < price {
+            steps = move other
+            cache = bits
+        }
+    }
     let hits: Vec<u8> = if cache == 0 { Vec.new() } else { ll_hits(px, b, cache) }
     if cache != 0 { ll_use_cache(mut steps, hits, b) }
     for _ in 0..rounds {
-        let p = ll_prices(ll_total(px, steps, near, b, cache), ll_green_room(cache))
+        let p = ll_prices(ll_total(px, steps, near, b, cache), ll_green_room(cache), false)
         steps = ll_cheapest(px, found, hits, cache, p, near, b)
     }
     (steps, cache)
@@ -152,7 +196,7 @@ pub fn ll_put_small(mut out: LlBits, img: [u32], w: u64, h: u64, how: LlHow) nee
     let px: Vec<u32> = Vec.with_capacity(w * h + 8)
     for v in img[0..w * h] { px.push(v) }
     for _ in 0..8u64 { px.push(0) }
-    let b = LlBands { w, n: w * h, size: w * h, depth: 64, window: LL_FAR, bits: 10 }
+    let b = LlBands { w, n: w * h, size: w * h, depth: 64, window: LL_FAR }
     let (steps, _) = ll_parse(px, ll_links(px, b), near, b, 0, if how.method == 0 { 0 } else { 2 })
     let g = LlGroups { tag: ll_words(1), counts: ll_total(px, steps, near, b, 0), n: 1, row: ll_green_room(0) + LL_REST }
     ll_put(mut out, 0, 1)
@@ -165,14 +209,21 @@ pub fn ll_put_small(mut out: LlBits, img: [u32], w: u64, h: u64, how: LlHow) nee
 pub fn ll_put_main(mut out: LlBits, px: [u32], w: u64, h: u64, bits: u64, most: u64, how: LlHow) needs { std.tasks.Tasks } {
     let near = ll_near_codes()
     let n = w * h
-    let fine = ll_tile_bits(w, h, bits)
+    let fine = ll_tile_bits(w, h, bits, LL_MOST_TILES)
     let b = ll_plan(w, n, fine, how)
     let links = ll_links(px, b)
     let (steps, cache) = ll_parse(px, links, near, b, most, if how.method == 0 { 0 } else { 2 })
+    let all: u64 = 0
+    for s in steps { all += s.len() }
+    if b.count() > 1 && all < LL_FEW {
+        steps = ll_join_bands(steps, all)
+        b.size = std.num.max(((h + (1 << fine) - 1) >> fine) << fine, 1) * w
+    }
     let row = ll_green_room(cache) + LL_REST
     let t = ll_tiles(w, h, fine)
-    let g = if how.method == 0 { LlGroups { tag: ll_words(1), counts: ll_total(px, steps, near, b, cache), n: 1, row } }
-        else { ll_group(ll_count(px, steps, near, b, t, cache), row, 2, 256) }
+    let whole = how.method == 0
+    let counts = if whole { ll_total(px, steps, near, b, cache) } else { ll_count(px, steps, near, b, t, cache) }
+    let g = if whole { LlGroups { tag: ll_words(1), counts: move counts, n: 1, row } } else { ll_group(move counts, row, 2, std.num.min(std.num.max(n / 1024, 16), 256)) }
     if g.n == 1 { g.tag = ll_words(1) }
     ll_put(mut out, if cache > 0 { 1 } else { 0 }, 1)
     if cache > 0 { ll_put(mut out, cache, 4) }
@@ -275,7 +326,7 @@ priv fn ll_put_plan(mut out: LlBits, src: [u32], w: u64, h: u64, colors: [u32], 
         ll_put(mut out, 1 | 2 << 1, 3)
         ll_minus_green(mut px[0..wide * h])
     }
-    let tb = ll_tile_bits(wide, h, std.num.min(histo, if how.method < 4 { 6 } else if how.method > 4 { 4 } else { 5 }))
+    let tb = ll_tile_bits(wide, h, std.num.min(ll_tile_bits(wide, h, histo, LL_MOST_TILES), if how.method < 4 { 6 } else if how.method > 4 { 4 } else { 5 }), 1 << 14)
     let t = ll_tiles(wide, h, tb)
     if plan.predict {
         let clear = !how.exact && !plan.palette && ll_any_clear(px[0..wide * h])

@@ -212,3 +212,33 @@ pub fn ll_entropy(h: [u32], a: u64, g: [u32], b: u64, n: u64) -> f32 {
     let total = std.simd.i32x8.reduce_add(sum).to_u32().to_u64()
     total.to_f32() * ll_log2(total) - std.simd.f32x8.reduce_add(logs)
 }
+
+/// What each of 256 symbols costs in a code made for the counts `h[at..at + 256]`, in bits.
+@overflow(wrap)
+pub fn ll_going_rate(h: [u32], at: u64) -> [f32; 256] {
+    let sum: u64 = 0
+    for v in h[at..at + 256] { sum += v.to_u64() }
+    let out = [0f32; 256]
+    let top = (sum.to_f64() + 128.0).log2()
+    for k in 0..256u64 { out[k] = (top - (h[at + k].to_f64() + 0.5).log2()).to_f32() }
+    out
+}
+
+/// The bits `h[at..at + 256]` take with a code of their own, plus what they take at these rates.
+@inline(never)
+@overflow(wrap)
+pub fn ll_fair_price(h: [u32], at: u64, rates: [f32; 256]) -> f32 {
+    let sum = std.simd.i32x8.splat(0)
+    let logs = std.simd.f32x8.splat(0.0)
+    let paid = std.simd.f32x8.splat(0.0)
+    let k: u64 = 0
+    while k < 256 {
+        let v = ll_load(h, at + k)
+        sum = sum + v
+        logs = logs + ll_vlogv(v)
+        paid = paid + std.simd.i32x8.to_f32(v) * std.simd.f32x8.load_slice(rates, k)
+        k += 8
+    }
+    let total = std.simd.i32x8.reduce_add(sum).to_u32().to_u64()
+    total.to_f32() * ll_log2(total) - std.simd.f32x8.reduce_add(logs) + std.simd.f32x8.reduce_add(paid)
+}

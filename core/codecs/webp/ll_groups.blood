@@ -75,15 +75,16 @@ priv fn ll_count_band(px: [u32], steps: [u32], near: [u8; 128], b: LlBands, t: L
     }
 }
 
-/// The price of the group in row `a`, or of rows `a` and `b` as one.
+/// The price of the group in row `a`, or of rows `a` and `b` as one. Stops early once it reaches `most`.
 @overflow(wrap)
-pub fn ll_group_price(c: [u32], row: u64, a: u64, b: u64) -> f32 {
+pub fn ll_group_price(c: [u32], row: u64, a: u64, b: u64, most: f32) -> f32 {
     let room = row - LL_REST
     let at = [0u64, room, room + 256, room + 512, room + 768]
     let n = [room, 256u64, 256, 256, LL_DISTANCES]
     let sum: f32 = 0.0
     for k in 0..5u64 {
         sum += if a == b { ll_price(c, a * row + at[k], n[k]) } else { ll_price_sum(c, a * row + at[k], b * row + at[k], n[k]) }
+        if sum >= most { break }
     }
     sum
 }
@@ -114,7 +115,7 @@ priv fn ll_fit(tile: [i16], prices: [i16], row: u64, n: u64) -> u64 {
 @overflow(wrap)
 priv fn ll_regroup(tiles: [i16], used: [u8], row: u64, wide: u64, mut g: LlGroups) needs { std.tasks.Tasks } {
     let ids = ll_ids(g.n)
-    let priced = std.tasks.par_map_dynamic(ids, 4, { i => ll_prices(g.counts[i * g.row..(i + 1) * g.row], g.row - LL_REST).words })
+    let priced = std.tasks.par_map_dynamic(ids, 4, { i => ll_prices(g.counts[i * g.row..(i + 1) * g.row], g.row - LL_REST, true).words })
     let prices: Vec<i16> = Vec.filled(g.n * wide, 0)
     for i in 0..g.n { for k in 0..row { prices[i * wide + k] = priced[i][k].to_i16() } }
     let n = used.len()
@@ -176,18 +177,19 @@ priv fn ll_merge(mut g: LlGroups) needs { std.tasks.Tasks } {
     let n = g.n
     let into = ll_ids(n)
     let live: Vec<u64> = ll_ids(n)
-    let price: Vec<f32> = std.tasks.par_map_dynamic(live, 4, { i => ll_group_price(g.counts, row, i, i) })
+    let price: Vec<f32> = std.tasks.par_map_dynamic(live, 4, { i => ll_group_price(g.counts, row, i, i, std.f32.MAX) })
     let best: Vec<LlPair> = Vec.filled(n, LlPair { gain: 0.0, a: 0, b: std.u64.MAX })
     // Partners change only for groups that were joined, and for those that wanted one of them.
     let stale = ll_ids(n)
-    let fresh: Vec<bool> = Vec.filled(n, true)
     loop {
         let counts: [u32] = g.counts
+        // At first everyone looks for a partner: then it is enough to look at half of the others.
+        let all = stale.len() == live.len()
         let found = std.tasks.par_map_dynamic(stale, 1, { a =>
             let top = LlPair { gain: 0.0, a, b: std.u64.MAX }
             for c in live {
-                if c == a { continue }
-                let gain = price[a] + price[c] - ll_group_price(counts, row, a, c)
+                if c == a || (all && (c > a) == ((a ^ c) & 1 == 0)) { continue }
+                let gain = price[a] + price[c] - ll_group_price(counts, row, a, c, price[a] + price[c] - top.gain)
                 if gain > top.gain { top = LlPair { gain, a, b: c } }
             }
             top
@@ -273,8 +275,10 @@ pub fn ll_group(move counts: Vec<u32>, row: u64, rounds: u64, seeds: u64) -> LlG
             }
             seen += 1
         }
-        ll_regroup(tiles, used, row, wide, mut g)
-        ll_recount(counts, used, mut g)
+        for _ in 0..3u64 {
+            ll_regroup(tiles, used, row, wide, mut g)
+            ll_recount(counts, used, mut g)
+        }
     }
     ll_merge(mut g)
     ll_recount(counts, used, mut g)
