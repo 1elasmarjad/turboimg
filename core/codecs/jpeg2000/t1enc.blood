@@ -1,64 +1,51 @@
-/// Coding a block, bit plane by bit plane: the mirror image of `t1dec.blood`, with the same flag words.
+/// Coding a block, bit plane by bit plane.
 ///
-/// A plane's bits are gathered first, four rows to a word and spaced like the flags, so a pass never has to
-/// look at the coefficients again. Only the rate control does: it wants to know how much error every pass
-/// removes, and that part is left out when nobody asks.
+/// Like `t1dec.blood`, this holds the state of 16 columns of a stripe in 64-bit words, a bit for each
+/// coefficient in coding order. The coder knows all bits beforehand, so it goes further: each pass is split in
+/// two. First the words are combined to find which coefficients the pass visits and which neighbours each of
+/// them saw at that moment, for all 64 at once, and the symbols are written to a list. Then the arithmetic
+/// coder runs over the list. Neither half has a branch on the data that a processor could guess wrong.
+///
+/// Only the rate control looks at the coefficients again: it wants to know how much error every pass removes,
+/// and that part is left out when nobody asks.
 namespace turboimg.j2k
-
-/// One bit for each of four rows, three bits apart.
-const ROWS: u32 = 0x249
-const VISITED: u32 = 0x4920_0000
-
-/// Which of the four rows have a significant neighbour (or are significant).
-@inline(always)
-fn rows_near(f: u32) -> u32 {
-    let n = f | (f >> 1) | (f >> 2)
-    n | (n >> 3) | (n >> 6)
-}
-
-/// Marks a coefficient significant for all its neighbours. `f` is the word at `at`; the caller stores it.
-@inline(always)
-@overflow(wrap)
-fn spread_flags(mut flags: [u32; 4096], mut f: u32, at: u64, stride: u64, r: u32, s: u32, vsc: bool) {
-    flags[(at - 1) & 4095] |= 0x20u32 << r
-    flags[(at + 1) & 4095] |= 8u32 << r
-    f |= ((s << 19) | 16) << r
-    if r == 0 && !vsc {
-        let n = at - stride
-        flags[n & 4095] |= (s << 31) | 0x1_0000
-        flags[(n - 1) & 4095] |= 0x2_0000
-        flags[(n + 1) & 4095] |= 0x8000
-    }
-    if r == 9 {
-        let n = at + stride
-        flags[n & 4095] |= (s << 18) | 2
-        flags[(n - 1) & 4095] |= 4
-        flags[(n + 1) & 4095] |= 1
-    }
-}
-
-@inline(always)
-fn rows_of(h: u64, y: u64) -> u32 { if h - y >= 4 { ROWS } else { ROWS & ((1u32 << (3 * (h - y)).to_u32()) - 1) } }
 
 /// Bits below the ones that are coded, kept to measure the error.
 const FRACTION: u32 = 6
 
+/// Rows 0 and 3 of every column.
+const ROW0: u64 = 0x1111_1111_1111_1111
+const ROW3: u64 = 0x8888_8888_8888_8888
+
+/// Words of a group of 16 columns: which coefficients are significant, those of them that are negative, the
+/// ones the pass before last visited, and the ones refined before.
+@derive(Copy)
+struct Marks {
+    sig: u64,
+    neg: u64,
+    seen: u64,
+    fine: u64,
+}
+
 pub struct T1Out {
-    flags: [u32; 4096],
-    /// Magnitudes with their fraction, row by row.
-    mag: [u32; 4096],
-    /// Signs and the current plane, a word for each column of four.
-    signs: [u32; 1024],
-    bits: [u32; 1024],
-    cx: [u32; 32],
-    buf: [u8; 32768],
+    cx: [u64; 32],
     mq: MqOut,
     w: u64,
     h: u64,
-    zc: u32,
+    /// Groups from one stripe to the next. There is one more than needed, and a stripe above and below.
+    wide: u64,
     passes: u32,
     numbps: i32,
     len: u32,
+    /// Significance contexts of this band by the eight neighbours, from the low bit: above left, above,
+    /// above right, left, right, below left, below, below right.
+    zc: [u8; 256],
+    marks: [Marks; 1024],
+    /// Magnitudes with their fraction and the sign on top, column by column in each stripe.
+    mag: [u32; 8192],
+    row: [u32; 1024],
+    syms: [u8; 16384],
+    buf: [u8; 32768],
     /// For each pass, where the code can be cut after it and the error removed so far.
     rates: [u32; 128],
     gains: [f64; 128],
@@ -66,58 +53,45 @@ pub struct T1Out {
 
 pub fn new_t1_out() -> T1Out {
     T1Out {
-        flags: [0; 4096], mag: [0; 4096], signs: [0; 1024], bits: [0; 1024], cx: [0; 32], buf: [0; 32768], mq: mq_out(), w: 0, h: 0,
-        zc: 0, passes: 0, numbps: 0, len: 0, rates: [0; 128], gains: [0.0; 128],
+        cx: [0; 32], mq: mq_out(), w: 0, h: 0, wide: 0, passes: 0, numbps: 0, len: 0, zc: [0; 256],
+        marks: [Marks { sig: 0, neg: 0, seen: 0, fine: 0 }; 1024], mag: [0; 8192], row: [0; 1024], syms: [0; 16384], buf: [0; 32768],
+        rates: [0; 128], gains: [0.0; 128],
     }
 }
 
+/// Magnitudes of a row, shifted up by the fraction. Returns all their bits together.
 @overflow(wrap)
-fn load_exact_row(a: [i32], mut mag: [u32], mut sign: [u32], r: u32) -> u32 {
-    let n = std.num.min(mag.len(), sign.len())
+fn load_exact_row(a: [i32], mut mag: [u32]) -> u32 {
+    let n = std.num.min(mag.len(), a.len())
     let p = a[0..n]
     let all: u32 = 0
     for i in 0..n {
         let v = p[i]
         let m = ((if v < 0 { 0 - v } else { v }) << FRACTION.to_i32()).to_u32()
-        mag[i] = m
+        mag[i] = m | (v.to_u32() & 0x8000_0000)
         all |= m
     }
-    for i in 0..n { sign[i] |= (p[i].to_u32() >> 31) << r }
     all
 }
 
 /// Divides by the step size and rounds half to even, in f64 because large values don't fit f32's fraction.
 @overflow(wrap)
-fn load_smooth_row(a: [i32], step: f32, mut mag: [u32], mut sign: [u32], r: u32) -> u32 {
-    let n = std.num.min(mag.len(), sign.len())
+fn load_smooth_row(a: [i32], step: f32, mut mag: [u32]) -> u32 {
+    let n = std.num.min(mag.len(), a.len())
     let p = a[0..n]
     let all: u32 = 0
     for i in 0..n {
         let x = (float_of(p[i]) / step) * 64.0f32
         let v = (x.to_f64() + 6755399441055744.0).to_bits().to_u32().to_i32()
         let m = (if v < 0 { 0 - v } else { v }).to_u32()
-        mag[i] = m
+        mag[i] = m | (p[i].to_u32() & 0x8000_0000)
         all |= m
     }
-    for i in 0..n { sign[i] |= (p[i].to_u32() >> 31) << r }
     all
 }
 
-@overflow(wrap)
-fn gather_plane(a: [u32], w: u64, shift: u32, r: u32, mut bits: [u32]) {
-    let n = bits.len()
-    let p = a[0..n]
-    if r == 0 { for i in 0..n { bits[i] = (p[i] >> shift) & 1 } }
-    else { for i in 0..n { bits[i] = bits[i] | (((p[i] >> shift) & 1) << r) } }
-}
-
-fn gather_bits(mut t: T1Out, plane: u32) {
-    let w = t.w
-    for y in 0..t.h {
-        let at = (y / 4) * w
-        gather_plane(t.mag[y * w..(y + 1) * w], w, plane + FRACTION, (y & 3).to_u32() * 3, mut t.bits[at..at + w])
-    }
-}
+/// Puts a row in its stripe, where columns come first.
+fn stand_row(a: [u32], mut out: [u32]) { for x in 0..std.num.min(a.len(), (out.len() + 3) / 4) { out[4 * x] = a[x] } }
 
 @inline(always)
 @overflow(wrap)
@@ -131,147 +105,294 @@ fn gain_refine(x: u32, plane: u32) -> i32 {
     if plane > 0 { GAIN_REFINE[(x >> plane) & 127] } else { GAIN_REFINE_LAST[x & 127] }
 }
 
-/// Codes the sign of a coefficient that became significant and tells its neighbours.
+/// One bit of each of a group's coefficients: the one that `up` shifts to the top.
 @inline(always)
 @overflow(wrap)
-fn put_sign(mut t: T1Out, mut m: MqOut, mut f: u32, at: u64, stride: u64, r: u32, s: u32) {
-    let k = SIGN_CONTEXTS[sign_index(f, t.flags[(at - 1) & 4095], t.flags[(at + 1) & 4095], r) & 255].to_u32()
-    mq_put(mut m, mut t.buf, mut t.cx, k & 31, s ^ (k >> 7))
-    spread_flags(mut t.flags, mut f, at, stride, r, s, false)
+fn plane_bits(mag: [u32; 8192], p: u64, up: u32) -> u64 {
+    let a = mag[p..p + 64]
+    let out: u64 = 0
+    for j in 0..8u64 {
+        let v = std.simd.u32x8.load_slice(a, 8 * j) << std.simd.u32x8.splat(up)
+        out |= (v >= std.simd.u32x8.splat(0x8000_0000)).bitmask().to_u64() << (8 * j)
+    }
+    out
+}
+
+/// For each coefficient of a group, one neighbour's bit from the group's word and those around it.
+struct Around {
+    /// In the order of `T1Out.zc`.
+    dir: [u64; 8],
+}
+
+/// `now` is the group's word with what this pass has added so far, `old` without. The coder has passed the
+/// neighbours to the left and above, and not yet those to the right and below.
+@inline(always)
+@overflow(wrap)
+fn look_around(now: u64, old: u64, l: u64, r: u64, up: [u64; 3], down: [u64; 3]) -> Around {
+    let west = (now << 4) | (l >> 60)
+    let east = (old >> 4) | (r << 60)
+    let up_west = (up[1] << 4) | (up[0] >> 60)
+    let up_east = (up[1] >> 4) | (up[2] << 60)
+    let down_west = (down[1] << 4) | (down[0] >> 60)
+    let down_east = (down[1] >> 4) | (down[2] << 60)
+    Around {
+        dir: [
+            ((west << 1) & ~ROW0) | ((up_west >> 3) & ROW0),
+            ((now << 1) & ~ROW0) | ((up[1] >> 3) & ROW0),
+            ((east << 1) & ~ROW0) | ((up_east >> 3) & ROW0),
+            west,
+            east,
+            ((west >> 1) & ~ROW3) | ((down_west << 3) & ROW3),
+            ((old >> 1) & ~ROW3) | ((down[1] << 3) & ROW3),
+            ((east >> 1) & ~ROW3) | ((down_east << 3) & ROW3),
+        ],
+    }
 }
 
 @inline(always)
+fn any_around(a: Around) -> u64 { a.dir[0] | a.dir[1] | a.dir[2] | a.dir[3] | a.dir[4] | a.dir[5] | a.dir[6] | a.dir[7] }
+
+/// Turns eight words into 64 bytes: byte `i` has bit `i` of each word.
+@inline(always)
 @overflow(wrap)
-fn put_near(mut t: T1Out, plane: u32, measure: bool) -> i32 {
-    let m = t.mq
-    let w = t.w
-    let stride = w + 2
-    let sum: i32 = 0
+fn turn_bits(a: [u64; 8], mut out: [u8; 64]) {
+    let one = std.simd.u8x32.from_array([1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128])
+    for half in 0..2u64 {
+        let sum = std.simd.u8x32.splat(0)
+        for k in 0..8u64 {
+            let w = a[k] >> (32 * half)
+            let p = (w & 255).to_u8()
+            let q = ((w >> 8) & 255).to_u8()
+            let r = ((w >> 16) & 255).to_u8()
+            let s = ((w >> 24) & 255).to_u8()
+            let v = std.simd.u8x32.from_array([p, p, p, p, p, p, p, p, q, q, q, q, q, q, q, q, r, r, r, r, r, r, r, r, s, s, s, s, s, s, s, s])
+            sum |= std.simd.u8x32.select((v & one) == one, std.simd.u8x32.splat((1u64 << k).to_u8()), std.simd.u8x32.splat(0))
+        }
+        sum.store_slice(mut out, 32 * half)
+    }
+}
+
+/// What a group's neighbours look like to the two kinds of contexts.
+struct Views {
+    zero: [u8; 64],
+    sign: [u8; 64],
+}
+
+/// The words of the groups around, one kind of them.
+@inline(always)
+fn words_around(m: [Marks; 1024], at: u64, wide: u64, neg: bool) -> ([u64; 3], [u64; 3]) {
+    let u = at - wide
+    let d = at + wide
+    if neg { ([m[(u - 1) & 1023].neg, m[u & 1023].neg, m[(u + 1) & 1023].neg], [m[(d - 1) & 1023].neg, m[d & 1023].neg, m[(d + 1) & 1023].neg]) }
+    else { ([m[(u - 1) & 1023].sig, m[u & 1023].sig, m[(u + 1) & 1023].sig], [m[(d - 1) & 1023].sig, m[d & 1023].sig, m[(d + 1) & 1023].sig]) }
+}
+
+/// Fills in what signs need, for a group where some coefficients become significant.
+@inline(always)
+fn view_signs(t: T1Out, at: u64, seen: Around, now: u64, mut v: Views) {
+    let (up, down) = words_around(t.marks, at, t.wide, true)
+    let n = look_around(now, t.marks[at & 1023].neg, t.marks[(at - 1) & 1023].neg, t.marks[(at + 1) & 1023].neg, up, down)
+    turn_bits([n.dir[3], seen.dir[1], n.dir[4], seen.dir[3], n.dir[1], seen.dir[4], n.dir[6], seen.dir[6]], mut v.sign)
+}
+
+/// Writes the symbols of the coefficients in `todo`, those in `fresh` with their signs.
+@inline(always)
+@overflow(wrap)
+fn put_zeros(mut t: T1Out, v: Views, todo0: u64, fresh: u64, neg: u64, n0: u64) -> u64 {
+    let todo = todo0
+    let n = n0
+    while todo != 0 {
+        let p = todo.trailing_zeros()
+        todo &= todo - 1
+        let d = (fresh >> p) & 1
+        t.syms[n & 16383] = t.zc[v.zero[p & 63]] | (d << 7).to_u8()
+        t.syms[(n + 1) & 16383] = SIGN_CONTEXTS[v.sign[p & 63]] ^ (((neg >> p) & 1) << 7).to_u8()
+        n += 1 + d
+    }
+    n
+}
+
+/// A group of columns, as in `t1dec.blood`.
+@inline(always)
+@overflow(wrap)
+fn existing(t: T1Out, x: u64, y: u64) -> u64 {
+    let ok = if t.w - x >= 16 { ~0u64 } else { (1u64 << (4 * (t.w - x))) - 1 }
+    if t.h - y < 4 { ok &= ((1u64 << (t.h - y)) - 1) * ROW0 }
+    ok
+}
+
+/// Lists the symbols of coefficients next to significant ones.
+@inline(never)
+@overflow(wrap)
+fn list_near(mut t: T1Out, up: u32) -> u64 {
+    let v = Views { zero: [0; 64], sign: [0; 64] }
+    let n: u64 = 0
     let y: u64 = 0
     while y < t.h {
-        let rows = rows_of(t.h, y)
-        let fp = (y / 4 + 1) * stride + 1
-        let bp = y / 4 * w
-        for x in 0..w {
-            let at = fp + x
-            let f = t.flags[at & 4095]
-            let todo = rows_near(f) & ~(f >> 4) & ~(f >> 21) & rows
-            if todo == 0 { continue }
-            let b = t.bits[(bp + x) & 1023]
-            while true {
-                let r = todo.trailing_zeros()
-                let d = (b >> r) & 1
-                mq_put(mut m, mut t.buf, mut t.cx, ZERO_CONTEXTS[(t.zc + ((f >> r) & 0x1ff)) & 2047].to_u32(), d)
-                if d != 0 {
-                    put_sign(mut t, mut m, mut f, at, stride, r, (t.signs[(bp + x) & 1023] >> r) & 1)
-                    if measure { sum += gain_new(t.mag[(y * w + x + (r / 3).to_u64() * w) & 4095], plane) }
-                    f |= 0x20_0000u32 << r
-                    todo = rows_near(f) & ~(f >> 4) & ~(f >> 21) & rows & (0xffff_fffeu32 << r)
-                } else {
-                    f |= 0x20_0000u32 << r
+        let x: u64 = 0
+        while x < t.w {
+            let at = (y / 4 + 1) * t.wide + 1 + x / 16
+            let m = t.marks[at & 1023]
+            let l = t.marks[(at - 1) & 1023].sig
+            let r = t.marks[(at + 1) & 1023].sig
+            let (above, below) = words_around(t.marks, at, t.wide, false)
+            let open = ~m.sig & existing(t, x, y)
+            let todo = any_around(look_around(m.sig, m.sig, l, r, above, below)) & open
+            if todo != 0 {
+                let p = y * t.w + 4 * x
+                let bits = plane_bits(t.mag, p, up)
+                // What becomes significant brings in its neighbours further on.
+                let fresh = todo & bits
+                while true {
+                    let next = ((fresh & ~ROW3) << 1) | (fresh << 4) | ((fresh & ~ROW3) << 5) | ((fresh & ~ROW0) << 3)
+                    next &= open & ~todo
+                    if next == 0 { break }
+                    todo |= next
+                    fresh = todo & bits
+                }
+                let now = m.sig | fresh
+                let seen = look_around(now, m.sig, l, r, above, below)
+                turn_bits(seen.dir, mut v.zero)
+                let neg: u64 = 0
+                if fresh != 0 {
+                    neg = plane_bits(t.mag, p, 0) & fresh
+                    view_signs(t, at, seen, m.neg | neg, mut v)
+                    t.marks[at & 1023].sig = now
+                    t.marks[at & 1023].neg = m.neg | neg
+                }
+                n = put_zeros(mut t, v, todo, fresh, neg, n)
+            }
+            t.marks[at & 1023].seen = todo
+            x += 16
+        }
+        y += 4
+    }
+    n
+}
+
+/// Lists one more bit for coefficients that are significant already.
+@inline(never)
+@overflow(wrap)
+fn list_refine(mut t: T1Out, up: u32) -> u64 {
+    let n: u64 = 0
+    let y: u64 = 0
+    while y < t.h {
+        let x: u64 = 0
+        while x < t.w {
+            let at = (y / 4 + 1) * t.wide + 1 + x / 16
+            let m = t.marks[at & 1023]
+            let todo = m.sig & ~m.seen
+            if todo != 0 {
+                let (above, below) = words_around(t.marks, at, t.wide, false)
+                let near = any_around(look_around(m.sig, m.sig, t.marks[(at - 1) & 1023].sig, t.marks[(at + 1) & 1023].sig, above, below))
+                let bits = plane_bits(t.mag, y * t.w + 4 * x, up)
+                t.marks[at & 1023].fine = m.fine | todo
+                // Context 16 when refined before, else 15 with a neighbour and 14 without.
+                near &= ~m.fine
+                while todo != 0 {
+                    let p = todo.trailing_zeros()
                     todo &= todo - 1
+                    t.syms[n & 16383] = (14 + 2 * ((m.fine >> p) & 1) + ((near >> p) & 1) + (((bits >> p) & 1) << 7)).to_u8()
+                    n += 1
                 }
-                if todo == 0 { break }
             }
-            t.flags[at & 4095] = f
+            x += 16
         }
         y += 4
     }
-    t.mq = m
-    sum
+    n
 }
 
-@inline(always)
+/// Lists everything the other two passes left out. Columns of four with nothing near take a single symbol.
+@inline(never)
 @overflow(wrap)
-fn put_refine(mut t: T1Out, plane: u32, measure: bool) -> i32 {
-    let m = t.mq
-    let w = t.w
-    let stride = w + 2
+fn list_clean(mut t: T1Out, up: u32) -> u64 {
+    let v = Views { zero: [0; 64], sign: [0; 64] }
+    let n: u64 = 0
+    let y: u64 = 0
+    while y < t.h {
+        let x: u64 = 0
+        while x < t.w {
+            let at = (y / 4 + 1) * t.wide + 1 + x / 16
+            let m = t.marks[at & 1023]
+            let ok = existing(t, x, y)
+            let todo = ok & ~(m.sig | m.seen)
+            t.marks[at & 1023].seen = 0
+            if todo != 0 {
+                let p = y * t.w + 4 * x
+                let fresh = plane_bits(t.mag, p, up) & todo
+                let now = m.sig | fresh
+                let (above, below) = words_around(t.marks, at, t.wide, false)
+                let seen = look_around(now, m.sig, t.marks[(at - 1) & 1023].sig, t.marks[(at + 1) & 1023].sig, above, below)
+                // A bit in row 0 of each column that has nothing near when the coder gets there. Rows above in
+                // the same column don't count.
+                let busy = m.sig | seen.dir[0] | (seen.dir[1] & ROW0) | seen.dir[2] | seen.dir[3] | seen.dir[4] | seen.dir[5] | seen.dir[6] | seen.dir[7]
+                let bare = if t.h - y < 4 { 0 } else { ~(busy | (busy >> 1) | (busy >> 2) | (busy >> 3)) & ok & ROW0 }
+                if fresh == 0 && bare == (ok & ROW0) {
+                    let count = ok.popcount() / 4
+                    for i in 0..count { t.syms[(n + i) & 16383] = 17 }
+                    n += count
+                    x += 16
+                    continue
+                }
+                turn_bits(seen.dir, mut v.zero)
+                let neg: u64 = 0
+                if fresh != 0 {
+                    neg = plane_bits(t.mag, p, 0) & fresh
+                    view_signs(t, at, seen, m.neg | neg, mut v)
+                    t.marks[at & 1023].sig = now
+                    t.marks[at & 1023].neg = m.neg | neg
+                }
+                while bare != 0 {
+                    let c = bare.trailing_zeros()
+                    bare &= bare - 1
+                    // Everything before this column, then the column itself.
+                    let before = todo & ((1u64 << c) - 1)
+                    n = put_zeros(mut t, v, before, fresh, neg, n)
+                    todo &= ~((16u64 << c) - 1)
+                    let col = (fresh >> c) & 15
+                    if col == 0 { t.syms[n & 16383] = 17; n += 1; continue }
+                    let r = col.trailing_zeros()
+                    let q = c + r
+                    t.syms[n & 16383] = 17 | 128
+                    t.syms[(n + 1) & 16383] = 18 | ((r >> 1) << 7).to_u8()
+                    t.syms[(n + 2) & 16383] = 18 | ((r & 1) << 7).to_u8()
+                    t.syms[(n + 3) & 16383] = SIGN_CONTEXTS[v.sign[q & 63]] ^ (((neg >> q) & 1) << 7).to_u8()
+                    n = put_zeros(mut t, v, (0xeu64 << r & 15) << c, fresh, neg, n + 4)
+                }
+                n = put_zeros(mut t, v, todo, fresh, neg, n)
+            }
+            x += 16
+        }
+        y += 4
+    }
+    n
+}
+
+/// The error a pass removes: `kind` 1 is refinement. Called after the pass's symbols are listed, but before
+/// `sig` is used again, so `was` has the significant coefficients from before it.
+@overflow(wrap)
+fn sum_gains(t: T1Out, was: [u64; 1024], kind: u32, plane: u32) -> i32 {
     let sum: i32 = 0
     let y: u64 = 0
     while y < t.h {
-        let rows = rows_of(t.h, y)
-        let fp = (y / 4 + 1) * stride + 1
-        let bp = y / 4 * w
-        for x in 0..w {
-            let at = fp + x
-            let f = t.flags[at & 4095]
-            let todo = (f >> 4) & ~(f >> 21) & rows
-            if todo == 0 { continue }
-            t.flags[at & 4095] = f | (todo << 20)
-            let b = t.bits[(bp + x) & 1023]
+        let x: u64 = 0
+        while x < t.w {
+            let at = (y / 4 + 1) * t.wide + 1 + x / 16
+            let m = t.marks[at & 1023]
+            let todo = if kind == 1 { m.sig & ~m.seen } else { m.sig & ~was[at & 1023] }
+            let base = y * t.w + 4 * x
             while todo != 0 {
-                let r = todo.trailing_zeros()
-                let near: u32 = if ((f >> r) & 0x1ef) != 0 { 15 } else { 14 }
-                mq_put(mut m, mut t.buf, mut t.cx, if ((f >> (20 + r)) & 1) != 0 { 16 } else { near }, (b >> r) & 1)
-                if measure { sum += gain_refine(t.mag[(y * w + x + (r / 3).to_u64() * w) & 4095], plane) }
+                let v = t.mag[(base + todo.trailing_zeros()) & 8191] & 0x7fff_ffff
                 todo &= todo - 1
+                sum += if kind == 1 { gain_refine(v, plane) } else { gain_new(v, plane) }
             }
+            x += 16
         }
         y += 4
     }
-    t.mq = m
     sum
 }
-
-@inline(always)
-@overflow(wrap)
-fn put_clean(mut t: T1Out, plane: u32, measure: bool) -> i32 {
-    let m = t.mq
-    let w = t.w
-    let stride = w + 2
-    let sum: i32 = 0
-    let y: u64 = 0
-    while y < t.h {
-        let rows = rows_of(t.h, y)
-        let fp = (y / 4 + 1) * stride + 1
-        let bp = y / 4 * w
-        for x in 0..w {
-            let at = fp + x
-            let f = t.flags[at & 4095]
-            let b = t.bits[(bp + x) & 1023]
-            let todo = ~((f >> 4) | (f >> 21)) & rows
-            let known = false
-            if f == 0 && rows == ROWS {
-                mq_put(mut m, mut t.buf, mut t.cx, 17, if b != 0 { 1 } else { 0 })
-                if b == 0 { continue }
-                let r = b.trailing_zeros()
-                mq_put(mut m, mut t.buf, mut t.cx, 18, if r >= 6 { 1 } else { 0 })
-                mq_put(mut m, mut t.buf, mut t.cx, 18, r & 1)
-                todo = (ROWS << r) & ROWS
-                known = true
-            }
-            while todo != 0 {
-                let r = todo.trailing_zeros()
-                let d = (b >> r) & 1
-                if !known { mq_put(mut m, mut t.buf, mut t.cx, ZERO_CONTEXTS[(t.zc + ((f >> r) & 0x1ff)) & 2047].to_u32(), d) }
-                known = false
-                if d != 0 {
-                    put_sign(mut t, mut m, mut f, at, stride, r, (t.signs[(bp + x) & 1023] >> r) & 1)
-                    if measure { sum += gain_new(t.mag[(y * w + x + (r / 3).to_u64() * w) & 4095], plane) }
-                }
-                todo &= todo - 1
-            }
-            t.flags[at & 4095] = f & ~VISITED
-        }
-        y += 4
-    }
-    t.mq = m
-    sum
-}
-
-@inline(never)
-fn near_plain(mut t: T1Out, plane: u32) { let _ = put_near(mut t, plane, false) }
-@inline(never)
-fn near_measured(mut t: T1Out, plane: u32) -> i32 { put_near(mut t, plane, true) }
-@inline(never)
-fn refine_plain(mut t: T1Out, plane: u32) { let _ = put_refine(mut t, plane, false) }
-@inline(never)
-fn refine_measured(mut t: T1Out, plane: u32) -> i32 { put_refine(mut t, plane, true) }
-@inline(never)
-fn clean_plain(mut t: T1Out, plane: u32) { let _ = put_clean(mut t, plane, false) }
-@inline(never)
-fn clean_measured(mut t: T1Out, plane: u32) -> i32 { put_clean(mut t, plane, true) }
 
 /// Where a block's coefficients are and how to read them.
 @derive(Copy)
@@ -287,11 +408,18 @@ pub struct BlockIn {
     weight: f64,
 }
 
-fn start_contexts(mut cx: [u32; 32]) {
-    for i in 0..19 { cx[i & 31] = MQ_STATES[0] }
-    cx[0] = MQ_STATES[8]
-    cx[17] = MQ_STATES[6]
-    cx[18] = MQ_STATES[92]
+fn start_block(mut t: T1Out, orient: u32) {
+    for i in 0..19 { t.cx[i & 31] = mq_state(0) }
+    t.cx[0] = mq_state(8)
+    t.cx[17] = mq_state(6)
+    t.cx[18] = mq_state(92)
+    // The tables have a bit for the coefficient itself between left and right.
+    for i in 0..256u64 { t.zc[i & 255] = ZERO_CONTEXTS[(orient.to_u64() * 512 + ((i & 0xf0) << 1) + (i & 15)) & 2047] }
+    t.wide = (t.w + 15) / 16 + 1
+    let none = Marks { sig: 0, neg: 0, seen: 0, fine: 0 }
+    for i in 0..std.num.min(t.wide * ((t.h + 3) / 4 + 2) + 1, 1024) { t.marks[i & 1023] = none }
+    t.mq = mq_out()
+    t.buf[0] = 0
 }
 
 /// Codes a block into `t.buf[1..]`.
@@ -303,44 +431,40 @@ pub fn encode_block(src: [i32], k: BlockIn, measure: bool, mut t: T1Out) {
     t.numbps = 0
     t.len = 0
     if k.w == 0 || k.h == 0 { return }
-    let columns = ((k.h + 3) / 4) * k.w
-    for i in 0..std.num.min(columns, 1024) { t.signs[i & 1023] = 0 }
     let all: u32 = 0
     for y in 0..k.h {
         let from = k.at + y * k.stride
-        let s = (y / 4) * k.w
-        let r = (y & 3).to_u32() * 3
         let row = src[from..from + k.w]
-        all |= if k.exact { load_exact_row(row, mut t.mag[y * k.w..(y + 1) * k.w], mut t.signs[s..s + k.w], r) }
-            else { load_smooth_row(row, k.step, mut t.mag[y * k.w..(y + 1) * k.w], mut t.signs[s..s + k.w], r) }
+        all |= if k.exact { load_exact_row(row, mut t.row[0..k.w]) } else { load_smooth_row(row, k.step, mut t.row[0..k.w]) }
+        let base = (y & ~3u64) * k.w
+        stand_row(t.row[0..k.w], mut t.mag[base + (y & 3)..base + 4 * k.w])
     }
     t.numbps = if all == 0 { 0 } else { 32 - all.leading_zeros().to_i32() - FRACTION.to_i32() }
     if t.numbps <= 0 { return }
-    for i in 0..std.num.min((k.w + 2) * ((k.h + 3) / 4 + 2), 4096) { t.flags[i & 4095] = 0 }
-    t.zc = k.orient << 9
-    start_contexts(mut t.cx)
-    t.mq = mq_out()
-    t.buf[0] = 0
+    start_block(mut t, k.orient)
     let plane = t.numbps.to_u32() - 1
     let kind: u32 = 2
     let n: u64 = 0
     let total: f64 = 0.0
-    gather_bits(mut t, plane)
+    let was: [u64; 1024] = [0; 1024]
     while true {
+        let up = 31 - plane - FRACTION
+        if measure && kind != 1 { for i in 0..std.num.min(t.wide * ((t.h + 3) / 4 + 2), 1024) { was[i & 1023] = t.marks[i & 1023].sig } }
+        let count = if kind == 0 { list_near(mut t, up) } else if kind == 1 { list_refine(mut t, up) } else { list_clean(mut t, up) }
+        mq_run(t.syms[0..count], mut t.mq, mut t.buf, mut t.cx)
         if measure {
-            let sum = if kind == 0 { near_measured(mut t, plane) } else if kind == 1 { refine_measured(mut t, plane) } else { clean_measured(mut t, plane) }
+            let sum = sum_gains(t, was, kind, plane)
             let e = k.weight * (1u64 << plane.to_u64()).to_f64()
             total += e * (e * sum.to_f64() / 8192.0)
             t.gains[n & 127] = total
             t.rates[n & 127] = t.mq.pos + 2
-        } else if kind == 0 { near_plain(mut t, plane) } else if kind == 1 { refine_plain(mut t, plane) } else { clean_plain(mut t, plane) }
+        }
         n += 1
         kind += 1
         if kind == 3 {
             kind = 0
             if plane == 0 { break }
             plane -= 1
-            gather_bits(mut t, plane)
         }
     }
     t.passes = n.to_u32()

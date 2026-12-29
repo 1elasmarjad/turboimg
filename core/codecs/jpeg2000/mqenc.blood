@@ -36,36 +36,40 @@ fn mq_byte_out(mut m: MqOut, mut buf: [u8; 32768]) {
     }
 }
 
-@inline(always)
+/// Codes symbols: the context in the low five bits, the bit in the top one. There is no branch on a symbol,
+/// because nobody can guess them, only one on whether a byte is full.
 @overflow(wrap)
-fn mq_renorm(mut m: MqOut, mut buf: [u8; 32768]) {
-    let n = m.a.leading_zeros() - 16
-    m.a <<= n
-    while n >= m.ct {
-        m.c <<= m.ct
-        n -= m.ct
-        mq_byte_out(mut m, mut buf)
+pub fn mq_run(syms: [u8], mut m0: MqOut, mut buf: [u8; 32768], mut cx: [u64; 32]) {
+    let m = m0
+    let a = m.a.to_u64() << 48
+    for i in 0..syms.len() {
+        let y = syms[i].to_u64()
+        let s = cx[y & 31]
+        let q = s & MQ_TOP
+        let rest = a - q
+        let rare = ((s >> 16) ^ (y >> 7)) & 1
+        let small: u64 = if rest < q { 1 } else { 0 }
+        let swap = small != rare
+        let wide = if swap { q } else { rest }
+        m.c += (if swap { 0 } else { q >> 48 }).to_u32()
+        let n = wide.leading_zeros()
+        let same: u64 = if n == 0 { 16 } else { 0 }
+        let pick: u64 = if rare != 0 { 8 } else { same }
+        cx[y & 31] = MQ_STEPS[(s >> pick) & 127]
+        a = wide << n
+        let k = n.to_u32()
+        if k >= m.ct {
+            while k >= m.ct {
+                m.c <<= m.ct
+                k -= m.ct
+                mq_byte_out(mut m, mut buf)
+            }
+        }
+        m.c <<= k
+        m.ct -= k
     }
-    m.c <<= n
-    m.ct -= n
-}
-
-/// Codes the bit `d` in context `i`.
-@inline(always)
-@overflow(wrap)
-pub fn mq_put(mut m: MqOut, mut buf: [u8; 32768], mut cx: [u32; 32], i: u32, d: u32) {
-    let s = cx[i & 31]
-    let q = s >> 16
-    let a = m.a - q
-    if d == (s & 1) {
-        if (a & 0x8000) != 0 { m.a = a; m.c += q; return }
-        if a < q { m.a = q } else { m.a = a; m.c += q }
-        cx[i & 31] = MQ_STATES[(s >> 1) & 127]
-    } else {
-        if a < q { m.a = a; m.c += q } else { m.a = q }
-        cx[i & 31] = MQ_STATES[(s >> 8) & 127]
-    }
-    mq_renorm(mut m, mut buf)
+    m.a = (a >> 48).to_u32()
+    m0 = m
 }
 
 /// Ends the code word. Returns its length.

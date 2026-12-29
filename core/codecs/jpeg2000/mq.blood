@@ -5,10 +5,10 @@
 /// bits are used up. Loading stops there, so that even damaged data decodes to the same pixels.
 namespace turboimg.j2k
 
-/// `MQ_STATES` laid out for decoding. From the top: the probability (16 bits), then after 24 spare bits the
+/// `MQ_STATES` laid out for the coders' inner loops. From the top: the probability (16 bits), then after 24 spare bits the
 /// state's own number and the next ones after the unlikelier and the likelier symbol, 8 bits each. A state's
 /// lowest bit is its likelier symbol.
-const MQ_STEPS: [u64; 128] = [
+pub const MQ_STEPS: [u64; 128] = [
     0x5601000000000302, 0x5601000000010203, 0x3401000000020c04, 0x3401000000030d05, 0x1801000000041206, 0x1801000000051307,
     0x0ac1000000061808, 0x0ac1000000071909, 0x0521000000083a0a, 0x0521000000093b0b, 0x02210000000a424c, 0x02210000000b434d,
     0x56010000000c0d0e, 0x56010000000d0c0f, 0x54010000000e1c10, 0x54010000000f1d11, 0x4801000000101c12, 0x4801000000111d13,
@@ -93,7 +93,7 @@ pub fn mq_start(mut b: MqBytes, at: u64, len: u64) -> Mq {
     Mq { c: c, a: 0x8000_0000_0000_0000, ct: ct }
 }
 
-const MQ_TOP: u64 = 0xffff_0000_0000_0000
+pub const MQ_TOP: u64 = 0xffff_0000_0000_0000
 
 /// Decodes a symbol, made for contexts where the likelier one usually comes.
 @inline(always)
