@@ -172,7 +172,7 @@ def test_a_large_picture_takes_every_thread():
     {"tile_size": (10, 10), "tile_offset": (50, 50)}, {"tile_size": (10, 10), "offset": (50, 50)},
     {"comment": "x" * 65532}, {"comment": "words"}, {"comment": b"bytes"}, {"quality_layers": "ab"},
     {"quality_layers": 5}, {"tile_size": 5},
-), ids=repr)
+), ids=lambda o: repr(o)[:40])
 def test_odd_options(options):
     assert saved(OurImage, "RGB", (40, 30), **options) == saved(RealImage, "RGB", (40, 30), **options)
 
