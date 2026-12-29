@@ -97,9 +97,9 @@ def encoded(fmt, **opts):
 
 def finish(result):
     """Makes lazy results do their work, so both sides are timed to finished pixels."""
-    if isinstance(result, (tuple, list)):
-        for r in result:
-            finish(r)
+    if type(result) in (tuple, list) and len(result) <= 4:  # the bands of `split`
+        for part in result:
+            finish(part)
         return result
     force = getattr(getattr(result, "_im", None), "force", None)
     if force:

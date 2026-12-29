@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import ctypes
 
-from . import lut, quantize
+from . import lut, plancolor, quantize
 from . import plan as planner
 from .image import ImagingCore, Palette
 from .native import check, lib
@@ -115,6 +115,10 @@ def _convert_core(im: ImagingCore, mode: str, palette: Palette | None, dither: i
         plain = planner.recolour(im, lambda one: _run(op, one, target_image(one, mode, None)))
         if plain is not None:
             return plain
+    if out is None:
+        later = plancolor.convert(im, op, mode)
+        if later is not None:
+            return later
     return _run(op, im, target_image(im, mode, out))
 
 
@@ -152,6 +156,9 @@ def convert_matrix(self, mode, matrix, /):
     m = (ctypes.c_float * 12)(*matrix)
     if self.bands != 3 or mode != "L" and (mode != "RGB" or len(matrix) == 4):
         raise ValueError("image has wrong mode")
+    later = plancolor.matrix(self, mode, bytes(m))
+    if later is not None:
+        return later
     out = self.like(mode)
     check(lib.ti_convert_matrix(self.rptr, self.nbytes, self.xsize * self.ysize, out.wptr(), out.nbytes, m, 12, mode == "L"))
     return out

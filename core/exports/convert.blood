@@ -6,11 +6,11 @@ namespace turboimg.exports
 pub fn ti_convert(op: u32, src: [u8], n: u64, mut dst: [u8]) -> i32 {
     let (spx, dpx) = turboimg.ops.convert_sizes(op)
     if spx == 0 || n > src.len() / spx || n > dst.len() / dpx { return turboimg.BAD_ARG }
-    let ok = provide { std.tasks.PoolTasks } {
+    let ok = provide { std.tasks.PoolTasks, turboimg.asm.Kernels } {
         if turboimg.ops.convert_is_heavy(op) {
             turboimg.ops.convert(op, src[0..n * spx], mut dst[0..n * dpx])
         } else {
-            provide { turboimg.par.LightTasks } { turboimg.ops.convert(op, src[0..n * spx], mut dst[0..n * dpx]) }
+            provide { turboimg.par.UpTo(turboimg.par.light_threads(n * (spx + dpx))) } { turboimg.ops.convert(op, src[0..n * spx], mut dst[0..n * dpx]) }
         }
     }
     if ok { turboimg.OK } else { turboimg.BAD_ARG }
@@ -41,8 +41,34 @@ pub fn ti_lut(kind: u32, src: [u8], n: u64, mut dst: [u8], table: [u8]) -> i32 {
     let k = match turboimg.ops.lut_kind(kind) { .Some(v) => v, .None => { return turboimg.BAD_ARG } }
     let (spx, dpx, size) = turboimg.ops.lut_sizes(k)
     if table.len() < size || n > src.len() / spx || n > dst.len() / dpx { return turboimg.BAD_ARG }
-    provide { std.tasks.PoolTasks } {
-        provide { turboimg.par.LightTasks } { turboimg.ops.lut_apply(k, table[0..size], src[0..n * spx], mut dst[0..n * dpx]) }
+    provide { std.tasks.PoolTasks, turboimg.asm.Kernels } {
+        provide { turboimg.par.UpTo(if k is .Bands || k is .Bytes { 8 } else { turboimg.par.light_threads(n * (spx + dpx)) }) } { turboimg.ops.lut_apply(k, table[0..size], src[0..n * spx], mut dst[0..n * dpx]) }
+    }
+    turboimg.OK
+}
+
+/// Runs several steps over `n` pixels in one pass. A step is three numbers in `steps`: its kind and op,
+/// see `turboimg.ops.pipeline`, and where its table starts in `tables`.
+@export("ti_pipeline")
+pub fn ti_pipeline(src: [u8], n: u64, steps: [u32], tables: [u8], mut dst: [u8]) -> i32 {
+    if steps.len() == 0 || steps.len() % 3 != 0 || steps.len() > 48 { return turboimg.BAD_ARG }
+    let list: Vec<turboimg.ops.PipeStep> = []
+    let px: u64 = 0
+    for i in 0..steps.len() / 3 {
+        let at = steps[i * 3 + 2].to_u64()
+        if at > tables.len() { return turboimg.BAD_ARG }
+        let s = match turboimg.ops.pipe_step(steps[i * 3], steps[i * 3 + 1], tables[at..tables.len()]) {
+            .Some(v) => v,
+            .None => { return turboimg.BAD_ARG },
+        }
+        if (i > 0 && s.spx != px) || (i == 0 && n > src.len() / s.spx) { return turboimg.BAD_ARG }
+        px = s.dpx
+        list.push(s)
+    }
+    if n > dst.len() / px { return turboimg.BAD_ARG }
+    let spx = list[0].spx
+    provide { std.tasks.PoolTasks, turboimg.asm.Kernels } {
+        provide { turboimg.par.UpTo(turboimg.ops.pipe_threads(list, n)) } { turboimg.ops.pipeline(list, src[0..n * spx], mut dst[0..n * px]) }
     }
     turboimg.OK
 }
@@ -119,7 +145,7 @@ pub fn ti_quantize(src: [u8], n: u64, kind: u32, colours: [u8], method: u32, ent
         let (words, bytes) = turboimg.ops.quantize_scratch(n)
         if parts.len() < words || table.len() < bytes { return turboimg.BAD_ARG }
     }
-    let found = provide { std.tasks.PoolTasks } {
+    let found = provide { std.tasks.PoolTasks, turboimg.asm.Kernels } {
         if kind == 2 {
             turboimg.ops.quantize_bytes(src[0..n], colours, method, entries, rounds, mut dst[0..n])
         } else {

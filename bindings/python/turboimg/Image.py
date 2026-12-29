@@ -2057,7 +2057,10 @@ class Image:
             raise ValueError(msg)
 
         if mode != "F":
-            flatLut = [round(i) for i in flatLut]
+            try:  # whole numbers from 0 to 255, as most tables are, need no rounding
+                flatLut = bytes(flatLut) if isinstance(flatLut, (list, tuple, bytes)) else [round(i) for i in flatLut]
+            except (TypeError, ValueError):
+                flatLut = [round(i) for i in flatLut]
         return self._new(self.im.point(flatLut, mode))
 
     def putalpha(self, alpha: Image | int) -> None:
