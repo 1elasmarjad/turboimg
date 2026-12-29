@@ -108,20 +108,18 @@ pub fn eps_encode(src: [u8], stride: u64, row: u64, h: u64, skip: bool, mut out:
         let x = first % kept
         let to: u64 = 0
         let column: u64 = 0
+        // The bytes that count of one row, close together.
+        let line: Vec<u8> = Vec.filled(if skip { kept } else { 0 }, 0)
+        let have = std.u64.MAX
         while left > 0 {
             let run = std.num.min(std.num.min(kept - x, EPS_LINE - column), left)
             let base = y * stride
             if skip {
-                let p = x / 3
-                let c = x % 3
-                for k in 0..run {
-                    put_hex(mut band, to + k * 2, src[base + p * 4 + c])
-                    c += 1
-                    if c == 3 {
-                        c = 0
-                        p += 1
-                    }
+                if have != y {
+                    turboimg.ops.pack_row(turboimg.ops.PACK_RGB, mut line.view_of_mut(), src[base..base + row], row / 4)
+                    have = y
                 }
+                put_hexes(mut band, to, line.view_of(), x, run)
             } else {
                 put_hexes(mut band, to, src, base + x, run)
             }
@@ -142,15 +140,35 @@ pub fn eps_encode(src: [u8], stride: u64, row: u64, h: u64, skip: bool, mut out:
     }
 }
 
-@inline
-@overflow(wrap)
-priv fn put_hex(mut out: [u8], at: u64, v: u8) {
-    out[at] = DIGITS[v >> 4]
-    out[at + 1] = DIGITS[v & 15]
-}
-
+/// Two digits for each of `n` bytes, at most a line of them. The fast way writes past the end, over what
+/// comes next in the output anyway.
 @inline
 @overflow(wrap)
 priv fn put_hexes(mut out: [u8], at: u64, src: [u8], from: u64, n: u64) {
-    for k in 0..n { put_hex(mut out, at + k * 2, src[from + k]) }
+    if at + 80 <= out.len() && from + 40 <= src.len() {
+        let digits = std.simd.u8x16.from_array(DIGITS)
+        let low = std.simd.u8x16.splat(15)
+        // Every byte twice; the first one of each pair then gives the high digit.
+        let front = std.simd.u8x16.from_array([0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7])
+        let back = std.simd.u8x16.from_array([8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15])
+        let odd = std.simd.u8x16.from_array([0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255])
+        let k: u64 = 0
+        while k < n {
+            let j = std.num.min(k, 24)
+            let v = std.simd.u8x16.load(src, from + j)
+            let a = std.simd.u8x16.swizzle(v, front)
+            let b = std.simd.u8x16.swizzle(v, back)
+            let c = (a >> 4 & ~odd | a & odd) & low
+            let d = (b >> 4 & ~odd | b & odd) & low
+            std.simd.u8x16.store(std.simd.u8x16.swizzle(digits, c), mut out, at + j * 2)
+            std.simd.u8x16.store(std.simd.u8x16.swizzle(digits, d), mut out, at + j * 2 + 16)
+            k += 16
+        }
+        return
+    }
+    for k in 0..n {
+        let v = src[from + k]
+        out[at + k * 2] = DIGITS[v >> 4]
+        out[at + k * 2 + 1] = DIGITS[v & 15]
+    }
 }

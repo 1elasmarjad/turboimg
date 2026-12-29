@@ -1,59 +1,101 @@
 /// Run-length encoders for Targa and PCX. Rows never share a packet, so they compress in parallel.
+///
+/// What decides every packet is where neighbours are equal. That is worked out first, 64 at a time, as one
+/// bit per pixel; looking for the end of a run or of a stretch without one is then a matter of counting
+/// zeros.
 namespace turboimg.rle
+
+/// Words [[equal_next]] needs for `n` pixels.
+pub fn equal_words(n: u64) -> u64 { n / 64 + 2 }
+
+/// Sets bit `x` where pixel `x` equals the one after it, for `n` pixels of `size` bytes, of which the
+/// bits in `mask` count. All later bits are zero.
+@overflow(wrap)
+pub fn equal_next(row: [u8], n: u64, size: u64, mask: u32, mut bits: [u64]) {
+    for i in 0..equal_words(n) { bits[i] = 0 }
+    if n < 2 { return }
+    let x: u64 = 0
+    if size == 1 {
+        while x + 65 <= n {
+            let a = (std.simd.u8x32.load(row, x) == std.simd.u8x32.load(row, x + 1)).bitmask().to_u64()
+            let b = (std.simd.u8x32.load(row, x + 32) == std.simd.u8x32.load(row, x + 33)).bitmask().to_u64()
+            bits[x / 64] = a | b << 32
+            x += 64
+        }
+    } else if size == 4 {
+        let keep = turboimg.ops.word_bytes32(mask)
+        let zero = std.simd.u8x32.splat(0)
+        while x + 9 <= n {
+            let d = (std.simd.u8x32.load(row, x * 4) ^ std.simd.u8x32.load(row, x * 4 + 4)) & keep
+            // Four bits per pixel here; one is left when all four bytes agree.
+            let m = (d == zero).bitmask().to_u64()
+            let all = m & m >> 1 & m >> 2 & m >> 3 & 0x1111_1111
+            all = (all | all >> 3) & 0x0303_0303
+            all = (all | all >> 6) & 0x000f_000f
+            bits[x / 64] |= ((all | all >> 12) & 255) << (x % 64)
+            x += 8
+        }
+    }
+    while x + 1 < n {
+        let same = true
+        if size == 4 { same = (std.bytes.load_u32_le(row, x * 4) ^ std.bytes.load_u32_le(row, x * 4 + 4)) & mask == 0 }
+        else { for i in 0..size { if row[x * size + i] != row[(x + 1) * size + i] { same = false } } }
+        if same { bits[x / 64] |= 1 << (x % 64) }
+        x += 1
+    }
+}
+
+/// The first set bit from `x` on, or `most` if there is none before it.
+@inline
+@overflow(wrap)
+pub fn next_set(bits: [u64], x: u64, most: u64) -> u64 {
+    if x >= most { return most }
+    let i = x / 64
+    let w = bits[i] >> (x % 64) << (x % 64)
+    while w == 0 {
+        i += 1
+        if i * 64 >= most { return most }
+        w = bits[i]
+    }
+    std.num.min(i * 64 + w.trailing_zeros(), most)
+}
+
+/// The first clear bit from `x` on, or `most` if there is none before it.
+@inline
+@overflow(wrap)
+pub fn next_clear(bits: [u64], x: u64, most: u64) -> u64 {
+    if x >= most { return most }
+    let i = x / 64
+    let w = ~bits[i] >> (x % 64) << (x % 64)
+    while w == 0 {
+        i += 1
+        if i * 64 >= most { return most }
+        w = ~bits[i]
+    }
+    std.num.min(i * 64 + w.trailing_zeros(), most)
+}
 
 /// Most bytes a row can take: one descriptor for every 128 pixels, or for every pixel at worst.
 pub fn tga_bound(w: u64, depth: u64) -> u64 { w * (depth + 1) }
 
-@inline
+/// One row of `w` packed pixels. Returns the bytes written.
 @overflow(wrap)
-priv fn same(row: [u8], x: u64, depth: u64) -> bool {
-    let a = x * depth
-    if depth == 1 { return row[a] == row[a + 1] }
-    if a + depth + 4 <= row.len() && depth >= 3 {
-        let d = std.bytes.load_u32_le(row, a) ^ std.bytes.load_u32_le(row, a + depth)
-        return (if depth == 3 { d << 8 } else { d }) == 0
-    }
-    for i in 0..depth { if row[a + i] != row[a + depth + i] { return false } }
-    true
-}
-
-/// How many neighbours in a row from pixel `x` are equal to the next, no more than `most`.
-@inline
-@overflow(wrap)
-priv fn run_len(row: [u8], x: u64, depth: u64, most: u64) -> u64 {
-    let a = x * depth
-    let n: u64 = 0
-    let want = most * depth
-    while n < want && a + n + depth + 32 <= row.len() {
-        let m = (std.simd.u8x32.load(row, a + n) == std.simd.u8x32.load(row, a + n + depth)).bitmask()
-        if m != 0xffff_ffff { return std.num.min(most, (n + (~m).trailing_zeros().to_u64()) / depth) }
-        n += 32
-    }
-    let k = std.num.min(n / depth, most)
-    while k < most && same(row, x + k, depth) { k += 1 }
-    k
-}
-
-/// One row. Returns the bytes written.
-@overflow(wrap)
-priv fn tga_row(row: [u8], w: u64, depth: u64, mut out: [u8]) -> u64 {
+priv fn tga_row(row: [u8], w: u64, depth: u64, equal: [u64], mut out: [u8]) -> u64 {
     let x: u64 = 0
     let to: u64 = 0
     while x < w {
-        let left = w - x
         // Pillow's packet: two pixels decide its kind, and it holds at most 128.
-        let most = std.num.min(127, left - 1)
-        if most == 0 || !same(row, x, depth) {
-            let k = if most == 0 { 0 } else { 1 }
-            while k < most && !same(row, x + k, depth) { k += 1 }
+        let last = std.num.min(x + 127, w - 1)
+        let y = next_set(equal, x, last)
+        if y > x || last == x {
             // Two equal pixels end the packet before the first of them.
-            if k < most { k -= 1 }
-            out[to] = k.to_u8()
-            put_copy(mut out, to + 1, row, x * depth, (k + 1) * depth)
-            to += 1 + (k + 1) * depth
-            x += k + 1
+            let k = if y < last { y - x } else { last - x + 1 }
+            out[to] = (k - 1).to_u8()
+            put_copy(mut out, to + 1, row, x * depth, k * depth)
+            to += 1 + k * depth
+            x += k
         } else {
-            let k = run_len(row, x, depth, most)
+            let k = next_clear(equal, x, last) - x
             out[to] = (k | 0x80).to_u8()
             for i in 0..depth { out[to + 1 + i] = row[x * depth + i] }
             to += 1 + depth
@@ -65,26 +107,89 @@ priv fn tga_row(row: [u8], w: u64, depth: u64, mut out: [u8]) -> u64 {
 
 pub fn pcx_bound(line: u64, planes: u64) -> u64 { planes * (line * 2 + 1) }
 
-/// One row of `planes` planes of `line` bytes each, padded to an even count. Returns the bytes written.
+/// Tables by a mask of 8 bytes: how to spread the bytes so that those in the mask get room for a head in
+/// front, the heads to put there, and a full byte for each one in the mask.
+priv struct Spread { place: [u8; 4096], heads: [u8; 4096], full: [u8; 4096] }
+
 @overflow(wrap)
-priv fn pcx_row(row: [u8], line: u64, planes: u64, mut out: [u8]) -> u64 {
-    let to: u64 = 0
-    for p in 0..planes {
-        let x = p * line
-        let end = x + line
-        while x < end {
-            let v = row[x]
-            let k: u64 = 1
-            if x + 1 < end && row[x + 1] == v { k = 1 + run_len(row[0..end], x, 1, std.num.min(62, end - x - 1)) }
-            if k == 1 && v < 0xc0 {
-                out[to] = v
-                to += 1
-            } else {
-                out[to] = 0xc0 | k.to_u8()
-                out[to + 1] = v
-                to += 2
+priv fn spreads() -> Spread {
+    let t = Spread { place: [0x80; 4096], heads: [0; 4096], full: [0; 4096] }
+    for m in 0u64..256 {
+        let k = m * 16
+        for i in 0u64..8 {
+            if m >> i & 1 != 0 {
+                t.full[m * 16 + i] = 255
+                t.heads[k] = 0xc1
+                k += 1
             }
-            x += k
+            t.place[k] = i.to_u8()
+            k += 1
+        }
+    }
+    t
+}
+
+/// `n` bytes from `x` on without a run longer than two: each is a byte, or a head and a byte, or half of a
+/// pair, which is one of each too. Returns where the output ends.
+@overflow(wrap)
+priv fn pcx_short(row: [u8], x: u64, n: u64, equal: [u64], t: Spread, mut out: [u8], start: u64) -> u64 {
+    let to = start
+    let top = std.simd.u8x16.splat(0xc0)
+    let two = std.simd.u8x16.splat(0xc2)
+    let half: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let at = x + i
+        let k = std.num.min(8, n - i)
+        let v = std.simd.u8x16.load(row, at)
+        let high = (std.simd.u8x16.max(v, top) == v).bitmask().to_u64()
+        let word = equal[at / 64] >> (at % 64)
+        if at % 64 > 56 { word |= equal[at / 64 + 1] << (64 - at % 64) }
+        let first = word & ((1u64 << k) - 1)
+        let lone = high & ~first & ~(first << 1 | half) & ((1u64 << k) - 1)
+        let full = std.simd.u8x16.load(t.full, first * 16)
+        let w = v & ~full | two & full
+        let spread = std.simd.u8x16.swizzle(w, std.simd.u8x16.load(t.place, lone * 16)) | std.simd.u8x16.load(t.heads, lone * 16)
+        std.simd.u8x16.store(spread, mut out, to)
+        to += k + lone.popcount()
+        half = first >> (k - 1)
+        i += k
+    }
+    to
+}
+
+/// One row of `planes` planes of `line` bytes each, padded to an even count. `row` and `out` have 16 bytes
+/// to spare. Returns the bytes written.
+@overflow(wrap)
+priv fn pcx_row(row: [u8], line: u64, planes: u64, t: Spread, mut equal: [u64], mut runs: [u64], mut out: [u8]) -> u64 {
+    let to: u64 = 0
+    let words = equal_words(line)
+    for p in 0..planes {
+        let plane = row[p * line..]
+        equal_next(plane, line, 1, 0, mut equal)
+        // Where three in a row are equal.
+        for i in 0..words - 1 { runs[i] = equal[i] & (equal[i] >> 1 | equal[i + 1] << 63) }
+        runs[words - 1] = 0
+        let x: u64 = 0
+        while x < line {
+            let next = next_set(runs, x, line)
+            to = pcx_short(plane, x, next - x, equal, t, mut out, to)
+            if next == line { break }
+            let end = next_clear(equal, next, line) + 1
+            let v = plane[next]
+            x = next
+            while x < end {
+                let k = std.num.min(63, end - x)
+                if k == 1 && v < 0xc0 {
+                    out[to] = v
+                    to += 1
+                } else {
+                    out[to] = 0xc0 | k.to_u8()
+                    out[to + 1] = v
+                    to += 2
+                }
+                x += k
+            }
         }
         if line % 2 == 1 {
             out[to] = 0
@@ -94,34 +199,55 @@ priv fn pcx_row(row: [u8], line: u64, planes: u64, mut out: [u8]) -> u64 {
     to
 }
 
-/// Rows of pixels to compress: `count` of `bytes` each, `stride` apart, from the last up when `flip`.
+/// The image rows to compress, which `op` packs. `planes` of 0 means Targa with pixels of `unit` bytes;
+/// otherwise PCX with planes of `unit` bytes.
 @derive(Copy)
-pub struct Rows { count: u64, bytes: u64, stride: u64, flip: bool }
+pub struct Job { op: u32, w: u64, h: u64, stride: u64, flip: bool, unit: u64, planes: u64 }
 
-/// `planes` of 0 means Targa with pixels of `unit` bytes; otherwise PCX with planes of `unit` bytes.
-/// Each row goes to its own `slot` of `out` first, then they close up. Returns the total.
+/// Room for one compressed row.
+pub fn row_slot(j: Job) -> u64 { if j.planes == 0 { tga_bound(j.w, j.unit) } else { pcx_bound(j.unit, j.planes) } }
+
+/// Bytes [[encode_rows]] wants past the slots of each band.
+pub const SPARE: u64 = 64
+
+/// Compresses bands of rows side by side in `out`, which holds the slots of all rows and `SPARE` bytes per
+/// row. Notes where each band's bytes are, and how many, in `spots`. Returns the number of bands.
 @overflow(wrap)
-pub fn encode_rows(src: [u8], r: Rows, unit: u64, planes: u64, slot: u64, mut out: [u8]) -> u64 needs { std.tasks.Tasks } {
-    let step = turboimg.par.chunk_bytes(slot, r.count, 2, std.tasks.Tasks.width())
+pub fn encode_rows(src: [u8], j: Job, mut spots: [u64], mut out: [u8]) -> u64 needs { std.tasks.Tasks } {
+    let slot = row_slot(j) + SPARE
+    let step = turboimg.par.chunk_bytes(slot, j.h, 1, std.tasks.Tasks.width())
     let rows = step / slot
-    std.tasks.par_for_chunks_mut(mut out[0..slot * r.count], step) { i, mut band =>
-        // A band closes up on its own; its first eight bytes hold the length.
+    let px = turboimg.ops.pack_pixel_bytes(j.op)
+    let need = turboimg.ops.pack_row_bytes(j.op, j.w)
+    let wide = std.num.max(need, if j.planes == 0 { j.w * j.unit } else { j.unit * j.planes })
+    // Whole pixels are compared where they are, before packing.
+    let whole = j.planes == 0 && px == 4 && need == j.w * j.unit
+    let mask: u32 = if j.unit == 2 { 0xff00_00ff } else if j.unit == 3 { 0x00ff_ffff } else { 0xffff_ffff }
+    std.tasks.par_for_chunks_mut(mut out[0..slot * j.h], step) { i, mut band =>
+        let tight: Vec<u8> = Vec.filled(wide + SPARE, 0)
+        let equal: Vec<u64> = Vec.filled(equal_words(std.num.max(j.w, j.unit)), 0)
+        let runs: Vec<u64> = Vec.filled(equal.len(), 0)
+        let t = spreads()
         let to: u64 = 8
         for k in 0..band.len() / slot {
             let y = i * rows + k
-            let at = (if r.flip { r.count - 1 - y } else { y }) * r.stride
-            let line = src[at..at + r.bytes]
-            to += if planes == 0 { tga_row(line, r.bytes / unit, unit, mut band[to..]) } else { pcx_row(line, unit, planes, mut band[to..]) }
+            let at = (if j.flip { j.h - 1 - y } else { y }) * j.stride
+            let line = src[at..at + j.w * px]
+            turboimg.ops.pack_row(j.op, mut tight[0..need], line, j.w)
+            if j.planes == 0 {
+                if whole { equal_next(line, j.w, 4, mask, mut equal.view_of_mut()) }
+                else { equal_next(tight.view_of(), j.w, j.unit, 0, mut equal.view_of_mut()) }
+                to += tga_row(tight.view_of(), j.w, j.unit, equal.view_of(), mut band[to..])
+            } else {
+                to += pcx_row(tight.view_of(), j.unit, j.planes, t, mut equal.view_of_mut(), mut runs.view_of_mut(), mut band[to..])
+            }
         }
         std.bytes.store_u64_le_slice(mut band, 0, to - 8)
     }
-    let to: u64 = 0
-    let from: u64 = 0
-    while from < slot * r.count {
-        let n = std.bytes.load_u64_le(out, from)
-        std.slice.copy_within(mut out, to, from + 8, n)
-        to += n
-        from += step
+    let bands = (j.h + rows - 1) / rows
+    for b in 0..bands {
+        spots[b * 2] = b * step + 8
+        spots[b * 2 + 1] = std.bytes.load_u64_le(out, b * step)
     }
-    to
+    bands
 }

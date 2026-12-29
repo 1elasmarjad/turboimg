@@ -30,7 +30,7 @@ fn put_run(mut out: [u8], at: u64, n: u64, v: u8) {
 
 @inline
 @overflow(wrap)
-fn put_copy(mut out: [u8], at: u64, src: [u8], from: u64, n: u64) {
+pub fn put_copy(mut out: [u8], at: u64, src: [u8], from: u64, n: u64) {
     if at + n + 32 > out.len() || from + n + 32 > src.len() {
         let _ = std.slice.copy_bytes(mut out[at..at + n], src[from..from + n])
         return

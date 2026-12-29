@@ -10,8 +10,9 @@ from operator import index
 from . import tiffjpegwrite
 from . import tiffwrite as tw
 from .buffers import Buffer
-from .codec import BROKEN, CONFIG, END, MEMORY, WholeEncoder, packed_rows
+from .codec import BROKEN, CONFIG, END, MEMORY, WholeEncoder
 from .native import BAD_ARG, UNSUPPORTED, check, lib
+from .pointers import Pinned
 from .raw import find_packer
 from .tiffwrite import ASCII, BYTE, DOUBLE, FLOAT, IFD, LONG, LONG8, RATIONAL, SBYTE, SHORT, SLONG, SRATIONAL, SSHORT, UNDEFINED
 
@@ -21,6 +22,8 @@ _CHECKED = {301, 320, 530, 532}  # core tags whose values must fit libtiff's def
 _ENGINE = {1, 2, 3, 4, 5, 8, 32771, 32773, 32946}
 _PREDICTS = {5, 8, 32946, 34925, 50000}
 _BIG = {5, 7, 8, 32946, 34887, 34925, 50000, 50001, 50002}  # libtiff allows for these to grow tenfold
+
+_WORDS = 15  # of the description `ti_tiff_encode` takes
 
 _ARGS = {t: 1 for t in (BYTE, SBYTE, UNDEFINED, SHORT, SSHORT, LONG, SLONG, IFD)}
 _ARGS.update({t: 2 for t in (LONG8, tw.SLONG8, tw.IFD8)})
@@ -49,7 +52,7 @@ class LibTiffEncoder(WholeEncoder):
         found = find_packer(mode, rawmode)
         if found is None:
             raise SystemError(f"No packer found from {mode} to {rawmode}")
-        self.bits = found[1]
+        self.op, self.bits = found
         self.mode, self.rawmode, self.fp = mode, rawmode, int(fp)
         self.tags = tw.Tags()
         self.depth = 1
@@ -126,11 +129,12 @@ class LibTiffEncoder(WholeEncoder):
         return (w * bits * spp + 7) // 8
 
     def _strips(self, row, rows, per):
-        """Compresses the image. Returns something to slice bytes from and the size of each strip."""
+        """Compresses the image. Returns where the strips are, as `ti_gather` takes it, and their sizes."""
         t = self.tags
         compression, bits = t.compression, t.get(258, 1)
         if compression == 7:
-            return tiffjpegwrite.strips(self, row, rows, per)
+            got = tiffjpegwrite.strips(self, row, rows, per)
+            return got and (_in_a_row(got[0]), got[1])
         spp = t.get(277, 1) if t.get(284, 1) == 1 else 1
         fax = compression in (2, 3, 4, 32771)
         if fax and (bits != 1 or spp != 1 or row < (t.get(256, 0) + 7) // 8):
@@ -138,29 +142,31 @@ class LibTiffEncoder(WholeEncoder):
         foreign = compression not in _ENGINE
         if foreign and compression not in (34925, 50000):
             return None
-        ptr, stride, have, keep = packed_rows(self, self.rawmode)
+        im = self.im
+        stride, px = im.linesize, im.pixelsize
         density = t.get(283, 0.0) * (tw.as_float(2.54) if t.get(296, 2) == 3 else 1)
-        words = (ctypes.c_uint64 * 13)(
+        words = (ctypes.c_uint64 * _WORDS)(
             row, rows, per, t.get(256, 0), 1 if foreign else 8 if compression == 32946 else compression, 0, bits, spp,
             t.get(317, 1) if compression in _PREDICTS else 1, not foreign and t.get(266, 1) == 2,
-            t.get(292 if compression == 3 else 293, 0), 4 if tw.as_float(density) > 150 else 2, t.get(339, 1) == 3)
-        size = lib.ti_tiff_encode_size(words, 13)
+            t.get(292 if compression == 3 else 293, 0), 4 if tw.as_float(density) > 150 else 2, t.get(339, 1) == 3, self.op, self.xsize)
+        size = lib.ti_tiff_encode_size(words, _WORDS)
         if not size:
             return None
         n = (rows + per - 1) // per
-        sizes, out = (ctypes.c_uint64 * n)(), Buffer(size)
-        status = lib.ti_tiff_encode(ptr, stride * (rows - 1) + max(have, row), stride, words, 13, sizes, n, out.ptr, size)
-        del keep
+        spots, out = (ctypes.c_uint64 * (2 * n))(), Buffer(size)
+        status = lib.ti_tiff_encode(
+            im.buf.ptr + self.yoff * stride + self.xoff * px, stride * (rows - 1) + self.xsize * px, stride, words, _WORDS,
+            spots, 2 * n, out.ptr, size)
         if status in (UNSUPPORTED, BAD_ARG):
             return None
         check(status)
-        view = memoryview((ctypes.c_char * size).from_address(out.ptr)).cast("B")
-        self._keep = out
         if foreign:
-            return self._foreign(view, sizes)
-        return view[:sum(sizes)], list(sizes)
+            view = memoryview((ctypes.c_char * size).from_address(out.ptr)).cast("B")
+            data, sizes = self._foreign(view, spots)
+            return _in_a_row(data), sizes
+        return (out.ptr, size, spots, out), spots[1::2]
 
-    def _foreign(self, view, sizes):
+    def _foreign(self, view, spots):
         """LZMA and Zstandard, from the standard library with libtiff's settings."""
         if self.tags.compression == 34925:
             import lzma
@@ -173,11 +179,10 @@ class LibTiffEncoder(WholeEncoder):
                 return c.compress(data) + c.flush()
         else:
             from .zstd import compress as press
-        parts, at = [], 0
-        for n in sizes:
+        parts = []
+        for at, n in zip(spots[::2], spots[1::2]):
             part = press(view[at:at + n])
             parts.append(part.translate(_REVERSED) if self.tags.get(266, 1) == 2 else part)
-            at += n
         return b"".join(parts), [len(p) for p in parts]
 
     def _pieces(self, end: int):
@@ -196,7 +201,7 @@ class LibTiffEncoder(WholeEncoder):
         got = self._strips(row, rows, min(asked, rows))
         if got is None:
             return None
-        data, sizes = got
+        strips, sizes = got
         count = (length + asked - 1) // asked * planes
         offsets, at = [], end
         for n in sizes:
@@ -220,14 +225,22 @@ class LibTiffEncoder(WholeEncoder):
         if tail is None:
             return None
         self.errcode = 0
-        return b"II*\0" + struct.pack("<I", at + pad), data, bytes(pad) + tail
+        self._size = at - end
+        return b"II*\0" + struct.pack("<I", at + pad), strips, bytes(pad) + tail
 
-    def produce(self, bufsize):
-        pieces = self._pieces(8)
-        return b"" if pieces is None else b"".join(pieces)
+    def prepare(self, bufsize):
+        self._parts = self._pieces(8)
+        return len(self._parts[0]) + self._size + len(self._parts[2]) if self._parts else 0
 
-    def parts(self, bufsize):
-        return self._pieces(8) or ()
+    def fill(self, ptr):
+        head, strips, tail = self._parts
+        ctypes.memmove(ptr, head, len(head))
+        self._gather(strips, ptr + len(head))
+        ctypes.memmove(ptr + len(head) + self._size, tail, len(tail))
+
+    def _gather(self, strips, to):
+        ptr, size, spots, _ = strips
+        check(lib.ti_gather(ptr, size, spots, len(spots), to, self._size))
 
     def encode(self, bufsize=16384):
         if not self.fp:
@@ -236,14 +249,22 @@ class LibTiffEncoder(WholeEncoder):
         pieces = self._pieces(end)
         if pieces is None:
             return 0, self.errcode, b""
-        head, data, tail = pieces
+        head, strips, tail = pieces
+        data = Buffer(self._size)
+        self._gather(strips, data.ptr)
         os.lseek(self.fp, 0, os.SEEK_SET)
         _write(self.fp, head)
         os.lseek(self.fp, end, os.SEEK_SET)
-        _write(self.fp, data)
+        _write(self.fp, (ctypes.c_char * self._size).from_address(data.ptr))
         _write(self.fp, tail)
         self.errcode = END
         return 0, END, b""
+
+
+def _in_a_row(data):
+    """Strips that already follow each other, in the form `_gather` takes."""
+    pin = Pinned(data)
+    return pin.ptr, pin.nbytes, (ctypes.c_uint64 * 2)(0, pin.nbytes), pin
 
 
 def _write(fd, data):

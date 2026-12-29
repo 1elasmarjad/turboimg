@@ -384,6 +384,61 @@ def test_encoders(name, mode, args, size):
         assert want == got
 
 
+def short_runs(rng, n, bands):
+    """Pixels in runs of every length that matters to a run-length encoder."""
+    out = bytearray()
+    while len(out) < n * bands:
+        ink = bytes(rng.choice((0, 0x7F, 0xBF, 0xC0, 0xC1, 0xC2, 0xFF)) for _ in range(bands)) if rng.random() < 0.7 else rng.randbytes(bands)
+        out += ink * rng.choice((1, 1, 1, 2, 2, 3, 4, 7, 8, 62, 63, 64, 65, 126, 127, 128, 129, 130, 257))
+    return bytes(out[:n * bands])
+
+
+SAVES = [("TGA", {"compression": "tga_rle"}, ("L", "P", "LA", "RGB", "RGBA")), ("PCX", {}, ("1", "L", "P", "RGB")), ("XBM", {}, ("1",)),
+         ("TIFF", {"compression": "packbits"}, ("1", "L", "LA", "RGB", "RGBA", "CMYK", "I;16")), ("TIFF", {"compression": "tiff_lzw"}, ("1", "RGB")),
+         ("TIFF", {}, ("RGB",)), ("EPS", {}, ("L", "RGB", "CMYK")), ("DDS", {"pixel_format": "DXT5"}, ("RGBA",))]
+
+
+@pytest.mark.parametrize("size", [(1, 3), (129, 5), (255, 40), (256, 2), (1023, 700)])
+@pytest.mark.parametrize("fmt,opts,modes", SAVES, ids=lambda v: str(v)[:24])
+def test_saves(fmt, opts, modes, size, tmp_path):
+    """Whole files, to memory and to disk, after something else in the file and over it."""
+    rng = random.Random(f"{fmt}{size}")
+    for mode in modes:
+        bands = {"1": 1, "L": 1, "P": 1, "LA": 2, "I;16": 2, "RGB": 3}.get(mode, 4)
+        n = size[0] * size[1]
+        for data in (short_runs(rng, n, bands), rng.randbytes(n * bands)):
+            files = []
+            for module in (RI, OI):
+                im = module.frombytes("L", size, data).convert("1") if mode == "1" else module.frombytes(mode, size, data)
+                if mode == "P":
+                    im.putpalette(bytes(range(256)) * 3)
+                f = io.BytesIO()
+                im.save(f, fmt, **opts)
+                im.save(tmp_path / "x", fmt, **opts)
+                disk = (tmp_path / "x").read_bytes()
+                both = io.BytesIO(b"before" * 3)
+                both.seek(0, 2)
+                over = io.BytesIO(bytes(400))
+                if fmt not in ("TIFF", "PCX"):  # these count from the start of the file
+                    im.save(both, fmt, **opts)
+                    both.write(b"after")
+                if fmt != "TIFF":
+                    im.save(over, fmt, **opts)
+                files.append((f.getvalue(), f.tell(), disk, both.getvalue(), over.getvalue(), over.tell()))
+            assert files[0] == files[1], (mode, [len(x) for x in files[0][:3] + files[1][:3] if type(x) is bytes])
+
+
+def test_a_buffer_in_use():
+    """While somebody looks at a BytesIO nothing can be written to it, and what it holds stays."""
+    for module in (RI, OI):
+        f = io.BytesIO(bytes(18))
+        im = module.new("RGB", (900, 900), (1, 2, 3))
+        view = f.getbuffer()
+        with pytest.raises(BufferError):
+            im.save(f, "TGA", compression="tga_rle")
+        assert bytes(view) == bytes(18)
+
+
 def test_xbm_small_buffer():
     e = ours.xbm_encoder("1", "1;R")
     r = real.xbm_encoder("1", "1;R")

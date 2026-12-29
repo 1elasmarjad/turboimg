@@ -2,10 +2,12 @@
 two ways out. A codec subclasses one of these and writes `decode` or `encode`."""
 from __future__ import annotations
 
+import ctypes
 import io
 import os
 
-from .pointers import Pinned
+from .buffers import Buffer
+from .pointers import Pinned, raw_bytes
 
 # Pillow's IMAGING_CODEC_* codes.
 END, OVERRUN, BROKEN, UNKNOWN, CONFIG, MEMORY = 1, -1, -2, -3, -8, -9
@@ -90,27 +92,67 @@ class Encoder(_Codec):
                 return errcode
 
 
+def lay_down(fp, n: int, fill) -> None:
+    """Writes `n` bytes to a `BytesIO`, which `fill(address)` makes.
+
+    A `BytesIO` takes a `bytes` object as its contents without copying it. So where this output is the last
+    thing in the file, it is made in such an object, by as many threads as `fill` uses. Writing it would
+    copy it once more, on one thread."""
+    fp.write(b"")  # the errors a real write would give: closed, or in use by `getbuffer`
+    at, old = fp.tell(), fp.getvalue()
+    if n < _DIRECT or at > _DIRECT or at != len(old):
+        out = Buffer(n)
+        fill(out.ptr)
+        fp.write((ctypes.c_char * n).from_address(out.ptr))
+        return
+    data, ptr = raw_bytes(at + n)
+    ctypes.memmove(ptr, old, at)
+    fill(ptr + at)
+    del old
+    fp.__init__(data)
+    fp.seek(at + n)
+
+
+_DIRECT = 1 << 18
+
+
 class WholeEncoder(Encoder):
-    """For an encoder that produces the whole file at once. Hands it out in the pieces Pillow would."""
+    """For an encoder that produces the whole file at once. Hands it out in the pieces Pillow would.
+
+    A subclass writes `produce`, or `prepare` and `fill` when it knows the size before it makes the last copy."""
 
     _out = None
     _at = 0
 
-    def produce(self, bufsize: int):
-        """All the output, as something `memoryview` takes. May set a negative `errcode`."""
+    def prepare(self, bufsize: int) -> int:
+        """Everything up to the size of the output, which it returns. May set a negative `errcode`."""
         raise NotImplementedError
 
-    def parts(self, bufsize: int):
-        """The same as `produce`, for formats that make the output in more than one buffer."""
-        return (self.produce(bufsize),)
+    def fill(self, ptr: int) -> None:
+        """Puts the output at `ptr`."""
+        raise NotImplementedError
+
+    def produce(self, bufsize: int):
+        """All the output, as something `memoryview` takes. May set a negative `errcode`."""
+        n = self.prepare(bufsize)
+        if self.errcode < 0:
+            return b""
+        self._keep = out = Buffer(n)
+        self.fill(out.ptr)
+        return (ctypes.c_char * n).from_address(out.ptr)
 
     def encode_to_memory(self, fp, bufsize: int = 16384) -> int:
-        """All of it into a `BytesIO`, which copies what it is given and shows nobody the pieces."""
-        parts = self.parts(bufsize)
+        """All of it into a `BytesIO`, which shows nobody the pieces."""
+        if type(self).produce is not WholeEncoder.produce:
+            data = self.produce(bufsize)
+            if self.errcode >= 0:
+                fp.write(data)
+        else:
+            n = self.prepare(bufsize)
+            if self.errcode >= 0:
+                lay_down(fp, n, self.fill)
         if self.errcode < 0:
             return self.errcode
-        for part in parts:
-            fp.write(part)
         self.errcode = END
         return END
 
@@ -146,7 +188,6 @@ def packed_rows(codec, rawmode: str):
     im = codec.im
     if im.mode in ("L", "P") and rawmode in ("L", "P"):
         return im.buf.ptr + codec.yoff * im.linesize + codec.xoff, im.linesize, codec.xsize, im.buf
-    from .buffers import Buffer
     from .native import check, lib
     from .raw import find_packer
 

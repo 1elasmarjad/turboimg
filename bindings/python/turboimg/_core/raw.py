@@ -5,10 +5,8 @@
 from __future__ import annotations
 
 import os
-from ctypes import c_char
 from operator import index
 
-from .buffers import Buffer
 from .image import ImagingCore
 from .native import check, lib
 from .pointers import Pinned, raw_bytes
@@ -281,14 +279,13 @@ class RawEncoder:
         return self._errcode
 
     def encode_to_memory(self, fp, bufsize: int = 16384) -> int:
-        """All of it into a `BytesIO`, which copies what it is given and shows nobody the pieces."""
+        """All of it into a `BytesIO`, which shows nobody the pieces."""
+        from .codec import lay_down
+
         stride = self._stride_or_fail(bufsize)
-        while stride and self._errcode == 0:
-            rows = min(self._box[3] - self._row, max(1, (16 << 20) // stride))
-            n = rows * stride
-            block = Buffer(n)
-            self._fill(block.unread(), n, stride, rows)
-            fp.write((c_char * n).from_address(block.ptr))
+        if stride and self._errcode == 0:
+            rows = self._box[3] - self._row
+            lay_down(fp, rows * stride, lambda ptr: self._fill(ptr, rows * stride, stride, rows))
         return self._errcode
 
     def encode_to_pyfd(self) -> tuple[int, int]:
