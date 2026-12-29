@@ -93,7 +93,7 @@ API void Py_DecRef(PyObject *);
 
 /* Slot numbers and member kinds, from typeslots.h and structmember.h. */
 enum {
-    MP_ASS_SUBSCRIPT = 3, MP_SUBSCRIPT = 5, TP_CLEAR = 51, TP_DEALLOC = 52, TP_INIT = 60, TP_METHODS = 64, TP_NEW = 65,
+    MP_ASS_SUBSCRIPT = 3, MP_SUBSCRIPT = 5, TP_CLEAR = 51, TP_DEALLOC = 52, TP_INIT = 60, TP_ITER = 62, TP_ITERNEXT = 63, TP_METHODS = 64, TP_NEW = 65,
     TP_TRAVERSE = 71, TP_MEMBERS = 72, TP_GETSET = 73, TP_FREE = 74,
 };
 enum { M_INT = 1, M_OBJECT = 6, M_BOOL = 14, M_LONGLONG = 17, M_SIZE = 19, READ_ONLY = 1 };
@@ -101,6 +101,7 @@ enum { SUBCLASSES = 1 << 10, COLLECTED = 1 << 14 };
 
 #define NONE (&_Py_NoneStruct)
 static inline PyObject *keep(PyObject *o) { return Py_IncRef(o), o; }
+static inline PyObject *keep_self(PyObject *o) { return keep(o); }
 static inline void drop(PyObject **o) {
     PyObject *old = *o;
     *o = NULL;

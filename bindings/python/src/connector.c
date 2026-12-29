@@ -7,6 +7,7 @@
  *   bind(address, argument_count, returns_u64, release_gil) -> callable taking what ctypes would take
  *   capsule(address, im)                           -> a "Pillow Imaging" capsule that keeps `im` alive
  *   PixelAccess(im, readonly, slow_get, slow_set)  -> what `Image.load()` returns
+ *   Pixels(address, count, kind, holder)           -> what `iter(image)` returns
  *   store(items, address, count, bands)            -> how many leading items it could write
  *   Pen                                            -> the base of `ImagingDraw`, for plain arguments
  *   coords(list)                                   -> coordinates as packed doubles
@@ -276,6 +277,76 @@ static void access_free(PyObject *self) {
 
 /* -- many pixels ----------------------------------------------------------------------------- */
 
+/* What `iter(image)` returns. Pictures repeat colours, and equal ones can share a tuple: a small table of
+ * recent tuples, placed by colour, saves making most of them. Where a trial, once it is warm, finds few, it goes again. */
+enum { RECENT = 1 << 14, TRIAL = 4096 };
+typedef struct { PyObject *made; uint32_t word; } Made;
+typedef struct {
+    PyObject head;
+    PyObject *hold; /* keeps the memory as it is */
+    const uint8_t *px;
+    Py_ssize_t at, count;
+    int kind, step, hits;
+    Made *recent;
+} Pixels;
+
+static PyObject *pixels_new(PyObject *type, PyObject *args, PyObject *kw) {
+    unsigned long long px;
+    Py_ssize_t count;
+    int kind;
+    PyObject *hold;
+    (void)kw;
+    if (!PyArg_ParseTuple(args, "KniO", &px, &count, &kind, &hold)) return NULL;
+    if (kind < ONE || kind > REAL) return PyErr_SetString(PyExc_ValueError, "no such pixel kind"), NULL;
+    Pixels *p = (Pixels *)PyType_GenericAlloc(type, 0);
+    if (!p) return NULL;
+    p->hold = keep(hold);
+    p->px = (const uint8_t *)(uintptr_t)px;
+    p->count = count;
+    p->kind = kind;
+    p->step = kind == ONE ? 1 : kind == WORD ? 2 : 4;
+    if (kind > ONE && kind <= FOUR && count >= RECENT && (p->recent = PyMem_Malloc(RECENT * sizeof(Made))))
+        __builtin_memset(p->recent, 0, RECENT * sizeof(Made));
+    return (PyObject *)p;
+}
+static void forget(Pixels *p) {
+    for (int i = 0; p->recent && i < RECENT; i++) drop(&p->recent[i].made);
+    if (p->recent) PyMem_Free(p->recent);
+    p->recent = NULL;
+}
+static PyObject *pixels_next(PyObject *self) {
+    Pixels *p = (Pixels *)self;
+    if (p->at >= p->count) return NULL;
+    const uint8_t *px = p->px + p->at++ * p->step;
+    if (p->recent && p->at == RECENT + TRIAL && p->hits < TRIAL / 8) forget(p);
+    if (!p->recent) return read_pixel(px, p->kind);
+    uint32_t word;
+    __builtin_memcpy(&word, px, 4);
+    Made *m = p->recent + (word * 2654435761u >> 18);
+    if (!m->made || m->word != word) {
+        PyObject *t = read_pixel(px, p->kind);
+        if (!t) return NULL;
+        PyObject_GC_UnTrack(t); /* it holds nothing but ints, so the collector needn't look */
+        drop(&m->made);
+        m->made = t;
+        m->word = word;
+    } else p->hits += p->at > RECENT;
+    return keep(m->made);
+}
+static PyObject *pixels_hint(PyObject *self, PyObject *none) {
+    return (void)none, PyLong_FromLongLong(((Pixels *)self)->count - ((Pixels *)self)->at);
+}
+static void pixels_free(PyObject *self) {
+    Pixels *p = (Pixels *)self;
+    forget(p);
+    drop(&p->hold);
+    free_object(self);
+}
+static PyMethodDef pixels_methods[] = {{"__length_hint__", pixels_hint, METH_NOARGS, NULL}, {0}};
+static PyType_Slot pixels_slots[] = {
+    {TP_NEW, pixels_new}, {TP_DEALLOC, pixels_free}, {TP_ITER, keep_self}, {TP_ITERNEXT, pixels_next}, {TP_METHODS, pixels_methods}, {0, 0}};
+static PyType_Spec pixels_spec = {"turboimg.Pixels", sizeof(Pixels), 0, 0, pixels_slots};
+
 /* putdata clips each half of a 16-bit value by itself, and its `+ 0.0` turns -0.0 into 0.0. */
 static int put_item(uint8_t *p, int kind, PyObject *item) {
     int64_t v;
@@ -520,7 +591,7 @@ static int add_type(PyObject *m, const char *name, PyType_Spec *spec, PyObject *
 }
 
 EXPORT PyObject *PyInit__connector(void) {
-    static PyObject *access_type, *pen_type;
+    static PyObject *access_type, *pen_type, *pixels_type;
     PyObject *m = PyModule_Create2(&module, 3 /* stable ABI */);
     for (int i = 0; i < PY_COUNT; i++)
         if (!(s_py[i] = PyUnicode_InternFromString(py_names[i]))) return NULL;
@@ -530,6 +601,7 @@ EXPORT PyObject *PyInit__connector(void) {
     s_copy = PyUnicode_InternFromString("copy");
     if (!m || !s_attach || !s_failed || !s_drop || !s_copy || !make_constants()) return NULL;
     if (!add_type(m, "PixelAccess", &access_spec, &access_type) || !add_type(m, "Pen", &pen_spec, &pen_type) ||
+        !add_type(m, "Pixels", &pixels_spec, &pixels_type) ||
         !add_type(m, "Buffer", &block_spec, &block_type) || !add_type(m, "Core", &core_spec, &core_type))
         return NULL;
     return m;
