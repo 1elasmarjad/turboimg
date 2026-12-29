@@ -7,7 +7,7 @@ const NO: u8 = 255
 /// Value of a hex digit, or `NO`.
 @inline
 @overflow(wrap)
-priv fn hex(c: u8) -> u8 {
+pub fn hex(c: u8) -> u8 {
     let d = c - 48
     let l = (c | 32) - 97
     if d < 10 { d } else if l < 6 { l + 10 } else { NO }

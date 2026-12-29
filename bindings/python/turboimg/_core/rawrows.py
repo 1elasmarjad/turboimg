@@ -7,7 +7,7 @@ import ctypes
 from .buffers import Buffer
 from .codec import Decoder
 from .native import check, lib
-from .raw import INT_MAX, find_unpacker, row_bytes
+from .raw import _BAND, INT_MAX, find_unpacker, row_bytes
 
 _PLANAR = ("P;2L", "P;4L")
 
@@ -53,8 +53,9 @@ class RowDecoder(Decoder):
         flip = self.ystep < 0
         y += self.ysize - upto if flip else first
         line, px = im.linesize, im.pixelsize
+        to = im.overwrite() if n == im.ysize and w == im.xsize and self.op < _BAND else im.wptr()
         check(lib.ti_unpack(
-            self.op, src, slot * n, slot, im.wptr() + y * line + x * px, (n - 1) * line + w * px, line, w, n, flip))
+            self.op, src, slot * n, slot, to + y * line + x * px, (n - 1) * line + w * px, line, w, n, flip))
 
     def finish(self):
         """What `decode` returns after a call that updated `st`."""

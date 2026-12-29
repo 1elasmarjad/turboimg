@@ -1,0 +1,436 @@
+/// Run-length files decoded straight into an image, on many threads.
+///
+/// The packets are a chain: each one's length says where the next begins. But following a chain costs much
+/// less than doing what it says, so a first pass only finds the packet every band of rows starts in, and
+/// then the bands are unpacked side by side. Each band passes through a small block that stays in L2.
+///
+/// All of these answer false for a file that isn't in perfect order, or a picture too small to share.
+/// The image may be half written then; the plain decoders in `rle.blood` do the work and find out what
+/// Pillow would say.
+namespace turboimg.rle
+
+/// Packed rows of `row` bytes that `op` turns into image rows of `line` bytes.
+@derive(Copy)
+pub struct Canvas { op: u32, w: u64, h: u64, row: u64, line: u64, flip: bool }
+
+/// Bytes past the end of a band's block that the fast paths may write.
+const SLACK: u64 = 4200
+
+/// Rows per band, or 0 when the job is too small for more than one.
+@overflow(wrap)
+priv fn band_rows(c: Canvas, cost: u64, width: u64) -> u64 {
+    let rows = turboimg.par.chunk_bytes(c.line, c.h, cost, width) / c.line
+    if rows >= c.h { 0 } else { rows }
+}
+
+/// The first row of the file that band `b` shows.
+@inline
+@overflow(wrap)
+priv fn band_first(c: Canvas, rows: u64, b: u64) -> u64 {
+    if !c.flip { return b * rows }
+    let end = (b + 1) * rows
+    if end >= c.h { 0 } else { c.h - end }
+}
+
+/// Puts the packed rows of one band in the image.
+@overflow(wrap)
+priv fn show_band(packed: [u8], c: Canvas, mut band: [u8]) {
+    let n = band.len() / c.line
+    let px = turboimg.ops.unpack_pixel_bytes(c.op)
+    let need = turboimg.ops.unpack_row_bytes(c.op, c.w)
+    for r in 0..n {
+        let from = (if c.flip { n - 1 - r } else { r }) * c.row
+        turboimg.ops.unpack_row(c.op, mut band[r * c.line..r * c.line + c.w * px], packed[from..from + need], c.w)
+    }
+}
+
+/// Finds the packet that holds the first byte of every band, and how far into it that byte is.
+@overflow(wrap)
+priv fn tga_marks(src: [u8], c: Canvas, depth: u64, rows: u64, bands: u64, mut marks: [u64]) -> bool {
+    let total = c.row * c.h
+    let pos: u64 = 0
+    let at: u64 = 0
+    let k: u64 = 0
+    let next: u64 = 0
+    let row_end = c.row
+    while pos < total {
+        if at >= src.len() { return false }
+        let head = src[at].to_u64()
+        let n = depth * ((head & 0x7f) + 1)
+        while pos + n > next {
+            let b = if c.flip { bands - 1 - k } else { k }
+            marks[b * 2] = at
+            marks[b * 2 + 1] = next - pos
+            k += 1
+            next = if k < bands { band_first(c, rows, if c.flip { bands - 1 - k } else { k }) * c.row } else { std.u64.MAX }
+        }
+        if head >= 0x80 {
+            if pos + n > row_end { return false }
+            at += 1 + depth
+        } else {
+            at += 1 + n
+        }
+        pos += n
+        while pos >= row_end { row_end += c.row }
+    }
+    at <= src.len()
+}
+
+/// Targa pixels of `depth` bytes.
+@overflow(wrap)
+pub fn tga_image(src: [u8], c: Canvas, depth: u64, mut im: [u8]) -> bool needs { std.tasks.Tasks } {
+    let rows = band_rows(c, 2, std.tasks.Tasks.width())
+    if rows == 0 { return false }
+    let bands = (c.h + rows - 1) / rows
+    let marks: Vec<u64> = Vec.filled(bands * 2, 0)
+    if !tga_marks(src, c, depth, rows, bands, mut marks.view_of_mut()) { return false }
+    let spots = marks.view_of()
+    std.tasks.par_for_chunks_mut(mut im[0..c.line * c.h], rows * c.line) { b, mut band =>
+        let want = band.len() / c.line * c.row
+        let packed: Vec<u8> = Vec.filled(want + SLACK, 0)
+        let at = spots[b * 2]
+        let skip = spots[b * 2 + 1]
+        let pos: u64 = 0
+        while pos < want {
+            let head = src[at].to_u64()
+            let n = depth * ((head & 0x7f) + 1) - skip
+            let take = std.num.min(n, want - pos)
+            if head >= 0x80 {
+                put_pixels(mut packed.view_of_mut(), pos, take, src, at + 1, depth)
+                at += 1 + depth
+            } else {
+                put_copy(mut packed.view_of_mut(), pos, src, at + 1 + skip, take)
+                at += 1 + skip + n
+            }
+            skip = 0
+            pos += take
+        }
+        show_band(packed.view_of(), c, mut band)
+    }
+    true
+}
+
+/// What the granules of a file come to. PCX and XBM have no packet heads to hop along, but any place in
+/// them is nearly as good as the start: only whether the first byte belongs to the run before it is
+/// open. So every granule is counted for both answers at once, and then the counts are added up.
+const GRANULE: u64 = 4096
+
+const ODD: u64 = 0xaaaa_aaaa_aaaa_aaaa
+
+/// Of 64 bytes, which are run heads in a PCX file. `high` marks those from 0xc0 up, and `carry` is 1 when
+/// the first byte is the value of a run.
+///
+/// A run head takes the byte after it whatever that is, so in a row of high bytes every second one is a
+/// head. Subtracting lets a carry run through each row and split it that way (from simdjson).
+@inline(always)
+@overflow(wrap)
+priv fn run_heads(high: u64, carry: u64) -> u64 {
+    let maybe = high & ~carry
+    (((maybe << 1 | ODD) - maybe) ^ ODD) & high
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn high_bytes(src: [u8], at: u64) -> u64 {
+    let top = std.simd.u8x32.splat(0xc0)
+    let a = std.simd.u8x32.load(src, at)
+    let b = std.simd.u8x32.load(src, at + 32)
+    (std.simd.u8x32.max(a, top) == a).bitmask().to_u64() | (std.simd.u8x32.max(b, top) == b).bitmask().to_u64() << 32
+}
+
+/// Which of 64 bytes are `v`.
+@inline(always)
+@overflow(wrap)
+priv fn equal_bytes(src: [u8], at: u64, v: u8) -> u64 {
+    let one = std.simd.u8x32.splat(v)
+    let a = (std.simd.u8x32.load(src, at) == one).bitmask().to_u64()
+    a | (std.simd.u8x32.load(src, at + 32) == one).bitmask().to_u64() << 32
+}
+
+/// Bytes that 64 bytes of a file unpack to. A run counts as all but one of its bytes at the head, and the
+/// last one at the value, which may be in the next block. In a photo most runs are of one or two.
+@inline(always)
+@overflow(wrap)
+priv fn unpacked(src: [u8], at: u64, heads: u64) -> u64 {
+    let twos = heads & equal_bytes(src, at, 0xc2)
+    let n = 64 - heads.popcount() + twos.popcount()
+    let left = heads & ~twos & ~equal_bytes(src, at, 0xc1)
+    while left != 0 {
+        n += (src[at + left.trailing_zeros()] & 0x3f).to_u64() - 1
+        left &= left - 1
+    }
+    n
+}
+
+/// Counts the granule at `from`. `out` gets the bytes it unpacks to and whether it ends in the middle of a
+/// run, first for a granule that starts with a packet, then for one that starts with a run's value.
+@overflow(wrap)
+priv fn pcx_count(src: [u8], from: u64, mut out: [u64]) {
+    let n: [u64; 2] = [0, 0]
+    let carry: [u64; 2] = [0, 1]
+    let at = from
+    let end = std.num.min(from + GRANULE, src.len())
+    while at + 64 <= end {
+        let high = high_bytes(src, at)
+        let a = run_heads(high, carry[0])
+        let sum = unpacked(src, at, a)
+        n[0] += sum
+        if carry[0] == carry[1] {
+            n[1] += sum
+            carry[0] = a >> 63
+            carry[1] = carry[0]
+        } else {
+            let b = run_heads(high, carry[1])
+            n[1] += unpacked(src, at, b)
+            carry[0] = a >> 63
+            carry[1] = b >> 63
+        }
+        at += 64
+    }
+    for k in 0..2 {
+        for i in at..end {
+            if carry[k] == 0 && src[i] >= 0xc0 {
+                n[k] += (src[i] & 0x3f).to_u64() - 1
+                carry[k] = 1
+            } else {
+                n[k] += 1
+                carry[k] = 0
+            }
+        }
+        out[k * 2] = n[k]
+        out[k * 2 + 1] = carry[k]
+    }
+}
+
+/// The `x`s in the granule at `from`, all of them the start of a byte as long as none is among the two
+/// digits after another. Then the count doesn't depend on what came before.
+@overflow(wrap)
+priv fn xbm_count(src: [u8], from: u64, mut out: [u64]) -> bool {
+    let end = std.num.min(from + GRANULE, src.len())
+    let x = std.simd.u8x32.splat(120)
+    let at = from
+    let n: u64 = 0
+    // The last two bytes, as bits 0 and 1 of the mask before this one.
+    let before: u64 = 0
+    if from >= 2 { before = (if src[from - 2] == 120 { 1u64 } else { 0 }) | (if src[from - 1] == 120 { 2u64 } else { 0 }) }
+    while at < end {
+        let m: u64 = 0
+        let k: u64 = 32
+        if at + 32 <= end { m = (std.simd.u8x32.load(src, at) == x).bitmask().to_u64() }
+        else {
+            k = end - at
+            for i in 0..k { if src[at + i] == 120 { m |= 1 << i } }
+        }
+        let all = m << 2 | before
+        if all & (all << 1 | all << 2) != 0 { return false }
+        n += m.popcount()
+        before = all >> k
+        at += k
+    }
+    out[0] = n
+    out[1] = 0
+    out[2] = n
+    out[3] = 0
+    true
+}
+
+/// Shuffles of 8 bytes: 256 that close up the bytes a mask leaves, then 256 that put the next byte in the
+/// place of each one in a mask.
+@overflow(wrap)
+priv fn shuffles() -> [u8; 8192] {
+    let t = [0u8; 8192]
+    for m in 0u64..256 {
+        let k: u64 = 0
+        for i in 0u64..8 {
+            let set = m >> i & 1
+            t[4096 + m * 16 + i] = (i + set).to_u8()
+            if set == 0 {
+                t[m * 16 + k] = i.to_u8()
+                k += 1
+            }
+        }
+    }
+    t
+}
+
+/// Unpacks `want` bytes of PCX rows into `out`, which has room to spare. `start` is where to begin, with a
+/// run's value when `inside` is 1; the first `skip` bytes unpacked belong to the band before.
+///
+/// Eight bytes at a time: heads of one go, a head of two turns into its value, and only longer runs and
+/// the ends of rows take a step each.
+@overflow(wrap)
+priv fn pcx_fill(src: [u8], start: u64, inside: u64, skip: u64, want: u64, row: u64, mut out: [u8]) -> bool {
+    let at = start
+    let pos: u64 = 0
+    let carry = inside
+    let left = skip
+    while left > 0 {
+        if at + 1 >= src.len() { return false }
+        let n: u64 = 1
+        if carry == 0 && src[at] >= 0xc0 {
+            n = (src[at] & 0x3f).to_u64() - 1
+            carry = 1
+        } else { carry = 0 }
+        if n > left { return false } // an empty run, or one over the end of a row
+        left -= n
+        at += 1
+    }
+    let row_end = row
+    let moves = shuffles()
+    while pos < want && at + 80 <= src.len() {
+        let heads = run_heads(high_bytes(src, at), carry)
+        let twos = heads & equal_bytes(src, at, 0xc2)
+        let gone = heads & ~twos
+        let long = gone & ~equal_bytes(src, at, 0xc1)
+        for k in 0u64..8 {
+            let from = at + k * 8
+            let g = gone >> (k * 8) & 255
+            let t = twos >> (k * 8) & 255
+            let runs = long >> (k * 8) & 255
+            let kept = 8 - g.popcount()
+            let raw = std.simd.u8x16.load(src, from)
+            let v = std.simd.u8x16.swizzle(raw, std.simd.u8x16.load(moves, 4096 + t * 16))
+            if runs == 0 && (pos + kept < row_end || t == 0) {
+                std.simd.u8x16.store(std.simd.u8x16.swizzle(v, std.simd.u8x16.load(moves, g * 16)), mut out, pos)
+                pos += kept
+                continue
+            }
+            while pos >= row_end { row_end += row }
+            for i in from..from + 8 {
+                if heads >> (i - at) & 1 == 0 {
+                    out[pos] = src[i]
+                    pos += 1
+                    continue
+                }
+                let n = (src[i] & 0x3f).to_u64()
+                while pos >= row_end { row_end += row }
+                if pos >= want { return true }
+                if n == 0 || pos + n > row_end { return false }
+                put_run(mut out, pos, n, src[i + 1])
+                pos += n - 1
+            }
+        }
+        carry = heads >> 63
+        at += 64
+    }
+    while pos < want {
+        if at >= src.len() { return false }
+        if carry == 1 || src[at] < 0xc0 {
+            out[pos] = src[at]
+            pos += 1
+            carry = 0
+        } else {
+            if at + 1 >= src.len() { return false }
+            let n = (src[at] & 0x3f).to_u64()
+            while pos >= row_end { row_end += row }
+            if n == 0 || pos + n > row_end { return false }
+            for i in 0..n - 1 { out[pos + i] = src[at + 1] }
+            pos += n - 1
+            carry = 1
+        }
+        at += 1
+    }
+    true
+}
+
+/// A hex digit's value, and 0 for anything else.
+@inline(always)
+@overflow(wrap)
+priv fn xbm_digit(c: u8) -> u8 {
+    let v = turboimg.hextext.hex(c)
+    if v == 255 { 0 } else { v }
+}
+
+@overflow(wrap)
+priv fn xbm_fill(src: [u8], start: u64, skip: u64, want: u64, mut out: [u8]) -> bool {
+    let digits = [0u8; 256]
+    for i in 0u64..256 { digits[i] = xbm_digit(i.to_u8()) }
+    let x = std.simd.u8x32.splat(120)
+    let at = start
+    let left = skip
+    let pos: u64 = 0
+    while pos < want && at + 34 <= src.len() {
+        let m = (std.simd.u8x32.load(src, at) == x).bitmask()
+        while m != 0 {
+            let p = at + m.trailing_zeros().to_u64()
+            m &= m - 1
+            if left > 0 {
+                left -= 1
+                continue
+            }
+            out[pos] = digits[src[p + 1].to_u64()] << 4 | digits[src[p + 2].to_u64()]
+            pos += 1
+        }
+        at += 32
+    }
+    while pos < want {
+        if at + 3 > src.len() { return false }
+        if src[at] == 120 {
+            if left > 0 { left -= 1 }
+            else {
+                out[pos] = digits[src[at + 1].to_u64()] << 4 | digits[src[at + 2].to_u64()]
+                pos += 1
+            }
+        }
+        at += 1
+    }
+    true
+}
+
+/// PCX, whose rows hold `planes` planes `row / planes` bytes apart of which `width` count; or, with no
+/// planes, XBM.
+@overflow(wrap)
+pub fn token_image(src: [u8], c: Canvas, planes: u64, width: u64, mut im: [u8]) -> bool needs { std.tasks.Tasks } {
+    let rows = band_rows(c, if planes == 0 { 3 } else { 4 }, std.tasks.Tasks.width())
+    if rows == 0 { return false }
+    let total = c.row * c.h
+    // A packet makes at least half its size, but for empty runs. An XBM's byte takes three characters
+    // or more, usually five.
+    let granules = (src.len() + GRANULE - 1) / GRANULE
+    let counts: Vec<u64> = Vec.filled(granules * 4, 0)
+    let odd = std.sync.Atomic.new(0u32)
+    let step = turboimg.par.chunk_bytes(GRANULE, granules, 2, std.tasks.Tasks.width()) / GRANULE
+    std.tasks.par_for_chunks_mut(mut counts.view_of_mut(), step * 4) { i, mut part =>
+        for k in 0..part.len() / 4 {
+            let from = (i * step + k) * GRANULE
+            if planes != 0 { pcx_count(src, from, mut part[k * 4..k * 4 + 4]) }
+            else if !xbm_count(src, from, mut part[k * 4..k * 4 + 4]) { odd.store(1, .Relaxed) }
+        }
+    }
+    if odd.load(.Relaxed) != 0 { return false }
+    // Now what each granule starts at: its place in the output, and whether with a run's value.
+    let pos: u64 = 0
+    let carry: u64 = 0
+    for g in 0..granules {
+        let n = counts[g * 4 + carry * 2]
+        let next = counts[g * 4 + carry * 2 + 1]
+        counts[g * 4] = pos
+        counts[g * 4 + 1] = carry
+        pos += n
+        carry = next
+    }
+    if pos < total { return false }
+    let starts = counts.view_of()
+    std.tasks.par_for_chunks_mut(mut im[0..c.line * c.h], rows * c.line) { b, mut band =>
+        let first = band_first(c, rows, b) * c.row
+        let want = band.len() / c.line * c.row
+        let lo: u64 = 0
+        let hi = granules
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2
+            if starts[mid * 4] <= first { lo = mid } else { hi = mid }
+        }
+        let at = lo * GRANULE
+        let skip = first - starts[lo * 4]
+        let packed: Vec<u8> = Vec.filled(want + SLACK, 0)
+        let fine = if planes == 0 { xbm_fill(src, at, skip, want, mut packed.view_of_mut()) }
+            else { pcx_fill(src, at, starts[lo * 4 + 1], skip, want, c.row, mut packed.view_of_mut()) }
+        if !fine {
+            odd.store(1, .Relaxed)
+            return
+        }
+        if planes > 1 { for r in 0..want / c.row { close_planes(mut packed[r * c.row..(r + 1) * c.row], planes, width) } }
+        show_band(packed.view_of(), c, mut band)
+    }
+    odd.load(.Relaxed) == 0
+}

@@ -2044,6 +2044,9 @@ def _save(im: Image.Image, fp: IO[bytes], filename: str | bytes) -> None:
         try:
             encoder.setimage(im.im, (0, 0, *im.size))
             while True:
+                if fp.__class__ is io.BytesIO:
+                    errcode = encoder.encode_to_memory(fp)
+                    break
                 errcode, data = encoder.encode(ImageFile.MAXBLOCK)[1:]
                 if not _fp:
                     fp.write(data)

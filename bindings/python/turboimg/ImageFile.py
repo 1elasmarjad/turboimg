@@ -39,6 +39,7 @@ import struct
 from typing import NamedTuple, cast
 
 from . import ExifTags, Image
+from ._core.codec import at_hand
 from ._util import DeferredError, is_path
 
 TYPE_CHECKING = False
@@ -397,14 +398,15 @@ class ImageFile(Image.Image, metaclass=abc.ABCMeta):
                         err_code = decoder.decode(b"")[1]
                     else:
                         b = prefix
+                        s = None if b else at_hand(self, decoder)
                         while True:
-                            read_bytes = self.decodermaxblock
+                            read_bytes = max(self.decodermaxblock, getattr(decoder, "block", 0))
                             if i + 1 < len(self.tile):
                                 next_offset = self.tile[i + 1].offset
                                 if next_offset > offset:
                                     read_bytes = next_offset - offset
                             try:
-                                s = read(read_bytes)
+                                s = s or read(read_bytes)
                             except (IndexError, struct.error) as e:
                                 # truncated png/gif
                                 if LOAD_TRUNCATED_IMAGES:
@@ -423,7 +425,7 @@ class ImageFile(Image.Image, metaclass=abc.ABCMeta):
                                     )
                                     raise OSError(msg)
 
-                            b = b + s
+                            b, s = b + s if b else s, None
                             n, err_code = decoder.decode(b)
                             if n < 0:
                                 break

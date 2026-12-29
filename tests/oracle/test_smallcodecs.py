@@ -130,6 +130,65 @@ def test_xbm(size):
         same("xbm_decoder", (), "1", size, data)
 
 
+def big_rows(kind, size, bands, what):
+    """Rows to compress that are flat, noisy, or full of the bytes PCX uses as run heads."""
+    rng = random.Random(f"{size}{what}")
+    w, h = size
+    out = bytearray()
+    for y in range(h):
+        if what == "white":
+            out += b"\xff" * (w * bands)
+        elif what == "noise":
+            out += rng.randbytes(w * bands)
+        elif what == "high":
+            out += bytes(v | 0xC0 for v in rng.randbytes(w * bands))
+        else:
+            row = bytearray()
+            while len(row) < w * bands:
+                row += rng.randbytes(bands) * rng.randrange(1, 200) if rng.random() < 0.5 else rng.randbytes(bands * rng.randrange(1, 30))
+            out += row[:w * bands]
+    return bytes(out)
+
+
+@pytest.mark.parametrize("what", ["white", "noise", "high", "mixed"])
+@pytest.mark.parametrize("name", ["tga", "pcx", "xbm"])
+def test_big_files(name, what):
+    """Pictures large enough to decode in bands: in order, cut short, and with a byte changed."""
+    rng = random.Random(name + what)
+    # The odd width makes PCX pad its planes.
+    mode, size, bands = {"tga": ("RGB", (701, 600), 3), "pcx": ("RGB", (701, 600), 3), "xbm": ("1", (3001, 700), 1)}[name]
+    im = RI.frombytes("RGB", size, big_rows(name, size, 3, what)).convert(mode)
+    f = io.BytesIO()
+    im.save(f, name, **({"compression": "tga_rle"} if name == "tga" else {}))
+    good = f.getvalue()
+    head = {"tga": 18, "pcx": 128, "xbm": good.find(b"{") + 1}[name]
+    files = [good, good[:-900], good[:len(good) // 2]]
+    for _ in range(6):
+        bad = bytearray(good)
+        bad[rng.randrange(head, len(good))] = rng.choice((0, 0x78, 0x80, 0xC0, 0xC1, 0xFF, rng.randrange(256)))
+        files.append(bytes(bad))
+    body = [data[head:] for data in files]
+    if name == "tga":
+        for data in body:
+            for up in (1, -1):
+                same("tga_rle_decoder", (mode, "BGR", up, 24), mode, size, data, chunks=(1 << 30, 300_000))
+    elif name == "pcx":
+        for data in body:
+            same("pcx_decoder", (mode, "RGB;L", 702 * 3), mode, size, data, chunks=(1 << 30, 300_000))
+    else:
+        for data in body:
+            same("xbm_decoder", (), mode, size, data, chunks=(1 << 30, 300_000))
+    for data in files:  # and through the plugins
+        got = []
+        for module in (RI, OI):
+            try:
+                opened = module.open(io.BytesIO(data))
+                got.append(opened.convert("RGB").tobytes())
+            except Exception as e:
+                got.append((type(e).__name__, str(e)))
+        assert got[0] == got[1]
+
+
 @pytest.mark.parametrize("fill", [0, 1, 2, 3])
 @pytest.mark.parametrize("bits", [0, 1, 3, 8, 12, 16, 24, 31, 32])
 def test_bit(bits, fill):

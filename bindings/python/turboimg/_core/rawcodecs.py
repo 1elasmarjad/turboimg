@@ -6,22 +6,40 @@ import os
 
 from .buffers import Buffer
 from .codec import CONFIG, MEMORY, OVERRUN, UNKNOWN, Decoder, WholeEncoder, address, packed_rows
-from .native import check, lib
-from .raw import find_packer, raw_encoder
+from .native import OK, check, lib
+from .raw import _BAND, find_packer, raw_encoder
 from .rawrows import RowDecoder
 
 _PACKBITS, _PCX, _SUN, _TGA, _HEX, _XBM = range(6)
 _SGI_HEADER, _SGI_NOTE = 512, 20
+_WORTH = 1 << 18  # image bytes that may be worth more than one thread
 
 
 class _RunDecoder(RowDecoder):
+    takes_views = True
     kind = 0
     a = b = 0
+    at_once = False  # whether `ti_rle_image` knows the kind
 
     def decode(self, data):
         ptr, n, keep = address(data)
+        if self.at_once and not self.st[0] and self._whole(ptr, n):
+            return -1, 0
         check(lib.ti_rle_decode(self.kind, ptr, n, self.row, self.a, self.b, self.st, 8, self.rows.ptr, self.rows.nbytes))
         return self.finish()
+
+    def _whole(self, ptr, n) -> bool:
+        """Fills the image in one go, if the file is all here and nothing is unusual about it."""
+        im = self.im
+        if self.st[4] or self.op >= _BAND or self.need > self.row or (self.xsize, self.ysize) != im.size or im.nbytes < _WORTH:
+            return False
+        out = Buffer(im.nbytes)  # the image must stay as it was if this fails
+        if lib.ti_rle_image(
+                self.kind, ptr, n, self.op, self.xsize, self.ysize, self.row, self.a, self.b, self.ystep < 0,
+                out.ptr, im.nbytes, im.linesize) != OK:
+            return False
+        im.take(out)
+        return True
 
 
 class PackbitsDecoder(_RunDecoder):
@@ -37,14 +55,14 @@ class HexDecoder(_RunDecoder):
 
 
 class XbmDecoder(_RunDecoder):
-    kind, offset = _XBM, False
+    kind, offset, at_once = _XBM, False, True
 
     def __init__(self, *args):
         super().__init__("1", "1;R")
 
 
 class PcxDecoder(_RunDecoder):
-    kind = _PCX
+    kind, at_once = _PCX, True
 
     def __init__(self, mode, rawmode, stride):
         super().__init__(mode, rawmode)
@@ -66,7 +84,7 @@ class PcxDecoder(_RunDecoder):
 
 
 class TgaRleDecoder(_RunDecoder):
-    kind = _TGA
+    kind, at_once = _TGA, True
 
     def __init__(self, mode, rawmode, ystep=1, depth=8):
         super().__init__(mode, rawmode)
@@ -126,6 +144,8 @@ class PcdDecoder(RowDecoder):
 
 class _DirectDecoder(Decoder):
     """Writes the image itself, without rows in between."""
+
+    takes_views = True
 
     def __init__(self):
         self.st = (ctypes.c_uint64 * 8)()

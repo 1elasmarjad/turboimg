@@ -226,6 +226,9 @@ class LibTiffEncoder(WholeEncoder):
         pieces = self._pieces(8)
         return b"" if pieces is None else b"".join(pieces)
 
+    def parts(self, bufsize):
+        return self._pieces(8) or ()
+
     def encode(self, bufsize=16384):
         if not self.fp:
             return super().encode(bufsize)

@@ -158,6 +158,7 @@ class RawDecoder:
     """Takes a file's bytes in any number of pieces, and writes whole rows as they complete."""
 
     pulls_fd = False
+    takes_views = True
 
     def __init__(self, op: int, bits: int, rawmode: str, stride: int, ystep: int):
         self._op, self._bits, self._rawmode, self._stride, self._up = op, bits, rawmode, stride, ystep < 0
@@ -175,6 +176,8 @@ class RawDecoder:
             raise ValueError("decoder already has an image")
         self._im, self._box = im, (x0, y0, x1 - x0, y1 - y0)
         self._need = row_bytes(self._rawmode, self._bits, x1 - x0)
+        # Bytes worth reading at once; see `ImageFile.load`.
+        self.block = min((self._stride or self._need) * (y1 - y0), 1 << 26)
 
     def setfd(self, fd) -> None:
         self._fd = fd
@@ -201,8 +204,9 @@ class RawDecoder:
         im = self._im
         line = im.linesize
         first = y + (h - self._row - rows if self._up else self._row)
+        to = im.overwrite() if rows == im.ysize and w == im.xsize and self._op < _BAND else im.wptr()
         check(lib.ti_unpack(
-            self._op, pin.ptr + at, pin.nbytes - at, stride, im.wptr() + first * line + x * im.pixelsize,
+            self._op, pin.ptr + at, pin.nbytes - at, stride, to + first * line + x * im.pixelsize,
             (rows - 1) * line + w * im.pixelsize, line, w, rows, self._up))
         self._row += rows
         if rows == left:

@@ -2,13 +2,26 @@
 two ways out. A codec subclasses one of these and writes `decode` or `encode`."""
 from __future__ import annotations
 
+import io
 import os
+
+from .pointers import Pinned
 
 # Pillow's IMAGING_CODEC_* codes.
 END, OVERRUN, BROKEN, UNKNOWN, CONFIG, MEMORY = 1, -1, -2, -3, -8, -9
 _INT_MAX = 2**31 - 1
 # What plugins ask for at a time. Pillow's 64 KB wakes the thread pool for a few rows at a time.
 READ_BLOCK = 1 << 24
+
+
+def at_hand(im, decoder):
+    """turboimg's decoders can look at what a `BytesIO` still holds where it is, which saves a copy of the
+    file. None when the loop in `ImageFile.load` has to read it."""
+    fp = im.fp
+    if type(fp) is not io.BytesIO or not getattr(decoder, "takes_views", False) or hasattr(im, "load_read"):
+        return None
+    at, whole = fp.tell(), fp.getvalue()
+    return memoryview(whole)[at:fp.seek(0, os.SEEK_END)]
 
 
 class _Codec:
@@ -32,6 +45,7 @@ class _Codec:
 
 class Decoder(_Codec):
     pulls_fd = False
+    takes_views = False  # whether `decode` takes any bytes-like object; see `at_hand`
 
     def setimage(self, im, extents=None) -> None:
         x0, y0, x1, y1 = self._extents(im, extents)
@@ -86,6 +100,20 @@ class WholeEncoder(Encoder):
         """All the output, as something `memoryview` takes. May set a negative `errcode`."""
         raise NotImplementedError
 
+    def parts(self, bufsize: int):
+        """The same as `produce`, for formats that make the output in more than one buffer."""
+        return (self.produce(bufsize),)
+
+    def encode_to_memory(self, fp, bufsize: int = 16384) -> int:
+        """All of it into a `BytesIO`, which copies what it is given and shows nobody the pieces."""
+        parts = self.parts(bufsize)
+        if self.errcode < 0:
+            return self.errcode
+        for part in parts:
+            fp.write(part)
+        self.errcode = END
+        return END
+
     def piece(self, bufsize: int) -> int:
         return bufsize
 
@@ -133,13 +161,5 @@ def packed_rows(codec, rawmode: str):
 
 def address(data) -> tuple[int, int, object]:
     """Pointer and length of any bytes-like object, and what must stay alive while C reads it."""
-    import ctypes
-
-    if type(data) is not bytes:
-        view = memoryview(data)
-        n = view.nbytes
-        if not view.readonly and view.contiguous and n:
-            c = (ctypes.c_char * n).from_buffer(view)
-            return ctypes.addressof(c), n, c
-        data = view.tobytes()
-    return ctypes.cast(ctypes.c_char_p(data), ctypes.c_void_p).value or 0, len(data), data
+    pin = Pinned(data)
+    return pin.ptr, pin.nbytes, pin

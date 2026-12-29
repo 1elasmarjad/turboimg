@@ -89,6 +89,11 @@ class ImagingCore(Core):
         self.buf.shares -= 1
         self._switch(buf)
 
+    def take(self, buf: Buffer) -> None:
+        """Makes a new buffer, filled by the caller, this image's own."""
+        self.adopt(buf)
+        buf.shares -= 1
+
     def view(self) -> memoryview:
         """Read-only bytes of the whole raster. Valid while this image is alive and unwritten."""
         return memoryview((ctypes.c_char * self.nbytes).from_address(self.buf.ptr)).cast("B").toreadonly()
