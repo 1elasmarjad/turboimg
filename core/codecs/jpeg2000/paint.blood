@@ -1,0 +1,218 @@
+/// The last steps of decoding, row by row: transform, colour, level shift and pixels in one go.
+///
+/// Nearly every file has components of one size, and then no plane of samples is ever stored: each thread
+/// takes a band of rows, pulls them out of the wavelet transform and writes pixels straight into the image.
+/// Files with subsampled or unequal components go through planes in `finish.blood` instead.
+namespace turboimg.j2k
+
+/// What a component looks like at the resolution being decoded.
+pub struct Shape {
+    comp: u64,
+    exact: bool,
+    w: u64,
+    h: u64,
+    /// The highest resolution there is data for. `levels[k]` leads from k - 1 to k; entry 0 is empty.
+    top: u64,
+    levels: Vec<Level>,
+}
+
+pub fn shape_of(t: Tile, i: u64, exact: bool) -> Shape {
+    let c = t.comps[i]
+    let top = c.got.to_u64()
+    let r = t.res[c.res + top]
+    let s = Shape { comp: i, exact: exact, w: (r.x1 - r.x0).to_u64(), h: (r.y1 - r.y0).to_u64(), top: top, levels: [Level { w: 0, h: 0, lw: 0, lh: 0, cx: 0, cy: 0 }] }
+    for k in 1..top + 1 { s.levels.push(level_of(t.res[c.res + k - 1], t.res[c.res + k])) }
+    s
+}
+
+/// Rows a thread should take at least: each band repeats the work of a few rows above it on every level.
+fn band_rows(w: u64, h: u64, comps: u64, width: u64) -> u64 {
+    let n = turboimg.par.rows_per_chunk(w * 4 * comps, h, 8, width)
+    if n < h { std.num.max(n, 16) } else { n }
+}
+
+/// Runs a component's transform into a plane.
+pub fn make_plane(g: Coefficients, s: Shape) -> Plane needs { std.tasks.Tasks } {
+    let p = Plane { w: s.w, h: s.h, exact: s.exact, i: [], f: [] }
+    if s.w == 0 || s.h == 0 { return p }
+    let rows = band_rows(s.w, s.h, 1, std.tasks.Tasks.width())
+    if s.exact {
+        p.i = Vec.filled(s.w * s.h, 0i32)
+        std.tasks.par_for_chunks_mut(mut p.i, rows * s.w) { i, mut band =>
+            let from = new_exact_source(s.comp, s.levels.view_of())
+            for y in 0..band.len() / s.w { exact_row(g, mut from, s.top, i * rows + y, mut band[y * s.w..(y + 1) * s.w]) }
+        }
+    } else {
+        p.f = Vec.filled(s.w * s.h, 0.0f32)
+        std.tasks.par_for_chunks_mut(mut p.f, rows * s.w) { i, mut band =>
+            let from = new_smooth_source(s.comp, s.levels.view_of())
+            for y in 0..band.len() / s.w { smooth_row(g, mut from, s.top, i * rows + y, mut band[y * s.w..(y + 1) * s.w]) }
+        }
+    }
+    p
+}
+
+fn comps_used(kind: u32) -> u64 {
+    match kind { KIND_LA => 2, KIND_RGB | KIND_YCC_RGB => 3, KIND_RGBA | KIND_YCC_RGBA => 4, _ => 1 }
+}
+
+/// Whether `paint_tile` can do a tile: the components it shows cover it exactly, and aren't deeper than 16 bits.
+pub fn plain_tile(s: Siz, shapes: [Shape], mixed: bool, kind: u32, at: Place) -> bool {
+    let used = comps_used(kind)
+    if used > s.n || (mixed && used < 3) { return false }
+    for i in 0..used {
+        let c = s.comps[i]
+        if c.dx != 1 || c.dy != 1 || c.prec > 16 || shapes[i].w != at.w || shapes[i].h != at.h { return false }
+        if mixed && i < 3 && shapes[i].exact != shapes[0].exact { return false }
+    }
+    at.w > 0 && at.h > 0
+}
+
+/// From a component's samples to what Pillow's unpacker makes of them.
+@derive(Copy)
+struct Finish {
+    shift: i32,
+    lo: i32,
+    hi: i32,
+    mask: i32,
+    offset: i32,
+    up: i32,
+    down: i32,
+}
+
+fn finish_for(c: Comp, shift: i32, bits: u32) -> Finish {
+    let (lo, hi) = sample_range(c)
+    let d = bits.to_i32() - c.prec.to_i32()
+    Finish {
+        shift: shift, lo: lo, hi: hi, mask: if c.prec > 8 { 0xffff } else { 0xff },
+        offset: (if c.sgnd { 1i32 << (c.prec - 1).to_i32() } else { 0 }) + (if d < 0 { 1i32 << (0 - d - 1) } else { 0 }),
+        up: std.num.max(d, 0), down: std.num.max(0 - d, 0),
+    }
+}
+
+/// Level shift, clamp and Pillow's change of depth.
+@inline(always)
+@overflow(wrap)
+fn finish_one(v0: i32, f: Finish) -> i32 {
+    let v = v0 + f.shift
+    v = if v > f.lo { v } else { f.lo }
+    v = if v < f.hi { v } else { f.hi }
+    (((v & f.mask) + f.offset) >> (f.down & 31)) << (f.up & 31)
+}
+
+fn finish_ints(f: Finish, mut r: [i32]) { for i in 0..r.len() { r[i] = finish_one(r[i], f) } }
+
+/// The same for a smooth component. Holding the sample to its range first leaves so few bits that adding
+/// 1.5 * 2^23 rounds it exactly, ties to even.
+@overflow(wrap)
+fn settle_row(f: Finish, a: [f32], mut r: [i32]) {
+    let lo = (f.lo - f.shift - 1).to_f32()
+    let hi = (f.hi - f.shift + 1).to_f32()
+    let n = std.num.min(a.len(), r.len())
+    let p = a[0..n]
+    for i in 0..n {
+        let v = p[i]
+        v = if v > lo { v } else { lo }
+        v = if v < hi { v } else { hi }
+        r[i] = finish_one((v + 12582912.0).to_bits().to_i32() - 0x4b40_0000, f)
+    }
+}
+
+/// Four equal rows of numbers below 256 as pixels.
+@overflow(wrap)
+fn put_four(a: [i32], b: [i32], c: [i32], d: [i32], mut out: [u8]) {
+    let n = out.len() / 4
+    if a.len() < n || b.len() < n || c.len() < n || d.len() < n { return }
+    let low = std.simd.i32x8.splat(255)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let x = std.simd.i32x8.load_slice(a, i) & low
+        let y = (std.simd.i32x8.load_slice(b, i) & low) << std.simd.i32x8.splat(8)
+        let z = (std.simd.i32x8.load_slice(c, i) & low) << std.simd.i32x8.splat(16)
+        let k = std.simd.i32x8.load_slice(d, i) << std.simd.i32x8.splat(24)
+        (x | y | z | k).store(mut out, i * 4)
+        i += 8
+    }
+    while i < n {
+        out[4 * i] = (a[i] & 255).to_u8()
+        out[4 * i + 1] = (b[i] & 255).to_u8()
+        out[4 * i + 2] = (c[i] & 255).to_u8()
+        out[4 * i + 3] = (d[i] & 255).to_u8()
+        i += 1
+    }
+}
+
+fn put_row(kind: u32, a: [i32], b: [i32], c: [i32], d: [i32], mut out: [u8]) {
+    if kind == KIND_L { for i in 0..std.num.min(a.len(), out.len()) { out[i] = (a[i] & 255).to_u8() } }
+    else if kind == KIND_I16 {
+        for i in 0..std.num.min(a.len(), out.len() / 2) { out[2 * i] = (a[i] & 255).to_u8(); out[2 * i + 1] = ((a[i] >> 8) & 255).to_u8() }
+    }
+    else if kind == KIND_GREY_RGB || kind == KIND_LA { put_four(a, a, a, d, mut out) }
+    else { put_four(a, b, c, d, mut out) }
+}
+
+/// The transform of every shown component, and a row of each.
+struct Rows {
+    exact: Vec<ExactRowSource>,
+    smooth: Vec<SmoothRowSource>,
+    i: [Vec<i32>; 4],
+    f: [Vec<f32>; 4],
+}
+
+/// Fills `r.i` with row `y` of every shown component, ready to be written.
+fn pull_rows(g: Coefficients, shapes: [Shape], how: [Finish], mixed: bool, y: u64, mut r: Rows) {
+    for n in 0..how.len() {
+        if shapes[n].exact { exact_row(g, mut r.exact[n], shapes[n].top, y, mut r.i[n & 3]) }
+        else { smooth_row(g, mut r.smooth[n], shapes[n].top, y, mut r.f[n & 3]) }
+    }
+    if mixed && shapes[0].exact {
+        let a = std.mem.take(mut r.i[0])
+        let b = std.mem.take(mut r.i[1])
+        mix_exact(mut a, mut b, mut r.i[2])
+        r.i[0] = a
+        r.i[1] = b
+    } else if mixed {
+        let a = std.mem.take(mut r.f[0])
+        let b = std.mem.take(mut r.f[1])
+        mix_smooth(mut a, mut b, mut r.f[2])
+        r.f[0] = a
+        r.f[1] = b
+    }
+    for n in 0..how.len() {
+        if shapes[n].exact { finish_ints(how[n], mut r.i[n & 3]) } else { settle_row(how[n], r.f[n & 3].view_of(), mut r.i[n & 3]) }
+    }
+}
+
+/// Decodes a tile's rows straight into the image. `plain_tile` says when that works.
+pub fn paint_tile(g: Coefficients, siz: Siz, tcp: Tcp, shapes: [Shape], mixed: bool, kind: u32, at: Place, mut im: [u8]) needs { std.tasks.Tasks } {
+    let used = comps_used(kind)
+    let how: Vec<Finish> = []
+    for n in 0..used { how.push(finish_for(siz.comps[n], tcp.comps[n].dc_shift, if kind == KIND_I16 { 16 } else { 8 })) }
+    let px: u64 = match kind { KIND_L => 1, KIND_I16 => 2, _ => 4 }
+    // The grey unpacker forgets that a colour pixel is four bytes wide when it steps to the tile's column.
+    let left = if kind == KIND_GREY_RGB { at.x } else { at.x * px }
+    let rows = band_rows(at.w, at.h, used, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut im[at.y * at.stride..(at.y + at.h) * at.stride], rows * at.stride) { i, mut band =>
+        let r = Rows { exact: [], smooth: [], i: [[], [], [], []], f: [[], [], [], []] }
+        for n in 0..used {
+            let v = shapes[n].levels.view_of()
+            r.exact.push(new_exact_source(n, if shapes[n].exact { v } else { v[0..0] }))
+            r.smooth.push(new_smooth_source(n, if shapes[n].exact { v[0..0] } else { v }))
+            r.i[n & 3] = Vec.filled(at.w, 0i32)
+            if !shapes[n].exact { r.f[n & 3] = Vec.filled(at.w, 0.0f32) }
+        }
+        let solid = Vec.filled(at.w, 255i32)
+        let old: Vec<u8> = []
+        for y in 0..band.len() / at.stride {
+            pull_rows(g, shapes, how.view_of(), mixed, i * rows + y, mut r)
+            let from = y * at.stride + left
+            let fourth = if kind == KIND_LA { r.i[1].view_of() } else if used == 4 { r.i[3].view_of() } else { solid.view_of() }
+            put_row(kind, r.i[0].view_of(), r.i[1].view_of(), r.i[2].view_of(), fourth, mut band[from..from + at.w * px])
+            if kind == KIND_YCC_RGB || kind == KIND_YCC_RGBA {
+                old.clear()
+                old.push_bytes(band[from..from + at.w * 4])
+                turboimg.ops.run_ycc_rgb(old.view_of(), mut band[from..from + at.w * 4])
+            }
+        }
+    }
+}

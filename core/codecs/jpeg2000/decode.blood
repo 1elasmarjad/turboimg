@@ -82,43 +82,6 @@ fn place_tile(s: Siz, tile: u32, q: Request, mut at: Place) -> bool {
     at.w * at.h * bytes <= 0xffff_ffff
 }
 
-/// Turns one component's blocks into samples at the highest resolution there is data for.
-fn make_plane(src: [u8], coded: Coded, tcp: Tcp, mut t: Tile, i: u64, mut p: Plane) -> bool needs { std.tasks.Tasks } {
-    let c = t.comps[i]
-    let slots = Slots { slot: 0, px: [] }
-    if !decode_blocks(src, coded, tcp, mut t, i, c.minres.to_u64(), mut slots) { return false }
-    let top = c.got.to_u64()
-    let g = Coefficients { grid: grid_of(t, i, top + 1), slots: slots }
-    let r0 = t.res[c.res]
-    let w0 = (r0.x1 - r0.x0).to_u64()
-    let h0 = (r0.y1 - r0.y0).to_u64()
-    let r = t.res[c.res + top]
-    p.w = (r.x1 - r.x0).to_u64()
-    p.h = (r.y1 - r.y0).to_u64()
-    p.exact = tcp.comps[i].exact
-    let blocks = t.blocks.view_of()
-    if p.exact {
-        p.i = Vec.filled(w0 * h0, 0i32)
-        if w0 > 0 { for y in 0..h0 { band_row_exact(g.grid, blocks, g.slots, g.grid.bands[0], y, mut p.i[y * w0..(y + 1) * w0]) } }
-        for k in 1..top + 1 {
-            let v = level_of(t.res[c.res + k - 1], t.res[c.res + k])
-            let next = Vec.filled(v.w * v.h, 0i32)
-            make_level_exact(g, blocks, p.i.view_of(), v, k, mut next)
-            p.i = next
-        }
-    } else {
-        p.f = Vec.filled(w0 * h0, 0.0f32)
-        if w0 > 0 { for y in 0..h0 { band_row_scaled(g.grid, blocks, g.slots, g.grid.bands[0], y, mut p.f[y * w0..(y + 1) * w0]) } }
-        for k in 1..top + 1 {
-            let v = level_of(t.res[c.res + k - 1], t.res[c.res + k])
-            let next = Vec.filled(v.w * v.h, 0.0f32)
-            make_level_smooth(g, blocks, p.f.view_of(), v, k, mut next)
-            p.f = next
-        }
-    }
-    true
-}
-
 /// Whether the colour transform can be undone at all: the three components have to match.
 fn mix_fits(t: Tile) -> bool {
     let a = t.comps[0]
@@ -132,8 +95,8 @@ fn mix_fits(t: Tile) -> bool {
     true
 }
 
-/// Decodes the current tile into planes of samples.
-fn decode_tile(src: [u8], mut c: Codec, at: u64, mut planes: Vec<Plane>) -> bool needs { std.tasks.Tasks } {
+/// Decodes the current tile into its place in the image.
+fn decode_tile(src: [u8], mut s: Stream, mut c: Codec, at: u64, kind: u32, place: Place, mut im: [u8]) -> bool needs { std.tasks.Tasks } {
     let t = new_tile()
     if !lay_out_tile(c.siz, c.tcps[at], c.tile, c.reduce, false, mut t) { return false }
     // A tile in one part is read where it lies; more parts are joined first.
@@ -147,15 +110,35 @@ fn decode_tile(src: [u8], mut c: Codec, at: u64, mut planes: Vec<Plane>) -> bool
     let heads = if c.has_ppm { c.ppm.view_of() } else { c.tcps[at].ppt.view_of() }
     if !read_packets(d, heads, packed, mut head_at, c.siz, c.tcps[at], mut t, mut coded) { return false }
     if c.has_ppm { c.ppm_at = head_at }
+    let g = Coefficients { blocks: [], slots: Slots { slot: 0, narrow: false, small: [], wide: [] }, grids: [] }
+    if !decode_blocks(d, coded, c.tcps[at], c.siz.n, mut t, mut g.slots) { return false }
+    let shapes: Vec<Shape> = []
     for i in 0..c.siz.n {
-        planes.push(Plane { w: 0, h: 0, exact: true, i: [], f: [] })
-        if !make_plane(d, coded, c.tcps[at], mut t, i, mut planes[i]) { return false }
+        shapes.push(shape_of(t, i, c.tcps[at].comps[i].exact))
+        g.grids.push(grid_of(t, i, t.comps[i].got.to_u64() + 1))
     }
-    if c.tcps[at].mct == 1 && c.siz.n >= 3 {
-        if !mix_fits(t) { return false }
-        mix_planes(c.tcps[at].comps[0].exact, mut planes)
+    let mixed = c.tcps[at].mct == 1 && c.siz.n >= 3
+    if mixed && !mix_fits(t) { return false }
+    g.blocks = std.mem.take(mut t.blocks)
+    // A tile followed by nonsense never reaches the image.
+    if !after_tile(src, mut s, mut c) { return false }
+    if plain_tile(c.siz, shapes.view_of(), mixed, kind, place) {
+        paint_tile(g, c.siz, c.tcps[at], shapes.view_of(), mixed, kind, place, mut im)
+        return true
     }
+    let planes: Vec<Plane> = []
+    for i in 0..c.siz.n { planes.push(make_plane(g, shapes[i])) }
+    if mixed { mix_planes(c.tcps[at].comps[0].exact, mut planes) }
     for i in 0..c.siz.n { settle_plane(c.siz.comps[i], c.tcps[at].comps[i].dc_shift, mut planes[i]) }
+    unpack_any(c.siz, planes.view_of(), kind, place, mut im)
+    if kind == KIND_YCC_RGB || kind == KIND_YCC_RGBA {
+        for y in 0..place.h {
+            let a = (place.y + y) * place.stride + place.x * 4
+            let row: Vec<u8> = []
+            row.push_bytes(im[a..a + place.w * 4])
+            turboimg.ops.run_ycc_rgb(row.view_of(), mut im[a..a + place.w * 4])
+        }
+    }
     true
 }
 
@@ -175,17 +158,7 @@ pub fn decode_file(src: [u8], q: Request, mut im: [u8]) -> bool needs { std.task
         let place = Place { x: 0, y: 0, w: 0, h: 0, stride: 0 }
         let at = current_tile(c)
         if at < 0 || !place_tile(c.siz, c.tile, q, mut place) { return false }
-        let planes: Vec<Plane> = []
-        if !decode_tile(src, mut c, at.to_u64(), mut planes) || !after_tile(src, mut s, mut c) { return false }
-        unpack_any(c.siz, planes.view_of(), kind, place, mut im)
-        if kind == KIND_YCC_RGB || kind == KIND_YCC_RGBA {
-            for y in 0..place.h {
-                let a = (place.y + y) * place.stride + place.x * 4
-                let row: Vec<u8> = []
-                row.push_bytes(im[a..a + place.w * 4])
-                turboimg.ops.run_ycc_rgb(row.view_of(), mut im[a..a + place.w * 4])
-            }
-        }
+        if !decode_tile(src, mut s, mut c, at.to_u64(), kind, place, mut im) { return false }
     }
     !q.boxed || read_boxes(src, mut s, mut boxes)
 }

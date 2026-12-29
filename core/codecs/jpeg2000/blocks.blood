@@ -1,4 +1,4 @@
-/// Decoding all code blocks of a component on every core, and reading rows of a subband back out of them.
+/// Decoding all code blocks of a tile on every core, and reading rows of a subband back out of them.
 ///
 /// Blocks don't depend on each other, and they are most of the work. Each gets a slot of its own in one long
 /// buffer, so tasks never write to the same place. The wavelet transform then collects a row of a subband
@@ -70,10 +70,13 @@ pub fn grid_of(t: Tile, comp: u64, res: u64) -> Grid {
     g
 }
 
-/// Decoded blocks of a component. Slots are equal, with a word at the end that says what is in them.
+/// Decoded blocks. Slots are equal, with a word at the end that says what is in them. Nearly always the values
+/// fit in 16 bits, which halves the memory to go through.
 pub struct Slots {
     slot: u64,
-    px: Vec<i32>,
+    narrow: bool,
+    small: Vec<i16>,
+    wide: Vec<i32>,
 }
 
 const SLOT_EMPTY: i32 = 0
@@ -130,56 +133,90 @@ fn decode_fast(src: [u8], c: Coded, tcp: Tcp, k: Block, how: Tccp, planes: u32, 
 @overflow(wrap)
 fn planes_of(k: Block, how: Tccp) -> i32 { (how.roishift + k.numbps).to_i32() }
 
-/// Decodes the blocks of the first `res` resolutions. False if any of them can't be.
-pub fn decode_blocks(src: [u8], coded: Coded, tcp: Tcp, mut t: Tile, comp: u64, res: u64, mut out: Slots) -> bool needs { std.tasks.Tasks } {
-    let c = t.comps[comp]
-    let how = tcp.comps[comp]
-    let fast = (how.sty & STY_HT) != 0
-    let list: Vec<u32> = []
-    let orient: Vec<u8> = []
-    let planes: Vec<u32> = []
+/// Decodes a block into `t.data`. Returns a `SLOT_*` number.
+fn fill_slot(src: [u8], coded: Coded, tcp: Tcp, k: Block, j: Job, mut t: T1) -> i32 {
+    let how = tcp.comps[j.comp.to_u64()]
+    let any = false
+    let ok = if (how.sty & STY_HT) != 0 { decode_fast(src, coded, tcp, k, how, j.planes, mut t, mut any) }
+        else { decode_block(src, coded, k, j.orient, how.sty, how.roishift, mut t, mut any) }
+    if ok && any && how.roishift != 0 { lower_region(mut t.data[0..k.w.to_u64() * k.h.to_u64()], how.roishift) }
+    if !ok { SLOT_BAD } else if any { SLOT_FULL } else { SLOT_EMPTY }
+}
+
+/// A block to decode.
+@derive(Copy)
+struct Job {
+    block: u32,
+    comp: u32,
+    orient: u32,
+    planes: u32,
+}
+
+@overflow(wrap)
+fn store_narrow(a: [i32; 4096], mut out: [i16]) { for i in 0..std.num.min(4096, out.len()) { out[i] = a[i].to_i16() } }
+
+/// Decodes the blocks that every component's `minres` resolutions need. False if any of them can't be.
+pub fn decode_blocks(src: [u8], coded: Coded, tcp: Tcp, comps: u64, mut t: Tile, mut out: Slots) -> bool needs { std.tasks.Tasks } {
+    let list: Vec<Job> = []
     let most: u64 = 0
-    for r in 0..res {
-        let k = t.res[c.res + r]
-        for b in 0..k.bands {
-            let band = t.bands[k.band + b]
-            for i in band.block0..band.block0 + band.blocks {
-                let s = t.blocks[i]
-                if !fast && planes_of(s, how) >= 31 { return false }
-                if s.first_chunk == NO_NODE || s.w == 0 || s.h == 0 { continue }
-                most = std.num.max(most, s.w.to_u64() * s.h.to_u64())
-                list.push(i.to_u32())
-                orient.push(band.orient.to_u8())
-                planes.push(band.numbps)
+    let deep: i32 = 0
+    for i in 0..comps {
+        let c = t.comps[i]
+        let how = tcp.comps[i]
+        let fast = (how.sty & STY_HT) != 0
+        if how.roishift != 0 || fast { deep = 31 }
+        for r in 0..c.minres.to_u64() {
+            let k = t.res[c.res + r]
+            for b in 0..k.bands {
+                let band = t.bands[k.band + b]
+                for n in band.block0..band.block0 + band.blocks {
+                    let s = t.blocks[n]
+                    if !fast && planes_of(s, how) >= 31 { return false }
+                    if s.first_chunk == NO_NODE || s.w == 0 || s.h == 0 { continue }
+                    deep = std.num.max(deep, planes_of(s, how))
+                    most = std.num.max(most, s.w.to_u64() * s.h.to_u64())
+                    list.push(Job { block: n.to_u32(), comp: i.to_u32(), orient: band.orient, planes: band.numbps })
+                }
             }
         }
     }
-    out.slot = most + 1
-    for i in 0..list.len() { t.blocks[list[i]].at = i + 1 }
-    out.px = Vec.filled(out.slot * list.len(), 0i32)
+    let slot = most + 1
+    out.slot = slot
+    // Values are doubled, for the half bit below them.
+    out.narrow = deep <= 14
+    for i in 0..list.len() { t.blocks[list[i].block].at = i + 1 }
     if list.len() == 0 { return true }
     let blocks = t.blocks.view_of()
-    let slot = out.slot
     let each = std.num.max(1u64, std.num.min(64u64, list.len() / (std.tasks.Tasks.width() * 16)))
     if list.len() < 4 { each = 4 }
-    std.tasks.par_for_chunks_mut(mut out.px, slot * each) { g, mut px =>
-        let t1 = new_t1()
-        let n = px.len() / slot
-        for j in 0..n {
-            let q = g * each + j
-            let k = blocks[list[q]]
-            let any = false
-            let size = k.w.to_u64() * k.h.to_u64()
-            let ok = if fast { decode_fast(src, coded, tcp, k, how, planes[q], mut t1, mut any) }
-                else { decode_block(src, coded, k, orient[q].to_u32(), how.sty, how.roishift, mut t1, mut any) }
-            if ok && any {
-                std.slice.copy_from(mut px[j * slot..j * slot + size], t1.data[0..size])
-                if how.roishift != 0 { lower_region(mut px[j * slot..j * slot + size], how.roishift) }
+    if out.narrow {
+        out.small = Vec.filled(slot * list.len(), 0i16)
+        std.tasks.par_for_chunks_mut(mut out.small, slot * each) { g, mut px =>
+            let t1 = new_t1()
+            for i in 0..px.len() / slot {
+                let j = list[g * each + i]
+                let k = blocks[j.block]
+                let got = fill_slot(src, coded, tcp, k, j, mut t1)
+                if got == SLOT_FULL { store_narrow(t1.data, mut px[i * slot..i * slot + k.w.to_u64() * k.h.to_u64()]) }
+                px[i * slot + slot - 1] = got.to_i16()
             }
-            px[j * slot + slot - 1] = if !ok { SLOT_BAD } else if any { SLOT_FULL } else { SLOT_EMPTY }
+        }
+        for i in 0..list.len() { if out.small[i * slot + slot - 1] == SLOT_BAD.to_i16() { return false } }
+        return true
+    }
+    out.wide = Vec.filled(slot * list.len(), 0i32)
+    std.tasks.par_for_chunks_mut(mut out.wide, slot * each) { g, mut px =>
+        let t1 = new_t1()
+        for i in 0..px.len() / slot {
+            let j = list[g * each + i]
+            let k = blocks[j.block]
+            let got = fill_slot(src, coded, tcp, k, j, mut t1)
+            let n = k.w.to_u64() * k.h.to_u64()
+            if got == SLOT_FULL { let _ = std.slice.copy_from(mut px[i * slot..i * slot + n], t1.data[0..n]) }
+            px[i * slot + slot - 1] = got
         }
     }
-    for i in 0..list.len() { if out.px[i * slot + slot - 1] == SLOT_BAD { return false } }
+    for i in 0..list.len() { if out.wide[i * slot + slot - 1] == SLOT_BAD { return false } }
     true
 }
 
@@ -194,16 +231,20 @@ fn find_block_row(g: Grid, b: BandRows, y: u64) -> BlockRow {
     g.rows[lo]
 }
 
-/// Row `y` of a subband as whole numbers.
-@overflow(wrap)
-pub fn band_row_exact(g: Grid, blocks: [Block], s: Slots, b: BandRows, y: u64, mut out: [i32]) {
+/// Row `y` of a component's subband number `band`, as whole numbers.
+pub fn band_row_exact(c: Coefficients, comp: u64, band: u64, y: u64, mut out: [i32]) {
+    let g = c.grids[comp]
+    let b = g.bands[band]
     if b.rows == 0 { for i in 0..out.len() { out[i] = 0 }; return }
     let r = find_block_row(g, b, y)
+    let s = c.slots
     for i in 0..r.count {
-        let k = blocks[g.order[r.first + i]]
-        if k.at == 0 { std.slice.fill(mut out[k.x.to_u64()..k.x.to_u64() + k.w.to_u64()], 0i32); continue }
-        let at = (k.at - 1) * s.slot + (y - r.y0.to_u64()) * k.w.to_u64()
-        halve_row(s.px[at..at + k.w.to_u64()], mut out[k.x.to_u64()..k.x.to_u64() + k.w.to_u64()])
+        let k = c.blocks[g.order[r.first + i]]
+        let x = k.x.to_u64()
+        let w = k.w.to_u64()
+        if k.at == 0 { std.slice.fill(mut out[x..x + w], 0i32); continue }
+        let at = (k.at - 1) * s.slot + (y - r.y0.to_u64()) * w
+        if s.narrow { halve_row16(s.small[at..at + w], mut out[x..x + w]) } else { halve_row(s.wide[at..at + w], mut out[x..x + w]) }
     }
 }
 
@@ -212,18 +253,32 @@ fn halve_row(a: [i32], mut out: [i32]) {
     for i in 0..std.num.min(a.len(), out.len()) { out[i] = (a[i] + ((a[i] >> 31) & 1)) >> 1 }
 }
 
-/// Row `y` of a subband, scaled by its step size.
-pub fn band_row_scaled(g: Grid, blocks: [Block], s: Slots, b: BandRows, y: u64, mut out: [f32]) {
+@overflow(wrap)
+fn halve_row16(a: [i16], mut out: [i32]) {
+    for i in 0..std.num.min(a.len(), out.len()) { let v = a[i].to_i32(); out[i] = (v + ((v >> 31) & 1)) >> 1 }
+}
+
+/// Row `y` of a component's subband number `band`, scaled by its step size.
+pub fn band_row_scaled(c: Coefficients, comp: u64, band: u64, y: u64, mut out: [f32]) {
+    let g = c.grids[comp]
+    let b = g.bands[band]
     if b.rows == 0 { for i in 0..out.len() { out[i] = 0.0 }; return }
     let r = find_block_row(g, b, y)
+    let s = c.slots
     for i in 0..r.count {
-        let k = blocks[g.order[r.first + i]]
-        if k.at == 0 { std.slice.fill(mut out[k.x.to_u64()..k.x.to_u64() + k.w.to_u64()], 0.0f32); continue }
-        let at = (k.at - 1) * s.slot + (y - r.y0.to_u64()) * k.w.to_u64()
-        scale_row(s.px[at..at + k.w.to_u64()], b.step, mut out[k.x.to_u64()..k.x.to_u64() + k.w.to_u64()])
+        let k = c.blocks[g.order[r.first + i]]
+        let x = k.x.to_u64()
+        let w = k.w.to_u64()
+        if k.at == 0 { std.slice.fill(mut out[x..x + w], 0.0f32); continue }
+        let at = (k.at - 1) * s.slot + (y - r.y0.to_u64()) * w
+        if s.narrow { scale_row16(s.small[at..at + w], b.step, mut out[x..x + w]) } else { scale_row(s.wide[at..at + w], b.step, mut out[x..x + w]) }
     }
 }
 
 fn scale_row(a: [i32], step: f32, mut out: [f32]) {
     for i in 0..std.num.min(a.len(), out.len()) { out[i] = a[i].to_f32() * step }
+}
+
+fn scale_row16(a: [i16], step: f32, mut out: [f32]) {
+    for i in 0..std.num.min(a.len(), out.len()) { out[i] = a[i].to_i32().to_f32() * step }
 }
