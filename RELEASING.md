@@ -26,4 +26,10 @@
 
 5. **Try both** in an empty folder: `pip install turboimg` and `npm install turboimg`.
 
+For the first release only: the README on `master` says the packages aren't out yet. Once step 5 works, put the finished one live:
+
+```sh
+git switch master && git merge origin/published && git push origin master
+```
+
 A version number can never be used twice on PyPI or npm, so check the files from step 2 before steps 3 and 4.
