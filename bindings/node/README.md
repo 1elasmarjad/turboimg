@@ -26,7 +26,7 @@ Pixels are those of sharp, most of them exactly. JPEG files are the same byte fo
 number of threads or on the system. `tests/sharp_oracle.mjs`, `sharp_jpegs.mjs`, `sharp_tiles.mjs` and `sharp_gains.mjs` compare
 the two. What differs:
 
-- **Off by one.** `normalise`, `modulate`, CLAHE and 16-bit pipelines round a few samples in a million the other way.
+- **Off by one.** `normalise`, `modulate`, CLAHE and 16-bit pipelines round some samples the other way, at most a few in a thousand.
 - **PNG, WebP, GIF and TIFF files** hold the same pixels where the format is lossless, but other bytes. Palettes come from another
   algorithm than libimagequant and lose about 2 dB more. Lossless WebP files are 8% to 90% larger, lossy ones the same size.
 - **CMYK without a profile**, taken through `pipelineColourspace` of `lab`, `xyz` or `scrgb`, is converted; sharp hands on the ink
