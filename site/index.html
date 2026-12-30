@@ -88,14 +88,10 @@ await sharp("photo.jpg")
 
 <section class="install" id="install">
   <h2>Install</h2>
-  <p>turboimg is version 0.1 and isn't on PyPI or npm yet, so you build it from source with the Blood compiler. It needs 64-bit Linux or Windows, a processor with AVX2 (Intel since 2013, AMD since 2015), and Python 3.11 or Node.js 20.9 or newer. <a href="https://github.com/1elasmarjad/turboimg#install">Full instructions</a>.</p>
+  <p>It runs on 64-bit Linux and Windows, on a processor with AVX2 (Intel since 2013, AMD since 2015). You need Python 3.11 or Node.js 20.9, or newer. <a href="https://github.com/1elasmarjad/turboimg#install">More on installing</a>.</p>
   <div class="two">
-    <div><h3>Python</h3><div class="code"><pre>git clone https://github.com/1elasmarjad/turboimg
-cd turboimg
-pip install ./bindings/python</pre></div></div>
-    <div><h3>Node.js on Linux</h3><div class="code"><pre>git clone https://github.com/1elasmarjad/turboimg
-turboimg/tools/dev.sh node-build
-npm install ./turboimg/bindings/node</pre></div></div>
+    <div><h3>Python</h3><div class="code"><pre>pip install turboimg</pre></div></div>
+    <div><h3>Node.js</h3><div class="code"><pre>npm install turboimg</pre></div></div>
   </div>
 </section>
 

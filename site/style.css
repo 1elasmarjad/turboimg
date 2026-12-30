@@ -75,7 +75,7 @@ th, td { padding: 14px 24px 14px 0; border-bottom: 1px solid var(--line); vertic
 td.big { font-size: 34px; color: var(--red); white-space: nowrap; }
 .install h3 { font-size: 20px; margin: 0 0 12px; }
 .install .two { margin-top: 36px; }
-.install pre { font-size: 15px; } .install .code { padding: 44px 20px 20px; }
+.install .code { padding: 14px 90px 14px 20px; }
 .end { background: var(--red); color: #fff; padding: 48px var(--side); display: flex; flex-wrap: wrap; justify-content: space-between; align-items: end; gap: 24px 48px; }
 .end p { font-size: 16px; max-width: 60ch; } .end .big { font-size: clamp(28px, 3.4vw, 44px); }
 
