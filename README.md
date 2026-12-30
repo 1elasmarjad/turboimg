@@ -7,7 +7,7 @@ turboimg is a faster [Pillow](https://github.com/python-pillow/Pillow) for Pytho
 is one multithreaded SIMD image engine, written in [Blood](https://github.com/anomalyco/blood), that opens, resizes, crops,
 filters, converts and saves JPEG, PNG, WebP, GIF and TIFF.
 
-![Bar chart of whole image jobs, turboimg against Pillow 13: PNG to half size to PNG is 53.5 times faster, JPEG to half size to JPEG 13.8 times, JPEG thumbnail 5.5 times, opening WebP 3.1 times](assets/speed.svg)
+![Bar chart of whole image jobs, turboimg against Pillow 13: PNG to half size to PNG is 53.5 times faster, JPEG to half size to JPEG 13.9 times, JPEG thumbnail 5.5 times, opening WebP 3.1 times](assets/speed.svg)
 
 - **8.0x faster than Pillow** on average over 439 operations, and 8.4x over 11 whole jobs.
 - **6.8x faster than pyvips** over the same 11 jobs.
