@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>turboimg: fast image processing for Python and Node.js</title>
+<meta name="description" content="Resize, compress and edit photos much faster in Python and Node.js. turboimg replaces Pillow and sharp: change the import, keep your code. Written in Blood.">
+<meta property="og:title" content="turboimg: fast image processing for Python and Node.js">
+<meta property="og:description" content="In 2 seconds Pillow resizes 12 photos. turboimg resizes 122.">
+<meta name="theme-color" content="#dc2626">
+<link rel="icon" href="img/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="hero">
+  <nav>
+    <a class="logo" href="#"><svg viewBox="0 0 64 64" aria-hidden="true"><g transform="translate(6.6 0) skewX(-10)"><path fill="#fff" d="M22 14H49a5 5 0 0 1 5 5V45a5 5 0 0 1-5 5H20a3 3 0 0 1 0-6H26a2 2 0 0 0 0-4H10a3 3 0 0 1 0-6H26a2 2 0 0 0 0-4H15a3 3 0 0 1 0-6H26a2 2 0 0 0 0-4H22a3 3 0 0 1 0-6Z"/><path fill="#dc2626" stroke="#dc2626" stroke-width="2" stroke-linejoin="round" d="M32 44L39.5 31L44 38.5L46 35.5L49 40V44Z"/><circle cx="45.5" cy="22.5" r="3.3" fill="#dc2626"/></g></svg>turboimg</a>
+    <a class="opt" href="#speed">Speed</a><a class="opt" href="#install">Install</a><a href="https://github.com/1elasmarjad/turboimg">GitHub</a>
+  </nav>
+  <div class="split">
+    <div>
+      <h1>Image processing, much faster.</h1>
+      <p class="lead">turboimg resizes, compresses and edits photos in Python and Node.js. It replaces Pillow and sharp, two popular tools for the job. You change one line and keep the rest of your code.</p>
+      <div class="act"><a class="btn" href="https://github.com/1elasmarjad/turboimg"><span>Get it on GitHub</span></a><span>Written in <a href="https://blood-lang.org">Blood</a></span></div>
+    </div>
+    <div class="race" id="race">
+      <header><span>Photos resized in 2 seconds</span><span id="clock">2.00 s</span></header>
+      <div class="lane"><b>Pillow<small>the usual Python tool</small></b><span class="big" id="n0">12</span></div>
+      <div class="wall" id="w0" aria-hidden="true"></div>
+      <div class="lane"><b>turboimg</b><span class="big" id="n1">122</span></div>
+      <div class="wall" id="w1" aria-hidden="true"></div>
+      <footer><span>A replay of a real run: 6-megapixel JPEGs made into 1600-pixel WebPs on an Intel Core i7-13700K.</span><button id="again">Run it again</button></footer>
+    </div>
+  </div>
+</div>
+
+<section id="jobs">
+  <h2>Pick a job</h2>
+  <div class="tabs" role="tablist" aria-label="Jobs" id="jobtabs"></div>
+  <div class="job" id="job" role="tabpanel">
+    <div class="cmp" id="cmp"><img class="after" alt=""><img class="before" alt=""><input type="range" min="0" max="100" value="50" aria-label="Compare before and after"><span class="l">Before</span><span class="r">After</span></div>
+    <div>
+      <div class="big gain" id="gain"></div><p id="what"></p>
+      <div class="bar"><div><span id="them"></span><span id="t0"></span></div><i id="b0"></i></div>
+      <div class="bar us"><div><span>turboimg</span><span id="t1"></span></div><i id="b1"></i></div>
+    </div>
+  </div>
+</section>
+
+<section class="tint">
+  <h2>Change one line</h2>
+  <div class="tabs" role="tablist" aria-label="Language" id="langs"><button role="tab" aria-selected="true">Python</button><button role="tab" aria-selected="false">Node.js</button></div>
+  <div class="code"><pre><del>from PIL import Image</del>
+<ins>from turboimg import Image</ins>
+
+photo = Image.open("photo.jpg")
+photo.thumbnail((1600, 1600))
+photo.save("photo.webp")</pre></div>
+  <div class="code" hidden><pre><del>const sharp = require("sharp");</del>
+<ins>const sharp = require("turboimg");</ins>
+
+await sharp("photo.jpg")
+  .resize(1600)
+  .toFile("photo.webp");</pre></div>
+</section>
+
+<section>
+  <h2>Faster, with the same picture</h2>
+  <div class="two" style="margin-top:36px">
+    <div><p><b>In Python,</b> results are compared with Pillow 13 byte for byte, and all but three of Pillow's own tests pass. Saved PNG and WebP files are packed differently. A PNG still holds exactly the same pixels, and a lossy WebP looks just as close to the original.</p></div>
+    <div><p><b>In Node.js,</b> sharp's own tests run against turboimg. Pixels can differ from sharp's by a rounding step, and in a few cases by more. AVIF and HEIF aren't supported there yet. <a href="https://github.com/1elasmarjad/turboimg#known-differences">Every known difference is listed</a>.</p></div>
+  </div>
+</section>
+
+<section class="tint" id="speed">
+  <h2>How much faster, on average</h2>
+  <p>Bigger pictures gain the most. On tiny icons some calls are slower than Pillow, most of them by a few microseconds.</p>
+  <div class="scroll"><table>
+    <tr><th>What was measured</th><th>Average</th><th>Slower than the original</th></tr>
+    <tr><td>Against Pillow, 1920 × 1080 pictures</td><td class="big">8.0x</td><td>8 of 439 operations</td></tr>
+    <tr><td>Against Pillow, 400 × 300 pictures</td><td class="big">3.7x</td><td>21 of 438</td></tr>
+    <tr><td>Against Pillow, 64 × 64 icons</td><td class="big">1.9x</td><td>95 of 437</td></tr>
+    <tr><td>Against sharp, one job at a time</td><td class="big">6.1x</td><td>none of 23</td></tr>
+    <tr><td>Against sharp, eight jobs at once</td><td class="big">3.8x</td><td>none of 23</td></tr>
+  </table></div>
+  <p>Measured on an Intel Core i7-13700K against Pillow 13.0.0 and sharp 0.35.6. <a href="https://github.com/1elasmarjad/turboimg#benchmarks">Run the benchmarks yourself</a>.</p>
+</section>
+
+<section class="install" id="install">
+  <h2>Install</h2>
+  <p>turboimg is version 0.1 and isn't on PyPI or npm yet, so you build it from source with the Blood compiler. It needs 64-bit Linux or Windows, a processor with AVX2 (Intel since 2013, AMD since 2015), and Python 3.11 or Node.js 20.9 or newer. <a href="https://github.com/1elasmarjad/turboimg#install">Full instructions</a>.</p>
+  <div class="two">
+    <div><h3>Python</h3><div class="code"><pre>git clone https://github.com/1elasmarjad/turboimg
+cd turboimg
+pip install ./bindings/python</pre></div></div>
+    <div><h3>Node.js on Linux</h3><div class="code"><pre>git clone https://github.com/1elasmarjad/turboimg
+turboimg/tools/dev.sh node-build
+npm install ./turboimg/bindings/node</pre></div></div>
+  </div>
+</section>
+
+<div class="end"><div><div class="big">Written in Blood.</div><p style="margin-top:14px">MIT licence. The Node.js package also contains Apache 2.0 code from sharp. Photos from the Kodak Lossless True Color Image Suite.</p></div><a class="btn" href="https://github.com/1elasmarjad/turboimg"><span>Get it on GitHub</span></a></div>
+<script src="page.js"></script>
+</body>
+</html>
