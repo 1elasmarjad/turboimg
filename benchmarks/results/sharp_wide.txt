@@ -1,0 +1,460 @@
+64: write png quality 60                          7.741      8.006     0.97x
+2000: flip, alpha                                 2.258      1.931     1.17x
+64: write webp effort 6                           1.479      1.207     1.23x
+2000: ensureAlpha                                 2.910      2.264     1.29x
+64: write webp effort 0                           0.633      0.474     1.34x
+64: median 5, alpha                               0.652      0.487     1.34x
+64: write webp                                    0.832      0.609     1.37x
+64: write webp, alpha                             0.930      0.641     1.45x
+2000: extend, alpha                               3.863      2.584     1.50x
+2000: flip                                        2.201      1.467     1.50x
+64: median 5                                      0.517      0.340     1.52x
+2000: read webp, thumbnail                       13.974      9.055     1.54x
+2000: read gif                                   17.927     11.484     1.56x
+640: read webp, thumbnail                         3.134      1.839     1.70x
+2000: extend                                      3.362      1.964     1.71x
+640: write tiff                                   1.290      0.732     1.76x
+640: write webp effort 0                          6.200      3.373     1.84x
+64: write raw                                     0.173      0.091     1.89x
+2000: read gif, thumbnail                        20.961     11.030     1.90x
+2000: extend mirror, alpha                        4.550      2.387     1.91x
+2000: resize nearest                              3.293      1.719     1.92x
+640: flip, alpha                                  0.529      0.275     1.93x
+2000: write tiff none                             5.381      2.770     1.94x
+2000: read png, metadata                          0.113      0.058     1.95x
+640: rotate 90                                    0.715      0.365     1.96x
+640: flip                                         0.433      0.216     2.00x
+2000: read webp lossless, thumbnail              55.462     27.443     2.02x
+640: ensureAlpha, alpha                           0.441      0.218     2.03x
+64: toColourspace lab                             0.341      0.166     2.06x
+640: write raw                                    0.714      0.346     2.06x
+2000: write tiff                                  7.146      3.442     2.08x
+2000: read gif, metadata                          0.165      0.077     2.14x
+2000: extract, alpha                              0.681      0.316     2.15x
+640: affine, alpha                                6.072      2.773     2.19x
+2000: ensureAlpha, alpha                          2.118      0.963     2.20x
+640: rotate 90, alpha                             0.806      0.366     2.20x
+2000: composite multiply                          5.367      2.430     2.21x
+2000: extend mirror                               4.011      1.800     2.23x
+640: read webp lossless, thumbnail                6.772      3.016     2.25x
+2000: extractChannel, alpha                       2.281      1.016     2.25x
+640: negate, alpha                                0.627      0.277     2.26x
+2000: read gif, stats                            73.019     31.993     2.28x
+2000: read tiff none, thumbnail                   3.708      1.590     2.33x
+2000: read webp lossless                         66.694     28.270     2.36x
+640: write mozjpeg                               20.463      8.638     2.37x
+2000: rotate 180, alpha                           5.174      2.173     2.38x
+2000: flop, alpha                                 5.623      2.357     2.39x
+2000: read png palette, metadata                  0.113      0.047     2.39x
+2000: extract                                     0.627      0.262     2.39x
+640: rotate 10, alpha                             6.466      2.695     2.40x
+64: write png, alpha                              0.598      0.249     2.41x
+2000: resize to 32                                2.099      0.871     2.41x
+640: ensureAlpha                                  0.760      0.315     2.41x
+2000: read webp                                  27.357     11.302     2.42x
+640: bandbool, alpha                              1.266      0.520     2.44x
+640: bandbool                                     1.240      0.508     2.44x
+640: toColourspace lab                            3.844      1.561     2.46x
+2000: toColourspace lab                          29.524     11.866     2.49x
+2000: read webp lossless, stats                 116.658     46.822     2.49x
+64: write raw, alpha                              0.172      0.068     2.52x
+2000: read png palette, stats                    66.070     26.120     2.53x
+2000: affine, alpha                              40.881     15.925     2.57x
+2000: rotate 180                                  4.299      1.666     2.58x
+64: write tiff deflate                            0.488      0.189     2.59x
+2000: read webp, stats                           80.620     31.157     2.59x
+64: write png level 9                             0.569      0.218     2.61x
+640: write tiff none                              0.860      0.329     2.62x
+640: read png palette                             2.171      0.826     2.63x
+64: write mozjpeg                                 1.025      0.386     2.65x
+2000: flop                                        4.791      1.792     2.67x
+2000: read jpeg                                   9.041      3.380     2.67x
+2000: extractChannel                              2.003      0.744     2.69x
+2000: read tiff none                              3.758      1.395     2.69x
+2000: write webp effort 0                        41.119     15.029     2.74x
+640: flop, alpha                                  0.840      0.306     2.74x
+640: blur 10                                      3.209      1.163     2.76x
+2000: rotate 10, alpha                           53.301     19.282     2.76x
+2000: read jpeg, stats                           61.674     22.295     2.77x
+640: rotate 180, alpha                            0.868      0.310     2.80x
+640: dilate, alpha                                1.530      0.545     2.81x
+640: erode, alpha                                 1.501      0.534     2.81x
+640: dilate                                       1.321      0.469     2.82x
+2000: negate                                      2.337      0.829     2.82x
+64: ensureAlpha, alpha                            0.162      0.057     2.83x
+640: composite multiply, alpha                    0.988      0.349     2.83x
+2000: read tiff none, stats                      57.844     20.334     2.84x
+640: erode                                        1.296      0.453     2.86x
+2000: blur 1                                      8.107      2.831     2.86x
+2000: rotate 90, alpha                            6.798      2.353     2.89x
+2000: read jpeg progressive, stats               73.941     25.583     2.89x
+64: rotate 90                                     0.184      0.064     2.89x
+64: rotate 90, alpha                              0.184      0.064     2.89x
+640: write tiff lzw                              10.227      3.517     2.91x
+640: composite multiply                           1.311      0.447     2.93x
+64: write png palette                            14.295      4.831     2.96x
+640: negate                                       0.547      0.184     2.97x
+640: resize nearest                               0.774      0.260     2.97x
+2000: negate, alpha                               2.872      0.965     2.98x
+640: recomb, alpha                                4.023      1.351     2.98x
+640: extend                                       0.964      0.323     2.98x
+640: flop                                         0.792      0.265     2.99x
+640: write jpeg progressive                       4.790      1.601     2.99x
+2000: read jpeg progressive                      20.448      6.757     3.03x
+640: extend, alpha                                1.108      0.366     3.03x
+640: gamma, alpha                                 2.983      0.980     3.04x
+64: write png palette, alpha                     13.850      4.546     3.05x
+64: rotate 180, alpha                             0.194      0.064     3.06x
+640: read webp lossless                           9.425      3.073     3.07x
+640: rotate 180                                   0.783      0.253     3.09x
+2000: composite multiply, alpha                   4.144      1.337     3.10x
+2000: read png, stats                            81.472     26.229     3.11x
+640: convolve                                     2.977      0.953     3.12x
+2000: erode, alpha                               10.995      3.514     3.13x
+2000: dilate, alpha                              10.407      3.315     3.14x
+2000: blur 10                                    20.070      6.384     3.14x
+2000: bandbool                                    7.274      2.297     3.17x
+64: write webp nearLossless                       5.785      1.814     3.19x
+64: rotate 180                                    0.195      0.061     3.19x
+640: extractChannel, alpha                        0.591      0.184     3.20x
+2000: dilate                                      8.532      2.660     3.21x
+640: extract, alpha                               0.272      0.084     3.22x
+2000: bandbool, alpha                             7.774      2.404     3.23x
+64: flip, alpha                                   0.182      0.056     3.24x
+64: flip                                          0.181      0.056     3.25x
+2000: read png palette, thumbnail                12.457      3.828     3.25x
+640: greyscale                                    2.075      0.636     3.26x
+64: negate                                        0.195      0.059     3.29x
+640: write webp lossless, alpha                 173.631     52.604     3.30x
+64: flop, alpha                                   0.195      0.059     3.30x
+640: write webp, alpha                           24.873      7.509     3.31x
+640: extractChannel                               0.587      0.177     3.32x
+64: negate, alpha                                 0.199      0.060     3.33x
+64: write webp lossless                           5.537      1.649     3.36x
+640: resize mitchell                              1.015      0.302     3.37x
+640: resize half                                  1.198      0.355     3.38x
+640: extend mirror, alpha                         1.196      0.353     3.39x
+2000: rotate 90                                   6.237      1.840     3.39x
+64: write webp lossless, alpha                    5.680      1.674     3.39x
+64: flop                                          0.193      0.057     3.40x
+640: resize to 32                                 0.855      0.251     3.40x
+640: threshold                                    2.366      0.693     3.42x
+640: recomb                                       3.106      0.909     3.42x
+640: extract                                      0.267      0.078     3.42x
+640: read png palette, thumbnail                  3.010      0.875     3.44x
+640: convolve, alpha                              5.175      1.500     3.45x
+640: write raw, alpha                             0.868      0.250     3.47x
+2000: read tiff lzw, metadata                     0.165      0.048     3.48x
+640: read webp lossless, stats                   19.705      5.644     3.49x
+640: read webp                                    6.214      1.777     3.50x
+64: write png                                     0.585      0.166     3.52x
+640: read webp, stats                            15.995      4.526     3.53x
+2000: write raw                                   2.906      0.817     3.56x
+64: cmyk jpeg                                     1.572      0.441     3.56x
+640: gamma                                        1.436      0.402     3.57x
+640: blur 10, alpha                               6.048      1.671     3.62x
+2000: read png palette                           12.625      3.482     3.63x
+640: read tiff lzw                                3.935      1.078     3.65x
+2000: read tiff lzw, stats                       83.390     22.772     3.66x
+2000: erode                                       9.327      2.511     3.71x
+64: extract, alpha                                0.215      0.058     3.73x
+640: read jpeg progressive                        3.453      0.923     3.74x
+640: read png, stats                             14.355      3.813     3.76x
+2000: tint, alpha                                21.476      5.660     3.79x
+2000: resize contain                              6.813      1.794     3.80x
+64: extractChannel                                0.220      0.058     3.81x
+2000: read tiff none, metadata                    0.173      0.045     3.85x
+640: read png palette, stats                     13.900      3.608     3.85x
+64: extractChannel, alpha                         0.225      0.058     3.86x
+640: tint, alpha                                  3.238      0.835     3.88x
+2000: recomb                                     24.492      6.269     3.91x
+640: read png                                     3.843      0.982     3.91x
+640: tint                                         2.438      0.622     3.92x
+640: blur 1                                       1.689      0.430     3.93x
+64: extract                                       0.232      0.058     3.98x
+640: read gif, stats                             16.052      4.029     3.98x
+640: read jpeg, stats                            13.210      3.299     4.00x
+2000: recomb, alpha                              33.954      8.468     4.01x
+64: write tiff lzw                                0.465      0.116     4.02x
+640: read jpeg progressive, stats                14.227      3.522     4.04x
+64: linear                                        0.275      0.066     4.19x
+2000: greyscale                                  14.360      3.427     4.19x
+64: write gif                                    17.649      4.195     4.21x
+64: write gif, alpha                             17.743      4.193     4.23x
+2000: convolve, alpha                            42.920     10.136     4.23x
+640: read tiff lzw, thumbnail                     4.823      1.139     4.24x
+2000: gamma, alpha                               17.891      4.187     4.27x
+640: read gif                                     4.797      1.115     4.30x
+640: read gif, thumbnail                          5.263      1.219     4.32x
+640: read tiff lzw, stats                        15.310      3.544     4.32x
+640: write webp                                  22.651      5.212     4.35x
+640: read jpeg                                    1.976      0.454     4.35x
+640: write png level 9                           19.344      4.401     4.39x
+640: resize contain                               1.611      0.366     4.40x
+64: resize to 32                                  0.459      0.103     4.43x
+640: read tiff none                               1.027      0.228     4.49x
+2000: convolve                                   24.716      5.489     4.50x
+64: resize half                                   0.447      0.099     4.51x
+640: write webp lossless                        131.830     29.081     4.53x
+64: read png                                      0.384      0.084     4.57x
+640: affine                                       3.132      0.685     4.57x
+640: resize nearest, alpha                        1.949      0.425     4.59x
+640: read tiff none, stats                       13.035      2.838     4.59x
+64: cmyk jpeg, alpha                              1.983      0.429     4.62x
+2000: write png level 1                          51.916     11.159     4.65x
+2000: blur 10, alpha                             43.463      9.329     4.66x
+640: write png, alpha                            16.441      3.524     4.66x
+640: write webp effort 6                         56.789     12.165     4.67x
+64: read png palette                              0.351      0.075     4.69x
+64: greyscale                                     0.387      0.082     4.70x
+2000: resize half                                 6.144      1.294     4.75x
+2000: entropy                                    12.439      2.603     4.78x
+2000: affine                                     20.841      4.337     4.81x
+64: write jpeg progressive                        0.517      0.107     4.81x
+64: toColourspace lab, alpha                      0.901      0.187     4.81x
+640: write tiff deflate                          16.443      3.408     4.82x
+64: bandbool                                      0.315      0.065     4.83x
+640: read png, thumbnail                          4.898      1.003     4.88x
+2000: resize nearest, alpha                      12.477      2.555     4.88x
+640: rotate 10                                    3.794      0.771     4.92x
+640: linear, alpha                                2.866      0.578     4.96x
+640: extend mirror                                1.206      0.243     4.96x
+64: write tiff                                    0.447      0.089     5.00x
+640: blur 1, alpha                                3.605      0.720     5.01x
+2000: write raw, alpha                            5.291      1.054     5.02x
+64: ensureAlpha                                   0.293      0.058     5.03x
+2000: resize mitchell                             5.076      1.005     5.05x
+640: composite                                    3.486      0.687     5.08x
+2000: tint                                       15.924      3.114     5.11x
+64: bandbool, alpha                               0.331      0.065     5.12x
+2000: threshold                                  16.441      3.180     5.17x
+64: write png level 1                             0.507      0.097     5.20x
+2000: blur 1, alpha                              21.479      4.108     5.23x
+64: read jpeg progressive                         0.511      0.097     5.27x
+64: read gif                                      0.370      0.070     5.28x
+2000: gamma                                       6.957      1.314     5.29x
+640: toColourspace lab, alpha                     9.464      1.765     5.36x
+64: recomb, alpha                                 0.456      0.085     5.37x
+64: write jpeg                                    0.424      0.079     5.37x
+64: threshold                                     0.410      0.076     5.39x
+640: sharpen, alpha                               7.170      1.329     5.39x
+640: write png quality 60                       248.294     45.944     5.40x
+2000: write png, alpha                          141.813     26.023     5.45x
+640: resize mitchell, alpha                       2.380      0.436     5.46x
+64: resize nearest                                0.421      0.077     5.46x
+640: blur fast                                    4.501      0.825     5.46x
+2000: write png interlaced                      121.650     22.257     5.47x
+2000: toColourspace lab, alpha                   77.471     14.067     5.51x
+2000: write png quality 60                     1138.828    206.292     5.52x
+64: read tiff lzw                                 0.444      0.080     5.55x
+2000: read png, thumbnail                        29.145      5.251     5.55x
+64: tint                                          0.682      0.123     5.57x
+2000: rotate 10                                  30.019      5.390     5.57x
+2000: read png                                   28.461      5.100     5.58x
+64: write tiff none                               0.349      0.062     5.59x
+64: enlarge 1.5x                                  0.590      0.105     5.59x
+2000: write png                                 104.177     18.532     5.62x
+640: resize contain, alpha                        3.094      0.549     5.64x
+64: read webp lossless, thumbnail                 0.876      0.154     5.68x
+640: blur fast, alpha                             7.261      1.265     5.74x
+64: write jpeg q95 444                            0.509      0.089     5.74x
+2000: linear, alpha                              21.581      3.735     5.78x
+2000: write webp, alpha                         202.385     34.974     5.79x
+64: read jpeg                                     0.509      0.088     5.81x
+640: read jpeg, thumbnail                         1.592      0.273     5.83x
+64: composite multiply, alpha                     0.467      0.080     5.87x
+2000: write png level 9                         173.315     29.422     5.89x
+2000: sharpen, alpha                             58.619      9.879     5.93x
+640: write png level 1                            7.192      1.209     5.95x
+640: read tiff none, thumbnail                    1.828      0.305     5.98x
+64: convolve                                      0.468      0.077     6.04x
+640: write png                                   12.410      2.045     6.07x
+64: erode, alpha                                  0.448      0.074     6.08x
+64: read webp lossless                            0.694      0.114     6.08x
+640: resize to 32, alpha                          2.103      0.343     6.13x
+64: recomb                                        0.492      0.079     6.19x
+64: linear, alpha                                 0.414      0.067     6.19x
+64: composite, alpha                              0.497      0.080     6.20x
+64: modulate                                      0.588      0.095     6.21x
+640: resize half, alpha                           3.029      0.486     6.23x
+640: write png interlaced                        15.714      2.501     6.28x
+64: resize half, alpha                            0.641      0.102     6.30x
+64: resize to 32, alpha                           0.634      0.100     6.33x
+64: tint, alpha                                   0.792      0.125     6.34x
+640: composite, alpha                             3.632      0.572     6.35x
+64: resize mitchell                               0.490      0.077     6.37x
+2000: entropy, alpha                             27.209      4.185     6.50x
+2000: read tiff lzw                              28.851      4.431     6.51x
+2000: blur fast, alpha                           58.940      8.997     6.55x
+640: write jpeg                                   3.079      0.466     6.61x
+640: sharpen                                      4.557      0.689     6.61x
+64: convolve, alpha                               0.614      0.091     6.73x
+64: read tiff none                                0.409      0.061     6.73x
+2000: write tiff lzw                             89.094     13.016     6.84x
+2000: sharpen                                    35.816      5.205     6.88x
+64: rotate 10, alpha                              1.083      0.157     6.91x
+2000: blur fast                                  36.139      5.162     7.00x
+64: erode                                         0.446      0.063     7.08x
+64: dilate                                        0.437      0.062     7.08x
+64: read webp                                     0.667      0.093     7.16x
+640: write webp nearLossless                    234.702     32.589     7.20x
+64: modulate, alpha                               0.686      0.095     7.23x
+64: dilate, alpha                                 0.448      0.062     7.25x
+2000: composite                                  29.639      4.064     7.29x
+64: blur fast                                     0.554      0.076     7.30x
+2000: read jpeg, thumbnail                        4.779      0.640     7.47x
+2000: read tiff lzw, thumbnail                   29.217      3.907     7.48x
+64: read webp, thumbnail                          0.926      0.124     7.49x
+64: read jpeg progressive, thumbnail              1.032      0.138     7.51x
+64: composite                                     0.632      0.084     7.54x
+64: affine, alpha                                 1.020      0.135     7.55x
+64: read png palette, thumbnail                   0.935      0.124     7.56x
+64: read png, thumbnail                           0.961      0.127     7.57x
+64: resize nearest, alpha                         0.637      0.083     7.67x
+2000: write tiff deflate                        178.848     23.074     7.75x
+64: composite multiply                            0.622      0.080     7.79x
+640: greyscale, alpha                             5.695      0.729     7.81x
+64: blur fast, alpha                              0.675      0.086     7.88x
+2000: write png palette                        1485.838    187.929     7.91x
+2000: resize to 32, alpha                        11.126      1.394     7.98x
+64: gamma                                         0.582      0.073     7.99x
+64: enlarge 1.5x, alpha                           0.799      0.100     7.99x
+2000: resize contain, alpha                      19.651      2.455     8.00x
+64: sharpen                                       0.549      0.068     8.08x
+64: read tiff lzw, thumbnail                      1.064      0.131     8.11x
+640: read jpeg progressive, thumbnail             2.882      0.350     8.23x
+640: linear                                       2.145      0.259     8.28x
+640: threshold, alpha                             5.956      0.717     8.30x
+64: resize mitchell, alpha                        0.683      0.081     8.39x
+64: read png, metadata                            0.100      0.012     8.40x
+64: rotate 10                                     0.813      0.096     8.47x
+64: sharpen 2                                     1.831      0.216     8.49x
+640: write jpeg q95 444                           5.481      0.643     8.53x
+640: cmyk jpeg                                   53.805      6.272     8.58x
+2000: write jpeg                                 16.896      1.956     8.64x
+2000: write webp effort 6                       384.170     44.268     8.68x
+2000: write webp                                181.774     20.621     8.82x
+64: read jpeg, thumbnail                          1.124      0.126     8.93x
+64: gamma, alpha                                  0.878      0.098     8.97x
+2000: greyscale, alpha                           40.784      4.530     9.00x
+2000: resize mitchell, alpha                     16.423      1.824     9.00x
+64: extend                                        0.686      0.076     9.01x
+64: extend, alpha                                 0.703      0.078     9.02x
+64: sharpen, alpha                                0.697      0.077     9.10x
+2000: attention                                  14.401      1.577     9.13x
+640: read png, metadata                           0.100      0.011     9.16x
+2000: cmyk jpeg                                 507.923     55.187     9.20x
+64: read png palette, metadata                    0.098      0.011     9.22x
+640: cmyk jpeg, alpha                            60.022      6.468     9.28x
+64: clahe, alpha                                  3.257      0.344     9.48x
+64: read gif, metadata                            0.109      0.012     9.51x
+2000: composite, alpha                           29.065      3.051     9.53x
+64: blur 10                                       1.051      0.110     9.58x
+2000: threshold, alpha                           43.415      4.495     9.66x
+64: read tiff none, thumbnail                     0.985      0.102     9.69x
+2000: resize half, alpha                         18.639      1.920     9.71x
+2000: write gif                                1989.420    204.148     9.74x
+64: read gif, thumbnail                           1.093      0.112     9.77x
+640: read png palette, metadata                   0.104      0.011     9.82x
+2000: cmyk jpeg, alpha                          563.641     57.262     9.84x
+64: affine                                        0.942      0.095     9.86x
+2000: write gif, alpha                         1992.272    200.124     9.96x
+64: read jpeg progressive, metadata               0.126      0.013     9.96x
+64: resize contain                                1.024      0.102    10.04x
+640: read gif, metadata                           0.125      0.012    10.21x
+64: clahe                                         2.905      0.275    10.57x
+2000: write webp nearLossless                  2142.389    201.627    10.63x
+2000: write png palette, alpha                 1367.313    128.239    10.66x
+64: resize contain, alpha                         1.239      0.114    10.89x
+640: median 5, alpha                             41.789      3.827    10.92x
+64: read webp lossless, metadata                  0.115      0.011    10.97x
+64: read jpeg, metadata                           0.141      0.013    10.97x
+2000: read jpeg progressive, thumbnail           17.194      1.536    11.20x
+64: write png interlaced                          1.367      0.122    11.23x
+64: median 3                                      0.685      0.061    11.31x
+64: extend mirror, alpha                          0.729      0.064    11.32x
+64: blur 10, alpha                                1.268      0.109    11.60x
+64: median 3, alpha                               0.712      0.061    11.64x
+64: threshold, alpha                              0.971      0.083    11.65x
+2000: write jpeg progressive                     32.936      2.813    11.71x
+640: attention                                    4.842      0.411    11.77x
+640: median 5                                    28.119      2.373    11.85x
+64: greyscale, alpha                              0.979      0.083    11.85x
+640: read jpeg progressive, metadata              0.125      0.011    11.86x
+64: read webp, metadata                           0.125      0.011    11.91x
+2000: enlarge 1.5x                              139.402     11.693    11.92x
+2000: read jpeg progressive, metadata             0.127      0.011    12.04x
+640: write png palette                          358.283     28.795    12.44x
+640: write png palette, alpha                   310.550     24.677    12.58x
+64: blur 1                                        1.037      0.082    12.68x
+640: write gif                                  371.630     29.159    12.74x
+640: read jpeg, metadata                          0.134      0.010    12.80x
+640: write gif, alpha                           370.853     28.850    12.85x
+64: extend mirror                                 0.796      0.059    13.52x
+640: attention, alpha                             7.617      0.561    13.58x
+64: blur 1, alpha                                 1.261      0.093    13.59x
+640: entropy                                      7.142      0.522    13.69x
+64: read tiff none, metadata                      0.153      0.011    13.84x
+2000: median 5, alpha                           394.998     28.210    14.00x
+2000: write webp lossless                      1383.210     98.273    14.08x
+640: entropy, alpha                               9.913      0.692    14.33x
+2000: enlarge 1.5x, alpha                       196.383     13.499    14.55x
+64: read tiff lzw, metadata                       0.161      0.011    14.72x
+2000: median 5                                  266.996     18.051    14.79x
+640: normalise                                   14.296      0.962    14.87x
+2000: read jpeg, metadata                         0.157      0.010    15.06x
+2000: write jpeg q95 444                         40.597      2.628    15.45x
+2000: attention, alpha                           35.121      2.262    15.53x
+2000: write mozjpeg                             147.209      9.478    15.53x
+640: modulate                                    11.597      0.736    15.77x
+640: enlarge 1.5x, alpha                         21.111      1.339    15.77x
+640: read tiff lzw, metadata                      0.171      0.011    15.78x
+2000: write webp lossless, alpha               1606.543    101.320    15.86x
+640: read tiff none, metadata                     0.175      0.011    15.92x
+640: sharpen 2                                   16.588      0.992    16.72x
+2000: linear                                     16.082      0.961    16.73x
+640: modulate, alpha                             12.083      0.686    17.62x
+64: sharpen 2, alpha                              3.903      0.220    17.72x
+640: enlarge 1.5x                                14.999      0.845    17.76x
+64: normalise                                     1.816      0.100    18.08x
+640: read webp, metadata                          0.202      0.010    19.63x
+640: read webp lossless, metadata                 0.216      0.010    21.07x
+2000: read webp lossless, metadata                0.963      0.046    21.07x
+2000: modulate, alpha                           108.257      5.112    21.18x
+2000: normalise                                 108.013      4.858    22.23x
+2000: modulate                                  102.642      4.398    23.34x
+2000: sharpen 2                                 148.145      6.340    23.37x
+640: clahe, alpha                               200.915      8.071    24.89x
+64: attention                                     4.172      0.166    25.08x
+640: normalise, alpha                            24.839      0.965    25.73x
+640: clahe                                      160.228      6.119    26.19x
+2000: clahe, alpha                             1879.340     70.823    26.54x
+64: attention, alpha                              4.896      0.176    27.87x
+64: normalise, alpha                              2.867      0.102    28.23x
+2000: clahe                                    1467.354     50.468    29.07x
+64: trim                                          1.925      0.059    32.64x
+640: trim, alpha                                 51.852      1.482    34.99x
+2000: normalise, alpha                          204.305      5.384    37.95x
+64: entropy                                       4.154      0.107    38.72x
+64: read webp lossless, stats                     5.748      0.146    39.32x
+2000: trim, alpha                               396.926     10.037    39.55x
+640: sharpen 2, alpha                            46.690      1.151    40.58x
+64: entropy, alpha                                4.442      0.104    42.55x
+64: trim, alpha                                   3.323      0.076    43.76x
+64: read jpeg progressive, stats                  5.759      0.129    44.48x
+64: read png, stats                               5.530      0.114    48.56x
+64: read jpeg, stats                              6.326      0.128    49.52x
+64: read tiff lzw, stats                          5.650      0.113    50.21x
+64: read webp, stats                              6.342      0.124    51.34x
+64: read png palette, stats                       5.709      0.106    53.74x
+2000: sharpen 2, alpha                          391.239      7.197    54.36x
+64: read gif, stats                               6.159      0.108    56.94x
+64: read tiff none, stats                         5.605      0.091    61.68x
+2000: read webp, metadata                         0.953      0.011    88.38x
+640: trim                                        48.073      0.410   117.34x
+640: median 3                                    44.966      0.344   130.74x
+640: median 3, alpha                             49.804      0.377   132.04x
+2000: trim                                      376.977      2.802   134.55x
+2000: median 3, alpha                           401.026      2.296   174.68x
+2000: median 3                                  354.893      1.923   184.52x
+459 jobs, 1 slower than sharp, geometric mean 5.87x
