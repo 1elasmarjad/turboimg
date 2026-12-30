@@ -19,11 +19,11 @@ priv const VP8_UP_C: u64 = 4
 priv const VP8_MARGIN: u64 = 16
 
 /// A frame this small is quicker on one thread than waking the others.
-priv const VP8_SERIAL: u64 = 40_000
+priv const VP8_SERIAL: u64 = 200_000
 
 /// Threads worth having: the reader is the slow part, and rows wait for each other.
 pub layer Vp8Tasks: std.tasks.Tasks needs { std.tasks.Tasks } {
-    fn width() -> u64 { std.num.min(std.tasks.Tasks.width(), 8) }
+    fn width() -> u64 { std.num.min(std.tasks.Tasks.width(), 4) }
     ..
 }
 
@@ -52,7 +52,7 @@ priv fn vp8_band(across: u64) -> Vp8Band {
 /// Decodes `data`, a `w` by `h` frame, into `out`: `VP8_HEADROOM` lines of room, then the picture.
 /// `alpha` is empty or has a byte per pixel. False for damaged data.
 @overflow(wrap)
-pub fn vp8_decode(data: [u8], w: u64, h: u64, alpha: [u8], mut out: [u8]) -> bool needs { std.tasks.Tasks } {
+pub fn vp8_decode(data: [u8], w: u64, h: u64, alpha: [u8], mut out: [u8]) -> bool needs { std.tasks.Tasks, turboimg.asm.Kernels } {
     let start = Vp8Bool {}
     let .Some(head) = vp8_head(data, mut start) else { return false }
     vp8_start(data, start, head, w, h, alpha, mut out)
@@ -61,7 +61,7 @@ pub fn vp8_decode(data: [u8], w: u64, h: u64, alpha: [u8], mut out: [u8]) -> boo
 /// The same, but `out` gets the planes: each line of `4 w` bytes holds the `w` samples of Y, and an
 /// even line `2 i` then has the `(w + 1) / 2` samples of line `i` of U, and those of V. Without
 /// `smooth` the filter that hides block edges is left out, as libwebp does before it shrinks a picture.
-pub fn vp8_planes(data: [u8], w: u64, h: u64, smooth: bool, mut out: [u8]) -> bool needs { std.tasks.Tasks } {
+pub fn vp8_planes(data: [u8], w: u64, h: u64, smooth: bool, mut out: [u8]) -> bool needs { std.tasks.Tasks, turboimg.asm.Kernels } {
     let start = Vp8Bool {}
     let .Some(head) = vp8_head(data, mut start) else { return false }
     head.planes = true
@@ -70,13 +70,13 @@ pub fn vp8_planes(data: [u8], w: u64, h: u64, smooth: bool, mut out: [u8]) -> bo
 }
 
 @overflow(wrap)
-priv fn vp8_start(data: [u8], start: Vp8Bool, head: Vp8Head, w: u64, h: u64, alpha: [u8], mut out: [u8]) -> bool needs { std.tasks.Tasks } {
+priv fn vp8_start(data: [u8], start: Vp8Bool, head: Vp8Head, w: u64, h: u64, alpha: [u8], mut out: [u8]) -> bool needs { std.tasks.Tasks, turboimg.asm.Kernels } {
     if head.width != w || head.height != h || out.len() < (h + VP8_HEADROOM) * w * 4 { return false }
     if w * h < VP8_SERIAL { provide { Vp8Alone } { vp8_run(data, start, head, alpha, mut out) } } else { provide { Vp8Tasks } { vp8_run(data, start, head, alpha, mut out) } }
 }
 
 @overflow(wrap)
-priv fn vp8_run(data: [u8], start: Vp8Bool, head: Vp8Head, alpha: [u8], mut out: [u8]) -> bool needs { std.tasks.Tasks } {
+priv fn vp8_run(data: [u8], start: Vp8Bool, head: Vp8Head, alpha: [u8], mut out: [u8]) -> bool needs { std.tasks.Tasks, turboimg.asm.Kernels } {
     let shared = vp8_shared(head)
     // Rows start in order and none can finish before the one above, so this many never overlap.
     let lanes = std.tasks.Tasks.width() + 1
@@ -92,7 +92,7 @@ priv fn vp8_run(data: [u8], start: Vp8Bool, head: Vp8Head, alpha: [u8], mut out:
 
 /// Rebuilds, filters and converts row `r`. The row after the last only converts what was left.
 @overflow(wrap)
-priv fn vp8_row(head: Vp8Head, s: Vp8Shared, pass: [std.sync.Atomic<u64>], lanes: u64, done: [std.sync.Atomic<u64>], r: u64, alpha: [u8], mut dst: [u8]) {
+priv fn vp8_row(head: Vp8Head, s: Vp8Shared, pass: [std.sync.Atomic<u64>], lanes: u64, done: [std.sync.Atomic<u64>], r: u64, alpha: [u8], mut dst: [u8]) needs { turboimg.asm.Kernels } {
     let across = head.across
     let last = r >= head.down
     let b = vp8_band(across)
@@ -122,11 +122,11 @@ priv fn vp8_row(head: Vp8Head, s: Vp8Shared, pass: [std.sync.Atomic<u64>], lanes
             let edge = head.edges[((info >> 8) & 3) * 2 + ((info >> 4) & 1)]
             let inside = s.mbs[mb + 3].load(std.sync.Ordering.Relaxed) >> 63 == 1
             let ya = VP8_UP_Y * b.ys + VP8_MARGIN + x * 16
-            if edge.limit == 0 {} else if head.filter == 1 { vp8_smooth_simple(mut b.y, ya, b.ys, edge, inside, x > 0, r > 0) } else {
+            if edge.limit > 0 {
                 let ys = b.ys
                 let cs = b.cs
                 let v = b.v
-                vp8_smooth(mut b.y, ya, ys, mut b.uv, VP8_UP_C * cs + VP8_MARGIN + x * 8, cs, v, edge, inside, x > 0, r > 0)
+                vp8_smooth(mut b.y, ya, ys, mut b.uv, VP8_UP_C * cs + VP8_MARGIN + x * 8, cs, v, edge, head.filter == 1, inside, x > 0, r > 0)
             }
         }
         // The next macroblock's left edge still changes this one, so only the one before is final.

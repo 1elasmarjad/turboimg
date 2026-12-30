@@ -154,6 +154,15 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Job 
             shrink = s
         }
     }
+    let (cut_x, cut_y, cut_w, cut_h) = (o.int("leftOffsetPre", 0), o.int("topOffsetPre", 0), o.int("widthPre", 0), o.int("heightPre", 0))
+    if cut_first && ready.is_none() && trim_at < 0.0 && !orient_first && !before {
+        ready = load_area(input, l, cut_x, cut_y, cut_w, cut_h, false, main, aux, table)
+        if ready.is_some() { cut_first = false }
+    } else if do_flip && ready.is_none() && tw <= 0 && th <= 0 && trim_at < 0.0 && !before && turn_by == 0 && !mirror {
+        // Everything between here and there treats each pixel alone.
+        ready = load_area(input, l, 0, 0, l.head.w.to_i64(), l.height().to_i64(), true, main, aux, table)
+        if ready.is_some() { do_flip = false }
+    }
     let im = match move ready {
         .Some(done) => move done,
         .None => load(input, l, shrink, main, aux, table, mut room)?,
@@ -203,7 +212,9 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Job 
             j.gain.im = turn(move j.gain.im, turn_by)
         }
         if mirror {
-            j.im = flop(j.im)
+            let turned = flop(j.im)
+            room.back(std.mem.replace(mut j.im.b, []))
+            j.im = move turned
             j.gain.im = flop(j.gain.im)
         }
         turn_by = 0
@@ -211,11 +222,15 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Job 
     }
     if before {
         if do_flip {
-            j.im = flip(j.im)
+            let turned = flip(j.im)
+            room.back(std.mem.replace(mut j.im.b, []))
+            j.im = move turned
             j.gain.im = flip(j.gain.im)
         }
         if do_flop {
-            j.im = flop(j.im)
+            let turned = flop(j.im)
+            room.back(std.mem.replace(mut j.im.b, []))
+            j.im = move turned
             j.gain.im = flop(j.gain.im)
         }
         if quarter_by != 0 {
@@ -241,7 +256,7 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Job 
         j.info.int("trimOffsetLeft", x)
         j.info.int("trimOffsetTop", y)
     }
-    if cut_first { j = cut(move j, o.int("leftOffsetPre", 0), o.int("topOffsetPre", 0), o.int("widthPre", 0), o.int("heightPre", 0))? }
+    if cut_first { j = cut(move j, cut_x, cut_y, cut_w, cut_h)? }
     if pages == 1 { j.page_h = j.im.h }
 
     let (hs, vs) = fit_shrink(j.im.w, j.page_h, rw, rh, fit, no_grow, no_shrink)
@@ -297,11 +312,15 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Job 
         j.gain.im = turn(move j.gain.im, turn_by)
     }
     if do_flip {
-        j.im = flip(j.im)
+        let turned = flip(j.im)
+        room.back(std.mem.replace(mut j.im.b, []))
+        j.im = move turned
         j.gain.im = flip(j.gain.im)
     }
     if do_flop != mirror {
-        j.im = flop(j.im)
+        let turned = flop(j.im)
+        room.back(std.mem.replace(mut j.im.b, []))
+        j.im = move turned
         j.gain.im = flop(j.gain.im)
     }
     if quarter_by != 0 {
@@ -332,7 +351,7 @@ pub fn run(o: Opts, main: [u8], aux: [u8], table: [u64], mut room: Room) -> Job 
     if o.int("topOffsetPost", -1) != -1 {
         j = cut(move j, o.int("leftOffsetPost", 0), o.int("topOffsetPost", 0), o.int("widthPost", 0), o.int("heightPost", 0))?
     }
-    j = filters(move j, o, soft, kernel, sharp)?
+    j = filters(move j, o, soft, kernel, sharp, mut room)?
     // Turning or padding with a clear colour may have brought an alpha band after all.
     if j.premultiplied && j.im.has_alpha() { j.im = if j.im.is8() { unpremultiply_bytes(move j.im) } else { cast(unpremultiply(move j.im), was) } }
     if late { j.im = ensure_alpha(move j.im, 1.0) }

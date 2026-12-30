@@ -2,7 +2,7 @@
 namespace turboimg.sharp
 
 /// From the affine transform to sharpening. The picture may be premultiplied throughout.
-pub fn filters(move j: Job, o: Opts, soft: f64, kernel: Option<Opts>, sharp: f64) -> Job needs { std.tasks.Tasks, turboimg.sharp.Inks } fails { Fault } {
+pub fn filters(move j: Job, o: Opts, soft: f64, kernel: Option<Opts>, sharp: f64, mut room: Room) -> Job needs { std.tasks.Tasks, turboimg.sharp.Inks } fails { Fault } {
     let m = o.nums("affineMatrix")
     if m.len() == 4 {
         one_page(j.pages, "Affine")?
@@ -37,7 +37,9 @@ pub fn filters(move j: Job, o: Opts, soft: f64, kernel: Option<Opts>, sharp: f64
             j.im = move im
             ink = move bg
         }
-        j.im = embed_pages(j.im, left, up, w, h, how, ink.view_of(), j.pages, page)
+        let wider = embed_pages(j.im, left, up, w, h, how, ink.view_of(), j.pages, page)
+        room.back(std.mem.replace(mut j.im.b, []))
+        j.im = move wider
         if j.gain.on { j.gain = (move j.gain).grow(left, up, w, h, how)? }
         j.page_h = h
     }
@@ -165,12 +167,22 @@ pub fn finish(move j: Job, o: Opts, main: [u8], aux: [u8], table: [u64], mut roo
         let (b, _) = extra_input(input, main, aux, table, mut room)?
         j.im = boolean(move j.im, to_space(move b, o), BoolOp.parse(o.text("booleanOp", "and")))?
     }
-    if o.has("bandBoolOp") { j.im = bandbool(move j.im, BoolOp.parse(o.text("bandBoolOp", "and"))) }
+    if o.has("bandBoolOp") {
+        let one = bandbool(j.im, BoolOp.parse(o.text("bandBoolOp", "and")))
+        room.back(std.mem.replace(mut j.im.b, []))
+        j.im = move one
+    }
     let ink = o.nums("tint")
     if ink.len() >= 3 && ink[0] >= 0.0 { j.im = tint(move j.im, ink.view_of()) }
     if o.on("removeAlpha", false) { j.im = drop_alpha(move j.im) }
     let alpha = o.num("ensureAlpha", -1.0)
-    if alpha != -1.0 { j.im = ensure_alpha(move j.im, alpha.to_f32()) }
+    if alpha != -1.0 && !j.im.has_alpha() {
+        if j.im.is8() {
+            let more = with_solid(j.im, trunc_u8(alpha.to_f32() * j.im.space.max_alpha()))
+            room.back(std.mem.replace(mut j.im.b, []))
+            j.im = move more
+        } else { j.im = ensure_alpha(move j.im, alpha.to_f32()) }
+    }
     let space = Space.parse(o.text("colourspace", "srgb")) ?? .Srgb
     let want = chosen(o, main, aux, table)
     j = leave_pcs(move j, want.view_of(), space.is16())
@@ -189,7 +201,9 @@ pub fn finish(move j: Job, o: Opts, main: [u8], aux: [u8], table: [u64], mut roo
             }
         }
         let grey: Space = if j.im.space.is16() { .Grey16 } else { .Bw }
-        j.im = take_bands(j.im, pick.to_u64(), 1, grey)
+        let one = take_bands(j.im, pick.to_u64(), 1, grey)
+        room.back(std.mem.replace(mut j.im.b, []))
+        j.im = move one
     }
     if !j.in_pcs { j = to_profile(move j, o, move want) }
     if o.on("negate", false) {

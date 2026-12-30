@@ -94,8 +94,9 @@ pub fn ti_sharp_memory_trim(memory: u64, most: u64) -> u64 {
 pub fn ti_sharp_memory_drop(memory: u64) -> i32 { if std.hot.try_box_drop<turboimg.sharp.Room>(memory) { turboimg.OK } else { turboimg.BAD_ARG } }
 
 /// Copy an answer out and free it. Each buffer must be exactly the size `ti_sharp_run` gave.
+/// What held the data goes into `memory`, if there is any, for the next job.
 @export("ti_sharp_take")
-pub fn ti_sharp_take(handle: u64, mut data: [u8], mut json: [u8], mut blobs: [u8]) -> i32 {
+pub fn ti_sharp_take(handle: u64, memory: u64, mut data: [u8], mut json: [u8], mut blobs: [u8]) -> i32 {
     let .Some(r) = std.hot.try_box_into_inner<turboimg.sharp.Reply>(handle) else { return turboimg.BAD_ARG }
     if data.len() != r.data.len() || json.len() != r.json.len() || blobs.len() != r.blobs.len() { return turboimg.BAD_ARG }
     // Raw pictures are big, and this copy is the first touch of the buffer handed to JavaScript.
@@ -108,5 +109,9 @@ pub fn ti_sharp_take(handle: u64, mut data: [u8], mut json: [u8], mut blobs: [u8
     }
     let _ = std.slice.copy_bytes(mut json, r.json.view_of())
     let _ = std.slice.copy_bytes(mut blobs, r.blobs.view_of())
+    if std.hot.try_box_take<turboimg.sharp.Room>(memory) is .Some(room) {
+        room.back(std.mem.replace(mut r.data, []))
+        let _ = std.hot.try_box_put<turboimg.sharp.Room>(memory, move room)
+    }
     turboimg.OK
 }

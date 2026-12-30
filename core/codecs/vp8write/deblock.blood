@@ -56,7 +56,7 @@ priv fn likeness_all(y: [u8], uv: [u8], ny: [u8], nuv: [u8]) -> f64 {
 
 /// The best strength for each segment. `file` is the frame as written so far, which is read back to
 /// see what a decoder would. Macroblocks cut by the picture's edge have no vote.
-pub fn try_levels(p: VPlanes, file: [u8], rows: [Vec<VMb>], segs: [VSeg], levels: [i32; 4], sharpness: i32, w: u64, h: u64) -> [i32; 4] needs { std.tasks.Tasks } {
+pub fn try_levels(p: VPlanes, file: [u8], rows: [Vec<VMb>], segs: [VSeg], levels: [i32; 4], sharpness: i32, w: u64, h: u64) -> [i32; 4] needs { std.tasks.Tasks, turboimg.asm.Kernels } {
     let room = turboimg.webp.VP8_HEADROOM * w * 4
     let back: Vec<u8> = Vec.filled(room + w * h * 4, 0)
     if !turboimg.webp.vp8_planes(file, w, h, false, mut back[..]) { return levels }
@@ -98,8 +98,9 @@ pub fn try_levels(p: VPlanes, file: [u8], rows: [Vec<VMb>], segs: [VSeg], levels
             while level <= levels[s] + reach {
                 if level > 0 && level < 64 {
                     let ty = ny
-                    let tuv = nuv
-                    turboimg.webp.vp8_smooth(mut ty, 0, 16, mut tuv, 0, 16, 8, turboimg.webp.vp8_edge(level, sharpness), true, false, false)
+                    let tuv = [0u8; 136]
+                    for i in 0..128u64 { tuv[i] = nuv[i] }
+                    turboimg.webp.vp8_smooth(mut ty, 0, 16, mut tuv, 0, 16, 8, turboimg.webp.vp8_edge(level, sharpness), false, true, false, false)
                     mine[s * 64 + level.to_u64()] += likeness_all(y, uv, ty, tuv)
                 }
                 level += step

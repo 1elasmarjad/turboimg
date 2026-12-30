@@ -24,6 +24,10 @@ _DIRECT = {("L", "L"), ("RGB", "RGB"), ("RGB", "RGBX"), ("RGBX", "RGBX"), ("RGBX
 _PRIVATE = getattr(mmap, "MAP_PRIVATE", 0) | getattr(mmap, "MAP_ANONYMOUS", 0)
 
 
+class _Memory(mmap.mmap):
+    """`at` is its address."""
+
+
 class _Scratch:
     """Working memory, kept between calls. It comes from mmap because a decode reserves for the worst
     case and touches a fraction: pages nobody writes are never made."""
@@ -42,7 +46,8 @@ class _Scratch:
                     return m
         n = max(n, 1 << 20)
         # The default on Unix is shared memory, whose pages cost more to get.
-        m = mmap.mmap(-1, n, flags=_PRIVATE) if _PRIVATE else mmap.mmap(-1, n)
+        m = _Memory(-1, n, flags=_PRIVATE) if _PRIVATE else _Memory(-1, n)
+        m.at = ctypes.addressof(ctypes.c_char.from_buffer(m))
         # Large pages would make every part a task never reaches real after all.
         if hasattr(mmap, "MADV_NOHUGEPAGE"):
             m.madvise(mmap.MADV_NOHUGEPAGE)
@@ -59,7 +64,7 @@ _scratch = _Scratch()
 
 
 def _address(m) -> int:
-    return ctypes.addressof(ctypes.c_char.from_buffer(m))
+    return m.at
 
 
 def _extents(im, box, error):

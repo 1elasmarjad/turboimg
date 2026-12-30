@@ -152,7 +152,11 @@ pub fn load(o: Opts, l: Look, shrink: f64, main: [u8], aux: [u8], table: [u64], 
     }
     let d = input_bytes(o.int("slot", 0).to_u64(), main, aux, table)
     if o.has("rawChannels") {
-        let im = raw_pixels(d, w, h, bands, l.head.fmt, l.head.space)
+        let im = if l.head.fmt == .U8 {
+            let px = room.lend(w * h * bands)
+            copy_wide(d[0..w * h * bands], mut px[..])
+            Img.of_u8(w, h, bands, l.head.space, move px)
+        } else { raw_pixels(d, w, h, bands, l.head.fmt, l.head.space) }
         if !o.on("rawPremultiplied", false) { return im }
         return unpremultiply(move im)
     }
@@ -160,6 +164,38 @@ pub fn load(o: Opts, l: Look, shrink: f64, main: [u8], aux: [u8], table: [u64], 
         fail Fault { msg: "Warning treated as error due to failOn setting\n${odd_tag_note(l.head.odd_tag)}" }
     }
     pixels(d, l.head, l.page, l.pages, shrink, Care { strict: o.text("failOn", "warning") != "none" }, mut room)?
+}
+
+/// Raw pixels of which only one area is wanted, without a copy of the rest, turned upside down if `over`. Nothing if `load` has to look.
+pub fn load_area(o: Opts, l: Look, x: i64, y: i64, w: i64, h: i64, over: bool, main: [u8], aux: [u8], table: [u64]) -> Option<Img> needs { std.tasks.Tasks } {
+    if !o.has("rawChannels") || o.on("rawPremultiplied", false) || l.head.fmt != .U8 || l.pages > 1 || o.has("createChannels") { return .None }
+    if x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > l.head.w.to_i64() || y + h > l.height().to_i64() { return .None }
+    let d = input_bytes(o.int("slot", 0).to_u64(), main, aux, table)
+    let line = l.head.w * l.head.bands
+    let row = w.to_u64() * l.head.bands
+    let from = y.to_u64() * line + x.to_u64() * l.head.bands
+    let last = h.to_u64() - 1
+    let out: Vec<u8> = Vec.filled(row * h.to_u64(), 0)
+    let step = turboimg.par.chunk_bytes(row, h.to_u64(), 1, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        for r in 0..band.len() / row {
+            let y = i * step / row + r
+            let at = from + (if over { last - y } else { y }) * line
+            let _ = std.slice.copy_bytes(mut band[r * row..(r + 1) * row], d[at..at + row])
+        }
+    }
+    .Some(Img.of_u8(w.to_u64(), h.to_u64(), l.head.bands, l.head.space, move out))
+}
+
+/// A copy of `src`, on a few threads once it is large.
+priv fn copy_wide(src: [u8], mut out: [u8]) needs { std.tasks.Tasks } {
+    if src.len() < 3_000_000 {
+        let _ = std.slice.copy_bytes(mut out, src)
+        return
+    }
+    provide { turboimg.par.UpTo(turboimg.par.light_threads(src.len() * 2)) } {
+        std.tasks.par_for_chunks_mut(mut out, 524_288) { i, mut band => let _ = std.slice.copy_bytes(mut band, src[i * 524_288..i * 524_288 + band.len()]) }
+    }
 }
 
 pub fn raw_pixels(d: [u8], w: u64, h: u64, bands: u64, fmt: Fmt, space: Space) -> Img needs { std.tasks.Tasks } {

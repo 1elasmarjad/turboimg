@@ -220,7 +220,7 @@ static PyObject *access_type, *slow_get, *slow_set;
 
 /* Pixel (x, y) of an image, or NULL for whatever Python should look at: odd coordinates, a big-endian
  * image, memory that others share and that is about to be written. */
-static uint8_t *locate(Core *c, PyObject *xy, int writing, int *kind) {
+static inline __attribute__((always_inline)) uint8_t *locate(Core *c, PyObject *xy, int writing, int *kind) {
     int64_t x, y;
     const Mode *m = mode_of(c);
     Block *b = c->buf;
@@ -246,7 +246,7 @@ static PyObject *bytes_tuple(const uint8_t *p, const uint8_t *at, int n) {
     return t;
 }
 
-static PyObject *read_pixel(const uint8_t *p, int kind) {
+static inline __attribute__((always_inline)) PyObject *read_pixel(const uint8_t *p, int kind) {
     static const uint8_t in_order[4] = {0, 1, 2, 3}, two[2] = {0, 3};
     switch (kind) {
         case ONE: return keep(byte_ints[*p]);
@@ -317,6 +317,13 @@ static PyObject *core_getpixel(PyObject *self, PyObject *const *args, Py_ssize_t
 static PyObject *core_putpixel(PyObject *self, PyObject *const *args, Py_ssize_t n) {
     int kind;
     uint8_t *p = n == 2 ? locate((Core *)self, args[0], 1, &kind) : NULL;
+    Core *c = (Core *)self;
+    if (!p && n == 2 && c->buf && c->buf->shares != 1) { /* another image shows these pixels: get our own first */
+        PyObject *own = core_wptr(self, NULL);
+        if (!own) return NULL;
+        Py_DecRef(own);
+        p = locate(c, args[0], 1, &kind);
+    }
     return p && put(p, kind, args[1]) ? keep(NONE) : by_python(self, PY_PUTPIXEL, args, n);
 }
 
@@ -556,7 +563,7 @@ static PyMethodDef core_methods[] = {
     {"getpixel", FAST(core_getpixel)}, {"putpixel", FAST(core_putpixel)},
     {"pixel_access", FAST(core_pixel_access)}, {"crop", FAST(core_crop)}, {"paste", FAST(core_paste)},
     {"getbbox", FAST(core_getbbox)}, {"getcolors", FAST(core_getcolors)}, {"split", FAST(core_split)},
-    {"resize", FAST(core_resize)}, {0}};
+    {"resize", FAST(core_resize)}, {"force", core_force, METH_NOARGS, "Does whatever work has been put off."}, {0}};
 static PyType_Slot core_slots[] = {
     {TP_INIT, core_init}, {TP_DEALLOC, core_free}, {TP_TRAVERSE, core_traverse}, {TP_CLEAR, core_clear},
     {TP_METHODS, core_methods}, {TP_MEMBERS, core_members}, {TP_GETSET, core_getset}, {SQ_LENGTH, core_length}, {0, 0}};

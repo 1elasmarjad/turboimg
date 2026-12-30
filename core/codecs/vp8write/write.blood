@@ -331,7 +331,7 @@ priv fn mode_bits(mut w: VWriter, m: VMb) {
 
 /// The frame, ready to go in a `VP8 ` chunk. `px` has 3 or 4 bands; the fourth only weighs colours.
 /// Empty when the picture is too big for the format.
-pub fn write_vp8(px: [u8], w: u64, h: u64, bands: u64, how: VpHow) -> Vec<u8> needs { std.tasks.Tasks } {
+pub fn write_vp8(px: [u8], w: u64, h: u64, bands: u64, how: VpHow) -> Vec<u8> needs { std.tasks.Tasks, turboimg.asm.Kernels } {
     let p = if how.crisp { crisp_planes(px, w, h, bands) } else { vp8_planes(px, w, h, bands) }
     if bands == 4 && how.hush { hush_planes(mut p, px, w, h) }
     let (ease, ease_uv) = survey(p)

@@ -22,6 +22,14 @@ pub fn equal_next(row: [u8], n: u64, size: u64, mask: u32, mut bits: [u64]) {
             bits[x / 64] = a | b << 32
             x += 64
         }
+        // Fewer than 65 are left. In a copy they can be read whole; the bits past the end are cut off.
+        let left = n - x
+        let last: [u8; 72] = [0; 72]
+        let _ = std.slice.copy_bytes(mut last[0..left], row[x..n])
+        let a = (std.simd.u8x32.load(last, 0) == std.simd.u8x32.load(last, 1)).bitmask().to_u64()
+        let b = (std.simd.u8x32.load(last, 32) == std.simd.u8x32.load(last, 33)).bitmask().to_u64()
+        bits[x / 64] = (a | b << 32) & ((1 << (left - 1)) - 1)
+        return
     } else if size == 4 {
         let keep = turboimg.ops.word_bytes32(mask)
         let zero = std.simd.u8x32.splat(0)

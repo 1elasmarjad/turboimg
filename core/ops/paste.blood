@@ -52,6 +52,8 @@ pub fn fill_run(mut d: [u8], word: u32) {
         v.store(mut d, i)
         i += 32
     }
+    // One more that overlaps, where the pattern falls into step.
+    if i < n && n >= 32 && ((n - 32) % 4 == 0 || word == word.rotate_right(8)) { v.store(mut d, n - 32); return }
     let b = v.to_array()
     while i < n {
         d[i] = b[i % 32]

@@ -72,6 +72,8 @@ priv fn last_set(g: Grid, row: [u8], from: u64, to: u64) -> u64 {
 priv fn box_rows(g: Grid, src: [u8], y0: u64, y1: u64, seed: Box) -> Box {
     let b = Box { x0: seed.x0, y0: g.h, x1: seed.x1, y1: 0 }
     let y = y0
+    // Empty rows go by faster as one long row, which works if the mask falls the same way in each.
+    if g.row % 4 == 0 || g.mask == 0xffffffff { y += first_set(g, src[y0 * g.row..y1 * g.row], 0, (y1 - y0) * g.row) / g.row }
     while y < y1 {
         let row = src[y * g.row..(y + 1) * g.row]
         let f = first_set(g, row, 0, g.row)

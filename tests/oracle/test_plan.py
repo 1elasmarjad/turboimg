@@ -17,6 +17,12 @@ LIBS = ((RealImage, PIL.ImageChops, PIL.ImageEnhance, PIL.ImageOps),
         (OurImage, turboimg.ImageChops, turboimg.ImageEnhance, turboimg.ImageOps))
 
 
+@pytest.fixture(autouse=True)
+def plan_these_sizes(monkeypatch):
+    if plan._WORTH < 1 << 40:
+        monkeypatch.setattr(plan, "_WORTH", 1 << 18)
+
+
 def table(rng, bands):
     kind = rng.randrange(3)
     return [rng.randrange(256) if kind == 0 else 255 - i % 256 if kind == 1 else min(255, i % 256 * 2) for i in range(256 * bands)]
@@ -84,7 +90,7 @@ def test_plain_colours(mode):
 
 @pytest.mark.skipif(not plan.worth(1 << 20), reason="planning is off")
 def test_steps_are_combined():
-    im = OurImage.new("RGB", (400, 400), (1, 2, 3))
+    im = OurImage.new("RGB", (800, 800), (1, 2, 3))
     im.putpixel((0, 0), (9, 9, 9))
     out = turboimg.ImageEnhance.Brightness(turboimg.ImageOps.invert(im)).enhance(1.5).point(lambda v: v // 2)
     assert out.im.plan is not None and out.im.plan.source is im.im.buf

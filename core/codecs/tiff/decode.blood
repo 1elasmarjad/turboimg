@@ -182,7 +182,7 @@ pub fn decode(file: [u8], spots: [u64], p: Plan, t: Shared, mut im: [u8], stride
     if p.down == 1 && p.across == 1 && p.planes == 1 && p.hs == 0 && !is_fax(p.compression) && stride * p.h > 1 << 18 {
         return decode_one(file, spots, p, t, mut im, stride)
     }
-    let grouped = (turboimg.par.rows_per_chunk(stride, p.h, 6, width) + p.ch - 1) / p.ch
+    let grouped = (turboimg.par.rows_per_chunk(stride, p.h, if p.compression == C_NONE || p.compression == C_PACKBITS { 2 } else { 6 }, width) + p.ch - 1) / p.ch
     let state = std.sync.Atomic.new(0u32)
     std.tasks.par_for_chunks_mut(mut im[0..stride * p.h], stride * p.ch * grouped) { i, mut band =>
         let b = new_bench(p)

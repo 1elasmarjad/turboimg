@@ -27,7 +27,7 @@ pub struct HistRange {
 }
 
 @inline(always)
-priv fn load64(b: [u8], i: u64) -> u64 { get32(b, i).to_u64() | (get32(b, i + 4).to_u64() << 32) }
+priv fn load64(b: [u8], i: u64) -> u64 { std.bytes.load_u64_le(b, i) }
 
 @inline(always) @overflow(wrap)
 priv fn bump(mut t: [u32; 4096], copy: u64, slot: u64) {
@@ -40,15 +40,8 @@ priv fn hist_bytes(s: [u8], mut t: [u32; 4096]) {
     let n = s.len()
     let i: u64 = 0
     while i + 8 <= n {
-        let v = load64(s, i)
-        bump(mut t, 0, v & 255)
-        bump(mut t, 1, (v >> 8) & 255)
-        bump(mut t, 2, (v >> 16) & 255)
-        bump(mut t, 3, (v >> 24) & 255)
-        bump(mut t, 0, (v >> 32) & 255)
-        bump(mut t, 1, (v >> 40) & 255)
-        bump(mut t, 2, (v >> 48) & 255)
-        bump(mut t, 3, v >> 56)
+        let v = s[i..i + 8]
+        for k in 0..8u64 { bump(mut t, k & 3, v[k].to_u64()) }
         i += 8
     }
     while i < n {
@@ -196,7 +189,7 @@ priv fn hist_rows(g: HistShape, src: [u8], mask: [u8], range: Option<HistRange>,
 
 /// Counts into `out`, 1024 slots, band after band.
 pub fn histogram(g: HistShape, src: [u8], mask: [u8], range: Option<HistRange>, mut out: [u32]) needs { std.tasks.Tasks } {
-    let rows = turboimg.par.rows_per_chunk(g.stride, g.h, 12, std.tasks.Tasks.width())
+    let rows = turboimg.par.rows_per_chunk(g.stride, g.h, if g.bands == 1 { 4 } else { 12 }, std.tasks.Tasks.width())
     if rows >= g.h {
         hist_rows(g, src, mask, range, 0, g.h, mut out)
         return

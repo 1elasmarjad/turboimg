@@ -150,3 +150,48 @@ def test_ints_of_every_size():
                     result(lambda: im.getpixel((0, v))), result(lambda: im.putdata([0, v, 5]) if mode != "RGB" else im.putdata([(v, 0, 0)])), im.tobytes(),
                 ])
             assert answers[0] == answers[1], (mode, v)
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("size", [(97, 61), (512, 512), (521, 517)])
+def test_paste_and_crop_past_the_edges(mode, size):
+    pairs = pair(mode, size), pair(mode, (200, 150), 1)
+    masks = {m: pair(m, (200, 150), 2) for m in ("1", "L", "LA", "RGBA", "RGBa")}
+    rng = random.Random(7)
+    places = [(rng.randrange(-210, size[0] + 9), rng.randrange(-160, size[1] + 9)) for _ in range(8)]
+
+    def steps(k):
+        base, top = pairs[0][k], pairs[1][k]
+        for i, (x, y) in enumerate(places):
+            before = base.copy()
+            how = [None, *masks][i % 6]
+            colour = 1 if len(base.getbands()) == 1 else tuple(range(40, 40 + len(base.getbands())))
+            if how is None:
+                base.paste(top, (x, y))
+                base.paste(colour, (x + 9, y + 9, x + 60, y + 33))
+            else:
+                base.paste(top, (x, y), masks[how][k])
+                yield result(lambda: base.paste(colour, (x, y), masks[how][k]))  # Pillow refuses some
+            yield before.tobytes()  # the copy must not have changed with it
+            yield base.crop((x, y, x + 120, y + 99)).tobytes()
+        yield base.tobytes()
+
+    for i, (a, b) in enumerate(zip(steps(0), steps(1), strict=True)):
+        assert a == b, i
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("size", [(5, 4), (300, 300), (700, 500)])
+def test_writing_to_shared_pixels(mode, size):
+    def steps(im):
+        value = im.getpixel((3, 3))
+        other = im.copy()
+        other.putpixel((0, 0), value)
+        third = other.copy()
+        im.putpixel((1, 1), value)
+        third.load()[2, 2] = value
+        other.putpixel((-1, -1), value)
+        return [i.tobytes() for i in (im, other, third)]
+
+    a, b = pair(mode, size)
+    assert steps(a) == steps(b)

@@ -22,7 +22,7 @@
 typedef int32_t (*run_fn)(uint32_t kind, uint32_t crowd, uint32_t threads, const uint8_t *opts, size_t opts_len, const uint8_t *main, size_t main_len,
                           const uint8_t *aux, size_t aux_len, const uint64_t *table, size_t table_len, const uint8_t *inks, size_t inks_len, uint64_t memory,
                           uint64_t *out, size_t out_len);
-typedef int32_t (*take_fn)(uint64_t handle, uint8_t *data, size_t data_len, uint8_t *json, size_t json_len, uint8_t *blobs, size_t blobs_len);
+typedef int32_t (*take_fn)(uint64_t, uint64_t handle, uint8_t *data, size_t data_len, uint8_t *json, size_t json_len, uint8_t *blobs, size_t blobs_len);
 
 typedef uint64_t (*memory_new_fn)(void);
 typedef uint64_t (*memory_trim_fn)(uint64_t memory, uint64_t most);
@@ -328,7 +328,7 @@ static void do_job(job_t *job) {
   uint8_t *joined = NULL;
   const uint8_t *aux = nothing;
   size_t aux_len = 0, at = 0;
-  uint64_t out[5] = {0};
+  uint64_t out[5] = {0}, buffers = 0;
   if (!table) goto no_memory;
   for (uint32_t i = 0; i < job->n_inputs; i++) {
     read_input(&job->inputs[i]);
@@ -348,7 +348,7 @@ static void do_job(job_t *job) {
     aux = joined;
   }
   input_t *first = job->n_inputs ? &job->inputs[0] : NULL;
-  uint64_t buffers = job->kind == 0 ? borrow_memory() : 0;
+  buffers = job->kind == 0 ? borrow_memory() : 0;
   int32_t status = engine_run(job->kind, crowd(), atomic_load(&threads_most), job->opts, job->opts_len, first && first->len ? first->data : nothing, first ? first->len : 0, aux, aux_len, table,
                               job->n_inputs ? job->n_inputs * 3 : 3, inks ? inks : nothing, inks_len, buffers, out, 5);
   // Asked at once: the next call into the engine forgets it.
@@ -356,7 +356,6 @@ static void do_job(job_t *job) {
   if (status != 1) {
     snprintf(job->error, sizeof job->error, "The image could not be processed (engine status %d%s%s)", (int)status, why && *why ? ": " : "", why ? why : "");
   }
-  return_memory(buffers);
   if (status != 1) goto done;
   job->data_len = out[1];
   job->json_len = out[2];
@@ -366,7 +365,7 @@ static void do_job(job_t *job) {
   job->json = room(job->json_len);
   job->blobs = room(job->blobs_len);
   if (!job->data || !job->json || !job->blobs) goto no_memory;
-  if (engine_take(out[0], job->data, job->data_len, job->json, job->json_len, job->blobs, job->blobs_len) != 1)
+  if (engine_take(out[0], buffers, job->data, job->data_len, job->json, job->json_len, job->blobs, job->blobs_len) != 1)
     snprintf(job->error, sizeof job->error, "The image could not be processed (lost answer)");
   else if (job->out_path && job->tree)
     write_tree(job);
@@ -376,6 +375,7 @@ static void do_job(job_t *job) {
 no_memory:
   snprintf(job->error, sizeof job->error, "Out of memory");
 done:
+  return_memory(buffers);
   for (uint32_t i = 0; i < job->n_inputs; i++) drop_input(&job->inputs[i]);
   free(table);
   free(joined);

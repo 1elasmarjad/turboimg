@@ -316,9 +316,45 @@ pub fn boolean(move a: Img, move b: Img, op: BoolOp) -> Img needs { std.tasks.Ta
     out
 }
 
+@inline(always)
+priv fn pair(op: BoolOp, a: u8, b: u8) -> u8 {
+    match op {
+        .And => a & b,
+        .Or => a | b,
+        .Eor => a ^ b,
+    }
+}
+
+priv fn fold_bands(src: [u8], n: u64, op: BoolOp, mut out: [u8]) {
+    let len = out.len()
+    let src = src[0..len * n]
+    if n == 3 {
+        for p in 0..len { out[p] = pair(op, pair(op, src[p * 3], src[p * 3 + 1]), src[p * 3 + 2]) }
+        return
+    }
+    if n == 4 {
+        for p in 0..len { out[p] = pair(op, pair(op, src[p * 4], src[p * 4 + 1]), pair(op, src[p * 4 + 2], src[p * 4 + 3])) }
+        return
+    }
+    for p in 0..len {
+        let r = src[p * n]
+        for k in 1..n { r = pair(op, r, src[p * n + k]) }
+        out[p] = r
+    }
+}
+
 /// Fold every band of a pixel into one.
-pub fn bandbool(move im: Img, op: BoolOp) -> Img {
+pub fn bandbool(im: Img, op: BoolOp) -> Img needs { std.tasks.Tasks } {
     let n = im.bands
+    if im.is8() {
+        let src = im.b.view_of()
+        let out: Vec<u8> = Vec.filled(im.w * im.h, 0)
+        let step = turboimg.par.chunk_bytes(im.w, im.h, 8, std.tasks.Tasks.width())
+        std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+            fold_bands(src[i * step * n..], n, op, mut band)
+        }
+        return Img.of_u8(im.w, im.h, 1, .Bw, move out)
+    }
     let out = blank(im.w, im.h, 1, whole_fmt(im.fmt), .Bw)
     for p in 0..im.w * im.h {
         let r = bits_at(im, p * n)

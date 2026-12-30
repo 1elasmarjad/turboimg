@@ -416,6 +416,11 @@ pub fn tiff_pixels(d: [u8], p: TiffPage, care: Care) -> Img needs { std.tasks.Ta
     let planes = if p.planar { p.samples } else { 1 }
     let plain = p.bits == 8 && p.form != 2 && p.photo != 3 && p.photo != 8 && p.photo != 0
     let n = p.w * p.h * p.samples
+    let quick: Option<Vec<u8>> = if plain && (!p.planar || p.samples == 1) { tiff_strips(d, p, row) } else { .None }
+    if quick is .Some(done) {
+        let im = Img.of_u8(p.w, p.h, bands, space, move done)
+        return if p.alpha >= 0 { cast(unpremultiply(move im), .U8) } else { im }
+    }
     let small: Vec<u8> = Vec.filled(if plain { n } else { 0 }, 0)
     let raw: Vec<f32> = Vec.filled(if plain { 0 } else { n }, 0.0)
     for s in 0..planes {

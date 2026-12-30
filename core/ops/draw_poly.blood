@@ -346,7 +346,7 @@ pub fn polygon(mut px: [u8], c: Canvas, all: [Edge], x: Extent, mask: [u8]) need
     if end <= top { return }
     let rows = (end - top).to_u64()
     let cost: u64 = if c.kind == BLEND { 3 } else { 1 }
-    let row_bytes = x.bytes / rows + 32 * all.len() + 64
+    let row_bytes = x.bytes / rows + 8 * all.len() + 64
     let step = turboimg.par.rows_per_chunk(row_bytes, rows, cost, std.tasks.Tasks.width())
     let order = steep.view_of()
     let flats = flat.view_of()

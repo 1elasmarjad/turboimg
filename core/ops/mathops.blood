@@ -284,11 +284,11 @@ priv fn math_input(k: u64, s0: [u8], s1: [u8], s2: [u8], s3: [u8]) -> [u8] {
 pub fn math_run(p: MathProgram, n: u64, s0: [u8], s1: [u8], s2: [u8], s3: [u8], mut dst: [u8]) needs { std.tasks.Tasks } {
     let tile = MATH_TILE * p.out_px
     let tiles = (n - 1) / MATH_TILE + 1
-    let step = turboimg.par.chunk_bytes(tile, tiles, math_cost(p) * 4 / p.out_px, std.tasks.Tasks.width())
     let (direct, x, y) = match math_direct_inputs(p) {
         .Some(v) => (true, math_input(v.0, s0, s1, s2, s3), math_input(v.1, s0, s1, s2, s3))
         .None => (false, s0, s0)
     }
+    let step = turboimg.par.chunk_bytes(tile, tiles, if direct { 2 } else { math_cost(p) * 4 / p.out_px }, std.tasks.Tasks.width())
     std.tasks.par_for_chunks_mut(mut dst[0..n * p.out_px], step) { i, mut band =>
         let done: u64 = 0
         if direct {

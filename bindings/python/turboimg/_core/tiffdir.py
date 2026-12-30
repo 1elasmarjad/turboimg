@@ -41,6 +41,7 @@ class Directory:
             raise Broken
         self.order = order
         self.swap = order == ">"
+        self.endian = "big" if self.swap else "little"
         try:
             version, = struct.unpack_from(order + "H", head, 2)
             self.big = version == 43
@@ -116,13 +117,20 @@ class Directory:
 
     def _one(self, tag, default, fine=None):
         """A single number. When libtiff would refuse the value, the default stays."""
+        found = self.entries.get(tag)
+        if found is None:
+            return default
+        kind, count, value = found
+        if count == 1 and 3 <= kind <= 4:  # as nearly every entry is
+            value = int.from_bytes(value[:2 if kind == 3 else 4], self.endian)
+            return default if fine and value not in fine else value
         try:
             got = self.values(tag, 1)
         except Broken:
             if tag in _VITAL:
                 raise
             return default
-        if got is None or self.entries[tag][1] != 1 and tag not in _PER_SAMPLE and tag not in _VITAL:
+        if count != 1 and tag not in _PER_SAMPLE and tag not in _VITAL:
             return default
         value = int(got[0])
         return default if value < 0 or (fine and value not in fine) else value

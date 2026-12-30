@@ -83,12 +83,18 @@ priv fn run_to_byte(op: u32, s: [u8], mut d: [u8]) -> bool {
     true
 }
 
+/// Grey bytes to `F`. A plain loop: LLVM vectorizes it better than the lanes the other cases go through.
+priv fn bytes_to_f(s: [u8], mut d: [u8]) {
+    let n = std.num.min(s.len(), d.len() / 4)
+    for i in 0..n { std.bytes.store_u32_le_slice(mut d, i * 4, s[i].to_f32().to_bits()) }
+}
+
 /// From `L`, then the same list ten later from `1`.
 priv fn run_from_byte(op: u32, s: [u8], mut d: [u8]) -> bool {
     match op {
         60 => cs_lanes(s, mut d, 1, 4, { v => px_gray(v, cs_u32x8(ALPHA)) }),
         61 => cs_lanes(s, mut d, 1, 4, { v => v }),
-        62 => cs_lanes(s, mut d, 1, 4, { v => px_f_of(v) }),
+        62 => bytes_to_f(s, mut d),
         63 => cs_lanes(s, mut d, 1, 4, { v => px_gray_cmyk(v) }),
         64 => cs_lanes(s, mut d, 1, 4, { v => px_gray_ycc(v, cs_u32x8(ALPHA)) }),
         65 => cs_lanes(s, mut d, 1, 4, { v => px_gray_hsv(v, cs_u32x8(ALPHA)) }),

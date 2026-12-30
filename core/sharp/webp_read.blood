@@ -51,7 +51,7 @@ priv fn webp_below(all: [u8], room: u64) -> Vec<u8> needs { std.tasks.Tasks } {
 }
 
 /// One picture as RGBA, `w` by `h`. Anything but its own size goes through libwebp's scaler.
-priv fn webp_picture(d: [u8], s: WebpSpot, w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Fault } {
+priv fn webp_picture(d: [u8], s: WebpSpot, w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
     let data = d[s.from..s.to]
     let same = w == s.w && h == s.h
     if !s.lossy {
@@ -87,7 +87,7 @@ priv fn webp_picture(d: [u8], s: WebpSpot, w: u64, h: u64) -> Vec<u8> needs { st
 priv fn webp_near(v: u64, scale: f64) -> u64 { round_even(v.to_f64() * scale).to_u64() }
 
 /// Decode `pages` frames from `page` on, 1/`shrink` the size, one above the other.
-pub fn webp_pixels(d: [u8], h: Head, page: u64, pages: u64, shrink: f64) -> Img needs { std.tasks.Tasks } fails { Fault } {
+pub fn webp_pixels(d: [u8], h: Head, page: u64, pages: u64, shrink: f64) -> Img needs { std.tasks.Tasks, turboimg.asm.Kernels } fails { Fault } {
     let scale = 1.0 / shrink
     // A frame smaller than the canvas has no exact place on a smaller one.
     for at in h.at { if h.pages > 0 && (le24(d, at + 14) + 1 != h.w || le24(d, at + 17) + 1 != h.h) { scale = 1.0 } }

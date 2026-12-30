@@ -152,6 +152,10 @@ class _TooBig(Exception):
 
 def _compile(root: Node):
     """`(code, consts, inputs, result register)` for the engine."""
+    if len(root.args) == 2 and root.args[0].core is not None and root.args[1].core is not None:  # the usual case
+        a, b = (x.core for x in root.args)
+        return [(_LOAD8 if a.pixelsize == 1 else _LOAD32), (_LOAD8 if b.pixelsize == 1 else _LOAD32) | 1 << 8 | 1 << 16,
+                root.code | 2 << 8 | 1 << 24], (), (a, b), 2
     # Arguments before their users. No recursive closure: it would be a reference cycle that keeps
     # megabytes of pixels alive until the collector runs.
     order, uses, seen, stack = [], {id(root): 1}, set(), [(root, False)]

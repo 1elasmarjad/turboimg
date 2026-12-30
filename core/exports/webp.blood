@@ -28,7 +28,7 @@ pub fn ti_webp_headroom() -> u64 { turboimg.webp.VP8_HEADROOM }
 @export("ti_webp_lossy_decode")
 pub fn ti_webp_lossy_decode(chunk: [u8], alph: [u8], w: u64, h: u64, mut out: [u8]) -> i32 {
     if !webp_size_ok(w, h) || out.len() < (h + turboimg.webp.VP8_HEADROOM) * w * 4 { return turboimg.BAD_ARG }
-    let ok = provide { std.tasks.PoolTasks } {
+    let ok = provide { std.tasks.PoolTasks, turboimg.asm.Kernels } {
         if alph.len() == 0 { turboimg.webp.vp8_decode(chunk, w, h, [], mut out) } else {
             let room = turboimg.webp.VP8L_HEADROOM * w
             let alpha = std.Vec.zeroed_u8(room + w * h)

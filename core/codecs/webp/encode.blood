@@ -213,14 +213,14 @@ priv fn webp_levels(px: [u8], n: u64, quality: i64) -> [u8; 256] {
 
 /// The `VP8 ` payload for RGBA pixels. `alpha` says that some are clear, and `exact` that their colours
 /// matter all the same.
-pub fn webp_lossy(px: [u8], w: u64, h: u64, alpha: bool, exact: bool, how: WebpHow) -> Vec<u8> needs { std.tasks.Tasks } {
+pub fn webp_lossy(px: [u8], w: u64, h: u64, alpha: bool, exact: bool, how: WebpHow) -> Vec<u8> needs { std.tasks.Tasks, turboimg.asm.Kernels } {
     if w * h <= WEBP_TINY { provide { turboimg.par.LoneTask } { webp_frame(px, w, h, alpha, exact, how) } } else { webp_frame(px, w, h, alpha, exact, how) }
 }
 
 /// Waking other threads takes longer than coding this many pixels.
-priv const WEBP_TINY: u64 = 4096
+priv const WEBP_TINY: u64 = 16_384
 
-priv fn webp_frame(px: [u8], w: u64, h: u64, alpha: bool, exact: bool, how: WebpHow) -> Vec<u8> needs { std.tasks.Tasks } {
+priv fn webp_frame(px: [u8], w: u64, h: u64, alpha: bool, exact: bool, how: WebpHow) -> Vec<u8> needs { std.tasks.Tasks, turboimg.asm.Kernels } {
     turboimg.vp8.write_vp8(px, w, h, 4, turboimg.vp8.VpHow {
         quality: how.quality, effort: how.method, shift: 50.0, smooth: how.smooth, sharpness: 0, segments: 4,
         crisp: false, hush: alpha && !exact,

@@ -440,8 +440,27 @@ static int core_set_buf(PyObject *self, PyObject *v, void *x) {
 static PyObject *core_wptr(PyObject *self, PyObject *none) {
     Core *c = (Core *)self;
     (void)none;
-    if (!c->buf || c->buf->shares != 1) return by_python(self, PY_WPTR, NULL, 0);
+    if (!c->buf) return by_python(self, PY_WPTR, NULL, 0);
+    if (c->buf->shares != 1) { /* leave the others the old pixels */
+        Block *old = c->buf;
+        if ((old->waiting && old->waiting != NONE) || (c->cells && c->cells != NONE) || c->linesize * c->ysize != old->nbytes || old->nbytes >= THREADS_PAY)
+            return by_python(self, PY_WPTR, NULL, 0);
+        Block *new = block_new(old->nbytes, 0);
+        if (!new) return NULL;
+        __builtin_memcpy(new->ptr, block_ptr(old), (size_t)old->nbytes);
+        old->shares--;
+        c->buf = new;
+        Py_DecRef((PyObject *)old);
+    }
     return PyLong_FromUnsignedLongLong((uintptr_t)block_ptr(c->buf));
+}
+/* Does whatever work has been put off. */
+static PyObject *core_force(PyObject *self, PyObject *none) {
+    PyObject *b = core_buf(self, none);
+    if (!b) return NULL;
+    block_ptr((Block *)b);
+    Py_DecRef(b);
+    return keep(NONE);
 }
 static PyObject *core_rptr(PyObject *self, void *x) {
     Block *b = (Block *)core_buf(self, x);

@@ -24,7 +24,7 @@ from .native import check, lib
 
 RAMP = bytes(range(256))
 _IDENTITY = RAMP * 4
-_WORTH = 1 << 16 if os.environ.get("TURBOIMG_PLAN") != "0" else 1 << 62  # smaller images are done sooner than planned
+_WORTH = 1 << 20 if os.environ.get("TURBOIMG_PLAN") != "0" else 1 << 62  # smaller images are done sooner than planned
 _running = threading.RLock()
 
 

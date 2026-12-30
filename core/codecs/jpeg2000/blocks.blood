@@ -245,7 +245,10 @@ pub fn decode_blocks(file: [u8], b: Batch, mut out: Slots) -> u64 needs { std.ta
     out.narrow = b.deep <= 14
     if jobs.len() == 0 { return tiles.len() }
     let each = std.num.max(1u64, std.num.min(64u64, jobs.len() / (std.tasks.Tasks.width() * 16)))
-    if jobs.len() < 4 { each = 4 }
+    let area: u64 = 0
+    for j in jobs { let k = tiles[j.tile].blocks[j.block]; area += k.w.to_u64() * k.h.to_u64() }
+    // A coefficient takes about 10 ns: that little is done before other threads are awake.
+    if area < 16_000 { each = jobs.len() } else if jobs.len() < 4 { each = 4 }
     if out.narrow {
         out.small = Vec.filled(slot * jobs.len(), 0i16)
         std.tasks.par_for_chunks_mut(mut out.small, slot * each) { g, mut px =>

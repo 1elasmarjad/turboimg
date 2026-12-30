@@ -68,7 +68,9 @@ def test_chains(mode, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["L", "RGB", "I;16", "F"])
-def test_large_chains(mode):
+def test_large_chains(mode, monkeypatch):
+    if plan._WORTH < 1 << 40:
+        monkeypatch.setattr(plan, "_WORTH", 1 << 18)
     for seed in range(25):
         ours, real = (chain(lib, mode, (700, 433), seed, 8) for lib in (OurImage, RealImage))
         for i, (a, b) in enumerate(zip(ours, real)):
@@ -88,15 +90,15 @@ def test_every_pair(monkeypatch):
 
 @pytest.mark.skipif(plan._WORTH > 1 << 40, reason="nothing waits")
 def test_waits_and_lets_go():
-    im = OurImage.frombytes("RGB", (400, 300), bytes(400 * 300 * 3))
+    im = OurImage.frombytes("RGB", (1200, 900), bytes(1200 * 900 * 3))
     source = im.im.buf
-    part = im.crop((50, 50, 350, 250))
+    part = im.crop((150, 150, 1050, 750))
     assert type(part.im.plan) is view.View and source.shares == 2
     part.resize((64, 64), 3)
     assert part.im.plan is not None and source.shares == 2  # read in place, and given back
     im.putpixel((0, 0), (1, 2, 3))
     assert im.im.buf is source and part.im.plan is None  # making the part was cheaper than a copy of all
-    small = im.crop((0, 0, 200, 100))
+    small = im.crop((0, 0, 600, 300))
     assert small.im.plan is None and source.shares == 1  # wouldn't be worth keeping all of `im` for
     turned = im.transpose(2).transpose(4)
     assert turned.im.buf is source

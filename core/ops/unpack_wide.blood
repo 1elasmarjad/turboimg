@@ -68,10 +68,10 @@ pub fn unpremultiply(mut d: [u8]) {
 
 /// 5-bit to 8-bit: `v * 255 / 31`.
 @inline(always)
-priv fn five(v: u32) -> u32 { ((v & 31) * 255) / 31 }
+priv fn five(v: u32) -> u32 { ((v & 31) * 1053) >> 7 }
 
 @inline(always)
-priv fn six(v: u32) -> u32 { ((v & 63) * 255) / 63 }
+priv fn six(v: u32) -> u32 { ((v & 63) * 4145) >> 10 }
 
 @inline(always)
 priv fn four(v: u32) -> u32 { (v & 15) * 17 }
@@ -92,6 +92,14 @@ priv fn packed16(op: u32, p: u32) -> u32 {
         77 => rgba_word(four(p), four(p >> 4), four(p >> 8), 255)
         _ => rgba_word(four(p), four(p >> 4), four(p >> 8), four(p >> 12))
     }
+}
+
+/// A row of two-byte pixels. With `op` known the loop turns into vectors.
+@inline(always)
+@overflow(wrap)
+priv fn packed_row(op: u32, mut d: [u8], s: [u8], n: u64) {
+    let words = std.num.min(n, std.num.min(s.len() / 2, d.len() / 4))
+    for i in 0..words { std.bytes.store_u32_le_slice(mut d, i * 4, packed16(op, std.bytes.load_u16_le(s, i * 2).to_u32())) }
 }
 
 @inline(always)
@@ -138,9 +146,16 @@ pub fn unpack_colour(op: u32, mut d: [u8], s: [u8], n: u64) {
         return
     }
     if op <= UNPACK_RGBA4B {
-        for i in 0..n {
-            let p = s[i * 2].to_u32() | (s[i * 2 + 1].to_u32() << 8)
-            std.bytes.store_u32_le_slice(mut d, i * 4, packed16(op, p))
+        match op {
+            70 => packed_row(70, mut d, s, n)
+            71 => packed_row(71, mut d, s, n)
+            72 => packed_row(72, mut d, s, n)
+            73 => packed_row(73, mut d, s, n)
+            74 => packed_row(74, mut d, s, n)
+            75 => packed_row(75, mut d, s, n)
+            76 => packed_row(76, mut d, s, n)
+            77 => packed_row(77, mut d, s, n)
+            _ => packed_row(78, mut d, s, n)
         }
         return
     }

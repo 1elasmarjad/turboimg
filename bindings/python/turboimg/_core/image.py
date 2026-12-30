@@ -130,7 +130,7 @@ def by_connector(*names: str) -> None:
             delattr(ImagingCore, name)
 
 
-by_connector("copy", "wptr")
+by_connector("copy", "wptr", "force")
 
 
 def new(mode: str, size: tuple[int, int]) -> ImagingCore:

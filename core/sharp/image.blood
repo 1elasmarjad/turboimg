@@ -402,9 +402,40 @@ pub fn drop_alpha(move im: Img) -> Img needs { std.tasks.Tasks } {
 /// Add an alpha band. `alpha` is 0 for clear and 1 for opaque.
 pub fn ensure_alpha(move im: Img, alpha: f32) -> Img needs { std.tasks.Tasks } {
     if im.has_alpha() { return im }
+    if im.is8() { return with_solid(im, trunc_u8(alpha * im.space.max_alpha())) }
     let space = im.space
     let a = flat_band(im.w, im.h, im.fmt, alpha * space.max_alpha())
     join_bands(move im, move a, space)
+}
+
+/// The bytes of `im` with one more band that is `value` everywhere.
+pub fn with_solid(im: Img, value: u8) -> Img needs { std.tasks.Tasks } {
+    let n = im.bands
+    let row = im.w * (n + 1)
+    let src = im.b.view_of()
+    let out: Vec<u8> = Vec.filled(row * im.h, 0)
+    let step = turboimg.par.chunk_bytes(row, im.h, 2, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band => solid_run(src[i * step / (n + 1) * n..], n, value, mut band) }
+    Img.of_u8(im.w, im.h, n + 1, im.space, move out)
+}
+
+@overflow(wrap)
+priv fn solid_run(src: [u8], n: u64, value: u8, mut out: [u8]) {
+    let pixels = out.len() / (n + 1)
+    let p: u64 = 0
+    if n == 3 {
+        let pick = std.simd.u8x16.from_array([0, 1, 2, 255, 3, 4, 5, 255, 6, 7, 8, 255, 9, 10, 11, 255])
+        let solid = std.simd.u8x16.from_array([0, 0, 0, value, 0, 0, 0, value, 0, 0, 0, value, 0, 0, 0, value])
+        while p + 4 <= pixels && p * 3 + 16 <= src.len() && p * 4 + 16 <= out.len() {
+            (std.simd.u8x16.swizzle(std.simd.u8x16.load(src, p * 3), pick) | solid).store(mut out, p * 4)
+            p += 4
+        }
+    }
+    while p < pixels {
+        for k in 0..n { out[p * (n + 1) + k] = src[p * n + k] }
+        out[p * (n + 1) + n] = value
+        p += 1
+    }
 }
 
 /// Split off the last band. The colour bands keep their space.

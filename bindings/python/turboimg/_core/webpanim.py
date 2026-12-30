@@ -26,6 +26,7 @@ _CACHED = 30
 # Pictures up to this many pixels leave cores idle, so several are coded at a time. None of them can be too
 # big for the format, which has to be known at once.
 _SMALL, _AT_ONCE = 1 << 20, 6
+_TINY = 1 << 12  # coded before a thread would have started
 # So many small frames wait from a possible key frame on, since what it takes is compared before the next
 # is decided. All of them are coded meanwhile.
 _LAG = 5
@@ -333,7 +334,7 @@ class WebPAnimEncoder:
 
     def _encode(self, cut: Buffer, w: int, h: int, how: tuple, smooth: int):
         """The chunks for `cut`, or a promise of them."""
-        if w * h > _SMALL:
+        if w * h > _SMALL or w * h < _TINY:
             return encode(cut.ptr, w, h, 1, how, smooth)
         if self._pool is None:
             self._pool = ThreadPoolExecutor(_AT_ONCE)

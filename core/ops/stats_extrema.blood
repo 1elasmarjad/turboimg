@@ -87,9 +87,21 @@ pub const WIDE_F32: u32 = 2
 
 @inline(never)
 priv fn extrema_u16_run(s: [u8]) -> (u32, u32) {
+    let least = std.simd.u16x16.splat(0xffff)
+    let most = std.simd.u16x16.splat(0)
+    let at: u64 = 0
+    while at + 32 <= s.len() {
+        let v = std.simd.u16x16.load(s, at)
+        least = std.simd.u16x16.select(v < least, v, least)
+        most = std.simd.u16x16.select(v > most, v, most)
+        at += 32
+    }
+    let a = least.to_array()
+    let b = most.to_array()
     let lo: u16 = 0xffff
     let hi: u16 = 0
-    for i in 0..s.len() / 2 {
+    for k in 0..16 { lo = std.num.min(lo, a[k]); hi = std.num.max(hi, b[k]) }
+    for i in at / 2..s.len() / 2 {
         let v = s[i * 2].to_u16() | (s[i * 2 + 1].to_u16() << 8)
         lo = std.num.min(lo, v)
         hi = std.num.max(hi, v)
@@ -99,9 +111,23 @@ priv fn extrema_u16_run(s: [u8]) -> (u32, u32) {
 
 @inline(never)
 priv fn extrema_i32_run(s: [u8]) -> (u32, u32) {
+    let least = [std.simd.i32x8.splat(std.i32.MAX); 4]
+    let most = [std.simd.i32x8.splat(std.i32.MIN); 4]
+    let at: u64 = 0
+    while at + 128 <= s.len() {
+        for k in 0..4 {
+            let v = std.simd.i32x8.load(s, at + k * 32)
+            least[k] = least[k].min(v)
+            most[k] = most[k].max(v)
+        }
+        at += 128
+    }
+    let a = least[0].min(least[1]).min(least[2].min(least[3])).to_array()
+    let b = most[0].max(most[1]).max(most[2].max(most[3])).to_array()
     let lo = std.i32.MAX
     let hi = std.i32.MIN
-    for i in 0..s.len() / 4 {
+    for k in 0..8 { lo = std.num.min(lo, a[k]); hi = std.num.max(hi, b[k]) }
+    for i in at / 4..s.len() / 4 {
         let v = get32(s, i * 4).to_i32()
         lo = std.num.min(lo, v)
         hi = std.num.max(hi, v)

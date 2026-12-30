@@ -89,6 +89,19 @@ pub fn paste_run(kind: u32, px: u64, mut d: [u8], s: [u8], m: [u8], n: u64) {
     }
 }
 
+/// Repeats each of eight bytes four times.
+const EACH_FOUR: [u8; 32] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7]
+
+/// Eight bytes in both halves.
+@inline(always)
+priv fn eight_twice(s: [u8], at: u64) -> simd<u8, 32> {
+    let a = std.bytes.load_u32_le(s, at)
+    let b = std.bytes.load_u32_le(s, at + 4)
+    let t: [u8; 32] = [0; 32]
+    std.simd.u32x8.from_array([a, b, a, b, a, b, a, b]).store(mut t, 0)
+    std.simd.u8x32.load(t, 0)
+}
+
 priv fn select_run(px: u64, mut d: [u8], s: [u8], m: [u8], n: u64) {
     let i: u64 = 0
     let zero = std.simd.u8x32.splat(0)
@@ -99,6 +112,14 @@ priv fn select_run(px: u64, mut d: [u8], s: [u8], m: [u8], n: u64) {
             i += 32
         }
     } else {
+        if px == 4 {
+            let four = std.simd.u8x32.from_array(EACH_FOUR)
+            while i + 8 <= n {
+                let off = std.simd.u8x32.swizzle(eight_twice(m, i), four) == zero
+                std.simd.u8x32.select(off, std.simd.u8x32.load(d, i * 4), std.simd.u8x32.load(s, i * 4)).store(mut d, i * 4)
+                i += 8
+            }
+        }
         // `each` mask bytes cover one vector; the shuffle repeats each of them `px` times.
         let each = 32 / px
         let t: [u8; 32] = [0; 32]
@@ -139,15 +160,15 @@ priv fn blend_two(mut d: [u8], s: [u8], m: [u8], n: u64) {
 
 priv fn blend_four(mut d: [u8], s: [u8], m: [u8], n: u64, over_alpha: bool) {
     let i: u64 = 0
-    let pick = std.simd.u8x32.from_array([0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7])
+    let pick = std.simd.u8x32.from_array(EACH_FOUR)
     if over_alpha {
         let zero = std.simd.u8x32.splat(0)
         let ones = std.simd.u8x32.splat(255)
         let alpha = std.simd.u8x32.from_array([3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15, 3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15])
         let colour = std.simd.u8x32.from_array([255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0,
             255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0])
-        while i + 16 <= n {
-            let mask = std.simd.u8x32.swizzle(doubled(m, i), pick)
+        while i + 8 <= n {
+            let mask = std.simd.u8x32.swizzle(eight_twice(m, i), pick)
             let under = std.simd.u8x32.load(d, i * 4)
             let clear = std.simd.u8x32.select(std.simd.u8x32.swizzle(under, alpha) == zero, colour, zero)
             let force = std.simd.u8x32.select(mask == zero, zero, clear & ones)
@@ -155,8 +176,8 @@ priv fn blend_four(mut d: [u8], s: [u8], m: [u8], n: u64, over_alpha: bool) {
             i += 8
         }
     } else {
-        while i + 16 <= n {
-            let mask = as_u16(std.simd.u8x32.swizzle(doubled(m, i), pick))
+        while i + 8 <= n {
+            let mask = as_u16(std.simd.u8x32.swizzle(eight_twice(m, i), pick))
             blend(std.simd.u16x16.load(d, i * 4), std.simd.u16x16.load(s, i * 4), mask).store(mut d, i * 4)
             i += 8
         }
@@ -191,7 +212,23 @@ priv fn alpha_four(mut d: [u8], s: [u8], m: [u8], n: u64, premultiplied: bool) {
 }
 
 priv fn alpha_one(mut d: [u8], s: [u8], m: [u8], n: u64, premultiplied: bool) {
-    for i in 0..n {
+    let i: u64 = 0
+    let some: [u8; 256] = [0; 256]
+    while i + 32 <= n {
+        let k = std.num.min(256, (n - i) & ~31u64)
+        turboimg.ops.take_every4(mut some[0..k], m[i * 4..(i + k) * 4], 3)
+        let j: u64 = 0
+        while j < k {
+            let a = std.simd.u16x16.load(d, i + j)
+            let b = std.simd.u16x16.load(s, i + j)
+            let by = std.simd.u16x16.load(some, j)
+            let v = if premultiplied { add_premultiplied(a, b, by) } else { blend(a, b, by) }
+            v.store(mut d, i + j)
+            j += 32
+        }
+        i += k
+    }
+    for i in i..n {
         let v = m[i * 4 + 3]
         d[i] = if premultiplied { add1(d[i], s[i], v) } else { blend1(d[i], s[i], v) }
     }

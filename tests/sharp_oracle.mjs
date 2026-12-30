@@ -206,6 +206,40 @@ for (const [n, f] of Object.entries({ jpg: SMALL, grey: PNG, rgba: RGBA, png16: 
   }
 }
 
+// Raw pixels in: crops and flips that read straight from the caller's memory, and the steps that work
+// on whole buffers. The same photo as a TIFF in strips goes through our own unpackers.
+{
+  const pixels = {};
+  const raw = async (channels, width) => {
+    const key = `${channels} ${width}`;
+    if (pixels[key]) return pixels[key];
+    const four = await real(JPG).resize(width).ensureAlpha(0.5).raw().toBuffer();
+    const data = Buffer.from(four.filter((_, i) => i % 4 < channels));
+    return pixels[key] = { data, info: { width, height: Math.round(2225 * width / 2725), channels } };
+  };
+  const steps = {
+    'extract': (s, w) => s.extract({ left: 3, top: 5, width: w - 10, height: (w >> 1) + 1 }),
+    'extract one column': (s, w) => s.extract({ left: w - 1, top: 0, width: 1, height: w >> 1 }),
+    'extract, flip': (s, w) => s.extract({ left: 7, top: 1, width: w >> 1, height: w >> 1 }).flip(),
+    'extract, resize, extract': (s, w) => s.extract({ left: 7, top: 1, width: w >> 1, height: w >> 1 }).resize(w >> 2, w >> 2).extract({ left: 1, top: 2, width: 13, height: 9 }),
+    'flip': (s) => s.flip(), 'flop': (s) => s.flop(), 'flip, flop': (s) => s.flip().flop(), 'rotate 180, flip': (s) => s.rotate(180).flip(),
+    'ensureAlpha': (s) => s.ensureAlpha(0.3), 'removeAlpha': (s) => s.removeAlpha(), 'extend': (s) => s.extend({ top: 3, left: 5, right: 7, bottom: 1, background: '#1234' }),
+    'negate': (s) => s.negate(), 'last channel': (s) => s.extractChannel(0), 'bandbool and': (s) => s.bandbool('and'), 'bandbool eor, flop': (s) => s.bandbool('eor').flop(),
+  };
+  for (const channels of [1, 2, 3, 4]) {
+    for (const width of [64, 1999]) {
+      for (const [name, step] of Object.entries(steps)) {
+        add(`raw ${width} x${channels}, ${name}`, async (s) => { const { data, info } = await raw(channels, width); return step(s(data, { raw: info }), width); });
+      }
+      for (const compression of ['none', 'lzw', 'deflate', 'packbits']) {
+        for (const predictor of compression === 'none' || compression === 'packbits' ? ['none'] : ['none', 'horizontal']) {
+          add(`strips ${width} x${channels} ${compression} ${predictor}`, async (s) => { const { data, info } = await raw(channels, width); return s(await real(data, { raw: info }).tiff({ compression, predictor }).toBuffer()); });
+        }
+      }
+    }
+  }
+}
+
 const words = process.argv.slice(2);
 const all = words.includes('--all') && words.splice(words.indexOf('--all'), 1);
 const views = { char: Int8Array, uchar: Uint8Array, short: Int16Array, ushort: Uint16Array, int: Int32Array, uint: Uint32Array, float: Float32Array, double: Float64Array };

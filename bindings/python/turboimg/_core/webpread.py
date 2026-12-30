@@ -16,6 +16,8 @@ _HEAD_LOSSLESS = lib.ti_webp_lossless_headroom()
 # itself.
 _AHEAD, _HELD, _SMALL = 16, 1 << 22, 1 << 20
 _THREADS = 4
+# About what a frame takes, in nanoseconds: one per pixel and 16 per byte. Below this a thread is no help.
+_WORTH_A_THREAD = 1 << 18
 
 
 def decode_frame(b: bytes, base: int, f: Frame) -> Buffer | None:
@@ -76,7 +78,7 @@ class WebPAnimDecoder:
             held += n
             if held > _HELD and k > i:
                 break
-            if k not in early and n <= _SMALL:
+            if k not in early and n <= _SMALL and n + (frames[k].end - frames[k].start) * 16 > _WORTH_A_THREAD:
                 fresh.append(k)
         # The caller decodes frame `i` itself if nobody has started on it. Long frames go first, since the
         # rest fit beside them.

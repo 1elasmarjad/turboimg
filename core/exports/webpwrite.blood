@@ -21,7 +21,7 @@ priv fn webp_input_ok(px: [u8], w: u64, h: u64) -> bool {
 pub fn ti_webp_lossless_encode(px: [u8], w: u64, h: u64, alpha: i32, exact: i32, quality: f64, method: u32,
     mut out: [u8], mut len: [u64]) -> i32 {
     if !webp_input_ok(px, w, h) || len.len() < 1 || !(quality >= 0.0 && quality <= 100.0) || method > 6 { return turboimg.BAD_ARG }
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, turboimg.asm.Kernels } {
         let src = std.Vec.zeroed_u8(w * h * 4)
         turboimg.webp.webp_source(px, w, h, alpha != 0, exact != 0, mut src)
         let body = turboimg.webp.webp_lossless(src, w, h, turboimg.webp.LlHow { method: method.to_u64(), quality: quality.to_u64(), exact: exact != 0 || alpha == 0 })
@@ -40,7 +40,7 @@ pub fn ti_webp_lossy_encode(
     if !(quality >= 0.0 && quality <= 100.0) || alpha_quality < 0 || alpha_quality > 100 || method > 6 { return turboimg.BAD_ARG }
     if smooth < 0 || smooth > 100 { return turboimg.BAD_ARG }
     let how = turboimg.webp.WebpHow { quality, alpha: alpha_quality.to_i64(), method: method.to_u64(), smooth }
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, turboimg.asm.Kernels } {
         let src = px[0..w * h * 4]
         let clear = alpha != 0 && turboimg.webp.webp_any_clear(src)
         // Without alpha the colours are averaged as they are, so the fourth byte has to be 255.

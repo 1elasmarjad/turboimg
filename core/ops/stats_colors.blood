@@ -217,7 +217,9 @@ pub fn get_colors(src: [u8], mask: u32, limit: u64, size: u64, mut out: [u64]) -
     let few = if suits_parts(src.len() / 4, mask, size) { std.num.min(limit, 16384) } else { limit }
     if first.colors.len() > 2048 && few < limit { return get_many_colors(src, mask, limit, size, mut out) }
     let rest = src[head..]
-    let step = turboimg.par.chunk_bytes(4096, (rest.len() + 4095) / 4096, 16, std.tasks.Tasks.width())
+    // With few colours about, a pixel mostly equals one just seen, and goes fast.
+    let cost: u64 = if first.colors.len() < 1024 { 2 } else { 16 }
+    let step = turboimg.par.chunk_bytes(4096, (rest.len() + 4095) / 4096, cost, std.tasks.Tasks.width())
     let starts: Vec<u64> = []
     let at: u64 = 0
     while at < rest.len() {

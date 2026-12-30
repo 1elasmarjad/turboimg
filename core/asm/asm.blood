@@ -17,6 +17,7 @@ pub shareable extern service Kernels {
     fn split_bands(@ptr src: [u8], base: u64, @ptr at: [u64], blocks: u64, which: u64) -> u64 = "ti_x86_split_bands";
     fn address(@ptr mut p: [u8]) -> u64 = "ti_x86_address";
     fn lut(@ptr src: [u8], @ptr mut dst: [u8], blocks: u64, @ptr tables: [u8]) -> u64 = "ti_x86_lut";
+    fn turn16(@ptr src: [u8], stride: u64, gap: u64, @ptr mut dst: [u8], dst_stride: u64, dst_gap: u64) -> u64 = "ti_x86_turn16";
     fn split_420(@ptr row0: [u8], @ptr row1: [u8], @ptr mut planes: [u8], @ptr at: [u64], pixels: u64) -> u64 = "ti_x86_split_420";
     fn split_422(@ptr row: [u8], @ptr mut planes: [u8], @ptr at: [u64], pixels: u64) -> u64 = "ti_x86_split_422";
     fn split_444(@ptr row: [u8], @ptr mut planes: [u8], @ptr at: [u64], pixels: u64) -> u64 = "ti_x86_split_444";

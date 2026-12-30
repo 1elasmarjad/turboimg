@@ -52,7 +52,7 @@ static PyObject *core_getcolors(PyObject *self, PyObject *const *args, Py_ssize_
     while (table <= (uint64_t)limit) table *= 2;
     uint32_t mask = m->bands == 3 ? 0xffffff : 0xffffffff;
     /* A photo's first rows already have too many. */
-    uint64_t size = (uint64_t)(c->linesize * c->ysize), look = size < SMALL ? size : SMALL / 4;
+    uint64_t size = (uint64_t)(c->linesize * c->ysize), look = size < 1 << 16 ? size : 1 << 14;
     if (!size) return by_python(self, PY_GETCOLORS, args, n);
     if (colors_of(block_ptr(c->buf), look, mask, (uint64_t)limit, table, out, 256, &found, 1) != 1)
         return by_python(self, PY_GETCOLORS, args, n);
@@ -113,7 +113,7 @@ static PyObject *core_resize(PyObject *self, PyObject *const *args, Py_ssize_t n
     long long w, h;
     int64_t filter;
     double box[4] = {0, 0, (double)c->xsize, (double)c->ysize};
-    if (n < 2 || n > 3 || !is_small(c) || c->palette != NONE || !small_int(args[1], &filter) || filter || !two_ints(args[0], &w, &h) ||
+    if (n < 2 || n > 3 || !c->buf || c->xsize < 1 || c->ysize < 1 || c->palette != NONE || !small_int(args[1], &filter) || filter || !two_ints(args[0], &w, &h) ||
         w < 1 || h < 1 || w >= SMALL || h >= SMALL || w * h * c->pixelsize >= SMALL)
         goto slow;
     if (n == 3) {
@@ -167,11 +167,11 @@ slow:
     return call_all(slow_merge, args, n);
 }
 
-/* small(the class of images, Python's `fill` and `merge`, addresses of ti_bbox, ti_getcolors, ti_split, ti_nearest and ti_merge) */
+/* small(the class of images, Python's `fill` and `merge`, addresses of ti_bbox, ti_getcolors, ti_split, ti_nearest, ti_merge and ti_paste) */
 static PyObject *small(PyObject *self, PyObject *args) {
-    unsigned long long a, b, c, d, e;
+    unsigned long long a, b, c, d, e, f;
     (void)self;
-    if (!PyArg_ParseTuple(args, "OOOKKKKK", &image_type, &slow_fill, &slow_merge, &a, &b, &c, &d, &e)) return NULL;
+    if (!PyArg_ParseTuple(args, "OOOKKKKKK", &image_type, &slow_fill, &slow_merge, &a, &b, &c, &d, &e, &f)) return NULL;
     Py_IncRef(image_type);
     Py_IncRef(slow_fill);
     Py_IncRef(slow_merge);
@@ -180,5 +180,6 @@ static PyObject *small(PyObject *self, PyObject *args) {
     *(void **)&split_into = (void *)(uintptr_t)c;
     *(void **)&nearest_to = (void *)(uintptr_t)d;
     *(void **)&merge_into = (void *)(uintptr_t)e;
+    *(void **)&paste_into = (void *)(uintptr_t)f;
     return keep(NONE);
 }

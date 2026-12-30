@@ -1,0 +1,63 @@
+/// The common TIFF, eight bits a sample in strips, unpacked on all threads straight into the picture.
+namespace turboimg.sharp
+
+priv const STRIP_SLACK: u64 = 64
+
+/// The page's samples, or nothing when the page is of another kind or damaged. `tiff_pixels` then reads
+/// it block by block, and knows what libvips makes of what is missing.
+pub fn tiff_strips(d: [u8], p: TiffPage, row: u64) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+    let known = p.coding == 1 || p.coding == 5 || p.coding == 8 || p.coding == 32946 || p.coding == 32773
+    if !known || p.tiled || p.predictor > 2 || row == 0 || p.h == 0 || p.bh == 0 { return .None }
+    let strips = (p.h - 1) / p.bh + 1
+    if p.at.len() < strips || p.len.len() < strips { return .None }
+    let out: Vec<u8> = Vec.filled(row * p.h, 0)
+    let at = p.at.view_of()
+    let len = p.len.view_of()
+    let coding = p.coding
+    let how = turboimg.tiff.Samples { bits: 8, step: p.samples, swap: false, predictor: p.predictor.to_u32() }
+    let bad = std.sync.Atomic.new(0u32)
+    let step = if row * p.h <= 65536 { row * p.h } else { row * p.bh }
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        let room: Vec<u8> = []
+        let each = row * p.bh
+        for j in 0..(band.len() - 1) / each + 1 {
+            let k = i * step / each + j
+            let end = std.num.min((j + 1) * each, band.len())
+            if !unpack_strip(d, at[k], len[k], coding, mut room, mut band[j * each..end]) {
+                bad.store(1, std.sync.Ordering.Relaxed)
+                return
+            }
+        }
+        if how.predictor == 2 {
+            let none: Vec<u8> = []
+            for y in 0..band.len() / row { turboimg.tiff.undo_row(mut band[y * row..(y + 1) * row], how, mut none[..]) }
+        }
+    }
+    if bad.load(std.sync.Ordering.Relaxed) != 0 { return .None }
+    .Some(move out)
+}
+
+/// One strip into `out`, which it must fill. `room` is scratch.
+priv fn unpack_strip(d: [u8], from: u64, len: u64, coding: u64, mut room: Vec<u8>, mut out: [u8]) -> bool {
+    let need = out.len()
+    if from > d.len() || len > d.len() - from { return false }
+    if coding == 1 { return len >= need && std.slice.copy_bytes(mut out, d[from..from + need]) == need }
+    if coding == 32773 { return turboimg.tiff.packbits_decode(d[from..from + len], mut out, need) }
+    let packed: Vec<u8> = []
+    let whole = from + len + STRIP_SLACK <= d.len()
+    if !whole {
+        // The decoders read a little past the end.
+        packed.push_bytes(d[from..from + len])
+        for _ in 0..STRIP_SLACK { packed.push(0) }
+    }
+    let src = if whole { d[from..from + len + STRIP_SLACK] } else { packed.view_of() }
+    at_least(mut room, need + turboimg.tiff.LZW_PAD, 0u8)
+    let fine = if coding == 5 { turboimg.tiff.lzw_decode(src, len, mut room[..], need) } else {
+        let r = turboimg.deflate.Resume.new()
+        let t = turboimg.deflate.Tables.new()
+        let used: u64 = 0
+        let end = turboimg.deflate.inflate_run(src[0..len], mut r, mut t, mut room[..], need, mut used)
+        end != turboimg.deflate.BAD && r.pos == need
+    }
+    fine && std.slice.copy_bytes(mut out, room[0..need]) == need
+}
