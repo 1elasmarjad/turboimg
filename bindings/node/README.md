@@ -8,7 +8,11 @@ const sharp = require("turboimg");
 await sharp("photo.jpg").resize(800).webp().toFile("small.webp");
 ```
 
-Build it with `tools/dev.sh node-build` on Linux or `tools\windows\build_node.ps1` on Windows.
+```sh
+npm install turboimg
+```
+
+It needs Node.js 20.9 or newer on 64-bit Linux (glibc 2.34 or newer) or Windows, and a CPU with AVX2 (Intel since 2013, AMD since 2015).
 
 ## Formats
 
@@ -60,23 +64,23 @@ and size of files that lose something, and `sharp_tiny.mjs` every job on picture
 ## Speed
 
 Milliseconds for one job after another, and how many times as many jobs a second with eight in flight. Best of three rounds
-against sharp 0.35.6 on an i7-13700K (`tools/dev.sh node-bench --rounds 3`), other work running on the machine.
+against sharp 0.35.6 on an i7-13700K (`tools/dev.sh node-bench --rounds 3`).
 
 | Job | sharp | turboimg | | Eight at once |
 |---|---|---|---|---|
-| JPEG to JPEG, 2725 to 720 wide | 14.0 | 1.8 | 7.7x | 3.7x |
-| The same with `mozjpeg` | 35.9 | 4.7 | 7.7x | 4.4x |
-| Small JPEG to JPEG, 600 to 200 wide | 3.0 | 0.53 | 5.6x | 8.2x |
-| JPEG to JPEG, full size | 30.4 | 3.6 | 8.5x | 3.8x |
-| JPEG to WebP, 720 wide | 39.8 | 7.7 | 5.2x | 3.2x |
-| JPEG to PNG, 720 wide | 18.7 | 3.9 | 4.9x | 2.1x |
-| PNG to PNG, 2048 to 720 wide | 26.0 | 7.9 | 3.3x | 1.9x |
-| PNG to WebP, 2048 to 720 wide | 81.3 | 27.0 | 3.0x | 1.7x |
-| WebP to JPEG, 1024 to 320 wide | 10.7 | 7.2 | 1.5x | 1.5x |
-| Blur, JPEG out | 34.1 | 6.0 | 5.7x | 2.8x |
-| Sharpen, JPEG out | 45.9 | 5.3 | 8.6x | 4.2x |
-| Composite, JPEG out | 70.7 | 8.0 | 8.8x | 4.6x |
-| SVG text over a JPEG, 720 wide | 25.4 | 3.3 | 7.7x | 4.7x |
-| SVG to PNG | 2.4 | 1.2 | 2.1x | 2.0x |
+| JPEG to JPEG, 2725 to 720 wide | 13.9 | 1.8 | 7.7x | 3.9x |
+| The same with `mozjpeg` | 36.1 | 4.7 | 7.6x | 4.3x |
+| Small JPEG to JPEG, 600 to 200 wide | 3.0 | 0.55 | 5.3x | 8.4x |
+| JPEG to JPEG, full size | 30.3 | 3.8 | 8.0x | 3.9x |
+| JPEG to WebP, 720 wide | 39.7 | 7.7 | 5.2x | 3.2x |
+| JPEG to PNG, 720 wide | 18.5 | 4.4 | 4.2x | 2.0x |
+| PNG to PNG, 2048 to 720 wide | 25.9 | 8.2 | 3.2x | 1.9x |
+| PNG to WebP, 2048 to 720 wide | 80.8 | 28.1 | 2.9x | 1.8x |
+| WebP to JPEG, 1024 to 320 wide | 10.7 | 7.1 | 1.5x | 1.6x |
+| Blur, JPEG out | 34.4 | 5.9 | 5.8x | 3.0x |
+| Sharpen, JPEG out | 45.8 | 5.5 | 8.4x | 4.1x |
+| Composite, JPEG out | 72.1 | 7.3 | 9.9x | 4.8x |
+| SVG text over a JPEG, 720 wide | 25.5 | 3.3 | 7.8x | 4.6x |
+| SVG to PNG | 2.4 | 1.1 | 2.1x | 1.8x |
 
 WebP input gains least: more than half of that job is reading coefficients, each of which depends on the one before.
