@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// The way in: is this an SVG, how large is it, and draw it.
 ///
 /// Sizes follow librsvg as sharp uses it: `density` is what an inch is, and also scales the whole by

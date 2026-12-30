@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Finds the fonts of this machine and picks the one a style asks for.
 ///
 /// Directories come from fontconfig's settings where there are any, else from where each system keeps its

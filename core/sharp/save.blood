@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Picks the output format, writes the file, and fills in what the caller is told about it.
 namespace turboimg.sharp
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// `<text>`: gathers the letters of an element and its spans, finds a glyph for each, and sets them in line.
 ///
 /// It does what librsvg does and no more: of a list of positions only the first counts, and `rotate`,

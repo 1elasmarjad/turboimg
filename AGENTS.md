@@ -12,7 +12,7 @@ One image engine in [Blood](https://github.com/anomalyco/blood), with two front 
 |---|---|
 | `core/ops/*.blood` | Kernels: `namespace turboimg.ops`, plain functions over byte slices |
 | `core/codecs/*.blood`, `core/animation/` | Format codecs; changed areas, palettes, GIF writer |
-| `core/sharp/` | sharp's pipeline: decode, ops in libvips order, encode. Only in the Node build: `tools/stage.py` leaves it out of the Python engine, so nothing else may use it |
+| `core/sharp/` | sharp's pipeline: decode, ops in libvips order, encode. Only in the Node build: `tools/stage.py` leaves it out of the Python engine, so nothing else may use it. LGPL (it follows libvips), the rest is MIT: every file starts with the SPDX line |
 | `core/exports/<domain>.blood` | C entry points `ti_*`, one file per domain |
 | `bindings/python/turboimg/*.py` | Pillow's own Python layer (MIT-CMU), edited only where it must be |
 | `bindings/python/turboimg/_core/<domain>.py` | Replaces `_imaging.c`: ctypes calls into the engine |

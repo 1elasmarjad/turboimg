@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// sharp's quick blur and quick sharpening: each pixel against the three by three square around it.
 ///
 /// Both divide a small whole number, so an 8-bit picture needs no sums in floats. libvips keeps the

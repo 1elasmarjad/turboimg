@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Changes made in Lab or LCh: brightness, saturation, hue and stretched lightness.
 ///
 /// 8-bit colour goes through row by row in planes; nothing the size of the picture is made but the result.

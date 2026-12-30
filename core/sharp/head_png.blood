@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Reads PNG headers: size, sample layout, density, and the chunks that carry ICC, EXIF and text.
 namespace turboimg.sharp
 

@@ -28,11 +28,14 @@ a product on that feature. Only the Node package has it.
 
 ## libvips and the Node package
 
-sharp gets its results from libvips, so `core/sharp/` repeats libvips' order of steps, constants and rounding. No
-libvips code is included or linked, but whoever wrote this part had read its source, and in places followed it
-closely. The project publishes the folder under the MIT licence like the rest. Whether it is a derived work under the
-LGPL is a legal question no lawyer has looked at, so weigh that yourself if it matters to you. `core/sharp/svg/` stands
-apart: it was written from the SVG and CSS specifications and by comparing pictures with the real sharp, and nobody opened
-librsvg's source for it.
+sharp gets its results from libvips, by John Cupitt and others, so `core/sharp/` repeats libvips' order of steps, constants
+and rounding. The code is new and libvips isn't linked, but whoever wrote it had read libvips' source and in places followed it
+closely. That folder is therefore under libvips' own licence, the LGPL 2.1 or later ([`core/sharp/LICENSE`](https://github.com/1elasmarjad/turboimg/blob/master/core/sharp/LICENSE)),
+and the rest of the engine under the MIT licence. `core/sharp/svg/` was written from the SVG and CSS specifications and
+by comparing pictures with the real sharp; nobody opened librsvg's source for it.
+
+The engine in the Node package contains that folder. You may use the package in any program, closed ones too. If you pass it
+on, keep the licences with it and let people have the source of the engine, changes included: it is all in
+https://github.com/1elasmarjad/turboimg, with a tag for every release, and `tools/dev.sh node-build` builds it.
 
 The Python package isn't affected: its engine is built without `core/sharp` (`tools/stage.py`).

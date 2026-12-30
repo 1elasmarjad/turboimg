@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Interpolation of 8-bit pictures: Catmull-Rom, four samples across and four down, and a linear one
 /// between two and two.
 ///

@@ -198,5 +198,6 @@ On Windows, `tools\windows\build.ps1` and `tools\windows\build_node.ps1` need Bl
 
 ## Licence
 
-MIT, with parts from Pillow (MIT-CMU) and sharp (Apache 2.0). [`THIRD_PARTY.md`](THIRD_PARTY.md) lists whose work this builds
-on, and what to know about libvips and HDR gain maps if you use the Node package.
+MIT, with parts from Pillow (MIT-CMU) and sharp (Apache 2.0). `core/sharp`, which only the Node package contains, follows libvips
+and is under the LGPL 2.1 or later; you can use the package in closed programs too. [`THIRD_PARTY.md`](THIRD_PARTY.md) lists whose
+work this builds on, and what to know about HDR gain maps.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// The heart of sharp: every operation the caller asked for, in the one order sharp runs them.
 ///
 /// Each step checks whether it has anything to do, so a plain resize touches the pixels once.

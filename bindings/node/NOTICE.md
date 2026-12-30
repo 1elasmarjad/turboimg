@@ -19,6 +19,8 @@ numbers come out the same.
 UltraHDR files follow the arithmetic and layout of Google's libultrahdr (Apache 2.0 or MIT licence), for
 the same reason.
 
-The engine and `src/addon.c` are turboimg's own, under the MIT licence (`licenses/turboimg.txt`). No code from libvips or from sharp's C++ addon is included, but the engine follows libvips
-(LGPL 2.1 or later) closely, with its source at hand. See `licenses/THIRD_PARTY.md` for what that
-leaves open, and `licenses/` for the licences of everyone whose work the engine follows.
+The engine and `src/addon.c` are turboimg's own. No code from sharp's C++ addon is included. The part of the engine that
+repeats sharp's pipeline (`core/sharp` in the source) follows libvips closely and is under libvips' licence, the LGPL 2.1 or later
+(`licenses/libvips.txt`); the rest is under the MIT licence (`licenses/turboimg.txt`). The full source of both, and how to
+build it, is at https://github.com/1elasmarjad/turboimg, with a tag for every release. `licenses/THIRD_PARTY.md` says more, and
+`licenses/` has the licences of everyone whose work the engine follows.

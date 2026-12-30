@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// WebP files: the container, alpha, metadata and animation around lossy (`vp8_write.blood`) and
 /// lossless frames.
 namespace turboimg.sharp

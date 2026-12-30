@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// The profiles that come with the engine, and moving pictures between profiles as sharp does.
 namespace turboimg.sharp
 

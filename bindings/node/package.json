@@ -9,7 +9,7 @@
     "directory": "bindings/node"
   },
   "sharpVersion": "0.35.6",
-  "license": "MIT AND Apache-2.0",
+  "license": "MIT AND Apache-2.0 AND LGPL-2.1-or-later",
   "type": "commonjs",
   "main": "./dist/index.cjs",
   "module": "./dist/index.mjs",

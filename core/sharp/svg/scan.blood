@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Turns outlines into coverage: how much of each pixel lies inside, from 0 to 255.
 ///
 /// Each row of pixels is cut into 15 thin lines. Along a line the crossings with the outline are exact to

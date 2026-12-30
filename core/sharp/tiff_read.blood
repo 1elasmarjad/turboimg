@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Reads TIFF: every page, strips or tiles, 1 to 32 bits a sample, chunky or planar.
 ///
 /// Fax pages are unpacked in `fax.blood` and JPEG strips go to the JPEG decoder.

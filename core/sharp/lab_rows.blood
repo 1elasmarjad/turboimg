@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Rows of 8-bit sRGB to grey, to Lab and back, one plane per band so that eight pixels go at a time.
 ///
 /// `convert` in `colour.blood` goes pixel by pixel between any two spaces. These routes give the

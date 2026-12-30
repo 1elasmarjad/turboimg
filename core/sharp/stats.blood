@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Numbers about a picture: per-channel statistics, entropy, sharpness, its dominant colour, and
 /// how far apart two pictures look.
 namespace turboimg.sharp

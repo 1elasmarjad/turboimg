@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// The scaler libwebp uses while it decodes: box averages to shrink, straight lines to enlarge, in 32-bit
 /// fixed point. Its rounding shows in the result, so it is followed step by step.
 ///

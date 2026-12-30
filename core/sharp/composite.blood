@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Laying pictures over a base with any of the Porter-Duff and PDF blend modes.
 ///
 /// Colour is scaled to 0..1 and multiplied by alpha before blending. Several layers blend in float

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Pictures to paint on, and what paints them: flat colours, gradients and tiles.
 ///
 /// A pixel is premultiplied, 0xAABBGGRR, 8 bits a channel, as cairo has it. All products are rounded the way

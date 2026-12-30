@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Clips, masks, markers and pictures: things one element does to another.
 namespace turboimg.svg
 

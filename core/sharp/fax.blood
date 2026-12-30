@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// CCITT fax coding, as TIFF stores it: reads Group 3 (one dimension) and Group 4, writes Group 4.
 ///
 /// A line is a run of white, a run of black and so on. Group 4 describes each change of colour by

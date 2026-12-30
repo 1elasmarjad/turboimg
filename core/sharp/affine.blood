@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Affine maps, arbitrary rotation and enlarging, all by looking back into the source picture.
 ///
 /// Positions step along a row in doubles and the kernels use the same fixed-point tables as

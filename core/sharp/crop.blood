@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Finding what to keep: trimming a plain border, and cropping to the busiest part of a picture.
 namespace turboimg.sharp
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Filters that look at a square window: median, dilate, erode, local histogram equalisation.
 namespace turboimg.sharp
 

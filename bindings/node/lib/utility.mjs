@@ -1,6 +1,9 @@
 /*!
   SPDX-FileCopyrightText: 2013 Lovell Fuller and others
   SPDX-License-Identifier: Apache-2.0
+
+  Changed for turboimg: `versions` reports this package and the versions of sharp and libvips it follows,
+  instead of reading them from sharp's binary packages.
 */
 
 import events from 'node:events';

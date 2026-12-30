@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Reads the options blob the JavaScript layer writes (`bindings/node/lib/blob.mjs`).
 ///
 /// A blob is a run of entries: a name, a type byte and a value. JavaScript leaves out every option

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// The LZW coding TIFF uses: codes of 9 to 12 bits, highest bit first, widening one code early.
 namespace turboimg.sharp
 

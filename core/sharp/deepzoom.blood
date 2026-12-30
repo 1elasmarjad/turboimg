@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Tile pyramids: Deep Zoom, Zoomify, Google Maps and IIIF, laid out the way libvips does it.
 /// Each floor of a pyramid is half the size of the one above it, cut into square tiles.
 namespace turboimg.sharp

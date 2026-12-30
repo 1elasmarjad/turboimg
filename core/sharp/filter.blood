@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Convolution and Gaussian blur.
 ///
 /// 8-bit convolution copies libvips' vector path: weights are squeezed to eight bits with a shared

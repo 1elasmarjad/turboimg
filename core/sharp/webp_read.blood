@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// WebP pixels: finds a picture's chunks, decodes them, whole or already scaled, and lays an
 /// animation's frames over each other as libvips does.
 namespace turboimg.sharp

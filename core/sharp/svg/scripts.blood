@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Text that runs from right to left: which way each letter goes, the order they are drawn in, and the joined
 /// forms of Arabic letters. This is the part of the Unicode rules that short texts in pictures need, not all of it.
 namespace turboimg.svg

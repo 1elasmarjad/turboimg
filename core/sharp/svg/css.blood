@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Style sheets: enough of CSS for the sheets drawing programs and people put in SVG files. Rules inside
 /// `@media` and other at-rules are left out, and so is any rule with a selector not known here.
 namespace turboimg.svg

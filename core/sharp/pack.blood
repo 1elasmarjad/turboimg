@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Many files in one answer: a ZIP file, or a plain list that the caller writes to disk.
 /// Also the small text files that go with a tile pyramid.
 namespace turboimg.sharp

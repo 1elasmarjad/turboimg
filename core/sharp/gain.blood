@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// UltraHDR JPEGs: an ordinary picture for every screen, and after it in the same file a second, small
 /// JPEG that says how much brighter each spot is on a screen that can show it.
 ///

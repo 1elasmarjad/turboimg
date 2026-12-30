@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// A small XML reader that keeps the whole document as a tree, which SVG needs: shapes point at gradients
 /// that come later, and style sheets apply to what came before them.
 ///

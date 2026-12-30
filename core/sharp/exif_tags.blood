@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// The EXIF tags callers can name, with the type each one is stored as. Numbers and types are from
 /// the EXIF 2.32 standard.
 namespace turboimg.sharp

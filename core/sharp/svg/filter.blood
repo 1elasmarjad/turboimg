@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Filters: `filter` elements, and the short forms of CSS such as `blur(2px)`.
 ///
 /// Every step works on whole pictures of the same size. Colours are linear light unless the file says sRGB, as

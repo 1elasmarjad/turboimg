@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// TIFF files: strips or tiles, one directory per page or pyramid level, with the tags libvips
 /// writes. Strips are compressed in parallel.
 namespace turboimg.sharp

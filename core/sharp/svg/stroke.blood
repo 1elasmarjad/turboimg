@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Strokes: the outline of a line of some width, with its caps, corners and dashes.
 ///
 /// Every piece (a segment, a corner, a cap) becomes a small polygon of its own, all turning the same way.

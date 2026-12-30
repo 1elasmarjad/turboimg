@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// The later pipeline steps: affine and extend, the filters, compositing, and the final colour work.
 namespace turboimg.sharp
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// EXIF: read the tags out of a block, change some, and write a block back.
 ///
 /// Values stay as raw bytes in the block's own byte order, so tags this file knows nothing about

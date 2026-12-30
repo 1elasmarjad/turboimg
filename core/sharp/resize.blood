@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Shrinks pictures the way `vips_resize` does: rows first, then columns.
 ///
 /// Each worker takes a run of output rows and does both passes on it, so nothing bigger than a few

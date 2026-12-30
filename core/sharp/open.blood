@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Turning one input descriptor into a picture: a file or buffer to decode, raw pixels, or a new
 /// blank or noisy picture.
 ///

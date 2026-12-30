@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// PNG files. Filtering, packing and compression are the shared PNG and DEFLATE codecs; this file
 /// arranges samples and chunks the way libvips does.
 namespace turboimg.sharp

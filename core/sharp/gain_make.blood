@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Applying a gain map, which gives the bright picture it stands for, and making a new one from such a
 /// picture. The numbers follow libvips' `uhdr2scRGB` and Google's libultrahdr.
 namespace turboimg.sharp

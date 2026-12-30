@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// The `approximate` blur: a Gaussian drawn as a stack of box averages, each kept as a running sum.
 ///
 /// The way the boxes are found and counted is libvips' own, slips included. For a very small sigma

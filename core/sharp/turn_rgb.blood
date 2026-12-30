@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Mirrors and quarter turns of three-byte pixels, four or five at a time. Pillow's side of the engine turns
 /// pixels of 1, 2 and 4 bytes; nothing there is packed in threes.
 namespace turboimg.sharp

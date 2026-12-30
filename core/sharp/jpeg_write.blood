@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// JPEG files: markers around the coded scans, in the order libjpeg and libvips write them.
 namespace turboimg.sharp
 

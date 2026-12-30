@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// The blend modes of CSS, on premultiplied pixels. The formulas are those of the W3C's Compositing and
 /// Blending text.
 namespace turboimg.svg

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// JPEG and PNG pixels for the sharp pipeline, through the engine's own parallel codecs, and what
 /// happens when a file is cut short.
 namespace turboimg.sharp

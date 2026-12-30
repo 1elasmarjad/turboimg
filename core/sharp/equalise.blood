@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Local histogram equalisation, after libvips' `hist_local`.
 ///
 /// The histogram under the window follows it by adding a column and taking one away. For a high window

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Moves whole pictures through a conversion between table profiles.
 ///
 /// Running the chain for every pixel would be slow, so Little CMS samples it on a grid (17 steps an

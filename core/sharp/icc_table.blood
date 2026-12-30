@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// ICC profiles that describe a device with tables: printers, scanners and everything with four inks.
 ///
 /// A conversion is a chain of small stages, from the first device through Lab or XYZ to the second.

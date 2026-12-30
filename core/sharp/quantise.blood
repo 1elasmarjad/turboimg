@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Reduces a picture to a palette of up to 256 colours, alpha included, for PNG and GIF.
 ///
 /// The work happens in a gamma-adjusted space with colour already multiplied by alpha, so that

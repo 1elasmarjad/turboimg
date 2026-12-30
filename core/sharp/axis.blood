@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// Works out how one axis shrinks: an optional whole-number box shrink, then a kernel for the rest.
 ///
 /// libvips shrinks by whole pixels while the image is still more than twice its final size, then

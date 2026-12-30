@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// libvips' own `.v` files: a 64-byte header, the samples as they lie in memory, and a little XML with
 /// whatever else is known. sharp reads and writes them on disk only.
 namespace turboimg.sharp

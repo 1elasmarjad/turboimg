@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 /// ICC colour profiles of the matrix kind: three primaries with a tone curve each, or one grey curve.
 /// That covers sRGB, Display P3, Adobe RGB, ProPhoto and most camera profiles. `icc_table.blood` has
 /// the rest.

@@ -1,7 +1,7 @@
 """Copies the engine's source without sharp's half to build/python-engine, for the Python package's build.
 
 The Python package never calls `core/sharp`, and that folder follows libvips, whose licence is the LGPL. Leaving
-it out keeps the question that raises (see THIRD_PARTY.md) away from the wheel, and makes the wheel smaller.
+it out keeps the wheel free of that licence (see THIRD_PARTY.md), and makes it smaller.
 """
 import shutil
 from pathlib import Path
