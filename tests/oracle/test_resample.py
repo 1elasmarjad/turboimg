@@ -107,3 +107,15 @@ def test_errors(mode, args):
         except Exception as e:  # noqa: BLE001
             results.append((type(e), words(e)))
     assert results[0] == results[1]
+
+
+@pytest.mark.parametrize("mode", ["L", "LA", "RGB", "I;16"])
+def test_nearest_boxes(mode):
+    """The size of a box is a C float: its last bit decides where a position between two pixels falls."""
+    for i, ((w, h), out) in enumerate([((33, 129), (21, 58)), ((33, 129), (17, 58)), ((33, 129), (15, 48)), ((640, 427), (150, 150)), ((101, 67), (39, 70))]):
+        a, b = both(mode, (w, h), i)
+        for part in range(12):
+            wide = w * (1 + part) / 13 if part % 2 else w
+            high = min(wide * out[1] / out[0], h)
+            box = ((w - wide) * 0.5, (h - high) * 0.5, (w - wide) * 0.5 + wide, (h - high) * 0.5 + high)
+            same(a.resize(out, 0, box), b.resize(out, 0, box), f"{w, h}->{out} box={box}")

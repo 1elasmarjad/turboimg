@@ -390,6 +390,14 @@ pub fn resize(move im: Img, hscale: f64, vscale: f64, kernel: Kernel) -> Img nee
         .Linear => .Bilinear,
         _ => .Bicubic,
     }
+    // Whole steps are counted out, since a rounded position on the edge of two pixels may fall on the wrong one.
+    if kernel == .Nearest && sx == sx.floor() && sy == sy.floor() {
+        let xs: Vec<i64> = Vec.with_capacity(im.w * sx.to_u64())
+        for x in 0..im.w * sx.to_u64() { xs.push((x / sx.to_u64()).to_i64()) }
+        let ys: Vec<i64> = Vec.with_capacity(im.h * sy.to_u64())
+        for y in 0..im.h * sy.to_u64() { ys.push((y / sy.to_u64()).to_i64()) }
+        return remap(im, xs.view_of(), ys.view_of(), [])
+    }
     let shift = if kernel == .Nearest { 0.0 } else { 0.5 }
     affine(move im, Affine { a: sx, d: sy, idx: shift, idy: shift, interp, extend: .Copy }, [], true)?
 }

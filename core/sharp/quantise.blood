@@ -15,6 +15,9 @@ pub struct Palette {
     pub exact: bool,
 }
 
+/// The colour libimagequant leaves under see-through pixels.
+const CLEAR: [u8; 4] = [76, 105, 113, 0]
+
 @derive(Copy)
 priv struct Dot { c: [f32; 4], n: f32, key: u32 }
 
@@ -162,27 +165,170 @@ priv fn nearest(lanes: [f32], count: u64, c: [f32; 4]) -> (u64, f32) {
 priv fn allowed(quality: f64) -> f32 {
     if quality >= 100.0 { return 0.0 }
     let extra = std.num.max(0.016 / (0.001 + quality) - 0.001, 0.0)
-    (0.45 * (extra + 2.5 / (210.0 + quality).pow(1.2) * (100.1 - quality) / 100.0)).to_f32()
+    // The last factor makes up for weights this version doesn't give to calm areas: it puts the measured
+    // quality of photographs level with libimagequant's.
+    (0.87 * 0.45 * (extra + 2.5 / (210.0 + quality).pow(1.2) * (100.1 - quality) / 100.0)).to_f32()
 }
 
 /// Make a palette for RGBA pixels. `effort` 1 to 10 sets how long k-means may go on.
 pub fn make_palette(px: [u8], most: u64, quality: f64, effort: u64) -> Palette needs { std.tasks.Tasks } {
     let g = gamma_table()
     let (list, shift) = census(px, g, if effort > 6 { 65536 } else { 32768 })
-    let total = (px.len() / 4).to_f32()
-    if list.len() <= most && shift == 0 {
+    let goal = allowed(quality)
+    if list.len() <= most && shift == 0 && goal == 0.0 {
         let rgba: Vec<[u8; 4]> = []
         let seen = move list
         seen.sort_by_key(|s| if s.key >> 24 == 0 { -1.0e30f32 } else { -s.n })
         let cs: Vec<[f32; 4]> = []
         for s in seen {
-            rgba.push([(s.key & 255).to_u8(), ((s.key >> 8) & 255).to_u8(), ((s.key >> 16) & 255).to_u8(), (s.key >> 24).to_u8()])
+            rgba.push(if s.key >> 24 == 0 { CLEAR } else { [(s.key & 255).to_u8(), ((s.key >> 8) & 255).to_u8(), ((s.key >> 16) & 255).to_u8(), (s.key >> 24).to_u8()] })
             cs.push(s.c)
         }
         return Palette { lanes: lanes_of(cs.view_of()), rgba: move rgba, error: 0.0, exact: true }
     }
-    let goal = allowed(quality)
-    let boxes: Vec<Box> = [measure(list.view_of(), 0, list.len())]
+    // No colour counts for more than a tenth of the picture, or a large plain background, which costs
+    // nothing to get right, would hide how badly the rest is matched.
+    let most_each = px.len().to_f32() / 40.0
+    let total: f32 = 0.0
+    for d in mut list {
+        d.n = std.num.min(d.n, most_each)
+        total += d.n
+    }
+    let rounds = 2 + effort
+    let first = median_cut(mut list[..], most, goal, total)
+    let (colours, error) = settle_colours(list.view_of(), move first, total, rounds, 0.0)
+    let again = repair(list.view_of(), move colours, error, total, rounds)
+    colours = move again.0
+    error = again.1
+    // K-means did better than was asked for, so fewer colours may do.
+    let slack: f32 = 1.0
+    let fewer_now = false
+    let tries: u64 = if goal > 0.0 && error < goal { 2 + effort } else { 0 }
+    while tries > 0 && error > 0.0 && colours.len() > 2 {
+        tries -= 1
+        slack = std.num.min(slack * 1.25, std.num.max(goal / error, 1.0) * slack)
+        let less = median_cut(mut list[..], colours.len() - 1, goal * slack, total)
+        let (fewer, e) = settle_colours(list.view_of(), move less, total, rounds, goal)
+        if e > goal { break }
+        error = e
+        colours = move fewer
+        fewer_now = true
+    }
+    if fewer_now {
+        let last = repair(list.view_of(), move colours, error, total, rounds)
+        colours = move last.0
+        error = last.1
+    }
+    finish_palette(move colours, error)
+}
+
+/// Swap colours to where they do more good, for as long as that helps.
+priv fn repair(list: [Dot], move colours: Vec<[f32; 4]>, was: f32, total: f32, rounds: u64) -> (Vec<[f32; 4]>, f32) needs { std.tasks.Tasks } {
+    let error = was
+    for _ in 0..rounds / 2 {
+        let .Some(other) = swap_colours(list, colours.view_of()) else { break }
+        let (next, e) = settle_colours(list, move other, total, rounds, 0.0)
+        if e >= error { break }
+        let done = error - e < error * 0.005
+        colours = move next
+        error = e
+        if done { break }
+    }
+    (move colours, error)
+}
+
+/// K-means until it hardly helps any more, or the error is down to `enough`.
+priv fn settle_colours(list: [Dot], move colours: Vec<[f32; 4]>, total: f32, rounds: u64, enough: f32) -> (Vec<[f32; 4]>, f32) needs { std.tasks.Tasks } {
+    let error: f32 = 0.0
+    for round in 0..rounds {
+        let (next, e) = improve(list, colours.view_of(), total)
+        let gain = error - e
+        error = e
+        colours = move next
+        if round > 1 && (gain < error * 0.005 || error <= enough) { break }
+    }
+    (move colours, error)
+}
+
+priv struct Swap { gain: f32, a: u64, b: u64, one: [f32; 4], two: [f32; 4] }
+
+/// K-means can't undo a bad split: it moves colours a little, never across the picture. This joins colours
+/// that cost least to join, and gives the places won to colours that gain most from being two.
+priv fn swap_colours(list: [Dot], colours: [[f32; 4]]) -> Option<Vec<[f32; 4]>> needs { std.tasks.Tasks } {
+    let n = colours.len()
+    if n < 4 { return .None }
+    let lanes = lanes_of(colours)
+    let ls = lanes.view_of()
+    let who: Vec<u8> = Vec.filled(list.len(), 0)
+    std.tasks.par_for_chunks_mut(mut who[..], 4096) { i, mut band =>
+        for k in 0..band.len() { band[k] = nearest(ls, n, list[i * 4096 + k].c).0.to_u8() }
+    }
+    // The list again, sorted by the colour each pixel gets.
+    let start: Vec<u64> = Vec.filled(n + 1, 0)
+    for w in who { start[w.to_u64() + 1] += 1 }
+    for k in 0..n { start[k + 1] += start[k] }
+    let fill = start.clone()
+    let sorted: Vec<Dot> = Vec.filled(list.len(), list[0])
+    for i in 0..list.len() {
+        let w = who[i].to_u64()
+        sorted[fill[w]] = list[i]
+        fill[w] += 1
+    }
+    let splits: Vec<Swap> = []
+    let sizes: Vec<f32> = Vec.filled(n, 0.0)
+    for k in 0..n {
+        let (from, to) = (start[k], start[k + 1])
+        if from == to { continue }
+        let b = measure(sorted.view_of(), from, to)
+        sizes[k] = b.n
+        if to - from < 2 || b.spread <= 0.0 { continue }
+        let mid = part(mut sorted[..], from, to, b.axis, b.mean[b.axis])
+        if mid == from || mid == to { continue }
+        let one = measure(sorted.view_of(), from, mid)
+        let two = measure(sorted.view_of(), mid, to)
+        splits.push(Swap { gain: b.spread - one.spread - two.spread, a: k, b: k, one: one.mean, two: two.mean })
+    }
+    let joins: Vec<Swap> = []
+    for i in 0..n {
+        let best = Swap { gain: 1.0e30, a: i, b: i, one: colours[i], two: colours[i] }
+        for j in 0..n {
+            if i == j { continue }
+            let d: f32 = 0.0
+            for c in 0..4 { d += (colours[i][c] - colours[j][c]) * (colours[i][c] - colours[j][c]) }
+            let both = sizes[i] + sizes[j]
+            let cost = if both > 0.0 { d * sizes[i] * sizes[j] / both } else { 0.0 }
+            if cost < best.gain {
+                best.gain = cost
+                best.b = j
+            }
+        }
+        joins.push(best)
+    }
+    splits.sort_by_key(|s| -s.gain)
+    joins.sort_by_key(|s| s.gain)
+    let out = colours.to_vec()
+    let used: Vec<bool> = Vec.filled(n, false)
+    let changed = false
+    let at: u64 = 0
+    for j in joins {
+        if used[j.a] || used[j.b] { continue }
+        while at < splits.len() && (used[splits[at].a] || splits[at].a == j.a || splits[at].a == j.b) { at += 1 }
+        if at == splits.len() || splits[at].gain <= j.gain * 1.1 { break }
+        let s = splits[at].a
+        let both = sizes[j.a] + sizes[j.b]
+        if both > 0.0 { for c in 0..4 { out[j.a][c] = (colours[j.a][c] * sizes[j.a] + colours[j.b][c] * sizes[j.b]) / both } }
+        out[s] = splits[at].one
+        out[j.b] = splits[at].two
+        for k in [j.a, j.b, s] { used[k] = true }
+        changed = true
+        at += 1
+    }
+    if changed { .Some(move out) } else { .None }
+}
+
+/// Median cut: split the box with the most error until the error is under `goal` or there are `most`.
+priv fn median_cut(mut list: [Dot], most: u64, goal: f32, total: f32) -> Vec<[f32; 4]> {
+    let boxes: Vec<Box> = [measure(list, 0, list.len())]
     while boxes.len() < most {
         let pick: u64 = 0
         let top: f32 = 0.0
@@ -194,23 +340,14 @@ pub fn make_palette(px: [u8], most: u64, quality: f64, effort: u64) -> Palette n
         }
         if top <= 0.0 || sum / total < goal { break }
         let b = boxes[pick]
-        let mid = part(mut list[..], b.from, b.to, b.axis, b.mean[b.axis])
+        let mid = part(mut list, b.from, b.to, b.axis, b.mean[b.axis])
         if mid == b.from || mid == b.to { boxes[pick].spread = 0.0; continue }
-        boxes[pick] = measure(list.view_of(), b.from, mid)
-        boxes.push(measure(list.view_of(), mid, b.to))
+        boxes[pick] = measure(list, b.from, mid)
+        boxes.push(measure(list, mid, b.to))
     }
     let colours: Vec<[f32; 4]> = []
     for b in boxes { colours.push(b.mean) }
-    let error: f32 = 0.0
-    let rounds = 2 + effort
-    for round in 0..rounds {
-        let (next, e) = improve(list.view_of(), colours.view_of(), total)
-        let gain = error - e
-        error = e
-        colours = move next
-        if round > 1 && gain < error * 0.005 { break }
-    }
-    finish_palette(move colours, error)
+    colours
 }
 
 priv struct Pull { sum: Vec<[f32; 5]>, error: f32 }
@@ -252,8 +389,8 @@ priv fn finish_palette(move colours: Vec<[f32; 4]>, error: f32) -> Palette {
             let v = lower(c)
             if (v[3] == 0) != (pass == 0) { continue }
             let known = false
-            for r in rgba { if r == v { known = true } }
-            if !known { rgba.push(v) }
+            for r in rgba { if r == v || pass == 0 { known = true } }
+            if !known { rgba.push(if pass == 0 { CLEAR } else { v }) }
         }
     }
     let cs: Vec<[f32; 4]> = []
@@ -261,58 +398,94 @@ priv fn finish_palette(move colours: Vec<[f32; 4]>, error: f32) -> Palette {
     Palette { lanes: lanes_of(cs.view_of()), rgba: move rgba, error, exact: false }
 }
 
-/// Give each RGBA pixel the index of a palette colour, spreading what is lost over its neighbours
-/// by `dither` (0 to 1). Rows run back and forth so the pattern has no direction.
+/// The colour of pixel `i`, ready to compare.
+@inline
+pub fn lift_at(px: [u8], i: u64, g: [f32; 256]) -> [f32; 4] { lift(g, px[i * 4], px[i * 4 + 1], px[i * 4 + 2], px[i * 4 + 3]) }
+
+/// Each pixel's nearest palette colour.
 @overflow(wrap)
-pub fn remap_to(px: [u8], w: u64, p: Palette, dither: f64) -> Vec<u8> needs { std.tasks.Tasks } {
+priv fn remap_flat(px: [u8], w: u64, p: Palette, g: [f32; 256]) -> Vec<u8> needs { std.tasks.Tasks } {
     let n = px.len() / 4
-    let g = gamma_table()
     let count = p.rgba.len()
     let lanes = p.lanes.view_of()
     let out: Vec<u8> = Vec.filled(n, 0)
-    if dither <= 0.0 || p.exact {
-        let step = turboimg.par.chunk_bytes(w, n / w, 40, std.tasks.Tasks.width())
-        std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
-            let last: u32 = 0
-            let last_k: u64 = nearest(lanes, count, lift(g, 0, 0, 0, 0)).0
-            for x in 0..band.len() {
-                let raw = std.bytes.load_u32_le(px, (i * step + x) * 4)
-                if raw != last {
-                    last = raw
-                    last_k = nearest(lanes, count, lift(g, (raw & 255).to_u8(), ((raw >> 8) & 255).to_u8(), ((raw >> 16) & 255).to_u8(), (raw >> 24).to_u8())).0
-                }
-                band[x] = last_k.to_u8()
+    let step = turboimg.par.chunk_bytes(w, n / w, 40, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        let last: u32 = 0
+        let last_k: u64 = nearest(lanes, count, lift(g, 0, 0, 0, 0)).0
+        for x in 0..band.len() {
+            let raw = std.bytes.load_u32_le(px, (i * step + x) * 4)
+            if raw != last {
+                last = raw
+                last_k = nearest(lanes, count, lift_at(px, i * step + x, g)).0
             }
+            band[x] = last_k.to_u8()
         }
-        return out
     }
-    let level = dither.to_f32() * 15.0 / 16.0
+    out
+}
+
+/// What a pixel looks for once its neighbours' error `e` is added at strength `level`. An error that
+/// would leave the range is scaled down in all channels, which keeps its hue; one above `limit` is held
+/// back, or stray coloured dots appear; one too small to see is dropped.
+@inline
+priv fn nudged(c: [f32; 4], e: [f32; 4], level: f32, limit: f32) -> [f32; 4] {
+    let s = [0.0f32; 4]
+    let size: f32 = 0.0
+    for b in 0..4 {
+        s[b] = e[b] * level
+        size += s[b] * s[b]
+    }
+    if size < 2.0 / 65536.0 { return c }
+    let ratio: f32 = 1.0
+    for b in 0..3 {
+        if c[b] + s[b] > 1.03 { ratio = std.num.min(ratio, (1.03 - c[b]) / s[b]) }
+        else if c[b] + s[b] < 0.0 { ratio = std.num.min(ratio, c[b] / -s[b]) }
+    }
+    if size > limit { ratio *= 0.8 }
+    [c[0] + s[0] * ratio, c[1] + s[1] * ratio, c[2] + s[2] * ratio, std.num.clamp(c[3] + s[3], 0.0, 1.0)]
+}
+
+/// Give each RGBA pixel the index of a palette colour, spreading what is lost over its neighbours
+/// by `dither` (0 to 1) where that helps. Rows run back and forth so the pattern has no direction.
+@overflow(wrap)
+pub fn remap_to(px: [u8], w: u64, p: Palette, dither: f64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let h = px.len() / 4 / w
+    let g = gamma_table()
+    let count = p.rgba.len()
+    let lanes = p.lanes.view_of()
+    let out = remap_flat(px, w, p, g)
+    if dither <= 0.0 || p.exact { return out }
+    let map = if w >= 4 && h >= 4 { dither_map(px, w, h, out.view_of(), g) } else { Vec.filled(w * h, 255u8) }
+    let rest = 1.0 - dither.to_f32()
+    let base = (1.0 - rest * rest * rest) * 15.0 / 16.0 / 255.0
     let limit = std.num.max(p.error * 2.4, 16.0 / 256.0)
     let now: Vec<[f32; 4]> = Vec.filled(w + 2, [0.0f32; 4])
     let next: Vec<[f32; 4]> = Vec.filled(w + 2, [0.0f32; 4])
-    let guess: u64 = 0
-    for y in 0..n / w {
+    for y in 0..h {
         let right = y % 2 == 0
         for j in 0..w {
             let x = if right { j } else { w - 1 - j }
-            let at = (y * w + x) * 4
-            let c = lift(g, px[at], px[at + 1], px[at + 2], px[at + 3])
-            let e = now[x + 1]
-            // Errors that grew past what a palette step explains would smear; hold them back.
-            let size = e[0] * e[0] + e[1] * e[1] + e[2] * e[2] + e[3] * e[3]
-            let k = if size > limit { level * 0.8 } else if size < 2.0 / 65536.0 { 0.0 } else { level }
-            let v = [0.0f32; 4]
-            if px[at + 3] == 0 {
-                v = c
-            } else {
-                for b in 0..4 { v[b] = std.num.clamp(c[b] + e[b] * k, 0.0, 1.0) }
+            let at = y * w + x
+            // Clear pixels take the clear colour and pass nothing on.
+            if px[at * 4 + 3] == 0 { continue }
+            let level = map[at].to_f32() * base
+            let c = lift_at(px, at, g)
+            let v = nudged(c, now[x + 1], level, limit)
+            let pick = out[at].to_u64()
+            if v != c {
+                pick = nearest(lanes, count, v).0
+                out[at] = pick.to_u8()
             }
-            let (pick, _) = nearest(lanes, count, v)
-            guess = pick
-            out[y * w + x] = pick.to_u8()
-            if px[at + 3] == 0 { continue }
             let d = [0.0f32; 4]
-            for b in 0..4 { d[b] = v[b] - lanes[b * 256 + pick] }
+            let size: f32 = 0.0
+            for b in 0..4 {
+                d[b] = v[b] - lanes[b * 256 + pick]
+                size += d[b] * d[b]
+            }
+            if size > limit { level *= 0.75 }
+            let solid = (3.0 + lanes[768 + pick]) / 4.0 * level
+            for b in 0..4 { d[b] *= if b < 3 { solid } else { level } }
             let ahead = if right { x + 2 } else { x }
             let behind = if right { x } else { x + 2 }
             for b in 0..4 {
@@ -327,7 +500,6 @@ pub fn remap_to(px: [u8], w: u64, p: Palette, dither: f64) -> Vec<u8> needs { st
         next = move t
         for i in 0..next.len() { next[i] = [0.0f32; 4] }
     }
-    let _ = guess
     out
 }
 
@@ -347,4 +519,15 @@ pub fn to_rgba(move im: Img) -> Vec<u8> needs { std.tasks.Tasks } {
         }
     }
     out
+}
+
+/// The same palette with a see-through entry in front.
+pub fn with_clear(p: Palette) -> Palette {
+    let rgba: Vec<[u8; 4]> = [CLEAR]
+    let cs: Vec<[f32; 4]> = [[0.0f32; 4]]
+    for i in 0..p.rgba.len() {
+        rgba.push(p.rgba[i])
+        cs.push([p.lanes[i], p.lanes[256 + i], p.lanes[512 + i], p.lanes[768 + i]])
+    }
+    Palette { lanes: lanes_of(cs.view_of()), rgba: move rgba, error: p.error, exact: p.exact }
 }

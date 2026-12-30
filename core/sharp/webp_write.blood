@@ -34,36 +34,6 @@ priv fn riff(mut out: Vec<u8>, kind: [u8], body: [u8]) {
     if body.len() % 2 == 1 { out.push(0) }
 }
 
-/// Round busy pixels to coarser values, coarsest first, leaving smooth areas exact.
-priv fn near_lossless(mut px: Vec<u8>, w: u64, h: u64, steps: u64) {
-    if (w < 64 && h < 64) || h < 3 || w < 3 { return }
-    let bits = steps
-    while bits > 0 {
-        let was = px.clone()
-        let limit: i32 = 1 << bits.to_i32()
-        for y in 1..h - 1 {
-            for x in 1..w - 1 {
-                let at = (y * w + x) * 4
-                let smooth = true
-                for n in [at - 4, at + 4, at - w * 4, at + w * 4] {
-                    for k in 0..4 {
-                        let d = was[at + k].to_i32() - was[n + k].to_i32()
-                        if d >= limit || d <= -limit { smooth = false }
-                    }
-                }
-                if smooth { continue }
-                for k in 0..4 {
-                    let v = was[at + k].to_u32()
-                    let mask = (1u32 << bits.to_u32()) - 1
-                    let b = v + (mask >> 1) + ((v >> bits.to_u32()) & 1)
-                    px[at + k] = if b > 255 { 255 } else { (b - (b & mask)).to_u8() }
-                }
-            }
-        }
-        bits -= 1
-    }
-}
-
 /// The chunks for one picture (an alpha chunk if needed, then the frame) and whether it has alpha.
 priv fn frame_chunks(move px: Vec<u8>, w: u64, h: u64, bands: u64, how: WebpHow) -> (Vec<u8>, bool) needs { std.tasks.Tasks } fails { Fault } {
     let clear = false
@@ -76,9 +46,8 @@ priv fn frame_chunks(move px: Vec<u8>, w: u64, h: u64, bands: u64, how: WebpHow)
         if clear && !how.exact {
             for i in 0..w * h { if full[i * 4 + 3] == 0 { for k in 0..3 { full[i * 4 + k] = 0 } } }
         }
-        if how.near > 0 { near_lossless(mut full, w, h, how.near) }
         let q = std.num.max(std.num.min(how.vp.quality, 100.0), 0.0).to_u64()
-        riff(mut out, b"VP8L", turboimg.webp.webp_lossless(full, w, h, turboimg.webp.LlHow { method: std.num.min(how.vp.effort, 6), quality: q, exact: how.exact }).view_of())
+        riff(mut out, b"VP8L", turboimg.webp.webp_lossless(full, w, h, turboimg.webp.LlHow { method: std.num.min(how.vp.effort, 6), quality: q, exact: how.exact, near: how.near }).view_of())
         return (move out, clear)
     }
     if clear {

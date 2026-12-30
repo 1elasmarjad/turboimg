@@ -1,0 +1,128 @@
+/// Near-lossless WebP. What the predictor leaves is rounded to a coarser step where neighbouring pixels
+/// differ anyway, so the eye has little to go by; smooth areas stay exact. The rules are libwebp's.
+namespace turboimg.webp
+
+@inline(always)
+priv fn ll_far(a: u32, b: u32) -> i32 {
+    let most: i32 = 0
+    for k in [0u32, 8, 16, 24] {
+        let d = (a >> k & 255).to_i32() - (b >> k & 255).to_i32()
+        most = std.num.max(most, if d < 0 { -d } else { d })
+    }
+    most
+}
+
+@inline(always)
+priv fn ll_plus_green(v: u32) -> u32 {
+    let g = v >> 8 & 255
+    (v & 0xff00_ff00) | (((v & 0x00ff_00ff) + (g << 16 | g)) & 0x00ff_00ff)
+}
+
+/// How far pixel `i` is from the four around it, at most.
+@inline
+priv fn ll_contrast(px: [u32], i: u64, w: u64, green: bool) -> i32 {
+    let c = [px[i], px[i - 1], px[i + 1], px[i - w], px[i + w]]
+    if green { for k in 0..5 { c[k] = ll_plus_green(c[k]) } }
+    std.num.max(std.num.max(ll_far(c[0], c[1]), ll_far(c[0], c[2])), std.num.max(ll_far(c[0], c[3]), ll_far(c[0], c[4])))
+}
+
+/// `v - g` rounded to a multiple of `step`, modulo 256, without passing `wall`: a value just below white
+/// must not come out just above black.
+@inline
+@overflow(wrap)
+priv fn ll_round_one(v: u32, g: u32, wall: u32, step: u32) -> u32 {
+    let left = (v - g) & 255
+    let most = (wall - g) & 255
+    let low = left & ~(step - 1)
+    let high = low + step
+    // Ties go towards the prediction.
+    let bias: u32 = if ((wall - v) & 255) < most { 1 } else { 0 }
+    if left - low < high - left + bias {
+        return if left > most && low <= most { low + (step >> 1) } else { low }
+    }
+    if left <= most && high > most { low + (step >> 1) } else { high & 255 }
+}
+
+@inline
+@overflow(wrap)
+priv fn ll_round_left(v: u32, g: u32, coarsest: u32, far: i32, green: bool) -> u32 {
+    if far <= 2 { return ll_minus(v, g) }
+    let step = coarsest
+    while step.to_i32() >= far { step = step >> 1 }
+    let alpha = v >> 24
+    // Clear and solid pixels stay so.
+    let a = if alpha == 0 || alpha == 255 { (alpha - (g >> 24)) & 255 } else { ll_round_one(alpha, g >> 24, 255, step) }
+    let gr = ll_round_one(v >> 8 & 255, g >> 8 & 255, 255, step)
+    let now: u32 = 0
+    let moved: u32 = 0
+    if green {
+        // Red and blue are stored less green, so they make up for what green moved.
+        now = ((g >> 8) + gr) & 255
+        moved = (now - (v >> 8 & 255)) & 255
+    }
+    let r = ll_round_one(((v >> 16 & 255) - moved) & 255, g >> 16 & 255, 255 - now, step)
+    let b = ll_round_one(((v & 255) - moved) & 255, g & 255, 255 - now, step)
+    a << 24 | r << 16 | gr << 8 | b
+}
+
+/// The image with predictions taken off and the rest rounded to `1 << bits` at the coarsest. Each pixel is
+/// predicted from what a decoder will see, so errors don't add up; that makes it a job for one core.
+/// `green` says that red and blue are stored less green, `clear` that see-through pixels may change colour.
+@overflow(wrap)
+pub fn ll_predict_near(px: [u32], w: u64, h: u64, modes: [u32], t: LlTiles, bits: u64, green: bool, clear: bool) -> Vec<u32> {
+    let out: Vec<u32> = ll_words(w * h + 8)
+    let seen: Vec<u32> = ll_words(w * h + 8)
+    for i in 0..w * h { seen[i] = px[i] }
+    let coarsest = 1u32 << bits.to_u32()
+    for y in 0..h {
+        let mode: u32 = 0
+        for x in 0..w {
+            let i = y * w + x
+            if x & ((1 << t.bits) - 1) == 0 { mode = modes[(y >> t.bits) * t.across + (x >> t.bits)] >> 8 & 15 }
+            let g = if y == 0 { if x == 0 { 0xff00_0000u32 } else { seen[i - 1] } } else if x == 0 { seen[i - w] }
+                else { ll_guess_one(mode, seen[i - 1], seen[i - w], seen[i - w - 1], seen[i - w + 1]) }
+            let v = px[i]
+            let d = if mode == 0 || x == 0 || y == 0 || x == w - 1 || y == h - 1 { ll_minus(v, g) }
+                else { ll_round_left(v, g, coarsest, ll_contrast(px, i, w, green), green) }
+            let got = ll_add(g, d)
+            if clear && got >> 24 == 0 {
+                d = d & 0xff00_0000
+                got = g & 0x00ff_ffff
+            }
+            seen[i] = got
+            out[i] = d
+        }
+    }
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ll_add(a: u32, b: u32) -> u32 {
+    (((a & 0x00ff_00ff) + (b & 0x00ff_00ff)) & 0x00ff_00ff) | (((a & 0xff00_ff00) + (b & 0xff00_ff00)) & 0xff00_ff00)
+}
+
+/// For pictures coded without predictions: busy pixels rounded to coarser values, coarsest first.
+@overflow(wrap)
+pub fn ll_soften(mut px: [u32], w: u64, h: u64, bits: u64) {
+    if (w < 64 && h < 64) || h < 3 || w < 3 { return }
+    let was: Vec<u32> = ll_words(w * h)
+    let b = bits.to_u32()
+    while b > 0 {
+        for i in 0..w * h { was[i] = px[i] }
+        let mask = (1u32 << b) - 1
+        for y in 1..h - 1 {
+            for i in y * w + 1..y * w + w - 1 {
+                if ll_contrast(was, i, w, false) <= mask.to_i32() { continue }
+                let o: u32 = 0
+                for k in [0u32, 8, 16, 24] {
+                    let v = was[i] >> k & 255
+                    let n = v + (mask >> 1) + (v >> b & 1)
+                    o = o | (if n > 255 { 255 } else { n & ~mask }) << k
+                }
+                px[i] = o
+            }
+        }
+        b -= 1
+    }
+}

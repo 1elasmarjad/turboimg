@@ -122,7 +122,7 @@ static PyObject *core_resize(PyObject *self, PyObject *const *args, Py_ssize_t n
             if (!as_double(ITEM(args[2], i), box + i)) goto slow;
             else box[i] = (double)(float)box[i]; /* as Pillow keeps them */
     }
-    double bw = box[2] - box[0], bh = box[3] - box[1];
+    double bw = (float)(box[2] - box[0]), bh = (float)(box[3] - box[1]); /* C subtracts floats */
     if (!(box[0] >= 0 && box[1] >= 0 && box[2] <= (double)c->xsize && box[3] <= (double)c->ysize && bw >= 0 && bh >= 0) ||
         (bw == (double)w && bh == (double)h)) /* a crop, perhaps */
         goto slow;

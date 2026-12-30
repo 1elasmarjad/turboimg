@@ -10,6 +10,7 @@ sources at hand. The texts of their licences are in [`licenses/`](licenses).
 | `core/codecs/jpeg*`, `core/asm/jpeg_*` | libjpeg-turbo and the Independent JPEG Group's library | IJG and modified BSD |
 | `core/codecs/jpeg_encode/{trellis,weigh,dering,search}.blood` | mozjpeg | IJG and modified BSD |
 | `core/codecs/webp/`, `core/codecs/vp8write/` | libwebp | BSD, with a patent grant |
+| `core/sharp/{quantise,dither_map}.blood` | libimagequant 2.4.1, the BSD-licensed fork sharp uses | BSD |
 | `core/codecs/tiff/` | libtiff | libtiff |
 | `core/codecs/deflate/` (behaviour on damaged data) | zlib | zlib |
 | `core/sharp/icc*` | Little CMS | MIT |

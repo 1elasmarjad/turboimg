@@ -286,7 +286,7 @@ pub fn ll_predict(px: [u32], w: u64, h: u64, modes: [u32], t: LlTiles) -> Vec<u3
 
 @inline(always)
 @overflow(wrap)
-priv fn ll_guess_one(mode: u32, l: u32, t: u32, c: u32, r: u32) -> u32 {
+pub fn ll_guess_one(mode: u32, l: u32, t: u32, c: u32, r: u32) -> u32 {
     match mode {
         1 => l,
         2 => t,

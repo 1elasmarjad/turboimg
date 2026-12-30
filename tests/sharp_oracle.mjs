@@ -2,6 +2,7 @@
 //
 //   node tests/sharp_oracle.mjs [words] [--all]
 //
+// `sharp_lossy.mjs` does the same for formats that lose something, where only quality and size can be compared.
 // Prints, for each case, the largest channel difference, the share of samples that differ by more
 // than one, and the mean difference. Words filter the cases by name; --all also lists exact ones.
 // SHARP_REF (default ~/ti/sharp-ref/node_modules/sharp) is the real sharp: a judge, for tests only.
@@ -181,6 +182,22 @@ for (const p of [TABLES, XCMYK]) {
   add(`tables from ${n} scrgb`, async (s) => s(await make()).pipelineColourspace('scrgb'));
   add(`tables from ${n} to p3`, async (s) => s(await make()).withIccProfile('p3'));
 }
+
+// Masks leave bytes in 16-bit pictures, filters leave values below zero, and Lab files hold whole numbers.
+const EDGE = { width: 3, height: 3, kernel: [-1, 0, 1, -2, 1, 2, -1, 0, 1] };
+const MIX = [[0.4, 0.7, 0.2], [0.3, 0.7, 0.2], [0.3, 0.5, 0.1]];
+for (const f of ['bggn4a16.png', '16-bit-grey-alpha.png', 'Flag_of_the_Netherlands-16bit.png', 'tifftag-photoshop.tiff', 'cielab-dagams.tiff']) {
+  add(`erode, gamma ${f}`, (s) => s(at(f)).erode(3).gamma(2.9));
+  add(`dilate, recomb ${f}`, (s) => s(at(f)).recomb(MIX).dilate(2));
+  add(`gamma ${f}`, (s) => s(at(f)).gamma(1.21));
+  add(`normalise ${f}`, (s) => s(at(f)).normalise({ lower: 0, upper: 97 }));
+  add(`bandbool ${f}`, (s) => s(at(f)).bandbool('or'));
+  add(`bandbool, negate ${f}`, (s) => s(at(f)).bandbool('eor').negate({ alpha: false }));
+}
+add('convolve, bandbool', (s) => s(at('Portrait_5.jpg')).convolve(EDGE).bandbool('eor'));
+add('convolve, affine', (s) => s(at('2569067123_aca715a2ee_o.png')).convolve(EDGE).affine([0.616, -0.275, 0.245, 1.058], { background: { r: 226, g: 176, b: 8, alpha: 0.145 } }));
+add('sharpen, rotate', (s) => s(at('d.png')).sharpen().rotate(-40.425, { background: { r: 116, g: 120, b: 168, alpha: 0.661 } }));
+add('nearest, whole factor', (s) => s(at('bgbn4a08.png')).resize(null, 320, { kernel: 'nearest' }));
 
 // What each output format makes of each kind of picture. The real sharp reads both files back.
 for (const [n, f] of Object.entries({ jpg: SMALL, grey: PNG, rgba: RGBA, png16: PNG16, cmyk: NOICC, clear: at('d.png'), 'grey alpha': at('bgbn4a08.png'), 'grey alpha 16': at('bggn4a16.png'), 'alpha 16': at('16-bit-grey-alpha.png'), lab: at('cielab-dagams.tiff'), gif: at('grey-plus-alpha.gif') })) {

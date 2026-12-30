@@ -53,6 +53,8 @@ priv fn segment_of(q: i32, busy: i32, how: VpHow, dc: i32, ac: i32) -> VSeg {
         texture: if how.effort >= 4 { (how.shift.to_i32() * a) >> 5 } else { 0 },
         level: if level < 2 { 0 } else { std.num.min(level, 63) },
         min_error: 20 * y1.q[0],
+        t16: std.num.max((b * b) >> 2, 1),
+        t4: std.num.max((7 * a * a) >> 3, 1),
     }
 }
 
@@ -192,7 +194,7 @@ priv fn VWave.take(v: VWave, my: u64, mx: u64, mut n: VNear) {
 }
 
 /// Each worker takes the next row and stays two macroblocks behind the row above.
-priv fn code_blocks(p: VPlanes, plan: VPlan, c: VCosts, small: bool) -> Vec<Vec<VMb>> needs { std.tasks.Tasks } {
+priv fn code_blocks(p: VPlanes, plan: VPlan, c: VCosts, small: bool, care: VCare) -> Vec<Vec<VMb>> needs { std.tasks.Tasks } {
     let mw = p.mw
     let mh = p.mh
     // Each worker makes its own rows, so the memory is first touched in parallel too.
@@ -215,7 +217,7 @@ priv fn code_blocks(p: VPlanes, plan: VPlan, c: VCosts, small: bool) -> Vec<Vec<
             let seg = plan.map[my * mw + mx]
             row.push(VMb.new())
             row[mx].seg = seg
-            choose_block(y, uv, n, my > 0, mx > 0, plan.segs[seg.to_u64()], c, small, mut row[mx])
+            choose_block(y, uv, n, my > 0, mx > 0, plan.segs[seg.to_u64()], c, small, care, mut row[mx])
             v.give(my, mx, row[mx], n.nz_top)
             step_right(mut n, row[mx], my > 0)
         }
@@ -335,11 +337,11 @@ pub fn write_vp8(px: [u8], w: u64, h: u64, bands: u64, how: VpHow) -> Vec<u8> ne
     let (ease, ease_uv) = survey(p)
     let pl = plan(ease.view_of(), ease_uv, how)
     let costs = VCosts.new(VP_DEFAULT)
-    let mbs = code_blocks(p, pl, costs, how.effort >= 2)
+    let mbs = code_blocks(p, pl, costs, how.effort >= 2, .None)
     let (probs, sent) = fit(branch_totals(mbs.view_of()).view_of())
     if how.effort >= 5 {
-        // A second round, now that the cost of each level in this picture is known.
-        mbs = code_blocks(p, pl, VCosts.new(probs.view_of()), true)
+        // A second round, now that the cost of each level in this picture is known, with careful rounding.
+        mbs = code_blocks(p, pl, VCosts.new(probs.view_of()), true, if how.effort >= 6 { .Always } else { .Last })
         let again = fit(branch_totals(mbs.view_of()).view_of())
         probs = move again.0
         sent = move again.1

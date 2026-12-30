@@ -32,14 +32,15 @@ unreasonable work or memory fails with "SVG is too complex to render".
 
 Pixels are those of sharp, most of them exactly. JPEG files are the same byte for byte, with the
 `mozjpeg` options too. A result never depends on the number of threads or on the system, apart from the fonts it has.
-`tests/sharp_oracle.mjs`, `sharp_jpegs.mjs`, `sharp_tiles.mjs`, `sharp_gains.mjs` and `sharp_svgs.mjs` compare the two;
+`tests/sharp_oracle.mjs`, `sharp_jpegs.mjs`, `sharp_tiles.mjs`, `sharp_gains.mjs` and `sharp_svgs.mjs` compare the two, `sharp_lossy.mjs` the quality
+and size of files that lose something, and `sharp_tiny.mjs` every job on pictures of a few pixels;
 `fuzz/fuzz_svg.mjs` feeds it damaged and hostile drawings. What differs:
 
 - **Off by one.** `normalise`, `modulate`, CLAHE and 16-bit pipelines round some samples the other way, at most a few in a thousand.
-- **PNG, WebP, GIF and TIFF files** hold the same pixels where the format is lossless, but other bytes. Palettes come from another
-  algorithm than libimagequant and lose about 2 dB more. Over ten test pictures WebP
-  files are 7% smaller to 4% larger, over twelve PNG files come to the same total, but photographs with large flat areas can
-  take a quarter more.
+- **PNG, WebP, GIF and TIFF files** hold the same pixels where the format is lossless, but other bytes. Lossy
+  WebP and palettes hold slightly other pixels too, equally close to the original: over 24 photographs WebP files came to
+  99-101%, palette PNG files to 96-99% and GIF files to 97% of sharp's size, with quality within 0.2 dB on average
+  (`tests/sharp_lossy.mjs`). Drawings vary more: a single file can be a fifth larger, or lose 2 dB more at a low `quality`.
 - **CMYK without a profile**, taken through `pipelineColourspace` of `lab`, `xyz` or `scrgb`, is converted; sharp hands on the ink
   values as if they were light.
 - **`resize` with `kernel: "nearest"`** followed by a filter can differ in one column, where a sample lies between two pixels.

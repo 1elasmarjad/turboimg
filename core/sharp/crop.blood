@@ -102,13 +102,16 @@ pub fn trim(move im: Img, ink: [f64], level: f64, line_art: bool, margin: u64) -
     (move out, -x.to_i64(), -y.to_i64())
 }
 
-/// How many bits a sample of this area carries on average. A flat area scores 0.
+/// How many bits a sample of this area carries on average. A flat area scores 0. In 32-bit floats, as
+/// libvips works it out: equal areas must come out exactly equal, whatever order their samples are in.
 priv fn slice_score(im: Img, x: u64, y: u64, w: u64, h: u64) -> f64 {
     let deep = im.fmt != .U8
     let bins: Vec<u32> = Vec.filled(if deep { 65536 } else { 256 }, 0)
     let n = im.bands
     let score: f64 = 0.0
-    let total = (w * h * n).to_f64()
+    let share = (1.0 / (w * h * n).to_f64()).to_f32()
+    let to_bits = (1.0 / 2.0f64.ln()).to_f32()
+    let most: u64 = if deep { 0 } else { 255 }
     for k in 0..n {
         for i in 0..bins.len() { bins[i] = 0 }
         for r in y..y + h {
@@ -116,20 +119,25 @@ priv fn slice_score(im: Img, x: u64, y: u64, w: u64, h: u64) -> f64 {
             for _ in 0..w {
                 let v = if deep { std.num.clamp(im.f[p], 0.0, 65535.0).to_u64() } else { im.b[p].to_u64() }
                 bins[v] += 1
+                if v > most { most = v }
                 p += n
             }
         }
         for c in bins {
             if c == 0 { continue }
-            let q = c.to_f64() / total
-            score -= q * q.log2()
+            let q = share * c.to_f32()
+            score += (q * (to_bits * q.to_f64().ln().to_f32())).to_f64()
         }
     }
-    score
+    // libvips takes the mean over its histogram and multiplies it back, which can round.
+    let size = (most + 1).to_f64()
+    -(score / (size * n.to_f64())) * size * n.to_f64()
 }
 
 /// Crop to the most detailed area by shaving the plainer side a slice at a time.
-pub fn busiest(im: Img, tw: u64, th: u64) -> (u64, u64) {
+pub fn busiest(im: Img, tw: u64, th: u64, premultiplied: bool) -> (u64, u64) needs { std.tasks.Tasks } {
+    // What hides under clear pixels isn't detail.
+    if im.has_alpha() && !premultiplied { return busiest(premultiply(im.clone()), tw, th, true) }
     let left: u64 = 0
     let top: u64 = 0
     let w = im.w

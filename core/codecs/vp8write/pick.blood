@@ -16,7 +16,14 @@ pub struct VSeg {
     pub texture: i32,
     pub level: i32,
     pub min_error: i32,
+    /// Weights of bits against error for the careful rounding in `trellis.blood`.
+    pub t16: i32,
+    pub t4: i32,
 }
+
+/// When to round carefully: never, for the final choice, or for every choice tried.
+@derive(Copy, Eq)
+pub enum VCare { None, Last, Always }
 
 /// What is known about the macroblocks above and to the left of the current one.
 @derive(Copy)
@@ -173,7 +180,7 @@ priv fn scaled(t: i32, v: i32) -> i32 { (t * v + 128) >> 8 }
 /// Everything about one way of coding the luma as a whole.
 priv struct Try16 { lev: (Grid, Grid), dc: [i16; 16], nz: u32, d: i32, sd: i32, h: i32, r: i32, score: i64, px: [u8; 256], mode: u64 }
 
-priv fn try_whole(mode: u64, src: (Grid, Grid), near: VNear, has_top: bool, has_left: bool, s: VSeg, c: VCosts, flat: bool, texture: (simd<i32, 8>, simd<i32, 8>)) -> Try16 {
+priv fn try_whole(mode: u64, src: (Grid, Grid), near: VNear, has_top: bool, has_left: bool, s: VSeg, c: VCosts, flat: bool, texture: (simd<i32, 8>, simd<i32, 8>), care: bool) -> Try16 {
     let px = [0u8; 256]
     predict_square(mode, 16, near.ty, near.ly, has_top, has_left, mut px)
     let p0 = blocks_of(px, 16, 0)
@@ -199,8 +206,7 @@ priv fn try_whole(mode: u64, src: (Grid, Grid), near: VNear, has_top: bool, has_
     }
     c0.v[0] = all8(0)
     c1.v[0] = all8(0)
-    let (l0, b0) = grid_quant(c0, s.y1)
-    let (l1, b1) = grid_quant(c1, s.y1)
+    let ((l0, b0), (l1, b1)) = if care { trellis_whole(c0, c1, s.y1, c, near, s.t16) } else { (grid_quant(c0, s.y1), grid_quant(c1, s.y1)) }
     let dcs = dc_back(back)
     for i in 0..8 {
         d0[i] = dcs[i]
@@ -324,9 +330,13 @@ priv fn predict_small(e: [i32; 13]) -> (Grid, Grid) {
 
 priv struct Try4 { lev: [[i16; 16]; 16], modes: [u8; 16], nz: u32, d: i32, score: i64, px: [u8; 256] }
 
-/// Code each 4x4 block with its own mode, giving up as soon as the total passes `most`.
+/// Every mode may be tried for a 4x4 block.
+priv const ANY: [u8; 16] = [255; 16]
+
+/// Code each 4x4 block with its own mode, giving up as soon as the total passes `most`. `only` names the
+/// modes when they are already known.
 @overflow(wrap)
-priv fn try_small(src: [u8], near: VNear, s: VSeg, c: VCosts, most: i64) -> Option<Try4> {
+priv fn try_small(src: [u8], near: VNear, s: VSeg, c: VCosts, most: i64, care: bool, only: [u8; 16]) -> Option<Try4> {
     // Rows of 32 with the edge around the picture: corner at 0, pixel (x, y) at (y + 1) * 32 + 1 + x.
     let w = [0i32; 544]
     for i in 0..21 { w[i] = near.ty[i].to_i32() }
@@ -347,8 +357,12 @@ priv fn try_small(src: [u8], near: VNear, s: VSeg, c: VCosts, most: i64) -> Opti
             for x in 0..4 { sg.v[y * 4 + x] = all8(src[(y0 + y) * 16 + x0 + x].to_i32()) }
         }
         let (pa, pb) = predict_small(e)
-        let (la, ba) = grid_quant(grid_dct(sg, pa), s.y1)
-        let (lb, bb) = grid_quant(grid_dct(sg, pb), s.y1)
+        let ctx = luma_ctx(t.nz, near, b)
+        let want: u32 = if only[b] == 255 { 0x3ff } else { 1u32 << only[b].to_u32() }
+        let ca = grid_dct(sg, pa)
+        let cb = grid_dct(sg, pb)
+        let (la, ba) = if care { trellis_small(ca, s.y1, c, ctx, s.t4, want & 255) } else { grid_quant(ca, s.y1) }
+        let (lb, bb) = if care { trellis_small(cb, s.y1, c, ctx, s.t4, want >> 8) } else { grid_quant(cb, s.y1) }
         let ra = grid_idct(ba, pa)
         let rb = grid_idct(bb, pb)
         let da = std.simd.i32x8.to_array(grid_sse(sg, ra))
@@ -361,12 +375,12 @@ priv fn try_small(src: [u8], near: VNear, s: VSeg, c: VCosts, most: i64) -> Opti
         let heads = c.modes[above.to_u64() * 10 + beside.to_u64()]
         let za = sizes_of(la, 0)
         let zb = sizes_of(lb, 0)
-        let ctx = luma_ctx(t.nz, near, b)
         let best: i64 = std.i64.MAX
         let chosen: u64 = 0
         let err: i32 = 0
         let rate: i32 = 0
         for m in 0..10 {
+            if (want >> m.to_u32()) & 1 == 0 { continue }
             let d = if m < 8 { da[m] } else { db[m - 8] }
             let sd = if s.texture > 0 { scaled(s.texture, if m < 8 { ta[m] } else { tb[m - 8] }) } else { 0 }
             let part = score(heads[m], s.l4, d + sd)
@@ -466,14 +480,15 @@ priv fn put_levels(g: Grid, mut out: [i16]) {
 }
 
 /// Code one macroblock. `y`, `u` and `v` are its own pixels, 16 and 8 to a row.
-pub fn choose_block(y: [u8], uv: [u8], near: VNear, has_top: bool, has_left: bool, s: VSeg, c: VCosts, small: bool, mut m: VMb) {
+pub fn choose_block(y: [u8], uv: [u8], near: VNear, has_top: bool, has_left: bool, s: VSeg, c: VCosts, small: bool, care: VCare, mut m: VMb) {
     let src = (blocks_of(y, 16, 0), blocks_of(y, 16, 8))
     let texture = (grid_texture(src.0), grid_texture(src.1))
     let flat = true
     for i in 1..256 { if y[i] != y[0] { flat = false } }
-    let best = try_whole(0, src, near, has_top, has_left, s, c, flat, texture)
+    let always = care == VCare.Always
+    let best = try_whole(0, src, near, has_top, has_left, s, c, flat, texture, always)
     for mode in 1..4 {
-        let t = try_whole(mode, src, near, has_top, has_left, s, c, flat, texture)
+        let t = try_whole(mode, src, near, has_top, has_left, s, c, flat, texture, always)
         if t.score < best.score { best = t }
     }
     m.edge = 0
@@ -482,7 +497,13 @@ pub fn choose_block(y: [u8], uv: [u8], near: VNear, has_top: bool, has_left: boo
         for i in [1u64, 2, 4] { m.edge = std.num.max(m.edge, if best.dc[i] < 0 { -best.dc[i].to_i32() } else { best.dc[i].to_i32() }) }
     }
     let total = score(best.r + best.h, s.lmode, best.d + best.sd)
-    let fine: Option<Try4> = if small { try_small(y, near, s, c, total) } else { .None }
+    let fine: Option<Try4> = if small { try_small(y, near, s, c, total, always, ANY) } else { .None }
+    if care == VCare.Last {
+        match fine {
+            .Some(t) => { fine = try_small(y, near, s, c, std.i64.MAX, true, t.modes) },
+            .None => { best = try_whole(best.mode, src, near, has_top, has_left, s, c, flat, texture, true) },
+        }
+    }
     let px = [0u8; 256]
     match fine {
         .Some(t) => {

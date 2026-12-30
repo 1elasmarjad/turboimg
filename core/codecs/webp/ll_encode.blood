@@ -14,6 +14,8 @@ pub struct LlHow {
     /// Only green says anything, as in an alpha plane. A colour cache can't help then, and prices settle
     /// at once.
     pub plane: bool = false,
+    /// Above zero, pixels may change a little to make a smaller file: the coarsest step is `1 << near`.
+    pub near: u64 = 0,
 }
 
 /// Steps one core gets through in no time.
@@ -355,6 +357,7 @@ priv fn ll_put_plan(mut out: LlBits, src: [u32], w: u64, h: u64, colors: [u32], 
             for k in 0..part.len() { part[k] = src[(i << 18) + k] }
         }
     }
+    if how.near > 0 && !plan.palette && !plan.predict { ll_soften(mut px[0..w * h], w, h, how.near) }
     if plan.green {
         ll_put(mut out, 1 | 2 << 1, 3)
         ll_minus_green(mut px[0..wide * h])
@@ -364,7 +367,7 @@ priv fn ll_put_plan(mut out: LlBits, src: [u32], w: u64, h: u64, colors: [u32], 
     if plan.predict {
         let clear = !how.exact && !plan.palette && ll_any_clear(px[0..wide * h])
         let modes: Vec<u32> = if how.method == 0 { Vec.filled(t.across * t.down, 0xff00_0b00) } else { ll_choose_modes(px, wide, h, t, clear) }
-        px = if clear { ll_predict_clear(mut px[..], wide, h, modes, t) } else { ll_predict(px, wide, h, modes, t) }
+        px = if how.near > 0 && !plan.palette { ll_predict_near(px, wide, h, modes, t, how.near, plan.green, clear) } else if clear { ll_predict_clear(mut px[..], wide, h, modes, t) } else { ll_predict(px, wide, h, modes, t) }
         let (img, b) = ll_coarsen(move modes, t)
         let s = ll_tiles(wide, h, b)
         ll_put(mut out, 1, 3)

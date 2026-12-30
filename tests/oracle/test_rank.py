@@ -158,3 +158,16 @@ def test_mode_flat(n):
 def test_mode_errors(mode):
     for n in (3, 3.0, "x", None):
         check_filter(mode, (9, 9), "ModeFilter", n)
+
+
+@pytest.mark.parametrize("name", ["MedianFilter", "MinFilter", "MaxFilter", "ModeFilter"])
+def test_palette_with_alpha(name):
+    """Bands filtered one by one and put together again leave "PA" with an empty palette."""
+    seen = []
+    for I, F in ((PIL.Image, PIL.ImageFilter), (turboimg.Image, turboimg.ImageFilter)):
+        im = I.frombytes("PA", (31, 17), bytes(i * 7 % 251 for i in range(31 * 17 * 2)))
+        im.putpalette(bytes(range(256)) * 3)
+        r = im.filter(getattr(F, name)(3))
+        merged = I.merge("PA", (I.new("P", (5, 5)), I.new("L", (5, 5))))
+        seen.append((r.mode, r.tobytes(), r.getpalette(), merged.getpalette()))
+    assert seen[0] == seen[1]

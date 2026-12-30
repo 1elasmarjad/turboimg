@@ -249,10 +249,11 @@ def psnr(a, b):
 
 @pytest.mark.parametrize("name", PHOTOS)
 @pytest.mark.parametrize("quality", [10, 50, 80, 95])
-def test_lossy_is_as_good_as_libwebp(name, quality):
+@pytest.mark.parametrize("method", [4, 5, 6])
+def test_lossy_is_as_good_as_libwebp(name, quality, method):
     with RI.open(os.path.join(IMAGES, name)) as im:
         a = np.asarray(im.convert("RGB"))
-    want, got = save(RI, [a], quality=quality), save(OI, [a], quality=quality)
+    want, got = (save(m, [a], quality=quality, method=method) for m in (RI, OI))
     assert len(got) < len(want) * 1.05
     with RI.open(io.BytesIO(want)) as x, RI.open(io.BytesIO(got)) as y:
         assert psnr(y, a) > psnr(x, a) - 0.2

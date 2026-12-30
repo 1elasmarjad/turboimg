@@ -214,9 +214,20 @@ pub fn leave_pcs(move j: Job, want: [u8], deep: bool) -> Job needs { std.tasks.T
 /// 16-bit work happens in P3, but 8-bit answers are sRGB.
 pub fn from_p3(move j: Job) -> Job needs { std.tasks.Tasks, turboimg.sharp.Inks } {
     let from = icc_p3()
-    if !fits(from.view_of(), j.im) { return j }
-    let .Some(way) = route(from.view_of(), icc_srgb().view_of(), true) else { return j }
-    j.im = (move way).take(move j.im, true)
+    if !fits(from.view_of(), j.im) {
+        // Grey made from the bands: the profile doesn't apply, but the result still becomes 8-bit.
+        if j.im.fmt == .U16 && j.im.bands < 3 {
+            for v in mut j.im.f { v = v * 255.0 / 65535.0 + 0.5 }
+            j.im.fmt = .F32
+            j.im = cast(move j.im, .U8)
+        }
+        return j
+    }
+    // Some steps leave 8-bit colours or fractions of them behind.
+    let deep = j.im.space.is16()
+    let .Some(way) = route(from.view_of(), icc_srgb().view_of(), deep) else { return j }
+    let fmt: Fmt = if j.im.fmt == .U16 { .U16 } else { .U8 }
+    j.im = (move way).take(cast(move j.im, fmt), deep)
     j
 }
 

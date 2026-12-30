@@ -41,6 +41,7 @@ pub fn gamma(move im: Img, exponent: f64) -> Img needs { std.tasks.Tasks } {
         let table: Vec<u8> = []
         let scale = 255.0f64.pow(1.0 / exponent) / 255.0
         for i in 0..256u64 { table.push(trunc_u8(i.to_f64().pow(1.0 / exponent).to_f32() * (1.0 / scale).to_f32())) }
+        im = believe_bytes(move im)
         return apply_table(move im, table.view_of(), skip)
     }
     let top: f64 = match im.fmt {
@@ -54,11 +55,14 @@ pub fn gamma(move im: Img, exponent: f64) -> Img needs { std.tasks.Tasks } {
     let scale = top.pow(1.0 / exponent) / top
     let n = im.bands
     let last = if skip { n - 1 } else { n }
+    let whole = im.fmt.is_int()
     let step = turboimg.par.chunk_bytes(im.w * n, im.h, 64, std.tasks.Tasks.width())
     std.tasks.par_for_chunks_mut(mut im.f[..], step) { i, mut band =>
         let _ = i
         for k in 0..band.len() {
-            if k % n != last { band[k] = band[k].to_f64().pow(1.0 / exponent).to_f32() * (1.0 / scale).to_f32() }
+            if k % n == last { continue }
+            // No power of a negative number exists, and in a whole number that comes out as zero.
+            band[k] = if whole && band[k] < 0.0 { 0.0 } else { band[k].to_f64().pow(1.0 / exponent).to_f32() * (1.0 / scale).to_f32() }
         }
     }
     settle(mut im.f, im.fmt)
@@ -123,9 +127,14 @@ pub fn linear(move im: Img, a: [f64], b: [f64], fmt: Fmt) -> Img needs { std.tas
     if a.len() == 1 && b.len() == 1 {
         let one = a[0].to_f32()
         let plus = b[0].to_f32()
+        let bytes = fmt == .U8
         std.tasks.par_for_chunks_mut(mut f[..], step) { i, mut band =>
             let _ = i
-            for k in 0..band.len() { band[k] = band[k] * one + plus }
+            for k in 0..band.len() {
+                let v = band[k] * one + plus
+                // A root of something negative is no number. It ends up as white, by the way C's fmin works.
+                band[k] = if bytes && v != v { 255.0 } else { v }
+            }
         }
         return from_floats(w, h, n, fmt, space, move f)
     }
@@ -264,13 +273,21 @@ pub fn BoolOp.parse(name: str) -> BoolOp {
 }
 
 @inline
-priv fn combine(op: BoolOp, a: u32, b: u32) -> u32 {
+priv fn combine(op: BoolOp, a: i64, b: i64) -> i64 {
     match op {
         .And => a & b,
         .Or => a | b,
         .Eor => a ^ b,
     }
 }
+
+/// A sample as a whole number. Fractions go, and what lies below zero stays there with all its high bits
+/// set: filters leave such values behind, and C combines them as they are.
+@inline
+priv fn bits_at(im: Img, i: u64) -> i64 { if im.is8() { im.b[i].to_i64() } else { std.num.clamp(im.f[i], -2147483648.0, 2147483520.0).to_i64() } }
+
+/// Bits of a fraction mean nothing, so such pictures become whole numbers.
+priv fn whole_fmt(f: Fmt) -> Fmt { if f.is_int() { f } else { .I32 } }
 
 /// Combine two pictures bit by bit. The smaller one is padded with zeros, and a single band is used
 /// against every band of the other.
@@ -279,7 +296,7 @@ pub fn boolean(move a: Img, move b: Img, op: BoolOp) -> Img needs { std.tasks.Ta
     let w = std.num.max(a.w, b.w)
     let h = std.num.max(a.h, b.h)
     let n = std.num.max(a.bands, b.bands)
-    let fmt = wider(a.fmt, b.fmt)
+    let fmt = whole_fmt(wider(a.fmt, b.fmt))
     let space: Space = if b.bands > a.bands { b.space } else { a.space }
     let pa = if a.w == w && a.h == h { move a } else { embed(a, 0, 0, w, h, .Black, []) }
     let pb = if b.w == w && b.h == h { move b } else { embed(b, 0, 0, w, h, .Black, []) }
@@ -289,8 +306,8 @@ pub fn boolean(move a: Img, move b: Img, op: BoolOp) -> Img needs { std.tasks.Ta
         for k in 0..n {
             let u = p * pa.bands + (if pa.bands == 1 { 0 } else { k })
             let v = p * pb.bands + (if pb.bands == 1 { 0 } else { k })
-            let x = if pa.is8() { pa.b[u].to_u32() } else { pa.f[u].to_i64().to_u32() }
-            let y = if pb.is8() { pb.b[v].to_u32() } else { pb.f[v].to_i64().to_u32() }
+            let x = bits_at(pa, u)
+            let y = bits_at(pb, v)
             let r = combine(op, x, y)
             if out.is8() { out.b[i] = r.to_u8() } else { out.f[i] = r.to_f32() }
             i += 1
@@ -302,10 +319,10 @@ pub fn boolean(move a: Img, move b: Img, op: BoolOp) -> Img needs { std.tasks.Ta
 /// Fold every band of a pixel into one.
 pub fn bandbool(move im: Img, op: BoolOp) -> Img {
     let n = im.bands
-    let out = blank(im.w, im.h, 1, im.fmt, .Bw)
+    let out = blank(im.w, im.h, 1, whole_fmt(im.fmt), .Bw)
     for p in 0..im.w * im.h {
-        let r = if im.is8() { im.b[p * n].to_u32() } else { im.f[p * n].to_i64().to_u32() }
-        for k in 1..n { r = combine(op, r, if im.is8() { im.b[p * n + k].to_u32() } else { im.f[p * n + k].to_i64().to_u32() }) }
+        let r = bits_at(im, p * n)
+        for k in 1..n { r = combine(op, r, bits_at(im, p * n + k)) }
         if out.is8() { out.b[p] = r.to_u8() } else { out.f[p] = r.to_f32() }
     }
     out

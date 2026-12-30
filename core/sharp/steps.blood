@@ -20,7 +20,7 @@ pub fn filters(move j: Job, o: Opts, soft: f64, kernel: Option<Opts>, sharp: f64
             interp: Interp.parse(o.text("affineInterpolator", "bilinear")),
             extend: .Background,
         }
-        j.im = affine(move im, how, ink.view_of(), j.premultiplied)?
+        j.im = affine(move im, how, ink.view_of(), false)?
     }
     let up = o.int("extendTop", 0)
     let down = o.int("extendBottom", 0)

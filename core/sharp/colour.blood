@@ -83,7 +83,22 @@ pub fn Space.natural_fmt(s: Space) -> Fmt {
 }
 
 /// Convert to `to`. Bands past the colour ones follow along.
-pub fn convert(move im: Img, to: Space) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } { convert_from(move im, to, []) }
+pub fn convert(move im: Img, to: Space) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } {
+    if im.is8() && (im.space.is16() || im.space == .Labs) {
+        // Masks and the like leave bytes in a picture still labelled 16-bit. libvips goes by the bytes, but
+        // corrects the label only if that leaves anything to convert.
+        let real: Space = if im.bands < 3 { .Bw } else { .Srgb }
+        if real == to { return im }
+        im.space = real
+    }
+    convert_from(move im, to, [])
+}
+
+/// Bytes labelled 16-bit, or Lab in whole numbers, get the label they should have.
+pub fn believe_bytes(move im: Img) -> Img {
+    if im.is8() && (im.space.is16() || im.space == .Labs) { im.space = if im.bands < 3 { .Bw } else { .Srgb } }
+    im
+}
 
 /// The same, for a picture that may be in ink with a profile of its own.
 pub fn convert_from(move im: Img, to: Space, own: [u8]) -> Img needs { std.tasks.Tasks, turboimg.sharp.Inks } {
@@ -104,8 +119,8 @@ pub fn convert_from(move im: Img, to: Space, own: [u8]) -> Img needs { std.tasks
         if through_ink(im, to, own) is .Some(out) { return move out }
     }
     if from == .Srgb && to == .Bw && im.is8() { return grey_rows(im) }
-    // Grey keeps its fractions, if it has any, on its way to three equal bands.
-    if from == .Bw && to == .Srgb && (im.is8() || im.fmt == .F32) { return spread_grey(im) }
+    // Grey keeps its format, 16-bit or with fractions, on its way to three equal bands.
+    if from == .Bw && to == .Srgb { return spread_grey(im) }
     let extra = im.bands - nc
     let mc = to.colours()
     let n = im.bands
@@ -218,7 +233,7 @@ priv fn to_hub(from: Space, g: Gamma, p0: f32, p1: f32, p2: f32, p3: f32) -> (Hu
             (.Linear, linear8(g, (255.0 - p0) * k), linear8(g, (255.0 - p1) * k), linear8(g, (255.0 - p2) * k))
         },
         .Lab => (.Lab, p0, p1, p2),
-        .Labs => (.Lab, p0 / 327.67, p1 / 256.0, p2 / 256.0),
+        .Labs => (.Lab, (p0.to_f64() / 327.67).to_f32(), p1 / 256.0, p2 / 256.0),
         .Lch => {
             let (a, b) = round_the_axis(p1, p2)
             (.Lab, p0, a, b)

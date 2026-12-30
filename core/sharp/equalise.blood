@@ -14,7 +14,7 @@ priv struct Window { w: u64, bands: u64, ww: u64, wh: u64, area: i64, cap: i32 }
 /// Equalise each pixel against the histogram of the window around it. `slope` caps how far one bin
 /// may stretch the contrast; 0 is no cap.
 pub fn clahe(move im: Img, ww: u64, wh: u64, slope: u64) -> Img needs { std.tasks.Tasks } fails { Fault } {
-    if !im.is8() { fail Fault { msg: "hist_local: image must be uchar" } }
+    if !im.is8() { fail Fault { msg: "hist_local: image must be VIPS_FORMAT_UCHAR" } }
     if ww > im.w || wh > im.h { fail Fault { msg: "hist_local: window too large" } }
     let (w, h, bands) = (im.w, im.h, im.bands)
     let row = w * bands

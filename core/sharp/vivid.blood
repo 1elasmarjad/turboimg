@@ -162,9 +162,10 @@ pub fn normalise(move im: Img, lower: i64, upper: i64) -> Img needs { std.tasks.
 priv fn percentile(hist: [u64; 256], top: u64, count: u64, percent: i64) -> f32 {
     let sum: u64 = 0
     let len = top + 1
+    let by = (top.to_f64() / count.to_f64()).to_f32()
     for i in 0..len {
         sum += hist[i]
-        let scaled = (sum.to_f64() * top.to_f64() / count.to_f64()).trunc()
+        let scaled = (by * sum.to_f32()).trunc().to_f64()
         if scaled > percent.to_f64() / 100.0 * len.to_f64() { return i.to_f32() }
     }
     len.to_f32()

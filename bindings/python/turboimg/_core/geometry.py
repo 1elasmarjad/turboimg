@@ -13,6 +13,7 @@ from .native import check, lib
 from .view import window
 
 _floats = Struct("<4f")
+_pair = Struct("<2f")
 _map = Struct("<4d").pack
 _INT_MAX = 2**31 - 1
 _NEAREST = 0
@@ -84,9 +85,13 @@ def resize(self, size, resample=_NEAREST, box=None):
         raise ValueError("box offset can't be negative")
     if x1 > self.xsize or y1 > self.ysize:
         raise ValueError("box can't exceed original image size")
-    if x1 - x0 < 0 or y1 - y0 < 0:
+    w, h = x1 - x0, y1 - y0
+    if w < 0 or h < 0:
         raise ValueError("box can't be empty")
-    if x1 - x0 == xsize and y1 - y0 == ysize and x0 == int(x0) and y0 == int(y0):
+    if box is not None:
+        # C subtracts floats. The last bits decide which pixel a position on the edge of two falls on.
+        w, h = _pair.unpack(_pair.pack(w, h))
+    if w == xsize and h == ysize and x0 == int(x0) and y0 == int(y0):
         return _cropped(self, (int(x0), int(y0), int(x1), int(y1)))
     if resample == _NEAREST:
         out = self.like(size=(xsize, ysize))
@@ -94,7 +99,7 @@ def resize(self, size, resample=_NEAREST, box=None):
             out.palette = self.palette.copy()
         ptr, n, line, _lease = window(self)
         check(lib.ti_nearest(ptr, n, self.xsize, self.ysize, self.pixelsize, line,
-                             _map((x1 - x0) / xsize, x0, (y1 - y0) / ysize, y0), 32, out.buf.ptr, out.nbytes, xsize, ysize))
+                             _map(w / xsize, x0, h / ysize, y0), 32, out.buf.ptr, out.nbytes, xsize, ysize))
         return out
     if self.mode in ("P", "1"):
         raise ValueError("image has wrong mode")

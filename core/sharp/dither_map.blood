@@ -1,0 +1,146 @@
+/// How much each pixel may be dithered. Dots help where a smooth area would show steps, but they fray
+/// edges and add grain to texture, which hides a missing colour by itself. The measures and their
+/// numbers are libimagequant's (contrast_maps and update_dither_map).
+namespace turboimg.sharp
+
+/// The largest (or smallest) of each byte and its four neighbours.
+@overflow(wrap)
+priv fn cross_of(src: [u8], w: u64, h: u64, most: bool) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out: Vec<u8> = Vec.filled(w * h, 0)
+    let step = turboimg.par.chunk_bytes(w, h, 2, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        for r in 0..band.len() / w {
+            let y = i * step / w + r
+            let row = src[y * w..(y + 1) * w]
+            // The second row looks at the first as if it had nothing above, like the original.
+            let a = if y > 1 { y - 1 } else { 0 }
+            let b = std.num.min(y + 1, h - 1)
+            let up = src[a * w..(a + 1) * w]
+            let down = src[b * w..(b + 1) * w]
+            for x in 0..w {
+                let l = row[if x > 0 { x - 1 } else { 0 }]
+                let n = row[std.num.min(x + 1, w - 1)]
+                band[r * w + x] = if most {
+                    std.num.max(std.num.max(row[x], std.num.max(l, n)), std.num.max(up[x], down[x]))
+                } else {
+                    std.num.min(std.num.min(row[x], std.num.min(l, n)), std.num.min(up[x], down[x]))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Averages of six bytes, from two before to three after, along each row and then along each column.
+@overflow(wrap)
+priv fn smear(src: [u8], w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    if w < 7 || h < 7 { return copy_bytes(src) }
+    let step = turboimg.par.chunk_bytes(w, h, 4, std.tasks.Tasks.width())
+    let half: Vec<u8> = Vec.filled(w * h, 0)
+    std.tasks.par_for_chunks_mut(mut half[..], step) { i, mut band =>
+        for r in 0..band.len() / w {
+            let at = i * step + r * w
+            let row = src[at..at + w]
+            for x in 0..w {
+                let s: u32 = 0
+                for k in 0..6u64 { s += row[std.num.min(if x + k > 2 { x + k - 2 } else { 0 }, w - 1)].to_u32() }
+                band[r * w + x] = (s / 6).to_u8()
+            }
+        }
+    }
+    let rows = half.view_of()
+    let out: Vec<u8> = Vec.filled(w * h, 0)
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        for r in 0..band.len() / w {
+            let y = i * step / w + r
+            for x in 0..w {
+                let s: u32 = 0
+                for k in 0..6u64 { s += rows[std.num.min(if y + k > 2 { y + k - 2 } else { 0 }, h - 1) * w + x].to_u32() }
+                band[r * w + x] = (s / 6).to_u8()
+            }
+        }
+    }
+    out
+}
+
+/// How far a pixel lies from the straight line between two opposite neighbours, in its worst channel.
+@inline
+priv fn bend(a: [f32; 4], c: [f32; 4], b: [f32; 4]) -> f32 {
+    let top: f32 = 0.0
+    for k in 0..4 { top = std.num.max(top, (a[k] + b[k] - c[k] * 2.0).abs()) }
+    top
+}
+
+@inline
+priv fn byte_of(v: f32) -> u8 { if v >= 255.0 { 255 } else if v <= 0.0 { 0 } else { v.to_u8() } }
+
+/// Low near edges and in texture, high in calm areas; 255 is calmest.
+@overflow(wrap)
+priv fn calm_map(px: [u8], w: u64, h: u64, g: [f32; 256]) -> Vec<u8> needs { std.tasks.Tasks } {
+    // Each row of the picture makes two of bytes: calm by both directions, then by the worse one.
+    let both: Vec<u8> = Vec.filled(w * h * 2, 0)
+    let step = turboimg.par.chunk_bytes(w * 2, h, 30, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut both[..], step) { i, mut band =>
+        for r in 0..band.len() / (w * 2) {
+            let y = i * step / (w * 2) + r
+            let up = if y > 0 { y - 1 } else { 0 }
+            let down = std.num.min(y + 1, h - 1)
+            let left = lift_at(px, y * w, g)
+            let c = left
+            for x in 0..w {
+                let right = lift_at(px, y * w + std.num.min(x + 1, w - 1), g)
+                let across = bend(left, c, right)
+                let along = bend(lift_at(px, up * w + x, g), c, lift_at(px, down * w + x, g))
+                let edge = std.num.max(across, along)
+                let z = 1.0 - std.num.max(edge - (across - along).abs() * 0.5, std.num.min(across, along))
+                z = z * z
+                band[r * w * 2 + x] = byte_of(z * z * 256.0)
+                band[r * w * 2 + w + x] = byte_of((1.0 - edge) * 256.0)
+                left = c
+                c = right
+            }
+        }
+    }
+    let calm: Vec<u8> = Vec.with_capacity<u8>(w * h)
+    let edges: Vec<u8> = Vec.with_capacity<u8>(w * h)
+    for y in 0..h {
+        calm.push_bytes(both[y * w * 2..y * w * 2 + w])
+        edges.push_bytes(both[y * w * 2 + w..y * w * 2 + w * 2])
+    }
+    // Shrink the busy areas and grow them back, so that thin lines don't count as texture.
+    for most in [true, true] { calm = cross_of(calm.view_of(), w, h, most) }
+    calm = smear(calm.view_of(), w, h)
+    for most in [true, false, false, false] { calm = cross_of(calm.view_of(), w, h, most) }
+    for most in [false, true] { edges = cross_of(edges.view_of(), w, h, most) }
+    for i in 0..w * h { edges[i] = std.num.min(edges[i], calm[i]) }
+    edges
+}
+
+/// The strength for each pixel, 0 to 255. `index` is the picture in palette colours without dithering:
+/// long runs of one colour are where steps show, while short ones follow the picture already.
+@overflow(wrap)
+pub fn dither_map(px: [u8], w: u64, h: u64, index: [u8], g: [f32; 256]) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out = calm_map(px, w, h, g)
+    let step = turboimg.par.chunk_bytes(w, h, 8, std.tasks.Tasks.width())
+    std.tasks.par_for_chunks_mut(mut out[..], step) { i, mut band =>
+        for r in 0..band.len() / w {
+            let y = i * step / w + r
+            let row = index[y * w..(y + 1) * w]
+            let was = row[0]
+            let from: u64 = 0
+            for x in 1..w {
+                if row[x] == was && x != w - 1 { continue }
+                let near: f32 = 2.5 + (if x > from { x - from } else { 0 }).to_f32()
+                for k in from..std.num.max(x, from) {
+                    if y > 0 && index[(y - 1) * w + k] == was { near += 1.0 }
+                    if y + 1 < h && index[(y + 1) * w + k] == was { near += 1.0 }
+                }
+                let part = 1.0 - 2.5 / near
+                for k in from..x + 1 { band[r * w + k] = (band[r * w + k].to_f32() * part).to_u8() }
+                from = x + 1
+                was = row[x]
+            }
+        }
+    }
+    out
+}

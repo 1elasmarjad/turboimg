@@ -382,11 +382,11 @@ def merge(mode: str, *bands) -> ImagingCore:
             raise ValueError("images do not match")
         return first.copy()
     later = plancolor.merge(first, mode, bands)
-    if later is not None:
-        return _with_palette(later, first)
-    out = _with_palette(first.like(mode), first)
+    out = first.like(mode) if later is None else later
+    if first.palette is not None:  # without one, "PA" keeps the empty palette it starts with
+        _with_palette(out, first)
     n = first.xsize * first.ysize
-    if n:
+    if n and later is None:
         planes = [_first_bytes(band) for band in bands]
         args = [v for plane in planes for v in (plane.ptr, n)] + [None, 0] * (4 - len(bands))
         check(lib.ti_merge(*args, len(bands), n, out.buf.ptr, out.nbytes))

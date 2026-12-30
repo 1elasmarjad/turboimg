@@ -77,7 +77,8 @@ pub fn rotate_free(move im: Img, degrees: f64, colour: [f64], premultiplied: boo
     let (next, ink) = with_ink(move im, colour, premultiplied)
     let r = degrees * 0.017453292519943295
     let m = Affine { a: r.cos(), b: -r.sin(), c: r.sin(), d: r.cos(), idx: 0.0, idy: 0.0, odx: 0.0, ody: 0.0, interp: .Bilinear, extend: .Background }
-    affine(move next, m, ink.view_of(), premultiplied)?
+    // libvips' rotate and affine multiply by alpha once more even if the pipeline already has.
+    affine(move next, m, ink.view_of(), false)?
 }
 
 /// Colours for `resizeBackground` and friends, which default to opaque black.
@@ -380,7 +381,7 @@ pub fn fit_canvas(move j: Job, o: Opts, fit: Fit, page_h: u64, shrink: f64) -> J
         one_page(j.pages, "Resize strategy")?
         no_gain(j.gain.on, "Resize strategy")?
         if place == 16 {
-            let (x, y) = busiest(j.im, cw.to_u64(), ch.to_u64())
+            let (x, y) = busiest(j.im, cw.to_u64(), ch.to_u64(), j.premultiplied)
             j.info.int("cropOffsetLeft", -x.to_i64())
             j.info.int("cropOffsetTop", -y.to_i64())
             j.info.int("attentionX", 0)

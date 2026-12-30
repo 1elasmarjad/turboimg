@@ -119,6 +119,8 @@ pub fn write_gif(move im: Img, how: GifHow, keep: Keep) -> Vec<u8> needs { std.t
         let use_: u64 = 0
         if p == 0 || !global_only {
             let own = make_palette(now, most, 100.0, how.effort)
+            // Where all colours fit, the real sharp adds a see-through one, so the file reads back with alpha.
+            if own.exact && own.rgba[0][3] != 0 && own.rgba.len() < most { own = with_clear(own) }
             if p == 0 {
                 palettes.push(move own)
             } else {

@@ -1,0 +1,131 @@
+/// The slow, careful way to round a block's coefficients, for the two highest efforts. Rounding each to
+/// the nearest step wastes bits: a level one lower is often much cheaper, and so is ending the block
+/// early. This walks through the block in the order it is written, keeps the two likeliest levels at each
+/// place, and finds the path with the best trade between error and bits. The rules and weights are
+/// libwebp's (`TrellisQuantizeBlock`).
+namespace turboimg.vp8
+
+priv const CARE: [i32; 16] = [30, 27, 19, 11, 27, 24, 17, 10, 19, 17, 12, 8, 11, 10, 8, 6]
+priv const DEAD: i64 = 1 << 60
+
+/// The levels for `v`, a block's coefficients, both in rows; `start` is the table row for the block's type.
+/// With `first` 1 the DC is coded elsewhere and comes back as zero.
+@overflow(wrap)
+priv fn best_levels(v: [i32; 16], m: VQuant, c: VCosts, start: u64, first: u64, ctx: u64, lambda: i32) -> [i32; 16] {
+    let out = [0i32; 16]
+    let small = m.q[1] * m.q[1] / 4
+    // Nothing past the last coefficient of any size is worth a look, but for one place more.
+    let end = first
+    for n in first..16 {
+        let a = v[VP_ZIGZAG[n].to_u64() & 15]
+        if a * a > small { end = n + 1 }
+    }
+    end = std.num.min(end + 1, 16)
+    let weigh = lambda.to_i64()
+    let row = start + ROW_OF[first & 1].to_u64() + ctx
+    // All zero is the score to beat.
+    let best = c.stop[row & 127][0].to_i64() * weigh
+    let last: u64 = 16
+    let pick: u64 = 0
+    let from: u64 = 0
+    let begin = if ctx == 0 { c.stop[row & 127][1].to_i64() * weigh } else { 0i64 }
+    let score = [begin, DEAD]
+    let rows = [row, row]
+    let base = [0i32; 16]
+    let prev = [[0u64; 2]; 16]
+    for n in first..end {
+        let j = VP_ZIGZAG[n].to_u64() & 15
+        let a = (if v[j] < 0 { -v[j] } else { v[j] }) + m.sharp[j]
+        let low = std.num.min((a * m.inv[j]) >> 17, 2047)
+        let most = std.num.min((a * m.inv[j] + (128 << 9)) >> 17, 2047)
+        base[n] = low
+        let now = [DEAD, DEAD]
+        let next = [0u64; 2]
+        for k in 0..2u64 {
+            let l = low + k.to_i32()
+            let lu = l.to_u64() & 2047
+            next[k] = start + ROW_OF[n + 1].to_u64() + std.num.min(lu, 2)
+            if l > most { continue }
+            let e = a - l * m.q[j]
+            let gain = (CARE[j] * (e * e - a * a)).to_i64() * 256
+            let at = std.num.min(lu, 67)
+            let fixed = c.fixed[lu]
+            let s0 = score[0] + (c.level[rows[0] & 127][at] + fixed).to_i64() * weigh
+            let s1 = score[1] + (c.level[rows[1] & 127][at] + fixed).to_i64() * weigh
+            let p: u64 = if s1 < s0 { 1 } else { 0 }
+            now[k] = std.num.min(s0, s1) + gain
+            prev[n][k] = p
+            if l != 0 && now[k] < best {
+                let whole = now[k] + (if n < 15 { c.stop[next[k] & 127][0].to_i64() * weigh } else { 0 })
+                if whole < best {
+                    best = whole
+                    last = n
+                    pick = k
+                    from = p
+                }
+            }
+        }
+        score = now
+        rows = next
+    }
+    if last == 16 { return out }
+    prev[last & 15][pick & 1] = from
+    let n = last + 1
+    while n > first {
+        n -= 1
+        let j = VP_ZIGZAG[n & 15].to_u64() & 15
+        let l = base[n & 15] + pick.to_i32()
+        out[j] = if v[j] < 0 { -l } else { l }
+        pick = prev[n & 15][pick & 1]
+    }
+    out
+}
+
+priv fn put_lane(mut g: [[i32; 8]; 16], lane: u64, l: [i32; 16]) -> bool {
+    let any: i32 = 0
+    for i in 0..16 {
+        g[i][lane & 7] = l[i]
+        any = any | l[i]
+    }
+    any != 0
+}
+
+priv fn get_lane(g: [[i32; 8]; 16], lane: u64) -> [i32; 16] {
+    let v = [0i32; 16]
+    for i in 0..16 { v[i] = g[i][lane & 7] }
+    v
+}
+
+@inline
+@overflow(wrap)
+priv fn undo(l: Grid, m: VQuant) -> Grid {
+    let b = Grid.zero()
+    for i in 0..16 { b.v[i] = l.v[i] * all8(m.q[i]) }
+    b
+}
+
+/// The sixteen luma blocks of a macroblock coded as a whole. Each block's cost depends on whether the
+/// ones above and beside it have levels, so they go in order.
+pub fn trellis_whole(a: Grid, b: Grid, m: VQuant, c: VCosts, near: VNear, lambda: i32) -> ((Grid, Grid), (Grid, Grid)) {
+    let from = [a.spread(), b.spread()]
+    let to = [[[0i32; 8]; 16]; 2]
+    let nz: u32 = 0
+    for k in 0..16u64 {
+        let l = best_levels(get_lane(from[k / 8], k % 8), m, c, 0, 1, luma_ctx(nz, near, k), lambda)
+        if put_lane(mut to[k / 8], k % 8, l) { nz = nz | (1u32 << k.to_u32()) }
+    }
+    let x = grid_of(to[0])
+    let y = grid_of(to[1])
+    ((x, undo(x, m)), (y, undo(y, m)))
+}
+
+/// One block under several predictions: the lanes with their bit set in `want`.
+pub fn trellis_small(a: Grid, m: VQuant, c: VCosts, ctx: u64, lambda: i32, want: u32) -> (Grid, Grid) {
+    let from = a.spread()
+    let to = [[0i32; 8]; 16]
+    for k in 0..8u64 {
+        if (want >> k.to_u32()) & 1 == 1 { let _ = put_lane(mut to, k, best_levels(get_lane(from, k), m, c, 72, 0, ctx, lambda)) }
+    }
+    let l = grid_of(to)
+    (l, undo(l, m))
+}
