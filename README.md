@@ -17,8 +17,10 @@ filters, converts and saves JPEG, PNG, WebP, GIF and TIFF.
 
 The averages are geometric means, measured on one 16-core desktop PC. [Benchmarks](#benchmarks) has every table, the slow cases included.
 
-> [!NOTE]
-> turboimg is version 0.1 and isn't on PyPI or npm yet, so for now you [build it from source](#install).
+```sh
+pip install turboimg      # Python
+npm install turboimg      # Node.js
+```
 
 ## Python: a faster Pillow
 
@@ -48,16 +50,16 @@ await sharp("photo.jpg").resize(800).webp().toFile("small.webp");
 
 ## Install
 
-You need 64-bit Linux (glibc 2.34 or newer, such as Ubuntu 22.04 or Debian 12) or Windows, a CPU with AVX2 (Intel since 2013, AMD since 2015), Python 3.11 or newer or Node.js 20.9 or
-newer, and the [build tools](#build-and-test).
-
 ```sh
-git clone https://github.com/1elasmarjad/turboimg
-cd turboimg
-pip install ./bindings/python       # Python
-tools/dev.sh node-build             # Node.js on Linux; on Windows run tools\windows\build_node.ps1
-npm install ./bindings/node         # run this one in your own project, with the path to the checkout
+pip install turboimg
+npm install turboimg
 ```
+
+It runs on 64-bit Linux (glibc 2.34 or newer, such as Ubuntu 22.04 or Debian 12) and Windows, on a CPU with AVX2 (Intel since
+2013, AMD since 2015). You need Python 3.11 or newer, or Node.js 20.9 or newer. For fonts, colour management and AVIF in
+Python, also run `pip install "pillow==13.*"`.
+
+[Build and test](#build-and-test) explains how to build it yourself.
 
 ## Benchmarks
 
